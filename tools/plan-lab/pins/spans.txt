@@ -17,6 +17,12 @@ refuse_der_tags.rs:66:7-66:10 evaluation panicked: a variant before this one is 
 refuse_der_tags.rs:78:7-78:11 evaluation panicked: a variant before this one is under a tag of this one's, and would read its value: a CHOICE's tags are distinct, so put one under a tag of its own, `#[der(explicit = N)]`
 refuse_der_tags.rs:84:7-84:12 evaluation panicked: a variant before this one is under a tag of this one's, and would read its value: a CHOICE's tags are distinct, so put one under a tag of its own, `#[der(explicit = N)]`
 refuse_der_tags.rs:9:8-9:11 evaluation panicked: an OPTIONAL or DEFAULT field before this one is under a tag of this one's, and would read its value: put one of them under a tag of its own, `#[der(explicit = N)]`
+refuse_derive_enums.rs:16:13-16:18 `other` is said of a variant of no fields, what a name none of the others has reads as, or of one that holds the name, `Other(String)`
+refuse_derive_enums.rs:33:13-33:23 `rename_all` on a variant names its fields: a variant of fields by place has none
+refuse_derive_enums.rs:41:13-41:20 `flatten` goes on a field, not on a variant
+refuse_derive_enums.rs:49:13-49:17 `rest` goes on a field, not on a variant
+refuse_derive_enums.rs:57:13-57:16 `tag` goes on a struct or an enum, not on a variant
+refuse_derive_enums.rs:63:6-63:11 an enum of no variants has no value to read or write
 refuse_derive_keys.rs:100:5-100:6 untagged variant `C` is unreachable: it holds what `A` holds, so what it writes reads back as `A` (make the two hold different types)
 refuse_derive_keys.rs:123:7-123:18 TOML has no null to write this variant's `None` as
 refuse_derive_keys.rs:129:15-129:34 this type holds only itself: reading it would never end
@@ -125,6 +131,20 @@ refuse_parser_tier_overlap.rs:9:30-9:35 a production of another tree of it: `e â
 refuse_parser_token_overlap.rs:6:9-6:11 `Id` matches `a` too
 refuse_parser_token_overlap.rs:7:9-7:13 the lexer fails construction: tokens `Id` and `Word` both match `a`, and no order decides between tokens: make them disjoint (a keyword that is also a name is read as the name and told apart after)
 refuse_parser_unknown_rule.rs:9:16-9:20 `tail` is no rule and no token of the lexer
+refuse_proto_numbers.rs:11:19-11:24 `key` takes an integer: `key = 1`
+refuse_proto_numbers.rs:18:13-18:16 a field's number is from 1 to 536870911
+refuse_proto_numbers.rs:25:22-25:25 one number a field
+refuse_proto_numbers.rs:34:5-34:11 this field has no number where another field says its own: say every field's, `key = n`, or none
+refuse_proto_numbers.rs:42:5-43:11 two fields under the number 1
+refuse_proto_numbers.rs:51:13-51:18 a `oneof` has no number of its own: its variants have theirs
+refuse_proto_numbers.rs:57:10-57:19 mismatched types
+refuse_proto_numbers.rs:57:10-57:19 the trait bound `Choice: Default` is not satisfied
+refuse_proto_numbers.rs:57:21-57:31 mismatched types
+refuse_proto_numbers.rs:65:5-65:11 a `oneof`'s variant is a field of the message: say its number, `#[proto(key = 4)]`
+refuse_proto_numbers.rs:70:10-70:19 mismatched types
+refuse_proto_numbers.rs:70:10-70:19 the trait bound `Pair: Default` is not satisfied
+refuse_proto_numbers.rs:70:21-70:31 mismatched types
+refuse_proto_numbers.rs:78:5-78:16 an enum is numbers, every variant a name, or a `oneof`, every variant holding one value: `Name(Type)`
 refuse_xml.rs:14:5-14:7 two fields read the attribute `id`
 refuse_xml.rs:33:5-33:6 evaluation panicked: `a` and `b` both read the element `<item>`: a field before this one reads it too, and would take its value
 refuse_xml.rs:40:5-40:6 evaluation panicked: `a` and `b` both read the element `<item>`: a field before this one reads it too, and would take its value

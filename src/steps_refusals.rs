@@ -6,13 +6,14 @@
 //! wrong; the two readers with nothing wrong, one looking before it reads
 //! and one pulling, compile and run. The
 //! error each stops on was read once when it was written and is named
-//! with it; `compile_fail` itself only says that there was one.
+//! with it, and the doctest says its code — `compile_fail,E0308` — so
+//! that a refusal for another reason does not pass for it.
 
 macro_rules! case {
-    ($(#[$doc:meta])* $name:ident, $kind:literal, $body:literal) => {
+    ($(#[$doc:meta])* $name:ident, $kind:literal, $code:literal, $body:literal) => {
         $(#[$doc])*
         #[doc = concat!(
-            "```", $kind, "\n",
+            "```", $kind, $code, "\n",
             "use parso::source::{Kinds, Tok, Toks, TK_END};\n",
             "parso::lexer! { Words { ws = [' ']; Id = ['a'..='z']+; Colon = \":\"; Comma = \",\"; } }\n",
             "parso::grammar! { pairs {\n",
@@ -47,7 +48,7 @@ macro_rules! case {
 
 case! {
     /// The reader as the grammar has it: a key, the colon, a value.
-    InOrder, "",
+    InOrder, "", "",
     "    let (_key, at) = at.take(cur)?;
     let at = at.take(cur)?;
     let (_value, done) = at.take(cur)?;
@@ -58,7 +59,7 @@ case! {
     /// The colon forgotten. The position after the key reads an exact
     /// terminal, so its `take` gives a position and no token: E0308,
     /// mismatched types, expected `At_pair_pair_2<K>`, found a tuple.
-    ColonSkipped, "compile_fail",
+    ColonSkipped, "compile_fail,", "E0308",
     "    let (_key, at) = at.take(cur)?;
     let (_value, done) = at.take(cur)?;
     Ok(done)"
@@ -67,7 +68,7 @@ case! {
 case! {
     /// The key read twice. A position is not `Copy`: E0382, use of moved
     /// value `at`.
-    TakenTwice, "compile_fail",
+    TakenTwice, "compile_fail,", "E0382",
     "    let (_key, after) = at.take(cur)?;
     let (_again, _) = at.take(cur)?;
     let (_value, done) = after.take(cur)?.take(cur)?;
@@ -78,7 +79,7 @@ case! {
     /// The value left unread. What the reader has is a position inside
     /// the pair and what it owes is the caller's `K`: E0308, mismatched
     /// types, expected type parameter `K`, found `At_pair_pair_2<K>`.
-    StoppedShort, "compile_fail",
+    StoppedShort, "compile_fail,", "E0308",
     "    let (_key, at) = at.take(cur)?;
     let at = at.take(cur)?;
     Ok(at)"
@@ -88,7 +89,7 @@ case! {
     /// A token read past the end of the pair. After the last symbol the
     /// reader holds the caller's `K`, which has no steps: E0599, no method
     /// named `take` found for type parameter `K`.
-    ReadPast, "compile_fail",
+    ReadPast, "compile_fail,", "E0599",
     "    let (_key, at) = at.take(cur)?;
     let at = at.take(cur)?;
     let (_value, done) = at.take(cur)?;
@@ -100,7 +101,7 @@ case! {
     /// A position made up where the reader would rather be. Its field is
     /// the module's own: E0423, cannot initialize a tuple struct which
     /// contains private fields.
-    MadeUp, "compile_fail",
+    MadeUp, "compile_fail,", "E0423",
     "    let (_key, at) = at.take(cur)?;
     let (_value, done) = At_pair_pair_2(at).take(cur)?;
     Ok(done)"
@@ -110,14 +111,14 @@ case! {
     /// What the caller is owed made up instead of earned. `Root` can't be
     /// built outside the module either: E0423 again, before the compiler
     /// gets as far as saying that it isn't `K`.
-    OwedMadeUp, "compile_fail",
+    OwedMadeUp, "compile_fail,", "E0423",
     "    let _ = at;
     Ok(Root(()))"
 }
 
 case! {
     /// The same reader pulling each token before it asks what it is.
-    Pulling, "",
+    Pulling, "", "",
     "    let (_key, at) = at.accept(pull(cur)).map_err(|(refused, _)| refused)?;
     let at = at.accept(pull(cur)).map_err(|(refused, _)| refused)?;
     let (_value, done) = at.accept(pull(cur)).map_err(|(refused, _)| refused)?;
@@ -127,7 +128,7 @@ case! {
 case! {
     /// One pulled token read as the key and as the value. A held token is
     /// not `Copy`: E0382, use of moved value `held`.
-    HeldTwice, "compile_fail",
+    HeldTwice, "compile_fail,", "E0382",
     "    let held = pull(cur);
     let (_key, at) = at.accept(held).map_err(|(refused, _)| refused)?;
     let at = at.accept(pull(cur)).map_err(|(refused, _)| refused)?;
@@ -139,7 +140,7 @@ case! {
     /// A token the cursor never gave. Only `pull` makes a held token:
     /// E0423, cannot initialize a tuple struct which contains private
     /// fields.
-    HeldMadeUp, "compile_fail",
+    HeldMadeUp, "compile_fail,", "E0423",
     "    let made = Held(Tok { kind: words::K_Id, start: 0, len: 1 });
     let (_key, at) = at.accept(made).map_err(|(refused, _)| refused)?;
     let at = at.accept(pull(cur)).map_err(|(refused, _)| refused)?;
@@ -152,7 +153,7 @@ case! {
     /// reader that returns a value of its own does at the end of a rule
     /// begun with `begin_pair()`: here `K` is `Root` and the `give` is
     /// spent on it.
-    Given, "",
+    Given, "", "",
     "    let (_key, at) = at.take(cur)?;
     let at = at.take(cur)?;
     let (_value, done) = at.take(cur)?;
@@ -165,7 +166,7 @@ case! {
     /// A value given back from the middle of the pair. Only `Root` has
     /// `give`, and a position inside a production isn't one: E0599, no
     /// method named `give` found for struct `At_pair_pair_2`.
-    GivenShort, "compile_fail",
+    GivenShort, "compile_fail,", "E0599",
     "    let (_key, at) = at.take(cur)?;
     let at = at.take(cur)?;
     let _three: u8 = begin_pair().only().take(cur)?.1.take(cur)?.give(3);
@@ -179,7 +180,7 @@ case! {
     /// that is where a reader hands control to whoever reads the rule, and
     /// a key is a token: E0599, no function or associated item named
     /// `resumed` found for struct `At_pair_pair_1`.
-    ResumedAfterAToken, "compile_fail",
+    ResumedAfterAToken, "compile_fail,", "E0599",
     "    let _ = at;
     let at = At_pair_pair_1::resumed().take(cur)?;
     let (_value, _) = at.take(cur)?;

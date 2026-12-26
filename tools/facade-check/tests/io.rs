@@ -237,6 +237,39 @@ fn json_is_read_from_bytes_held_to_utf8_and_from_a_source() {
     assert_eq!(e.to_string(), "the disk is gone");
 }
 
+/// XML's entry is text, not bytes: a document is written as the root's
+/// text and read back by the root's name, the same value; a byte that is
+/// no UTF-8 is the caller's to find before the reader sees it, the `&str`
+/// the entry takes being where it is held — and a read under another root
+/// is refused at the root, in words.
+#[test]
+fn xml_is_written_and_read_by_its_root_and_held_to_utf8_before_it_is_read() {
+    #[derive(Debug, PartialEq, parso::xml::ReadXml, parso::xml::WriteXml)]
+    struct Item {
+        #[xml(attr)]
+        id: u64,
+        title: String,
+    }
+    #[derive(Debug, PartialEq, parso::xml::ReadXml, parso::xml::WriteXml)]
+    struct Channel {
+        item: Vec<Item>,
+    }
+    let channel = Channel { item: vec![Item { id: 1, title: "a".into() }, Item { id: 2, title: "b".into() }] };
+    let text = parso::xml::write(&channel, "channel").unwrap();
+    assert_eq!(text, "<channel><item id=\"1\"><title>a</title></item><item id=\"2\"><title>b</title></item></channel>");
+    assert_eq!(parso::xml::read::<Channel>(&text, "channel").unwrap(), channel);
+    assert_eq!(parso::xml::read_with::<Channel>(&text, "channel", parso::format::Limits::depth(128)).unwrap(), channel);
+    // Another root named: refused at the root, the document's own named.
+    let e = parso::xml::read::<Channel>(&text, "feed").unwrap_err();
+    assert!(e.to_string().contains("feed"), "{e}");
+    // A byte that is no UTF-8: the caller holds the bytes to UTF-8 before
+    // the reader, which takes a `&str`.
+    let mut bad = text.clone();
+    bad.insert(10, '\u{FFFD}');
+    assert!(parso::xml::read::<Channel>(&bad, "channel").is_err(), "a byte past UTF-8 is read as its document is not");
+    assert!(std::str::from_utf8(&[b'<', 0xC3, 0x28, b'/', b'>']).is_err());
+}
+
 #[test]
 fn json_values_one_after_another_and_a_line_each() {
     let all: Vec<u32> = parso::json::values(" 1 2\n3[4]").map(|v| v.unwrap_or(0)).collect();
