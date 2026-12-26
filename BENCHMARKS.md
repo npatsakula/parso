@@ -914,3 +914,23 @@ absolutes (events 5.78 ms, typed 6.85) overlap the post-change ones
 (5.73–6.05, 6.83–7.15). The mechanism predicts it: the usize→enum
 translation folds into the same jump table. The bar was "no walk
 regression" — cleared.
+
+## The simd tiers, snapshot (2026-11-03, ~71% idle — absolutes + paired
+controls; the change% columns were against stale cross-day baselines)
+
+- **Default paths flat**: `xml/events` 5.86 ms simd = no-simd; `lex`
+  ±2%; json parse/to_string/small/typed within noise. R7's stance
+  unchanged — enabling the feature costs nothing elsewhere.
+- **`xml/mask-tokens`, its FIRST receipt: 2.41 ms vs 2.82 ms
+  scan-pulls (−14.5%)** — rung 4's "expected ≈ wash" was wrong: the
+  degenerate license pays on tag-heavy documents (`=` and `>` are the
+  two pure-structural bytes, and each is one `scan_one` dispatch
+  saved). Still default-off — one document shape, and json's
+  `mask-native` (2.23 vs fused 2.16 ms) is the other sign.
+- **`json/stages/mask-tokens` 745 µs vs `scan` 800 µs** — the mask
+  token-walk now beats the emitted scanner itself (the −19%
+  facts-cache fix's tail).
+- **Anomaly, flagged**: `json/stages/structural` 578 µs simd vs
+  510 µs no-simd paired (+13%, beyond drift) — contrary to R7's
+  "within noise". Internal stage, needs an idle pair before anyone
+  believes it.
