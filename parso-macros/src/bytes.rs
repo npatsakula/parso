@@ -263,8 +263,13 @@ fn postfixed(input: ParseStream) -> syn::Result<Bytes> {
         } else if input.peek(syn::token::Brace) {
             let inner;
             syn::braced!(inner in input);
+            // `{n}` is that many, `{..n}` any number up to it.
+            let upto = inner.parse::<Option<Token![..]>>()?.is_some();
             let n: LitInt = inner.parse()?;
-            expr = Bytes::Times(Box::new(expr), n.base10_parse()?);
+            expr = match upto {
+                true => Bytes::Upto(Box::new(expr), n.base10_parse()?),
+                false => Bytes::Times(Box::new(expr), n.base10_parse()?),
+            };
         } else {
             return Ok(expr);
         }
@@ -724,6 +729,50 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
             &[],
         )
     };
+    // The same walk for an automaton with no run in it, which is what
+    // headers are but for a name up to its closing byte: the headers
+    // being a prefix code, a state that accepts goes nowhere, so the
+    // walk stops at the first one, such a state is no row of the table
+    // but an entry of it that says the form, and an entry is a byte.
+    // `None` for an automaton that is not so; `slow` is what gives the
+    // error where no header is.
+    let brisk = |automaton: &parso_core::lex::MergedAutomatonData, slow: &Ident| -> Option<TokenStream2> {
+        let states = automaton.accepting.len();
+        let row = |state: usize| &automaton.transitions[state * 256..(state + 1) * 256];
+        let live: Vec<usize> = (1..states).filter(|&state| automaton.accepting[state].is_none()).collect();
+        let forms = automaton.accepting.iter().flatten().max().map_or(0, |most| most + 1);
+        let ends_there = (1..states).all(|state| automaton.accepting[state].is_none() || row(state).iter().all(|&to| to == 0));
+        if automaton.any_runs || !ends_there || live.len() + forms >= 256 || automaton.accepting[automaton.start as usize].is_some() {
+            return None;
+        }
+        // A live state is its row's place, a form the number past the
+        // rows, and no state at all the last byte there is.
+        let (accept, dead) = (live.len() as u8, u8::MAX);
+        let renamed = |to: u32| match (to, automaton.accepting[to as usize]) {
+            (0, _) => dead,
+            (_, Some(form)) => accept + form as u8,
+            (to, None) => live.iter().position(|&state| state == to as usize).expect("a live state") as u8,
+        };
+        let entries: Vec<u8> = live.iter().flat_map(|&state| row(state).iter().map(|&to| renamed(to))).collect();
+        let (size, start) = (entries.len(), usize::from(renamed(automaton.start)));
+        Some(quote! {
+            static __PARSO_H: [u8; #size] = [#(#entries),*];
+            let mut state = #start;
+            let mut i = start;
+            while let ::core::option::Option::Some(&byte) = bytes.get(i) {
+                let entry = __PARSO_H[state * 256 + byte as usize];
+                i += 1;
+                if entry >= #accept {
+                    if entry == #dead {
+                        break;
+                    }
+                    return ::core::result::Result::Ok(::core::option::Option::Some((entry - #accept, i - start)));
+                }
+                state = usize::from(entry);
+            }
+            #slow(bytes, start)
+        })
+    };
     let found = quote! {
         ::core::result::Result<::core::option::Option<(u8, usize)>, #runtime::lex::LexError>
     };
@@ -794,7 +843,20 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
             let (tables, by) = match (first, automaton) {
                 (Some(first), _) => (first, quote! { #counted::Headers::header(&TABLE, input, at) }),
                 (None, Some(automaton)) => {
+                    let slow = format_ident!("header_at_stuck");
+                    let brisk = brisk(&automaton, &slow);
                     let walk = walk(automaton);
+                    let walk = match brisk {
+                        Some(brisk) => quote! {
+                            #[cold]
+                            #[inline(never)]
+                            fn #slow(bytes: &[u8], start: usize) -> #found {
+                                #walk
+                            }
+                            #brisk
+                        },
+                        None => walk,
+                    };
                     let form_count = listed.len();
                     let rows = listed.iter().map(|(kind, form)| {
                         let (kind, then) = (*kind as u8, then_tokens(form.then, &counted));
@@ -1100,6 +1162,12 @@ mod tests {
         let out = expanded("bytes T { A = 0x30 extent(u8); B = 0x02 bytes(varint); end E; }");
         assert!(out.contains("static FORMS") && out.contains("const RICH : bool = true"), "{out}");
         assert!(!out.contains("LazyLock < Scanner >"), "{out}");
+        // Headers with no run in them are walked to the first state that
+        // accepts, by a table of bytes; the walk with the error in it is beside.
+        assert!(out.contains("static __PARSO_H : [u8 ;") && out.contains("fn header_at_stuck"), "{out}");
+        // A name up to its closing byte is a run, and walked as it was.
+        let out = expanded("bytes T { A = 0x01 [^0x00]* 0x00 bytes(4); B = 0x02 [^0x00]* 0x00; }");
+        assert!(out.contains("static FORMS") && !out.contains("__PARSO_H :") && !out.contains("header_at_stuck"), "{out}");
         // A first byte settles these, and the table says the same.
         let out = expanded("bytes T { A = 0x30 extent(u8); B = 0x02 bytes(u16le); end E; }");
         assert!(out.contains("Tabled < true >"), "{out}");
@@ -1126,6 +1194,11 @@ mod tests {
         assert_eq!(named.tokens.len(), 2);
         assert!(refused("bytes T { A = 0x01 name; let name = 0x00; }").contains("`let name = …;`"));
         assert!(refused("bytes T { let n = 0x00; let n = 0x01; A = n; }").contains("`n` is named twice"));
+
+        // `{..n}` is up to that many.
+        let upto = parse("bytes T { A = 0x01 [0x80..=0xFF]{..2} 0x00; }").unwrap();
+        let spelled = parse("bytes T { A = 0x01 ([0x80..=0xFF] [0x80..=0xFF]?)? 0x00; }").unwrap();
+        assert!(upto.tokens[0].1[0].header.re().equivalent_over(&spelled.tokens[0].1[0].header.re(), Some(&0x02)));
 
         // `last`: the count's field is bytes the header was written
         // with, and the header is no longer for it.

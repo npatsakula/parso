@@ -116,6 +116,8 @@
 //!   re-exported;
 //! * [`der`] (feature `der`) — ASN.1 DER, the `parso-der` member
 //!   re-exported;
+//! * [`protobuf`] (feature `protobuf`) — the protobuf wire format, the
+//!   `parso-protobuf` member re-exported;
 //! * [`lexer!`] (feature `macros`) — a DSL whose grammars are checked
 //!   at compile time;
 //! * [`grammar!`] (feature `macros`) — cfg rules over `lexer!` token
@@ -182,6 +184,9 @@ pub use parso_bson as bson;
 
 #[cfg(feature = "der")]
 pub use parso_der as der;
+
+#[cfg(feature = "protobuf")]
+pub use parso_protobuf as protobuf;
 
 #[cfg(feature = "macros")]
 pub use parso_macros::{grammar, lexer, parser};

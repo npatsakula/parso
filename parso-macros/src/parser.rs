@@ -184,8 +184,8 @@ pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
     let grammar_statements = grammar.into_iter().map(|s| s.into_iter().collect::<TokenStream2>());
     let (token_enum, grammar_name) = (Ident::new("Token", name.span()), Ident::new("grammar", name.span()));
     // A reader goes by the lexer's kinds, which a grammar is tied to by
-    // its literal tokens; one with none has no tree either, and says so.
-    let reader = (!lits.is_empty()).then(|| quote! { reader; });
+    // its tokens: `reader;` says so where none of them is a literal.
+    let reader = Some(quote! { reader; });
     Ok(Lowered {
         vis,
         name: name.clone(),
@@ -389,6 +389,28 @@ mod tests {
         assert!(grammar.contains("terminal '\\u{e000}' = Nil ; label '\\u{e000}' = \"Nil\" ;"), "{grammar}");
         assert!(grammar.contains("terminal '\\u{e001}' = End ; label '\\u{e001}' = \"End\" ;"), "{grammar}");
         assert!(grammar.contains("'\\u{e000}' = \"nil\" , Int = \"int\" , List value * '\\u{e001}' = \"list\""), "{grammar}");
+    }
+
+    /// A byte parser none of whose tokens is a literal has a reader
+    /// all the same: its payloads tie it to the lexer's kinds.
+    #[test]
+    fn a_byte_parser_of_payloads_alone_has_a_reader() {
+        let l = lower(quote! {
+            pub bytes wire {
+                Varint = [0x08 0x10] [0x00..=0x7F];
+                Len = [0x0A 0x12] bytes(u8);
+                start message;
+                choose field;
+                rule message { field* = "message" }
+                rule field { Varint = "varint", Len = "len" }
+            }
+        })
+        .unwrap();
+        assert!(l.reader);
+        let grammar = flat(&l.grammar);
+        assert!(grammar.contains("tokens token ; ast ; reader ;") && !grammar.contains("terminal"), "{grammar}");
+        let out = crate::expand_grammar(syn::parse2(l.grammar).unwrap()).to_string();
+        assert!(out.contains("fn peek_field") && !out.contains("compile_error"), "{out}");
     }
 
     #[test]

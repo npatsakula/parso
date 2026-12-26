@@ -52,6 +52,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 
 [[package]]
+name = "anyhow"
+version = "1.0.104"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -802,6 +808,7 @@ dependencies = [
  "parso-json",
  "parso-macros",
  "parso-msgpack",
+ "parso-protobuf",
  "parso-toml",
  "proptest",
  "rmpv",
@@ -973,8 +980,10 @@ dependencies = [
  "parso-json",
  "parso-macros",
  "parso-msgpack",
+ "parso-protobuf",
  "parso-toml",
  "parso-xml",
+ "prost",
  "quick-xml",
  "regex",
  "rmp-serde",
@@ -983,6 +992,27 @@ dependencies = [
  "serde_json",
  "toml",
  "x509-cert",
+]
+
+[[package]]
+name = "parso-protobuf"
+version = "0.1.0"
+dependencies = [
+ "parso-core",
+ "parso-macros",
+ "parso-protobuf-derive",
+ "proptest",
+ "prost",
+]
+
+[[package]]
+name = "parso-protobuf-derive"
+version = "0.1.0"
+dependencies = [
+ "parso-derive",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1102,6 +1132,29 @@ dependencies = [
  "rusty-fork",
  "tempfile",
  "unarray",
+]
+
+[[package]]
+name = "prost"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
+dependencies = [
+ "bytes",
+ "prost-derive",
+]
+
+[[package]]
+name = "prost-derive"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
+dependencies = [
+ "anyhow",
+ "itertools",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

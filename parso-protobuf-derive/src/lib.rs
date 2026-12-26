@@ -1,0 +1,431 @@
+//! `#[derive(ReadProto)]` and `#[derive(WriteProto)]`, which
+//! `parso_protobuf` re-exports beside its traits: depend on that crate
+//! and not on this.
+//!
+//! A struct is a message. A field's number is `#[tag = 3]`, or one
+//! more than the field's before it, the first 1; what the field is
+//! written as is its type's to say. A field under `#[oneof]` is an
+//! `Option` of an enum whose variants are fields of the message, one
+//! of which at most is there.
+//!
+//! An enum whose variants hold nothing is a number, each variant its
+//! discriminant, the first 0; one whose variants hold a value each is
+//! such a `oneof`, every variant under its `#[tag = n]`.
+
+use parso_derive::model::{echoed_params, trait_lifetime};
+use proc_macro::TokenStream;
+use proc_macro2::TokenStream as TokenStream2;
+use quote::quote;
+use syn::{Data, DeriveInput, Fields};
+
+/// The number of `#[tag = n]`, if the attribute is there.
+fn tag(attrs: &[syn::Attribute]) -> syn::Result<Option<u32>> {
+    let mut found = None;
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("tag")) {
+        let number = match &attr.meta {
+            syn::Meta::NameValue(syn::MetaNameValue {
+                value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. }),
+                ..
+            }) => n.base10_parse::<u32>()?,
+            other => return Err(syn::Error::new_spanned(other, "a field's number, `#[tag = 1]`")),
+        };
+        if !(1..1 << 29).contains(&number) {
+            return Err(syn::Error::new_spanned(attr, "a field's number is from 1 to 536870911"));
+        }
+        if found.replace(number).is_some() {
+            return Err(syn::Error::new_spanned(attr, "one number a field"));
+        }
+    }
+    Ok(found)
+}
+
+/// A field of a struct: its number, or that it is a `oneof`.
+enum Place {
+    Number(u32),
+    Oneof,
+}
+
+fn places(fields: &Fields) -> syn::Result<Vec<Place>> {
+    let (mut out, mut next, mut taken) = (Vec::new(), 1u32, Vec::new());
+    for field in fields {
+        let oneof = field.attrs.iter().find(|attr| attr.path().is_ident("oneof"));
+        let said = tag(&field.attrs)?;
+        if let Some(oneof) = oneof {
+            if said.is_some() {
+                return Err(syn::Error::new_spanned(oneof, "a `oneof` has no number of its own: its variants have theirs"));
+            }
+            out.push(Place::Oneof);
+            continue;
+        }
+        let number = said.unwrap_or(next);
+        if taken.contains(&number) {
+            return Err(syn::Error::new_spanned(field, format!("two fields under the number {number}")));
+        }
+        taken.push(number);
+        next = number + 1;
+        out.push(Place::Number(number));
+    }
+    Ok(out)
+}
+
+/// What an enum is: numbers by name, or the fields of a `oneof`.
+enum Shape<'a> {
+    Numbers(Vec<(&'a syn::Ident, i32)>),
+    Oneof(Vec<(&'a syn::Ident, &'a syn::Type, u32)>),
+}
+
+fn shape(data: &syn::DataEnum) -> syn::Result<Shape<'_>> {
+    let unit = data.variants.iter().all(|variant| matches!(variant.fields, Fields::Unit));
+    if unit {
+        let (mut out, mut next) = (Vec::new(), 0i32);
+        for variant in &data.variants {
+            if let Some((_, said)) = &variant.discriminant {
+                next = match syn::parse2::<syn::LitInt>(quote! { #said }) {
+                    Ok(n) => n.base10_parse()?,
+                    Err(_) => return Err(syn::Error::new_spanned(said, "a variant's number written out, `= 2`")),
+                };
+            }
+            out.push((&variant.ident, next));
+            next = next.wrapping_add(1);
+        }
+        return Ok(Shape::Numbers(out));
+    }
+    let mut out: Vec<(&syn::Ident, &syn::Type, u32)> = Vec::new();
+    for variant in &data.variants {
+        let ty = match &variant.fields {
+            Fields::Unnamed(fields) if fields.unnamed.len() == 1 => &fields.unnamed[0].ty,
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    variant,
+                    "an enum is numbers, every variant a name, or a `oneof`, every variant holding one value: `Name(Type)`",
+                ));
+            }
+        };
+        let Some(number) = tag(&variant.attrs)? else {
+            return Err(syn::Error::new_spanned(variant, "a `oneof`'s variant is a field of the message: say its number, `#[tag = 4]`"));
+        };
+        if out.iter().any(|(_, _, taken)| *taken == number) {
+            return Err(syn::Error::new_spanned(variant, format!("two variants under the number {number}")));
+        }
+        out.push((&variant.ident, ty, number));
+    }
+    Ok(Shape::Oneof(out))
+}
+
+fn expand_read(input: TokenStream2) -> TokenStream2 {
+    let input: DeriveInput = match syn::parse2(input) {
+        Ok(input) => input,
+        Err(e) => return e.to_compile_error(),
+    };
+    let name = &input.ident;
+    let life = trait_lifetime(&input.generics);
+    let echoed = echoed_params(&input.generics);
+    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
+    let header = quote! { impl<#life #(, #echoed)*> };
+    let this = quote! { #name #ty_generics #where_clause };
+    let krate = quote! { ::parso_protobuf };
+    let result = quote! { ::core::result::Result };
+    let impls = match &input.data {
+        Data::Struct(data) => {
+            let places = match places(&data.fields) {
+                Ok(places) => places,
+                Err(e) => return e.to_compile_error(),
+            };
+            let (mut arms, mut oneofs, mut members) = (Vec::new(), Vec::new(), Vec::new());
+            for (at, (field, place)) in data.fields.iter().zip(&places).enumerate() {
+                let member = match &field.ident {
+                    Some(ident) => syn::Member::Named(ident.clone()),
+                    None => syn::Member::Unnamed(syn::Index::from(at)),
+                };
+                match place {
+                    Place::Number(number) => {
+                        arms.push(quote! { #number => #krate::ReadField::merge(&mut self.#member, cur)?, });
+                    }
+                    Place::Oneof => {
+                        oneofs.push(quote! { if #krate::__private::read_oneof(&mut self.#member, number, cur)? {} else });
+                    }
+                }
+                members.push(member);
+            }
+            quote! {
+                #header #krate::ReadProto<#life> for #this {
+                    fn read(cur: &mut #krate::Reader<#life>) -> #result<Self, #krate::Error> {
+                        let mut message = #name { #(#members: ::core::default::Default::default()),* };
+                        #krate::ReadProto::merge(&mut message, cur)?;
+                        #result::Ok(message)
+                    }
+
+                    fn merge(&mut self, cur: &mut #krate::Reader<#life>) -> #result<(), #krate::Error> {
+                        while let ::core::option::Option::Some(number) = cur.field() {
+                            match number {
+                                #(#arms)*
+                                _ => #(#oneofs)* { cur.skip()? }
+                            }
+                        }
+                        #result::Ok(())
+                    }
+                }
+
+                #header #krate::ReadValue<#life> for #this {
+                    #[inline]
+                    fn read(cur: &mut #krate::Reader<#life>) -> #result<Self, #krate::Error> {
+                        #krate::__private::read_message(cur)
+                    }
+
+                    #[inline]
+                    fn merge(&mut self, cur: &mut #krate::Reader<#life>) -> #result<(), #krate::Error> {
+                        #krate::__private::merge_message(self, cur)
+                    }
+                }
+            }
+        }
+        Data::Enum(data) => match shape(data) {
+            Err(e) => return e.to_compile_error(),
+            Ok(Shape::Numbers(variants)) => {
+                let (idents, numbers): (Vec<_>, Vec<_>) = variants.into_iter().unzip();
+                let refusal = format!("a number that is no `{name}`");
+                quote! {
+                    #header #krate::ReadValue<#life> for #this {
+                        const PACKED: bool = true;
+
+                        #[inline]
+                        fn read(cur: &mut #krate::Reader<#life>) -> #result<Self, #krate::Error> {
+                            let at = cur.pos();
+                            let said = <i32 as #krate::ReadValue>::read(cur)?;
+                            match said {
+                                #(#numbers => #result::Ok(#name::#idents),)*
+                                _ => #result::Err(#krate::Error::at(at, ::std::format!("{said} is no `{}`", ::core::stringify!(#name)))),
+                            }
+                        }
+
+                        #[inline]
+                        fn unpack(packed: &mut &#life [u8]) -> #result<Self, &'static str> {
+                            match <i32 as #krate::ReadValue>::unpack(packed)? {
+                                #(#numbers => #result::Ok(#name::#idents),)*
+                                _ => #result::Err(#refusal),
+                            }
+                        }
+                    }
+
+                    #header #krate::ReadField<#life> for #this {
+                        #[inline]
+                        fn merge(&mut self, cur: &mut #krate::Reader<#life>) -> #result<(), #krate::Error> {
+                            *self = <Self as #krate::ReadValue>::read(cur)?;
+                            #result::Ok(())
+                        }
+                    }
+                }
+            }
+            Ok(Shape::Oneof(variants)) => {
+                let arms = variants.iter().map(|(ident, ty, number)| {
+                    quote! { #number => #name::#ident(<#ty as #krate::ReadValue>::read(cur)?), }
+                });
+                quote! {
+                    #header #krate::ReadOneof<#life> for #this {
+                        fn read(number: u32, cur: &mut #krate::Reader<#life>) -> #result<::core::option::Option<Self>, #krate::Error> {
+                            #result::Ok(::core::option::Option::Some(match number {
+                                #(#arms)*
+                                _ => return #result::Ok(::core::option::Option::None),
+                            }))
+                        }
+                    }
+                }
+            }
+        },
+        Data::Union(_) => return syn::Error::new_spanned(name, "a union is no message").to_compile_error(),
+    };
+    quote! { const _: () = { #impls }; }
+}
+
+fn expand_write(input: TokenStream2) -> TokenStream2 {
+    let input: DeriveInput = match syn::parse2(input) {
+        Ok(input) => input,
+        Err(e) => return e.to_compile_error(),
+    };
+    let name = &input.ident;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    let this = quote! { #name #ty_generics #where_clause };
+    let krate = quote! { ::parso_protobuf };
+    let out = quote! { out: &mut ::std::vec::Vec<u8> };
+    let impls = match &input.data {
+        Data::Struct(data) => {
+            let places = match places(&data.fields) {
+                Ok(places) => places,
+                Err(e) => return e.to_compile_error(),
+            };
+            let writes = data.fields.iter().zip(&places).enumerate().map(|(at, (field, place))| {
+                let value = match &field.ident {
+                    Some(ident) => quote! { &self.#ident },
+                    None => {
+                        let index = syn::Index::from(at);
+                        quote! { &self.#index }
+                    }
+                };
+                match place {
+                    Place::Number(number) => quote! { #krate::WriteField::write(#value, #number, out); },
+                    Place::Oneof => quote! { #krate::__private::write_oneof(#value, out); },
+                }
+            });
+            quote! {
+                impl #impl_generics #krate::WriteProto for #this {
+                    fn write(&self, #out) {
+                        #(#writes)*
+                    }
+                }
+
+                impl #impl_generics #krate::WriteValue for #this {
+                    const KIND: u8 = #krate::grammar::wire::LEN;
+
+                    #[inline]
+                    fn is_default(&self) -> bool {
+                        false
+                    }
+
+                    #[inline]
+                    fn write(&self, #out) {
+                        #krate::__private::write_message(self, out)
+                    }
+                }
+            }
+        }
+        Data::Enum(data) => match shape(data) {
+            Err(e) => return e.to_compile_error(),
+            Ok(Shape::Numbers(variants)) => {
+                let (idents, numbers): (Vec<_>, Vec<_>) = variants.into_iter().unzip();
+                quote! {
+                    impl #impl_generics #krate::WriteValue for #this {
+                        const KIND: u8 = #krate::grammar::wire::VARINT;
+
+                        #[inline]
+                        fn is_default(&self) -> bool {
+                            let said: i32 = match self {
+                                #(#name::#idents => #numbers,)*
+                            };
+                            said == 0
+                        }
+
+                        #[inline]
+                        fn write(&self, #out) {
+                            let said: i32 = match self {
+                                #(#name::#idents => #numbers,)*
+                            };
+                            #krate::WriteValue::write(&said, out)
+                        }
+                    }
+
+                    impl #impl_generics #krate::WriteField for #this {
+                        #[inline]
+                        fn write(&self, number: u32, #out) {
+                            if !#krate::WriteValue::is_default(self) {
+                                #krate::__private::always(self, number, out);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Shape::Oneof(variants)) => {
+                let arms = variants.iter().map(|(ident, _, number)| {
+                    quote! { #name::#ident(held) => #krate::__private::always(held, #number, out), }
+                });
+                quote! {
+                    impl #impl_generics #krate::WriteOneof for #this {
+                        fn write(&self, #out) {
+                            match self {
+                                #(#arms)*
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        Data::Union(_) => return syn::Error::new_spanned(name, "a union is no message").to_compile_error(),
+    };
+    quote! { const _: () = { #impls }; }
+}
+
+fn read_stand_in(input: &DeriveInput) -> TokenStream2 {
+    let (name, params) = (&input.ident, &input.generics.params);
+    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
+    quote! {
+        impl<'__parso_i, #params> ::parso_protobuf::ReadProto<'__parso_i> for #name #ty_generics #where_clause {
+            fn read(_: &mut ::parso_protobuf::Reader<'__parso_i>) -> ::core::result::Result<Self, ::parso_protobuf::Error> {
+                ::core::unimplemented!()
+            }
+        }
+    }
+}
+
+fn write_stand_in(input: &DeriveInput) -> TokenStream2 {
+    let name = &input.ident;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    quote! {
+        impl #impl_generics ::parso_protobuf::WriteProto for #name #ty_generics #where_clause {
+            fn write(&self, _: &mut ::std::vec::Vec<u8>) {
+                ::core::unimplemented!()
+            }
+        }
+    }
+}
+
+/// `#[derive(ReadProto)]`: a struct from a message's fields by their
+/// numbers, an enum from a number or as the fields of a `oneof`.
+#[proc_macro_derive(ReadProto, attributes(tag, oneof))]
+pub fn derive_read_proto(input: TokenStream) -> TokenStream {
+    parso_derive::with_stand_in(input.into(), expand_read, read_stand_in).into()
+}
+
+/// `#[derive(WriteProto)]`: a struct as a message's fields under their
+/// numbers, an enum as a number or as the one field of a `oneof` it is.
+#[proc_macro_derive(WriteProto, attributes(tag, oneof))]
+pub fn derive_write_proto(input: TokenStream) -> TokenStream {
+    parso_derive::with_stand_in(input.into(), expand_write, write_stand_in).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{expand_read, expand_write};
+    use quote::quote;
+
+    /// What a derive is not for is said at the field or the variant,
+    /// and alike by both derives.
+    #[test]
+    fn what_is_no_message_is_refused_by_name() {
+        let refused = |input: proc_macro2::TokenStream, said: &str| {
+            for out in [expand_read(input.clone()).to_string(), expand_write(input.clone()).to_string()] {
+                assert!(out.contains("compile_error") && out.contains(said), "{said}: {out}");
+            }
+        };
+        refused(quote! { struct M { a: u32, #[tag = 1] b: u32 } }, "two fields under the number 1");
+        refused(quote! { struct M { #[tag = 0] a: u32 } }, "a field's number is from 1 to 536870911");
+        refused(quote! { struct M { #[tag = 536870912] a: u32 } }, "a field's number is from 1 to 536870911");
+        refused(quote! { struct M { #[tag = "1"] a: u32 } }, "a field's number, `#[tag = 1]`");
+        refused(quote! { struct M { #[tag] a: u32 } }, "a field's number, `#[tag = 1]`");
+        refused(quote! { struct M { #[tag = 1] #[tag = 2] a: u32 } }, "one number a field");
+        refused(quote! { struct M { #[oneof] #[tag = 2] a: Option<E> } }, "a `oneof` has no number of its own");
+        refused(quote! { enum E { A, B(u32) } }, "an enum is numbers, every variant a name, or a `oneof`");
+        refused(quote! { enum E { A { x: u32 } } }, "an enum is numbers, every variant a name, or a `oneof`");
+        refused(quote! { enum E { A(u32), #[tag = 2] B(u32) } }, "say its number, `#[tag = 4]`");
+        refused(quote! { enum E { #[tag = 2] A(u32), #[tag = 2] B(u32) } }, "two variants under the number 2");
+        refused(quote! { enum E { A = 1 + 1 } }, "a variant's number written out");
+        refused(quote! { union U { a: u32, b: f32 } }, "a union is no message");
+    }
+
+    /// Fields are numbered in order from 1, from a `#[tag]` on, and a
+    /// `oneof` takes no number; an enum's variants from 0, from a
+    /// discriminant on.
+    #[test]
+    fn numbers_are_the_order_or_the_tag() {
+        let out = expand_read(quote! {
+            struct M { a: u32, #[oneof] c: Option<E>, b: u32, #[tag = 9] d: u32, e: u32 }
+        })
+        .to_string();
+        for arm in ["1u32 =>", "2u32 =>", "9u32 =>", "10u32 =>"] {
+            assert!(out.contains(arm), "{arm}: {out}");
+        }
+        assert!(!out.contains("3u32 =>") && out.contains("read_oneof (& mut self . c"), "{out}");
+        let out = expand_write(quote! { enum E { A, B = 5, C, D = -2, E } }).to_string();
+        for arm in ["E :: A => 0i32", "E :: B => 5i32", "E :: C => 6i32", "E :: D => - 2i32", "E :: E => - 1i32"] {
+            assert!(out.contains(arm), "{arm}: {out}");
+        }
+    }
+}

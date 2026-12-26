@@ -1337,3 +1337,106 @@ mod topped {
         }
     }
 }
+
+/// Two lexers of the same headers: in one a container says its bytes,
+/// in the other it is a string of them, which whoever pulls the tokens
+/// enters and, where they end, leaves. `Cursor::enter` is held to the
+/// first.
+fn entered_and_said() -> &'static (CountedLexer, CountedLexer) {
+    static LEXERS: LazyLock<(CountedLexer, CountedLexer)> = LazyLock::new(|| {
+        let varint = |tag: u8| {
+            Re::sym(tag).concat(Re::set(0x80..=0xFF).repeat(0, 9)).concat(Re::set(0x00..=0x7F))
+        };
+        let lexer = |container: fn(Count) -> Then| {
+            let form = |kind, header, then| Form { kind, header, then };
+            CountedLexer::new(
+                3,
+                vec![
+                    form(0, fixed(0x01, 1), Then::Bytes(Count::field(1))),
+                    form(1, fixed(0x02, 1), container(Count::field(1))),
+                    form(1, varint(0x06), container(Count::varint())),
+                    form(2, Re::sym(0x07), Then::Plain),
+                ],
+            )
+            .unwrap()
+        };
+        (lexer(Then::Bytes), lexer(Then::extent))
+    });
+    &LEXERS
+}
+
+/// Kinds and starts, and the error if one stopped them.
+type Pulled = (Vec<(usize, usize)>, Option<CountedError>);
+
+fn entering(bytes: &[u8], depth: usize) -> Pulled {
+    let (strings, _) = entered_and_said();
+    let mut cursor = parso::counted::Cursor::new(strings, bytes, depth);
+    let mut tokens = Vec::new();
+    loop {
+        match cursor.next_token() {
+            Ok(Some(token)) => {
+                tokens.push((token.kind, token.start));
+                if token.kind == 1 {
+                    if let Err(deep) = cursor.enter() {
+                        return (tokens, Some(deep));
+                    }
+                }
+            }
+            // The end of bytes entered, where the other lexer hands out an end.
+            Ok(None) if cursor.leave() => tokens.push((3, cursor.pos())),
+            Ok(None) => return (tokens, None),
+            Err(e) => return (tokens, Some(e)),
+        }
+    }
+}
+
+fn said(bytes: &[u8], depth: usize) -> Pulled {
+    let (_, containers) = entered_and_said();
+    let mut cursor = parso::counted::Cursor::new(containers, bytes, depth);
+    let mut tokens = Vec::new();
+    loop {
+        match cursor.next_token() {
+            Ok(Some(token)) => tokens.push((token.kind, token.start)),
+            Ok(None) => return (tokens, None),
+            Err(e) => return (tokens, Some(e)),
+        }
+    }
+}
+
+#[test]
+fn a_string_entered_is_the_container_it_would_be_said_as() {
+    let both = |bytes: &[u8]| {
+        let entered = entering(bytes, 512);
+        assert_eq!(entered, said(bytes, 512), "{bytes:02x?}");
+        entered
+    };
+    // A leaf and a mark in five bytes, a mark after; nothing in one; one in one.
+    assert_eq!(both(&[0x02, 4, 0x01, 1, 9, 0x07, 0x07]), (vec![(1, 0), (0, 2), (2, 5), (3, 6), (2, 6)], None));
+    assert_eq!(both(&[0x02, 0, 0x07]), (vec![(1, 0), (3, 2), (2, 2)], None));
+    assert_eq!(both(&[0x06, 3, 0x02, 1, 0x07]), (vec![(1, 0), (1, 2), (2, 4), (3, 5), (3, 5)], None));
+    // What is in it runs past it, by its bytes and by a header cut short.
+    assert_eq!(both(&[0x02, 3, 0x01, 2, 7, 7]).1, Some(CountedError::Overrun { offset: 2 }));
+    assert_eq!(both(&[0x02, 1, 0x01, 0]).1, Some(CountedError::Overrun { offset: 2 }));
+    assert!(matches!(both(&[0x02, 1, 0xEE]).1, Some(CountedError::Stuck(LexError { offset: 2, .. }))));
+    assert_eq!(both(&[0x02, 3, 0x07]).1, Some(CountedError::TruncatedBytes { offset: 0, missing: 2 }));
+    // Nesting is the cursor's to limit either way.
+    let mut deep = Vec::new();
+    for left in (0..20u8).rev() {
+        deep.extend([0x02, 2 * left]);
+    }
+    assert_eq!(both(&deep).1, None);
+    // The string was a token before it was one container too many.
+    assert_eq!(entering(&deep, 7).1, Some(CountedError::TooDeep { offset: 14 }));
+    assert_eq!(said(&deep, 7).1, Some(CountedError::TooDeep { offset: 14 }));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases()))]
+
+    #[test]
+    fn any_bytes_entered_are_what_they_are_said_as(
+        bytes in proptest::collection::vec(prop_oneof![0u8..8, any::<u8>()], 0..48),
+    ) {
+        prop_assert_eq!(entering(&bytes, 512), said(&bytes, 512));
+    }
+}

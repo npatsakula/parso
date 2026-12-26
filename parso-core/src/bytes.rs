@@ -418,7 +418,7 @@ pub fn stuck_error(
 ) -> LexError {
     let mut state = start;
     let mut i = from;
-    let acc = |s: u32| accepting[s as usize] != 0;
+    let productive = productive(transitions, &|s: u32| accepting[s as usize] != 0);
     while i < bytes.len() {
         let next = transitions[state as usize * 256 + bytes[i] as usize];
         // Stop at dead *or unproductive* transitions: a UTF-8 decoder
@@ -426,7 +426,7 @@ pub fn stuck_error(
         // character kills every component), and reporting from inside
         // such a detour would blame the second byte of a character no
         // token could ever start.
-        if next == 0 || !reaches(transitions, acc, next) {
+        if !productive[next as usize] {
             break;
         }
         state = next;
@@ -434,9 +434,43 @@ pub fn stuck_error(
     }
     LexError {
         offset: from,
-        expected: Expected::Bytes(live_row(transitions, &acc, state)),
+        expected: Expected::Bytes(productive_row(transitions, &productive, state)),
         found: bytes.get(i).copied(),
     }
+}
+
+/// For each state, whether an accepting one is reachable from it; the
+/// sink is not. One pass over the table and a few more, where
+/// [`reaches`] asked of every byte of a row is a search each: an error
+/// is made once, and a read that is tried and refused makes many.
+fn productive<F: Fn(u32) -> bool>(transitions: &[u32], is_accepting: &F) -> Vec<bool> {
+    let states = transitions.len() / 256;
+    let mut productive: Vec<bool> = (0..states).map(|s| s != 0 && is_accepting(s as u32)).collect();
+    // A state's successors are mostly numbered after it: from the last back.
+    loop {
+        let mut grew = false;
+        for state in (1..states).rev() {
+            if !productive[state] && transitions[state * 256..(state + 1) * 256].iter().any(|&to| productive[to as usize]) {
+                productive[state] = true;
+                grew = true;
+            }
+        }
+        if !grew {
+            return productive;
+        }
+    }
+}
+
+/// The bytes of `state`'s row that lead to a productive state.
+fn productive_row(transitions: &[u32], productive: &[bool], state: u32) -> ByteSet {
+    let mut set = ByteSet::empty();
+    let row = state as usize * 256;
+    for b in 0..=255u8 {
+        if productive[transitions[row + b as usize] as usize] {
+            set = set.union(ByteSet::single(b));
+        }
+    }
+    set
 }
 
 /// The live, productive transitions of one state's row as a byte set —
@@ -447,15 +481,7 @@ fn live_row<F: Fn(u32) -> bool>(
     is_accepting: &F,
     state: u32,
 ) -> ByteSet {
-    let mut set = ByteSet::empty();
-    let row = state as usize * 256;
-    for b in 0..=255u8 {
-        let next = transitions[row + b as usize];
-        if next != 0 && reaches(transitions, is_accepting, next) {
-            set = set.union(ByteSet::single(b));
-        }
-    }
-    set
+    productive_row(transitions, &productive(transitions, is_accepting), state)
 }
 
 /// Whether any accepting state is reachable from `from` by non-dead

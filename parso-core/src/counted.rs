@@ -912,6 +912,54 @@ impl<'a, H: Headers> Cursor<'a, H> {
         opened_last
     }
 
+    /// Enters the last token, one of bytes: the cursor goes back to
+    /// where its bytes start and they are the input, with its end
+    /// where they stop, until [`Cursor::leave`]. For a format in which
+    /// what a string of bytes holds is known to its reader and not
+    /// said in its header, a protobuf field that is a message.
+    ///
+    /// The token is one of bytes, [`Then::Bytes`], and not the last
+    /// item of a container that counts its items, whose end is owed
+    /// then and comes first.
+    pub fn enter(&mut self) -> Result<(), CountedError> {
+        debug_assert!(self.ends == 0, "the token filled a container that counts");
+        let bytes = self.count as usize;
+        let start = self.pos - bytes - self.header;
+        if self.frames.len() == self.max_depth {
+            return Err(CountedError::TooDeep { offset: start });
+        }
+        self.frames.push((self.owed, self.opened));
+        self.limits.push(self.input.len());
+        // A container of bytes with no end to hand out: the token was
+        // an item where it stood, and is counted.
+        (self.owed, self.opened) = (UNCOUNTED, start | EXTENT | WAIVED);
+        self.input = &self.input[..self.pos];
+        self.pos -= bytes;
+        Ok(())
+    }
+
+    /// Whether the cursor is at the end of bytes entered, with nothing
+    /// in them open: where [`Cursor::next_token`] gives `None` and
+    /// [`Cursor::leave`] leaves.
+    #[inline]
+    pub fn at_entered_end(&self) -> bool {
+        self.opened & (EXTENT | WAIVED) == EXTENT | WAIVED && self.pos == self.input.len() && self.ends == 0
+    }
+
+    /// Leaves the bytes entered, read to their end: the input is what
+    /// it was, from where they stop. `false`, with nothing changed,
+    /// where bytes of them are left, or a container in them is open,
+    /// or none were entered.
+    pub fn leave(&mut self) -> bool {
+        if !self.at_entered_end() {
+            return false;
+        }
+        let limit = self.limits.pop().expect("a container of bytes kept where the input stopped");
+        self.input = &self.whole[..limit];
+        (self.owed, self.opened) = self.frames.pop().expect("not empty");
+        true
+    }
+
     /// The next token, an end among them, or `None` after the last.
     /// Input that stops inside a container is an error at the
     /// innermost one open.
@@ -1039,6 +1087,10 @@ impl<'a, H: Headers> Cursor<'a, H> {
             self.input = &self.whole[..start + header + n as usize];
             self.pos = start + header;
             return Ok(Some(Spanned { kind, start, len: header }));
+        }
+        // Bytes a reader entered end as the input does, until it leaves.
+        if self.opened & (EXTENT | WAIVED) == EXTENT | WAIVED {
+            return Ok(None);
         }
         if self.opened & EXTENT != 0 {
             let limit = self.limits.pop().expect("a container of bytes kept where the input stopped");
@@ -1267,6 +1319,11 @@ impl<'i, H: Headers> Ahead<'i, H> {
     /// [`Cursor::next_plain`] leaves, and for the end and every error.
     #[inline(never)]
     fn bump_any(&mut self) {
+        // The end of bytes entered is no token, and no error.
+        if self.cursor.at_entered_end() {
+            self.ahead = Token::none(self.cursor.pos());
+            return;
+        }
         match self.cursor.next_token() {
             Ok(Some(span)) => self.ahead = self.lexed(span),
             ended => {
@@ -1308,6 +1365,46 @@ impl<'i, H: Headers> Ahead<'i, H> {
     #[inline]
     pub fn room_for(&self, count: usize) -> usize {
         count.min(self.input.len() - self.cursor.pos())
+    }
+
+    /// Enters the token ahead, one of bytes: what is ahead is then the
+    /// first token of those bytes, and where they stop there is none,
+    /// as at the input's end, until [`Ahead::leave`]. Nesting past the
+    /// limit is the error of whatever is read next. [`Cursor::enter`].
+    ///
+    /// A call, and so is [`Ahead::leave`]: a token's lexing is in each
+    /// once, and not in every type that is a message.
+    #[inline(never)]
+    pub fn enter(&mut self) {
+        match self.cursor.enter() {
+            Ok(()) => self.bump_past(),
+            Err(deep) => {
+                self.ahead = Token::none(self.ahead.start());
+                self.failed = Some(deep);
+            }
+        }
+    }
+
+    /// Leaves the bytes entered, at their end: what is ahead is the
+    /// token after them. `false`, with nothing changed, where they are
+    /// not read to their end.
+    #[inline(never)]
+    pub fn leave(&mut self) -> bool {
+        let left = self.ahead.kind == TK_END && self.failed.is_none() && self.cursor.leave();
+        if left {
+            self.bump_past();
+        }
+        left
+    }
+
+    /// [`Lookahead::bump`] where what is ahead is not what was lexed
+    /// last: after an entering and a leaving.
+    #[inline(always)]
+    fn bump_past(&mut self) {
+        match self.cursor.next_plain() {
+            Some(span) => self.ahead = self.lexed(span),
+            None => self.bump_any(),
+        }
     }
 
     /// Takes the token ahead, which opens a container, and gives its

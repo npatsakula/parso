@@ -385,6 +385,28 @@ trait has `at`, whether a value of the type stands there, which is all
 and to real certificates read and written back to their bytes against
 `x509-cert`.
 
+**parso-protobuf** — shipped, the wire format with no `.proto`: a
+struct is the schema. A field is one token, its kind the tag's three
+low bits, six classes of first bytes written out; a field of bytes is
+`bytes(varint)` and no container, because what it holds is the schema's
+to say and not its header's. Lessons: where a schema and not the bytes
+says a string is a container, the reader **enters** the token
+(`Ahead::enter`, docs/counted.md) and leaves it at its end; the bytes
+are then the input, so the grammar is `message = field*` and no end
+token is in it, and the first draft, an end token handed out where the
+bytes stop, wanted a token no rule could name. A grammar whose every
+token carries something has no exact terminal; `parser!` ties it to the
+lexer by its payloads. Where the oracle takes more than a first grammar
+did (a tag padded past five bytes), widen the tokens, `{..n}`, and keep
+no exception in the damage test. Traits are three: a message
+(`ReadProto`), a field as declared (`ReadField`: `Option`, `Vec`, a
+map, how an occurrence merges into what is held) and one value
+(`ReadValue`: its kind, whether it packs); the derive numbers fields in
+order or by `#[tag = n]` and emits a `match` on the number. Lengths are
+written by keeping a byte and moving the rest if it is 128 or more.
+Held to `prost`, one struct under both derives: the same bytes out, and
+on damage the same value or the same refusal, with no exceptions.
+
 ## The self-improving loop
 
 The engine is normative: when the checks reject a draft, the draft is

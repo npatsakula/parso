@@ -4,7 +4,8 @@ How parso reads a format whose tokens say how long they are and how many
 things follow them, or for how many bytes: MessagePack first and then CBOR,
 built November 2026, and after them the containers that say a length.
 The code is `parso-core/src/counted.rs`, the DSL `parso-macros/src/bytes.rs`,
-the formats `parso-msgpack` and `parso-cbor`.
+the formats `parso-msgpack`, `parso-cbor`, `parso-bson`, `parso-der` and
+`parso-protobuf`.
 
 ## The problem
 
@@ -152,6 +153,26 @@ zero, `Then::extent`; and a lexer says of itself whether it has any,
 `Headers::RICH`, a constant, so that the test for them is no instruction in
 a lexer that has none. `lexer!` says it.
 
+## Bytes a reader enters
+
+A protobuf field of bytes is a string, or numbers packed, or a message,
+and its header says which of them no more than a string's does: the
+schema does, which is the reader's. So to the lexer it is `bytes(n)`,
+one token, and passed over as one. A reader that knows the bytes for a
+message **enters** the token, `Ahead::enter`: the cursor goes back to
+where the bytes start, and they are the input, cut where they stop as it
+is cut at a container's end, with no token past them, as at the end of
+everything, until the reader **leaves**, `Ahead::leave`, which it can
+where they are read to their end and nowhere before.
+
+It is the frame of a container of bytes with its end waived, the two
+bits that were there, so a token in it is found and held to its end by
+the code that was there too: one that runs past is `Overrun`, and depth
+is the cursor's to limit. No end token is handed out, so the grammar is
+the format's and nothing more, `message = field*`, and a message in a
+message is read by the rule the outermost one is. The token was an item
+of whatever it stood in when it was lexed, and is not counted again.
+
 ## What is checked at construction
 
 There is no whitespace and no separator between tokens, so the checks that
@@ -200,7 +221,7 @@ parso::lexer! {
 ```
 
 Atoms are `0xC0`, `b'a'`, `b"PK"`, a class `[lo..=hi]`, negated by `^`, and
-`any`, with groups, `|`, `* + ?` and `{n}`. `ws` and `mode` are refused by
+`any`, with groups, `|`, `* + ?`, `{n}` and `{..n}`, up to that many. `ws` and `mode` are refused by
 name. `parser!` takes `pub bytes name { … }` with rules after the tokens; a
 token that is one literal, and the end token, are exact terminals under
 their own names, the rest payloads whose text is the token's bytes.
@@ -284,8 +305,8 @@ level or ahead. BENCHMARKS.md has the figures.
 
 Streaming input: a `bytes(n)` token is known to end `n` bytes on, so the
 `Step` protocol of docs/streaming.md has what it needs, and nothing drives
-it yet. A length whose bytes are tokens only if a schema says so, a
-protobuf field, is a string to the lexer and whoever reads it reads the
-string with a cursor of its own. A grammar's printer writes the end token as no bytes, so a
+it yet. Bytes entered where the token was the last item of a container
+that counts its items: that container's end is owed and would come
+first, and no format here has the two together. A grammar's printer writes the end token as no bytes, so a
 tree of a container that said no count prints as nothing that lexes back;
 the formats' writers say counts and are not it.

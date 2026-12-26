@@ -20,6 +20,8 @@ members = [
     "parso-bson-derive",
     "parso-der",
     "parso-der-derive",
+    "parso-protobuf",
+    "parso-protobuf-derive",
     "parso-toml",
     "parso-toml-derive",
     "parso-facade-check",
@@ -35,6 +37,7 @@ parso-cbor = { path = "parso-cbor", version = "0.1.0", optional = true }
 parso-toml = { path = "parso-toml", version = "0.1.0", optional = true }
 parso-bson = { path = "parso-bson", version = "0.1.0", optional = true }
 parso-der = { path = "parso-der", version = "0.1.0", optional = true }
+parso-protobuf = { path = "parso-protobuf", version = "0.1.0", optional = true }
 
 [features]
 default = []
@@ -55,6 +58,8 @@ toml = ["dep:parso-toml", "macros"]
 bson = ["dep:parso-bson", "macros"]
 # `parso_der` as `parso::der`.
 der = ["dep:parso-der", "macros"]
+# `parso_protobuf` as `parso::protobuf`.
+protobuf = ["dep:parso-protobuf", "macros"]
 macros = ["dep:parso-macros"]
 
 [dev-dependencies]

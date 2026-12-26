@@ -3072,3 +3072,71 @@ it reads, at 56% more cycles. Written, 14% more. `dom` is a tree of every value,
 Nothing was tuned. The scan is two thirds of a struct's read. A value's header is found
 by the automaton, the second byte and not the first saying how long it is, and a
 certificate's values are small, eleven and a half bytes a token with the ends counted.
+
+## Protobuf on bytes a reader enters, and a header walked by a table of bytes (2026-11-15, M4 Max, parso-plan-lab)
+
+The first figures for `parso-protobuf`, bin `protobuf`. There is no corpus of the format
+as there is of JSON, so the documents are made by a generator with a fixed seed: `events`,
+records of a log, numbers, strings, a message in each, a list of strings, numbers packed,
+a map, 1,456,018 bytes; `series`, numbers packed, varints and doubles, two thousand a
+list, 1,197,569; `tree`, messages in messages, a few fields each, eight deep, 191,231.
+Each is one message read into structs both crates derive, `prost` by its attributes and
+ours by the fields' types; before anything is timed each is read both ways to the same
+value and written both ways to the same bytes. 9 passes, performance cores, the less of
+two runs:
+
+| document | stage | instructions a byte | cycles a byte |
+|---|---|---:|---:|
+| `events.pb` | `typed` | 55.84 | 12.11 |
+| | `prost-typed` | 52.48 | 11.86 |
+| | `write` | 9.85 | 2.84 |
+| | `prost-write` | 15.74 | 4.24 |
+| `series.pb` | `typed` | 9.87 | 1.31 |
+| | `prost-typed` | 9.09 | 1.85 |
+| | `write` | 6.59 | 0.94 |
+| | `prost-write` | 9.92 | 1.52 |
+| `tree.pb` | `typed` | 68.18 | 15.16 |
+| | `prost-typed` | 53.10 | 11.76 |
+| | `write` | 15.28 | 3.43 |
+| | `prost-write` | 41.11 | 7.48 |
+
+Read: 2% behind on `events`, 29% ahead on `series`, 29% behind on `tree`. Written: a
+third to a half of `prost`'s cycles less on every document, which measures a message
+before it writes it, where ours keeps a byte for a length and moves what follows if it
+needs more.
+
+`tree` is the format at its worst for a lexer. A message in a message is a string to the
+tokens, which bytes are fields being the struct's to say, so the reader enters it:
+the token's bytes become the input, a frame is pushed, and a field is two and a half
+bytes. Sampled, the tokens are most of the read and `from_utf8` on the names 18%. Two
+things were tuned, both generic and both below. Before them `tree` read at 18.16 cycles
+a byte, its tokens 26.87 instructions a byte and 21.41 after.
+
+**A header walked by a table of bytes.** A scanner a first byte doesn't settle walked
+the headers' automaton by the code a char lexer's fallback is, classes of bytes, a table
+of `u16`, the last accepting state remembered. Where no header has a run in it and no
+accepting state goes anywhere, a prefix code, which the checks already require of forms
+that count, the walk is now a table of one byte a state and a byte, the first entry that
+is a form ends it, and the old walk is beside it, cold, for the error. BSON's headers
+have a run, a name up to its zero byte, and are walked as they were. DER, the same
+document as above, was to now:
+
+| stage | instructions a byte | cycles a byte |
+|---|---:|---:|
+| `scan` | 17.64 → 13.08 | 3.54 → 2.70 |
+| `walk` | 20.22 → 15.66 | 3.80 → 3.05 |
+| `dom` | 37.18 → 32.80 | 6.44 → 5.68 |
+| `typed` | 28.98 → 24.60 | 5.45 → 4.68 |
+| `write` | 24.60 → 23.61 | 4.47 → 4.31 |
+
+so a certificate reads in 58% of `x509-cert`'s cycles where it was 64%.
+
+**What an error cost.** `stuck_error`, what a lexer says where no token is, asked of
+every byte whether a token could still be reached from the state it leads to, a search
+each; some 290 µs an error on protobuf's 112 states, found by a test of damaged input
+that took minutes. The states that reach a token are now one fixpoint, `productive`, and
+an error is tens of microseconds. Nothing but an error runs it.
+
+Against 267740a's measurements, 338 rows of the other formats, by instructions: within
+noise but BSON's `walk`, 0.5% to 0.9% more; `apache_builds.cbor` `dom` is one of two
+figures, 21.21 or 22.12, in the base too; rows nothing of ours touches move by 4.4%.

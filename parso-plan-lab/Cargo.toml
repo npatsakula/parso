@@ -29,6 +29,9 @@ parso-der = { path = "../parso-der" }
 # The same for DER: the `der` crate for a tree, and its certificate type for a struct.
 der = { version = "0.8", features = ["derive", "alloc", "oid"] }
 x509-cert = "0.3"
+parso-protobuf = { path = "../parso-protobuf" }
+# The same for the protobuf wire format: `prost`, by its derive.
+prost = "0.14"
 # For the lab's own `grammar!`, the one `tree` measures a generated tree with.
 parso-core = { path = "../parso-core" }
 parso-macros = { path = "../parso-macros" }

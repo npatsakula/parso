@@ -2984,7 +2984,11 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     // (bijection + spellings) runs at runtime construction
     // (parso_core::compat::Bridge); these are the checks the macro
     // can see.
-    let strict_bridge = !parsed.terminals.is_empty();
+    // A grammar that asks for a reader over a lexer is tied to its
+    // kinds by its payloads alone where it has no exact terminal: a
+    // format whose every token carries something, protobuf's.
+    let strict_bridge =
+        !parsed.terminals.is_empty() || (parsed.reader.is_some() && parsed.tokens_path.is_some());
     if strict_bridge && parsed.tokens_path.is_none() {
         return syn::Error::new(
             parsed.name.span(),
