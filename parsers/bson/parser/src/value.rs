@@ -42,6 +42,53 @@ pub struct Regex<'i> {
     pub options: Cow<'i, str>,
 }
 
+/// Code and the scope it runs in, the bytes of one document: the bytes
+/// are held to being one by [`JavaScriptWithScope::new`], and read by
+/// [`crate::read`] when their values are wanted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JavaScriptWithScope<'i> {
+    code: Cow<'i, str>,
+    scope: Cow<'i, [u8]>,
+}
+
+impl<'i> JavaScriptWithScope<'i> {
+    /// Code and the bytes of its scope, or `Err` where the bytes are no
+    /// document, whole and alone: any other would write bytes no reader
+    /// takes back.
+    pub fn new(code: Cow<'i, str>, scope: Cow<'i, [u8]>) -> Result<Self, Error> {
+        let mut within = Reader::new(&scope);
+        if within.skip_value().and_then(|()| within.is_done()) != Ok(true) {
+            return Err(Error::custom("the scope of code with a scope is no document"));
+        }
+        Ok(JavaScriptWithScope { code, scope })
+    }
+
+    /// The code.
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// The bytes of the scope, one document's.
+    pub fn scope(&self) -> &[u8] {
+        &self.scope
+    }
+
+    /// The code and the scope's bytes, the value taken apart: the parts
+    /// go back together only by [`JavaScriptWithScope::new`].
+    pub fn into_parts(self) -> (Cow<'i, str>, Cow<'i, [u8]>) {
+        (self.code, self.scope)
+    }
+
+    /// The code and the scope with nothing borrowed, to outlive its
+    /// input.
+    pub fn into_owned(self) -> JavaScriptWithScope<'static> {
+        JavaScriptWithScope {
+            code: Cow::Owned(self.code.into_owned()),
+            scope: Cow::Owned(self.scope.into_owned()),
+        }
+    }
+}
+
 /// A document: its elements in the order they stand in, a name twice
 /// if it is there twice.
 pub type Document<'i> = Vec<(Cow<'i, str>, Value<'i>)>;
@@ -64,10 +111,10 @@ pub enum Value<'i> {
     DbPointer(Cow<'i, str>, ObjectId),
     JavaScript(Cow<'i, str>),
     Symbol(Cow<'i, str>),
-    /// Code and its scope, the bytes of a document: held here to being
-    /// one document by the grammar, and read by [`crate::read`] when
-    /// its values are wanted.
-    JavaScriptWithScope(Cow<'i, str>, Cow<'i, [u8]>),
+    /// Code and its scope, the bytes of a document, held to being one
+    /// by [`JavaScriptWithScope::new`] and read by [`crate::read`]
+    /// when its values are wanted.
+    JavaScriptWithScope(JavaScriptWithScope<'i>),
     Int32(i32),
     Timestamp(Timestamp),
     Int64(i64),
@@ -193,11 +240,10 @@ fn scalar<'i>(cur: &mut Reader<'i>) -> Result<Value<'i>, Error> {
                 let (code, scope) =
                     grammar::scoped(cur.lexer().body(token)).ok_or_else(|| malformed(token, "the code with a scope"))?;
                 // One document by the grammar, its values not read.
-                let mut within = Reader::new(scope);
-                if within.skip_value().and_then(|()| within.is_done()) != Ok(true) {
-                    return Err(malformed(token, "the scope of the code"));
-                }
-                Value::JavaScriptWithScope(Cow::Borrowed(utf8(code, token)?), Cow::Borrowed(scope))
+                Value::JavaScriptWithScope(
+                    JavaScriptWithScope::new(Cow::Borrowed(utf8(code, token)?), Cow::Borrowed(scope))
+                        .map_err(|_| malformed(token, "the scope of the code"))?,
+                )
             }
             Prod::stamp => {
                 let both = u64::from_le_bytes(fixed(bytes));
@@ -249,7 +295,7 @@ impl Write<Bson> for Value<'_> {
             Value::DbPointer(namespace, id) => put::pointer(out, namespace, &id.0),
             Value::JavaScript(code) => put::code(out, code),
             Value::Symbol(text) => put::symbol(out, text),
-            Value::JavaScriptWithScope(code, scope) => put::scoped(out, code, scope),
+            Value::JavaScriptWithScope(scoped) => put::scoped(out, scoped.code(), scoped.scope()),
             Value::Int32(n) => put::int32(out, *n),
             Value::Timestamp(stamp) => stamp.write(out),
             Value::Int64(n) => put::int64(out, *n),

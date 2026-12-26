@@ -49,6 +49,17 @@ pub struct Writer {
 
 const NOWHERE: usize = usize::MAX;
 
+/// What a [`Writer`] opens: a document of values under names, or an
+/// array of values under the numbers of their places — one thing, and
+/// not a kind byte beside a flag, so the byte a container is written
+/// with and the way its values are counted cannot disagree.
+pub enum Container {
+    /// A document, `0x03`.
+    Document,
+    /// An array, `0x04`.
+    Array,
+}
+
 /// A document or an array being written.
 struct Open {
     /// Where its length goes.
@@ -146,9 +157,10 @@ impl Writer {
     }
 
     /// The end of a value: one fewer owed to the container it is in,
-    /// which is closed if that was its last.
+    /// which is closed if that was its last. A value ended where no
+    /// container is open is refused.
     pub fn done(&mut self) -> Result<(), Error> {
-        let open = self.open.last_mut().expect("a value was begun in a container");
+        let open = self.open.last_mut().ok_or_else(|| Error::custom("a value is ended where no container is open"))?;
         match open.left {
             0 => Err(Error::custom("more was written into a container than it was opened for")),
             1 => self.close(),
@@ -159,9 +171,13 @@ impl Writer {
         }
     }
 
-    /// Opens a document or an array of `len` values, an element of the
-    /// type `kind` unless it is the document everything is in.
-    pub fn open(&mut self, kind: u8, array: bool, len: usize) -> Result<(), Error> {
+    /// Opens a document or an array of `len` values, an element of its
+    /// kind unless it is the document everything is in.
+    pub fn open(&mut self, container: Container, len: usize) -> Result<(), Error> {
+        let (kind, array) = match container {
+            Container::Document => (0x03, false),
+            Container::Array => (0x04, true),
+        };
         let what = if array { "an array" } else { "a document" };
         if !self.open.is_empty() || array || self.started {
             self.element(kind, what)?;

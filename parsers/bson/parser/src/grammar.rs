@@ -180,7 +180,7 @@ pub fn scoped(counted: &[u8]) -> Option<(&[u8], &[u8])> {
 /// array under its place's number; the [`Writer`](crate::Writer) knows
 /// which, and writes the lengths when it knows them.
 pub mod put {
-    use crate::{Error, Writer};
+    use crate::{Container, Error, Writer};
 
     /// A value of a fixed width, or of none.
     fn fixed(out: &mut Writer, kind: u8, what: &'static str, value: &[u8]) -> Result<(), Error> {
@@ -200,12 +200,12 @@ pub mod put {
 
     /// A document's opening, for `len` names and their values after it.
     pub fn map(out: &mut Writer, len: usize) -> Result<(), Error> {
-        out.open(0x03, false, len)
+        out.open(Container::Document, len)
     }
 
     /// An array's opening, for `len` values after it.
     pub fn array(out: &mut Writer, len: usize) -> Result<(), Error> {
-        out.open(0x04, true, len)
+        out.open(Container::Array, len)
     }
 
     /// A name where a document is owed one, a string anywhere else.

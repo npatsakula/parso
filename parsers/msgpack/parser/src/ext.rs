@@ -45,25 +45,33 @@ impl Write<Msgpack> for Ext<'_> {
 }
 
 /// A moment, as the timestamp extension (type -1) holds one: seconds
-/// since 1970 (before it negative) and nanoseconds into the second.
-/// Written in the narrowest of the spec's three widths that holds it:
+/// since 1970 (before it negative) and nanoseconds into the second,
+/// under a second's, as the only way one is made holds them. Written
+/// in the narrowest of the spec's three widths that holds it:
 /// four bytes of seconds (0 to 2^32 - 1, no nanoseconds), eight of
 /// thirty bits of nanoseconds and thirty-four of seconds (0 to 2^34 - 1),
 /// or twelve, four of nanoseconds and eight of seconds with a sign; any
 /// of the three read, nanoseconds past 999,999,999 refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Timestamp {
-    pub secs: i64,
-    pub nanos: u32,
+    secs: i64,
+    nanos: u32,
 }
 
 impl Timestamp {
     /// The extension's type.
     pub const KIND: i8 = -1;
 
+    /// The moment `secs` seconds after 1970 with `nanos` into it, or
+    /// `None` where the nanoseconds are past a second's: no moment is
+    /// made that writes bytes the format has no place for.
+    pub fn new(secs: i64, nanos: u32) -> Option<Timestamp> {
+        (nanos <= 999_999_999).then_some(Timestamp { secs, nanos })
+    }
+
     /// `at`, or `None` where it is past what 64 bits of seconds hold.
     pub fn from_system_time(at: SystemTime) -> Option<Timestamp> {
-        parso_format::time::to_unix(at).map(|(secs, nanos)| Timestamp { secs, nanos })
+        parso_format::time::to_unix(at).and_then(|(secs, nanos)| Timestamp::new(secs, nanos))
     }
 
     /// The moment, or `None` where `SystemTime` does not reach it.
@@ -83,19 +91,18 @@ impl Timestamp {
     /// The moment the data of a timestamp says, or `None` where it is of
     /// another length or its nanoseconds are past a second's.
     pub fn from_data(data: &[u8]) -> Option<Timestamp> {
-        let t = match data.len() {
-            4 => Timestamp { secs: i64::from(u32::from_be_bytes(data.try_into().ok()?)), nanos: 0 },
+        match data.len() {
+            4 => Timestamp::new(i64::from(u32::from_be_bytes(data.try_into().ok()?)), 0),
             8 => {
                 let both = u64::from_be_bytes(data.try_into().ok()?);
-                Timestamp { secs: (both & 0x3_FFFF_FFFF) as i64, nanos: (both >> 34) as u32 }
+                Timestamp::new((both & 0x3_FFFF_FFFF) as i64, (both >> 34) as u32)
             }
-            12 => Timestamp {
-                nanos: u32::from_be_bytes(data[..4].try_into().ok()?),
-                secs: i64::from_be_bytes(data[4..].try_into().ok()?),
-            },
-            _ => return None,
-        };
-        (t.nanos <= 999_999_999).then_some(t)
+            12 => Timestamp::new(
+                i64::from_be_bytes(data[4..].try_into().ok()?),
+                u32::from_be_bytes(data[..4].try_into().ok()?),
+            ),
+            _ => None,
+        }
     }
 }
 
@@ -113,9 +120,6 @@ impl<'i> Read<'i, Msgpack> for Timestamp {
 
 impl Write<Msgpack> for Timestamp {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
-        if self.nanos > 999_999_999 {
-            return Err(Error::custom(format!("a timestamp's nanoseconds are under a second's, and these are {}", self.nanos)));
-        }
         put::ext(out, Timestamp::KIND, &self.to_data())
     }
 }

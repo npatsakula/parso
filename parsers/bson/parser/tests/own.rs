@@ -4,7 +4,8 @@
 use bson::Bson;
 use parso_bson::extjson::Mode;
 use parso_bson::{
-    doc, project, read, write, Binary, DateTime, Decimal128, Document, ObjectId, Regex, Timestamp, Uuid, Value,
+    doc, project, read, write, Binary, DateTime, Decimal128, Document, JavaScriptWithScope, ObjectId,
+    Regex, Timestamp, Uuid, Value,
 };
 use proptest::prelude::*;
 use std::borrow::Cow;
@@ -43,9 +44,10 @@ fn tame(v: Value<'static>) -> Value<'static> {
         Value::DateTime(at) => Value::DateTime(DateTime::from_millis(at.timestamp_millis() % 253_402_300_800_000)),
         Value::Document(e) => Value::Document(e.into_iter().map(|(k, v)| (k, tame(v))).collect()),
         Value::Array(a) => Value::Array(a.into_iter().map(tame).collect()),
-        Value::JavaScriptWithScope(c, s) => {
+        Value::JavaScriptWithScope(scoped) => {
+            let (c, s) = scoped.into_parts();
             let scope = tame(read::<Value>(&s).unwrap().into_owned());
-            Value::JavaScriptWithScope(c, Cow::Owned(write(&scope).unwrap()))
+            Value::JavaScriptWithScope(JavaScriptWithScope::new(c, Cow::Owned(write(&scope).unwrap())).unwrap())
         }
         other => other,
     }
@@ -74,7 +76,7 @@ fn has_negative_zero(v: &Value<'_>) -> bool {
         Value::Double(f) => *f == 0.0 && f.is_sign_negative(),
         Value::Document(e) => e.iter().any(|(_, v)| has_negative_zero(v)),
         Value::Array(a) => a.iter().any(has_negative_zero),
-        Value::JavaScriptWithScope(_, s) => has_negative_zero(&read::<Value>(s).unwrap()),
+        Value::JavaScriptWithScope(scoped) => has_negative_zero(&read::<Value>(scoped.scope()).unwrap()),
         _ => false,
     }
 }
@@ -88,7 +90,7 @@ fn bson_has_it(v: &Value<'_>) -> bool {
         Value::DateTime(at) => at.timestamp_millis() < 253_402_300_800_000,
         Value::Document(e) => e.iter().all(|(_, v)| bson_has_it(v)),
         Value::Array(a) => a.iter().all(bson_has_it),
-        Value::JavaScriptWithScope(_, s) => bson_has_it(&read::<Value>(s).unwrap()),
+        Value::JavaScriptWithScope(scoped) => bson_has_it(&read::<Value>(scoped.scope()).unwrap()),
         _ => true,
     }
 }

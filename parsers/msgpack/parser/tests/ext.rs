@@ -36,7 +36,7 @@ proptest! {
     fn a_timestamp_is_the_spec_s(secs in any::<i64>(), nanos in 0u32..1_000_000_000, small in any::<bool>()) {
         // Half the cases in the range the narrow widths hold.
         let secs = if small { secs.rem_euclid(1 << 35) } else { secs };
-        let t = Timestamp { secs, nanos };
+        let t = Timestamp::new(secs, nanos).expect("nanoseconds under a second's");
         let bytes = write(&t).unwrap();
         let rmpv::Value::Ext(kind, data) = their_read(&bytes) else { panic!("an extension") };
         prop_assert_eq!(kind, -1);
@@ -69,19 +69,19 @@ proptest! {
 #[test]
 fn timestamps_pinned() {
     for (t, bytes) in [
-        (Timestamp { secs: 1, nanos: 0 }, &b"\xd6\xff\x00\x00\x00\x01"[..]),
-        (Timestamp { secs: 1, nanos: 1 }, b"\xd7\xff\x00\x00\x00\x04\x00\x00\x00\x01"),
-        (Timestamp { secs: 1 << 34, nanos: 0 }, b"\xc7\x0c\xff\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00"),
-        (Timestamp { secs: -1, nanos: 999_999_999 }, b"\xc7\x0c\xff\x3b\x9a\xc9\xff\xff\xff\xff\xff\xff\xff\xff\xff"),
+        (Timestamp::new(1, 0).unwrap(), &b"\xd6\xff\x00\x00\x00\x01"[..]),
+        (Timestamp::new(1, 1).unwrap(), b"\xd7\xff\x00\x00\x00\x04\x00\x00\x00\x01"),
+        (Timestamp::new(1 << 34, 0).unwrap(), b"\xc7\x0c\xff\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00"),
+        (Timestamp::new(-1, 999_999_999).unwrap(), b"\xc7\x0c\xff\x3b\x9a\xc9\xff\xff\xff\xff\xff\xff\xff\xff\xff"),
     ] {
         assert_eq!(write(&t).unwrap(), bytes, "{t:?}");
         assert_eq!(read::<Timestamp>(bytes).unwrap(), t);
     }
     // Just before 1970: a second back and the nanoseconds forward.
     let at = UNIX_EPOCH - Duration::from_nanos(1);
-    assert_eq!(Timestamp::from_system_time(at), Some(Timestamp { secs: -1, nanos: 999_999_999 }));
-    // Refused: nanoseconds past a second's, in either width that has them; a
-    // length the spec has none of; another type.
+    assert_eq!(Timestamp::from_system_time(at), Timestamp::new(-1, 999_999_999));
+    // Refused: nanoseconds past a second's, in either width that has
+    // them and at the constructor; a length the spec has none of; another type.
     for (bytes, says) in [
         (theirs(&rmpv::Value::Ext(-1, ((1_000_000_000u64 << 34) | 1).to_be_bytes().to_vec())), "nanoseconds"),
         (theirs(&rmpv::Value::Ext(-1, [1_000_000_000u32.to_be_bytes().to_vec(), 0i64.to_be_bytes().to_vec()].concat())), "nanoseconds"),
@@ -92,7 +92,7 @@ fn timestamps_pinned() {
         let e = read::<Timestamp>(&bytes).unwrap_err();
         assert!(e.to_string().contains(says), "{e}");
     }
-    assert!(write(&Timestamp { secs: 0, nanos: 1_000_000_000 }).is_err());
+    assert!(Timestamp::new(0, 1_000_000_000).is_none());
 }
 
 #[derive(ReadMsgpack, WriteMsgpack, Debug, PartialEq)]

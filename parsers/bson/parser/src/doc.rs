@@ -206,7 +206,7 @@ impl Value<'_> {
             Value::DbPointer(ns, id) => Value::DbPointer(own(ns), id),
             Value::JavaScript(c) => Value::JavaScript(own(c)),
             Value::Symbol(s) => Value::Symbol(own(s)),
-            Value::JavaScriptWithScope(c, s) => Value::JavaScriptWithScope(own(c), Cow::Owned(s.into_owned())),
+            Value::JavaScriptWithScope(scoped) => Value::JavaScriptWithScope(scoped.into_owned()),
             Value::Int32(n) => Value::Int32(n),
             Value::Timestamp(t) => Value::Timestamp(t),
             Value::Int64(n) => Value::Int64(n),

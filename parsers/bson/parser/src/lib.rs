@@ -35,7 +35,8 @@
 //! What else is here:
 //!
 //! * [`Value`] is any value, its text and bytes borrowed from the input,
-//!   a document its elements in their order.
+//!   a document its elements in their order, code with a scope
+//!   [`JavaScriptWithScope::new`] holds to one document.
 //! * [`ObjectId`], [`DateTime`], [`Timestamp`], [`Binary`],
 //!   [`Decimal128`], [`Regex`] and [`Uuid`] are the values that are
 //!   BSON's own, as fields of a struct: an id made (`ObjectId::new`, laid
@@ -76,8 +77,8 @@ pub use parso_core::stream::{Buffered, Prefix};
 pub use reader::{Items, Reader, Token};
 pub use own::Uuid;
 pub use project::project;
-pub use value::{Binary, DateTime, Decimal128, Document, ObjectId, Regex, Timestamp, Value};
-pub use write::{encoded_len, write, write_into, write_to, Writer};
+pub use value::{Binary, DateTime, Decimal128, Document, JavaScriptWithScope, ObjectId, Regex, Timestamp, Value};
+pub use write::{encoded_len, write, write_into, write_to, Container, Writer};
 
 /// BSON as a [`Format`]: a value is read from a [`Reader`] and written
 /// into a [`Writer`]. A type is read by [`Read<'_, Bson>`] and written

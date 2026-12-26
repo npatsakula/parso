@@ -6,7 +6,8 @@ use bson::Bson;
 use parso_bson::grammar::bson as grammar;
 use parso_bson::grammar::bson::token;
 use parso_bson::{
-    read, write, Binary, DateTime, Decimal128, ObjectId, Read, Reader, Regex, Timestamp, Value, Write,
+    read, write, Binary, DateTime, Decimal128, JavaScriptWithScope, ObjectId, Read, Reader, Regex,
+    Timestamp, Value, Write,
 };
 use proptest::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
@@ -184,6 +185,7 @@ fn one(name: &'static str, value: Value<'static>) -> Vec<u8> {
 fn what_is_written_lexes_as_its_token() {
     let id = ObjectId(*b"twelve bytes");
     let scope = one("x", Value::Null);
+    let scoped = JavaScriptWithScope::new("x".into(), Cow::Owned(scope)).expect("one document");
     let each = [
         (Value::Double(1.5), token::K_Double),
         (Value::String("text".into()), token::K_Str),
@@ -197,7 +199,7 @@ fn what_is_written_lexes_as_its_token() {
         (Value::DbPointer("db.things".into(), id), token::K_Pointer),
         (Value::JavaScript("f()".into()), token::K_Code),
         (Value::Symbol("sym".into()), token::K_Symbol),
-        (Value::JavaScriptWithScope("x".into(), Cow::Owned(scope)), token::K_Scoped),
+        (Value::JavaScriptWithScope(scoped), token::K_Scoped),
         (Value::Int32(7), token::K_Int32),
         (Value::Timestamp(Timestamp { time: 1, increment: 2 }), token::K_Stamp),
         (Value::Int64(7), token::K_Int64),

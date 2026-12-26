@@ -4,7 +4,10 @@
 #![allow(dead_code)]
 
 use bson::{Bson, Document as Theirs};
-use parso_bson::{write, Binary, DateTime, Decimal128, Document, ObjectId, Regex, Timestamp, Value};
+use parso_bson::{
+    write, Binary, DateTime, Decimal128, Document, JavaScriptWithScope, ObjectId, Regex, Timestamp,
+    Value,
+};
 use proptest::prelude::*;
 use std::borrow::Cow;
 
@@ -47,9 +50,9 @@ pub fn as_theirs(value: &Value<'_>) -> Option<Bson> {
         Value::DbPointer(..) => return None,
         Value::JavaScript(code) => Bson::JavaScriptCode(code.to_string()),
         Value::Symbol(text) => Bson::Symbol(text.to_string()),
-        Value::JavaScriptWithScope(code, scope) => Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
-            code: code.to_string(),
-            scope: theirs_read(scope)?,
+        Value::JavaScriptWithScope(scoped) => Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+            code: scoped.code().to_string(),
+            scope: theirs_read(scoped.scope())?,
         }),
         Value::Int32(n) => Bson::Int32(*n),
         Value::Timestamp(stamp) => Bson::Timestamp(bson::Timestamp { time: stamp.time, increment: stamp.increment }),
@@ -114,7 +117,10 @@ pub fn document() -> impl Strategy<Value = Document<'static>> {
             proptest::collection::vec(inner.clone(), 0..6).prop_map(Value::Array),
             elements(inner.clone()).prop_map(Value::Document),
             (text(), elements(inner)).prop_map(|(code, scope)| {
-                Value::JavaScriptWithScope(code, Cow::Owned(write(&Value::Document(scope)).expect("writes")))
+                Value::JavaScriptWithScope(
+                    JavaScriptWithScope::new(code, Cow::Owned(write(&Value::Document(scope)).expect("writes")))
+                        .expect("the scope is a document's bytes"),
+                )
             }),
         ]
     });

@@ -32,7 +32,7 @@
 //! `1.0E+300`, where `bson` writes all of its digits; both read back to
 //! the same float.
 
-use crate::{Binary, DateTime, Decimal128, Error, Limits, ObjectId, Regex, Timestamp, Uuid, Value};
+use crate::{Binary, DateTime, Decimal128, Error, JavaScriptWithScope, Limits, ObjectId, Regex, Timestamp, Uuid, Value};
 use parso_json::{NumText, Value as Json};
 use std::borrow::Cow;
 
@@ -100,8 +100,8 @@ impl Value<'_> {
                 Json::Array(values.iter().map(|v| v.extjson(mode, left)).collect::<Result<_, Error>>()?)
             }
             // The scope is read here, and what it says moved into its place.
-            Value::JavaScriptWithScope(code, scope) => {
-                obj([("$code", s(code.as_ref())), ("$scope", crate::read::<Value<'_>>(scope)?.into_extjson(mode, left)?)])
+            Value::JavaScriptWithScope(scoped) => {
+                obj([("$code", s(scoped.code())), ("$scope", crate::read::<Value<'_>>(scoped.scope())?.into_extjson(mode, left)?)])
             }
             leaf => leaf.leaf(mode),
         })
@@ -122,7 +122,8 @@ impl<'i> Value<'i> {
                 let left = deeper(left)?;
                 Json::Array(values.into_iter().map(|v| v.into_extjson(mode, left)).collect::<Result<_, Error>>()?)
             }
-            Value::JavaScriptWithScope(code, scope) => {
+            Value::JavaScriptWithScope(scoped) => {
+                let (code, scope) = scoped.into_parts();
                 let scope = match scope {
                     Cow::Borrowed(bytes) => crate::read::<Value<'i>>(bytes)?.into_extjson(mode, left)?,
                     Cow::Owned(bytes) => crate::read::<Value<'_>>(&bytes)?.into_extjson(mode, left)?.into_owned(),
@@ -276,7 +277,7 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)]) -> Result<Option<Value<'static>
                 d @ Value::Document(_) => crate::write(&d)?,
                 _ => return Err(bad("a document as its scope")),
             };
-            Value::JavaScriptWithScope(Cow::Owned(code), Cow::Owned(scope))
+            Value::JavaScriptWithScope(JavaScriptWithScope::new(Cow::Owned(code), Cow::Owned(scope))?)
         }
         ["$timestamp"] => {
             exactly(value, &["t", "i"])?;
