@@ -10,7 +10,8 @@
 //! the handle's `lex` and of the emitted scanner, and of its `parse`
 //! and of the emitted parser, on the corpora that are there: JSON's
 //! grammar emits no tree, so its emitted column is the scanner and the
-//! reductions; Nix's is the tree in its types.
+//! reductions; Nix's is the tree in its types. Under `LAB_INS=1` the
+//! building stages are millions of instructions retired, not ms.
 
 use std::hint::black_box;
 use std::path::Path;
@@ -22,12 +23,18 @@ use parso_dsl::handle::Handle;
 use parso_dsl::parser::{Tokens, split};
 use parso_dsl::{lexer, text};
 
+/// The least of `passes` runs, in ms; under `LAB_INS`, in millions of
+/// instructions retired, which other work on the machine does not move.
 fn least(passes: usize, mut run: impl FnMut()) -> f64 {
+    let ins = std::env::var_os("LAB_INS").is_some();
     (0..passes)
         .map(|_| {
-            let start = Instant::now();
+            let (start, retired) = (Instant::now(), parso_plan_lab::counters::retired()[0]);
             run();
-            start.elapsed().as_secs_f64() * 1e3
+            match ins {
+                true => (parso_plan_lab::counters::retired()[0] - retired) as f64 / 1e6,
+                false => start.elapsed().as_secs_f64() * 1e3,
+            }
         })
         .fold(f64::INFINITY, f64::min)
 }
@@ -108,7 +115,8 @@ fn rate(passes: usize, docs: &[String], run: &dyn Fn(&str) -> usize) -> f64 {
 
 fn main() {
     let passes = std::env::args().nth(1).and_then(|passes| passes.parse().ok()).unwrap_or(5);
-    println!("building, ms   read   checks automata  grammar  certify   tables    handle");
+    let unit = if std::env::var_os("LAB_INS").is_some() { "M ins" } else { "ms" };
+    println!("building, {unit:<5} read  checks automata  grammar  certify   tables    handle");
     {
         use parso_json::grammar::{json_grammar, jsontoken};
         let read = || (text::lexer(jsontoken::DSL).unwrap(), text::grammar(json_grammar::DSL).unwrap());
@@ -144,7 +152,7 @@ fn main() {
         let token = r#"more { rule expr { "[" "|" expr "|" "]" = "bars" } }"#;
         assert!(handle.extend(rules).unwrap().parse("f (...) x").is_ok() && handle.parse("f (...) x").is_err());
         assert!(handle.extend(token).unwrap().parse("[| a b |] ++ [ c ]").is_ok());
-        println!("\nextending nix, ms: a rule {:.2}, a rule and a token {:.2}", least(passes, || drop(black_box(handle.extend(rules)))), least(passes, || drop(black_box(handle.extend(token)))));
+        println!("\nextending nix, {unit}: a rule {:.2}, a rule and a token {:.2}", least(passes, || drop(black_box(handle.extend(rules)))), least(passes, || drop(black_box(handle.extend(token)))));
     }
 
     println!("\nMB/s                    lex  emitted    parse  emitted");
