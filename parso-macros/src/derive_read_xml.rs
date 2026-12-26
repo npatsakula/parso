@@ -13,13 +13,17 @@
 //! * `Vec<T>` — every child of that name, wherever among the others it
 //!   stands, in document order.
 //! * `Option<T>` — a child that may be missing.
-//! * anything else — one child, required.
+//! * anything else — one child, required. `Box<T>` is read as `T`, which
+//!   is how a type holds itself: `Option<Box<Node>>`.
 //! * `#[tag = "..."]` gives the attribute's or the element's name where
 //!   the field's own isn't it.
 //!
-//! A child no field names is passed over. A child that comes twice for a
-//! field that isn't a `Vec` is an error, and so is text in a struct with
-//! no `#[text]`.
+//! A child no field names is passed over, and so is an attribute none
+//! does, unless the struct is `#[deny_unknown]`, spelled as `ReadJson`'s
+//! is: then either is an error that names it. `xmlns` and `xmlns:…` are
+//! let be under it, being declarations and not attributes of the element.
+//! A child that comes twice for a field that isn't a `Vec` is an error,
+//! and so is text in a struct with no `#[text]`.
 //!
 //! On an enum, each variant is one element name, the variant's with its
 //! first letter lowered or its `#[tag]`: `Variant(T)` reads that element
@@ -46,10 +50,16 @@ pub fn expand(input: TokenStream) -> TokenStream {
 fn expand_input(input: &DeriveInput) -> syn::Result<TokenStream2> {
     match &input.data {
         Data::Struct(s) => match &s.fields {
-            Fields::Named(f) => expand_struct(&input.ident, &f.named),
+            Fields::Named(f) => expand_struct(&input.ident, &f.named, deny_unknown(&input.attrs).is_some()),
             _ => Err(syn::Error::new(input.ident.span(), "ReadXml derives on structs with named fields")),
         },
-        Data::Enum(e) => expand_enum(&input.ident, e),
+        Data::Enum(e) => match deny_unknown(&input.attrs) {
+            Some(a) => Err(syn::Error::new_spanned(
+                a,
+                "`#[deny_unknown]` goes on a struct; an enum already refuses an element none of its variants names",
+            )),
+            None => expand_enum(&input.ident, e),
+        },
         Data::Union(_) => Err(syn::Error::new(input.ident.span(), "ReadXml derives on structs and enums")),
     }
 }
@@ -82,6 +92,11 @@ fn marks(attrs: &[syn::Attribute]) -> syn::Result<Marks> {
     Ok(m)
 }
 
+/// `#[deny_unknown]` on the container, where it stands.
+fn deny_unknown(attrs: &[syn::Attribute]) -> Option<&syn::Attribute> {
+    attrs.iter().find(|a| a.path().is_ident("deny_unknown"))
+}
+
 /// `Wrapper<Inner>` for the named wrapper, as the field's type spells it.
 fn inside<'t>(ty: &'t syn::Type, wrapper: &str) -> Option<&'t syn::Type> {
     if let syn::Type::Path(p) = ty
@@ -106,6 +121,7 @@ enum Many {
 fn expand_struct(
     name: &Ident,
     fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>,
+    deny: bool,
 ) -> syn::Result<TokenStream2> {
     struct Head {
         field: Ident,
@@ -178,6 +194,33 @@ fn expand_struct(
             quote! { #f: head.require(#n)?, }
         }
     });
+    // Strict: every attribute the tag has is one a field reads.
+    let head_names = heads.iter().map(|h| &h.name);
+    let head_check = if deny {
+        quote! { head.only(&[ #( #head_names ),* ])?; }
+    } else {
+        quote! {}
+    };
+    // An unasked child is passed over, or, strict, named in an error; its
+    // name is the event's, so it is copied to outlive it, on that path only.
+    let (unknown_variant, unknown_route, unknown_take) = if deny {
+        (
+            quote! { Unknown(::std::string::String), },
+            quote! { Ok(__Pending::Unknown(::std::string::String::from(head.name))) },
+            quote! {
+                __Pending::Unknown(name) => {
+                    let _ = closed;
+                    return Err(cur.error_at_child(::std::format!("unknown element <{}>", name)));
+                }
+            },
+        )
+    } else {
+        (
+            quote! { Unknown, },
+            quote! { let _ = head; Ok(__Pending::Unknown) },
+            quote! { __Pending::Unknown => cur.skip_child(closed)?, },
+        )
+    };
     let state_destructure = heads.iter().map(|h| {
         let f = &h.field;
         quote! { #f: state.#f, }
@@ -271,7 +314,7 @@ fn expand_struct(
             #[allow(non_camel_case_types)]
             enum __Pending {
                 #( #pending_variants )*
-                Unknown,
+                #unknown_variant
             }
 
             impl ::parso_xml::ReadXml for #name {
@@ -279,6 +322,7 @@ fn expand_struct(
                 fn head(
                     head: &::parso_xml::ElementHead<'_>,
                 ) -> Result<#state_name, ::parso_xml::Error> {
+                    #head_check
                     Ok(#state_name { #( #head_reads )* })
                 }
                 fn body<S: ::parso_xml::EventSource>(
@@ -293,13 +337,12 @@ fn expand_struct(
                             #text_arg,
                             |head: &::parso_xml::ElementHead<'_>| {
                                 #( #routes )*
-                                let _ = head;
-                                Ok(__Pending::Unknown)
+                                #unknown_route
                             },
                         )? {
                             match pending {
                                 #( #takes )*
-                                __Pending::Unknown => cur.skip_child(closed)?,
+                                #unknown_take
                             }
                         }
                     }
@@ -443,6 +486,10 @@ mod tests {
             ("enum A { B(u8, u8) }", "a variant reads one element: `Variant(T)` as `T`, or a unit variant as an empty one"),
             ("enum A { #[attr] B(u8) }", "a variant is an element; `#[attr]` and `#[text]` go on a struct's fields"),
             ("enum A { Bc(u8), #[tag = \"bc\"] D }", "two variants read the element `bc`"),
+            (
+                "#[deny_unknown] enum A { B }",
+                "`#[deny_unknown]` goes on a struct; an enum already refuses an element none of its variants names",
+            ),
         ];
         for (src, why) in cases {
             assert_eq!(expand(src).expect_err(src), why, "{src}");
@@ -468,6 +515,19 @@ mod tests {
         assert_eq!(s.matches("error_in_element (concat ! (\"missing <\"").count(), 0, "{s}");
         let s = expand("struct A { c: B }").unwrap();
         assert_eq!(s.matches("error_in_element (concat ! (\"missing <\"").count(), 1, "{s}");
+        // Strict: the tag's attributes are held to the fields', an unasked child is
+        // an error with its name, and nothing is passed over; not strict, neither.
+        let d = expand("#[deny_unknown] struct A { #[attr] a: Option<u8>, #[attr] #[tag = \"x:b\"] b: u8, c: B }").unwrap();
+        for part in [
+            "head . only (& [\"a\" , \"x:b\"]) ?",
+            "Unknown (:: std :: string :: String)",
+            "__Pending :: Unknown (:: std :: string :: String :: from (head . name))",
+            "\"unknown element <{}>\"",
+        ] {
+            assert!(d.contains(part), "{part}\n{d}");
+        }
+        assert!(!d.contains("skip_child"), "{d}");
+        assert!(!s.contains("head . only") && !s.contains("unknown element"), "{s}");
         let e = expand("enum E { LinearGradient(B), #[tag = \"true\"] True, Dict(B) }").unwrap();
         assert!(e.contains("Some (& [\"linearGradient\" , \"true\" , \"dict\"])"), "{e}");
     }

@@ -699,3 +699,179 @@ fn generated_shelves_read_as_what_was_written() {
     // The generator did reach what it is for.
     assert!(optional > 1_000 && unasked > 2_000 && total > 6_000, "{optional} {unasked} {total}");
 }
+
+// ---------------------------------------------------------------------
+// Strict: a child or an attribute no field reads is an error. And a type
+// that holds itself in a `Box`.
+
+#[derive(Debug, PartialEq, ReadXml)]
+#[deny_unknown]
+struct StrictShelf {
+    #[attr]
+    id: u32,
+    #[attr]
+    #[tag = "xml:lang"]
+    lang: Option<String>,
+    title: String,
+    #[tag = "book"]
+    books: Vec<Entry>,
+    marks: Vec<Mark>,
+    inner: Option<Box<StrictShelf>>,
+}
+
+/// The same fields, read as every derived struct is unless it says otherwise.
+#[derive(Debug, PartialEq, ReadXml)]
+struct LaxShelf {
+    #[attr]
+    id: u32,
+    #[attr]
+    #[tag = "xml:lang"]
+    lang: Option<String>,
+    title: String,
+    #[tag = "book"]
+    books: Vec<Entry>,
+    marks: Vec<Mark>,
+    inner: Option<Box<LaxShelf>>,
+}
+
+fn as_strict(lax: LaxShelf) -> StrictShelf {
+    StrictShelf {
+        id: lax.id,
+        lang: lax.lang,
+        title: lax.title,
+        books: lax.books,
+        marks: lax.marks,
+        inner: lax.inner.map(|b| Box::new(as_strict(*b))),
+    }
+}
+
+fn both(doc: &str) -> (Result<StrictShelf, Error>, Result<LaxShelf, Error>) {
+    let xml = Xml::new().unwrap();
+    (Typed::new(xml.events(doc)).element("shelf"), Typed::new(xml.events(doc)).element("shelf"))
+}
+
+#[test]
+fn a_strict_reader_names_what_it_wasnt_asked_for() {
+    // What a strict reader takes: its fields in any order, comments, processing
+    // instructions, a namespace declared, and itself inside itself.
+    let doc = "<shelf xmlns='urn:s' xmlns:x='urn:x' xml:lang='la' id='1'>
+        <book n='1'>a</book><!-- c --><?pi d?>
+        <inner id='2'><title>in</title><inner id='3'><title>deep</title><star>4</star></inner></inner>
+        <title>t</title>
+    </shelf>";
+    let (strict, lax) = both(doc);
+    let strict = strict.unwrap();
+    assert_eq!(strict, as_strict(lax.unwrap()));
+    assert_eq!(strict.lang.as_deref(), Some("la"));
+    let deep = strict.inner.as_ref().unwrap().inner.as_ref().unwrap();
+    assert_eq!((deep.id, deep.title.as_str(), &deep.marks[..], deep.inner.is_none()), (3, "deep", &[Mark::Star(4)][..], true));
+    // A boxed type reads under the names its own does.
+    assert_eq!(parso_xml::tag_of::<Box<Mark>>("dogEar", "anything"), Some("dogEar"));
+    assert_eq!(parso_xml::tag_of::<Box<Entry>>("book", "book"), Some("book"));
+
+    // What it refuses, each read by the lax twin.
+    let cases: &[(&str, &str, &str)] = &[
+        ("<shelf id='1'><title>t</title><x/></shelf>", "byte 30: unknown element <x> (path: shelf)", "an unasked child"),
+        ("<shelf id='1'><x><title>not ours</title></x><title>t</title></shelf>", "byte 14: unknown element <x> (path: shelf)", "an unasked child with children"),
+        ("<shelf id='1'><title>t</title><Book n='1'>a</Book></shelf>", "byte 30: unknown element <Book> (path: shelf)", "a name in another case"),
+        ("<shelf id='1' label='l'><title>t</title></shelf>", "byte 0: unknown attribute `label` (path: shelf)", "an unasked attribute"),
+        ("<shelf id='1' lang='la'><title>t</title></shelf>", "byte 0: unknown attribute `lang` (path: shelf)", "the field's name where its tag is another"),
+        ("<shelf id='1' xmlnsx='u'><title>t</title></shelf>", "byte 0: unknown attribute `xmlnsx` (path: shelf)", "a name that only starts like a declaration"),
+        ("<shelf id='1'><title>t</title><inner id='2' q='1'><title>u</title></inner></shelf>", "byte 30: unknown attribute `q` (path: shelf.inner)", "an unasked attribute inside"),
+        ("<shelf id='1'><title>t</title><inner id='2'><title>u</title><y/></inner></shelf>", "byte 60: unknown element <y> (path: shelf.inner)", "an unasked child inside"),
+    ];
+    for (doc, needle, why) in cases {
+        let (strict, lax) = both(doc);
+        assert!(lax.is_ok(), "{why}: {lax:?}");
+        match strict {
+            Ok(read) => panic!("{why}: read {read:?}"),
+            Err(e) => assert!(e.to_string().contains(needle), "{why}: {e}"),
+        }
+        let streamed = Typed::new(Xml::new().unwrap().events_reader(doc.as_bytes()).with_window(5)).element::<StrictShelf>("shelf");
+        assert!(streamed.unwrap_err().to_string().contains(needle), "{why}, streamed");
+    }
+    // Strictness is the struct's own: `Entry` isn't strict, so what it passes over
+    // inside a strict shelf it still passes over.
+    let (strict, _) = both("<shelf id='1'><title>t</title><book n='1' extra='e'>a<b/>c</book></shelf>");
+    assert_eq!(strict.unwrap().books[0].text, "ac");
+}
+
+/// Generated shelves, some with a child or an attribute nobody asked for: the strict
+/// reader reads exactly the ones without, as the lax one reads them, and refuses the
+/// rest by the name of the first unasked thing.
+#[test]
+fn strict_is_lax_where_nothing_is_unasked() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % n
+        }
+    }
+    let xml = Xml::new().unwrap();
+    let mut r = Rng(0x5eed_517c);
+    let (mut clean, mut refused) = (0, 0);
+    for case in 0..4_000 {
+        // What stands in the document, outermost first: the first unasked thing a
+        // reader in document order meets is the one the error names.
+        let mut first_unasked: Option<String> = None;
+        let mut doc = String::new();
+        let depth = 1 + r.next(3);
+        let mut tails = Vec::new();
+        for level in 0..depth {
+            let tag = if level == 0 { "shelf" } else { "inner" };
+            doc.push_str(&format!("<{tag} id='{level}'"));
+            if r.next(8) == 0 {
+                let a = ["label", "Id", "xmllang"][r.next(3)];
+                doc.push_str(&format!(" {a}='v'"));
+                first_unasked.get_or_insert(format!("unknown attribute `{a}`"));
+            }
+            if r.next(4) == 0 {
+                doc.push_str(" xmlns:p='urn:p'");
+            }
+            doc.push('>');
+            let mut pieces = vec!["<title>t</title>".to_string()];
+            for _ in 0..r.next(3) {
+                pieces.push(["<book n='1'>b</book>", "<star>2</star>", "<empty/>", "<!-- c -->"][r.next(4)].to_string());
+            }
+            let mut after = Vec::new();
+            for piece in pieces {
+                if r.next(2) == 0 { doc.push_str(&piece) } else { after.push(piece) }
+                if r.next(12) == 0 {
+                    let x = ["x", "titles", "shelf"][r.next(3)];
+                    doc.push_str(&format!("<{x}><title>not ours</title></{x}>"));
+                    first_unasked.get_or_insert(format!("unknown element <{x}>"));
+                }
+            }
+            tails.push((tag, after));
+        }
+        // Closing from the innermost: what follows an `inner` is read after everything
+        // in it, so an unasked thing there is named only if nothing before it was.
+        let mut late: Option<String> = None;
+        for (tag, after) in tails.into_iter().rev() {
+            for piece in after {
+                doc.push_str(&piece);
+                if r.next(12) == 0 {
+                    doc.push_str("<late/>");
+                    late.get_or_insert("unknown element <late>".to_string());
+                }
+            }
+            doc.push_str(&format!("</{tag}>"));
+        }
+        let want = first_unasked.or(late);
+        let lax = Typed::new(xml.events(&doc)).element::<LaxShelf>("shelf").unwrap_or_else(|e| panic!("case {case}: {e}\n{doc}"));
+        let strict = Typed::new(xml.events(&doc)).element::<StrictShelf>("shelf");
+        match (strict, want) {
+            (Ok(read), None) => {
+                assert_eq!(read, as_strict(lax), "case {case}\n{doc}");
+                clean += 1;
+            }
+            (Err(e), Some(named)) => {
+                assert!(e.to_string().contains(&named), "case {case}: {e}, wanted {named}\n{doc}");
+                refused += 1;
+            }
+            (got, want) => panic!("case {case}: {got:?} where {want:?} was wanted\n{doc}"),
+        }
+    }
+    assert!(clean > 1_000 && refused > 1_000, "{clean} {refused}");
+}

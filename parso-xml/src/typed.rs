@@ -99,6 +99,19 @@ impl<'e> ElementHead<'e> {
         Error::custom(what.to_string())
     }
 
+    /// Holds the tag to the attributes a strict reader asks for: one named
+    /// by none of `names` is an error that says which. `xmlns` and
+    /// `xmlns:…` are let be, a namespace declaration being about the names
+    /// in the element and not an attribute of it.
+    pub fn only(&self, names: &[&str]) -> Result<(), Error> {
+        for a in self.attrs {
+            if !names.contains(&&*a.name) && a.name != "xmlns" && !a.name.starts_with("xmlns:") {
+                return Err(Error::custom(format!("unknown attribute `{}`", a.name)));
+            }
+        }
+        Ok(())
+    }
+
     /// An optional attribute, typed.
     pub fn optional<T: HeadValue>(
         &self,
@@ -617,6 +630,23 @@ impl ReadXml for String {
             return Ok(String::new());
         }
         cur.text_content()
+    }
+}
+
+/// A boxed `T` is read as `T` is, under the same names: what lets a type
+/// hold itself outside a `Vec`, `Option<Box<Node>>`.
+impl<T: ReadXml> ReadXml for Box<T> {
+    type State = T::State;
+    const TAGS: Option<&'static [&'static str]> = T::TAGS;
+    fn head(head: &ElementHead<'_>) -> Result<T::State, Error> {
+        T::head(head)
+    }
+    fn body<S: EventSource>(
+        cur: &mut Typed<S>,
+        state: T::State,
+        closed: bool,
+    ) -> Result<Self, Error> {
+        T::body(cur, state, closed).map(Box::new)
     }
 }
 

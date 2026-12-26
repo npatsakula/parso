@@ -106,10 +106,20 @@ not have it.)
    elements in document order. It first read children in declaration
    order and nothing else, which kept it to two documents of the lab's
    eight; by name it reads a feed, a property list and a drawing
-   (`BENCHMARKS.md`, "Derived XML readers on real documents"). Not
-   built: expression-valued attributes and `as =` adapters, a field
-   that takes every child whatever its name, a `deny_unknown`, and
-   `Box` for a type that holds itself outside a `Vec`.
+   (`BENCHMARKS.md`, "Derived XML readers on real documents").
+   `#[deny_unknown]` on a struct, spelled as `ReadJson`'s is, makes a
+   child or an attribute no field reads an error that names it,
+   `unknown element <x>` at the child's `<` and ``unknown attribute
+   `x` `` at the element's; `xmlns` and `xmlns:…` are let be, being
+   declarations about the names in an element and not attributes of
+   it, and `xml:lang` is not, being one. It is the struct's own: a
+   child's type passes over what it always did unless it says so
+   too. An enum refuses the mark, since it already refuses an element
+   none of its variants names. `Box<T>` reads as `T` under `T`'s
+   names, so a type holds itself outside a `Vec`,
+   `Option<Box<Node>>`. Not built: expression-valued attributes and
+   `as =` adapters, and a field that takes every child whatever its
+   name.
 5. **External fixtures, not external oracles**: deser's XML test
    documents (Apache-2.0/MIT) join the trap corpus as *inputs* —
    real-world weird documents for the trap suite, verdicts ours. An
