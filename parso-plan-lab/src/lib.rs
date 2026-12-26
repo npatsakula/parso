@@ -21,13 +21,13 @@ pub fn surfaces(grammar: &str) -> Vec<Surface> {
         "json" => vec![
             Surface {
                 name: "structural",
-                count: |t| parso_json::scan_structural(t).ok().map(|s| s.spans.len()),
-                tokens: |t| parso_json::scan_structural(t).ok().map(|s| (s.spans, s.kinds)),
+                count: |t| parso_json::grammar::jsontoken::structural(t).ok().map(|s| s.spans.len()),
+                tokens: |t| parso_json::grammar::jsontoken::structural(t).ok().map(|s| (s.spans, s.kinds)),
             },
             Surface {
                 name: "lex",
-                count: |t| parso_json::scan(t).ok().map(|s| s.len()),
-                tokens: |t| parso_json::scan_structural(t).ok().map(|s| (s.spans, s.kinds)),
+                count: |t| parso_json::grammar::scan(t).ok().map(|s| s.len()),
+                tokens: |t| parso_json::grammar::jsontoken::structural(t).ok().map(|s| (s.spans, s.kinds)),
             },
         ],
         "xml" => vec![

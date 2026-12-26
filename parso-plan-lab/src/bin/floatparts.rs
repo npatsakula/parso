@@ -3,7 +3,7 @@
 //! that skips everything. Nanoseconds a float, best of the passes.
 //!
 //! usage: floatparts CORPORA [PASSES]
-use parso_json::{JsonTyped, ReadJson};
+use parso_json::{Reader, ReadJson};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -12,9 +12,9 @@ use std::time::Instant;
 struct Kept(#[allow(dead_code)] f64);
 impl<'i> ReadJson<'i> for Kept {
     #[inline]
-    fn read(cur: &mut JsonTyped<'i>) -> Result<Self, parso_json::Error> {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, parso_json::Error> {
         let t = cur.pull_value()?;
-        if parso_json::json_grammar::choose_value(t.kind as u8) != Some(parso_json::json_grammar::Prod::number) {
+        if parso_json::grammar::json_grammar::choose_value(t.kind as u8) != Some(parso_json::grammar::json_grammar::Prod::number) {
             return Err(cur.error_here("expected a number"));
         }
         Ok(Kept(t.start as f64))
@@ -24,13 +24,13 @@ impl<'i> ReadJson<'i> for Kept {
 struct Conv(#[allow(dead_code)] f64);
 impl<'i> ReadJson<'i> for Conv {
     #[inline]
-    fn read(cur: &mut JsonTyped<'i>) -> Result<Self, parso_json::Error> {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, parso_json::Error> {
         f64::read(cur).map(Conv)
     }
 }
 struct Skipped;
 impl<'i> ReadJson<'i> for Skipped {
-    fn read(cur: &mut JsonTyped<'i>) -> Result<Self, parso_json::Error> {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, parso_json::Error> {
         cur.skip_value()?;
         Ok(Skipped)
     }
@@ -74,7 +74,7 @@ fn main() {
     let text = std::fs::read_to_string(format!("{dir}/json/numbers.json")).unwrap();
     let n = parso_json::read::<Vec<f64>>(&text).unwrap().len();
     println!("numbers: {n} floats, {:.1} bytes each", text.len() as f64 / n as f64);
-    println!("  scan     {:6.2}", time(passes, n, || parso_json::scan_structural(black_box(&text)).unwrap()));
+    println!("  scan     {:6.2}", time(passes, n, || parso_json::grammar::jsontoken::structural(black_box(&text)).unwrap()));
     println!("  skipped  {:6.2}", time(passes, n, || parso_json::read::<Skipped>(black_box(&text)).unwrap()));
     println!("  kept     {:6.2}", time(passes, n, || parso_json::read::<Vec<Kept>>(black_box(&text)).unwrap()));
     println!("  f64      {:6.2}", time(passes, n, || parso_json::read::<Vec<f64>>(black_box(&text)).unwrap()));
@@ -82,7 +82,7 @@ fn main() {
     let text = std::fs::read_to_string(format!("{dir}/json/canada.json")).unwrap();
     let n = 111_080;
     println!("canada: {n} floats, {:.1} bytes each", text.len() as f64 / n as f64);
-    println!("  scan     {:6.2}", time(passes, n, || parso_json::scan_structural(black_box(&text)).unwrap()));
+    println!("  scan     {:6.2}", time(passes, n, || parso_json::grammar::jsontoken::structural(black_box(&text)).unwrap()));
     println!("  skipped  {:6.2}", time(passes, n, || parso_json::read::<Skipped>(black_box(&text)).unwrap()));
     println!("  kept     {:6.2}", time(passes, n, || parso_json::read::<CanadaK>(black_box(&text)).unwrap()));
     println!("  conv     {:6.2}", time(passes, n, || parso_json::read::<CanadaC>(black_box(&text)).unwrap()));

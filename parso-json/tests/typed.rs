@@ -82,10 +82,10 @@ fn traps_are_rejected_with_reasons() {
     }
     impl<'i> ReadJson<'i> for Node {
         fn read(
-            cur: &mut parso_json::JsonTyped<'i>,
+            cur: &mut parso_json::Reader<'i>,
         ) -> Result<Node, parso_json::Error> {
             // A hand reader asks the grammar which production it is looking at.
-            use parso_json::json_grammar::{Prod, choose_value};
+            use parso_json::grammar::json_grammar::{Prod, choose_value};
             match choose_value(cur.peek_kind()?.0 as u8) {
                 Some(Prod::null) => {
                     cur.consume_peeked();
@@ -599,7 +599,7 @@ fn tuple_fields_round_trip_and_trap() {
 // self-delimiting values + exact re-scan from a start offset — the
 // format properties binary formats may lack; recorded in the docs).
 // The rewind (position, depth, frames, sticky) is what the protocol
-// needed: checkpoint/rewind on JsonTyped, clear_sticky and
+// needed: checkpoint/rewind on Reader, clear_sticky and
 // frame-truncate on the maintained-frame sources.
 #[derive(
     parso_json::ReadJson,
@@ -1235,7 +1235,7 @@ const MALFORMED_UNDER_AN_UNKNOWN_KEY: &[&str] = &[
 /// grammar accepts, skipped values included.
 #[test]
 fn a_struct_is_only_read_out_of_json() {
-    let by_grammar = parso_json::JsonGrammar::new().unwrap();
+    let by_grammar = parso_json::grammar::JsonGrammar::new().unwrap();
     for doc in MALFORMED_UNDER_AN_UNKNOWN_KEY {
         assert!(by_grammar.parse_ast(doc).is_err(), "the grammar reads {doc}");
         assert!(serde_json::from_str::<Entry>(doc).is_err(), "serde_json reads {doc}");
@@ -1251,9 +1251,9 @@ fn a_struct_is_only_read_out_of_json() {
 /// its comma, and a comma needs its key.
 #[test]
 fn the_driver_tier_reads_only_json() {
-    use parso_json::JsonTyped;
+    use parso_json::Reader;
     fn keys(doc: &str) -> Result<Vec<String>, parso_json::Error> {
-        let mut cur = JsonTyped::new(doc)?;
+        let mut cur = Reader::new(doc)?;
         let mut out = Vec::new();
         if cur.begin_object()? {
             while let Some(k) = cur.next_key()? {

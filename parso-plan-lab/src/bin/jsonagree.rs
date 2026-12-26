@@ -10,7 +10,8 @@
 //! * a struct reads the same through both derives, or fails through both.
 //!
 //! usage: jsonagree CORPORA_DIR
-use parso_json::{JsonGrammar, ReadJson};
+use parso_json::grammar::JsonGrammar;
+use parso_json::ReadJson;
 use parso_plan_lab::docs::*;
 use parso_plan_lab::same_debug;
 use serde::Deserialize;

@@ -2,13 +2,13 @@
 //! that time typed reads and the ones that check them. Each reads part of its
 //! document, as an application would.
 #![allow(dead_code, non_snake_case)]
-use parso_json::{Error, JsonTyped, ReadJson};
+use parso_json::{Error, Reader, ReadJson};
 use serde::Deserialize;
 
 /// Every value skipped: the reader's cost with nothing built.
 pub struct Skipped;
 impl<'i> ReadJson<'i> for Skipped {
-    fn read(cur: &mut JsonTyped<'i>) -> Result<Self, Error> {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.skip_value()?;
         Ok(Skipped)
     }

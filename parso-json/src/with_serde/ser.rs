@@ -2,10 +2,13 @@
 //! tier's emission half (no JSON structure knowledge beyond the
 //! shared escapers and the `.0` rule).
 
-use crate::json_grammar::spelling as sp;
+use crate::grammar::json_grammar::spelling as sp;
 use serde::Serialize;
 
-use crate::{escape_into, write_f64, write_i64, write_json_string, write_u64, Error, Result, RECORD_HINT};
+use crate::number::{write_f64, write_i64, write_u64};
+use crate::string::{escape_into, write_json_string};
+use crate::write::RECORD_HINT;
+use crate::{Error, Result};
 
 pub(crate) struct Ser<'a> {
     pub(crate) out: &'a mut String,

@@ -27,17 +27,17 @@ enum Shape {
 
 #[test]
 fn construction_checks_pass() {
-    let lexer = parso_json::lexer();
-    let grammar = parso_json::grammar();
-    assert_eq!(grammar.validate(&parso_json::json_grammar::START), Ok(()));
+    let lexer = parso_json::grammar::jsontoken::lexer();
+    let grammar = parso_json::grammar::json_grammar::grammar();
+    assert_eq!(grammar.validate(&parso_json::grammar::json_grammar::START), Ok(()));
     assert_eq!(
-        grammar.check_ambiguity(&parso_json::json_grammar::START, 6),
+        grammar.check_ambiguity(&parso_json::grammar::json_grammar::START, 6),
         Ok(parso_core::cfg::Ambiguity::SeemsUnambiguous)
     );
-    assert!(grammar.compile(&parso_json::json_grammar::START).unwrap().uses_lr());
+    assert!(grammar.compile(&parso_json::grammar::json_grammar::START).unwrap().uses_lr());
     // Theorem 5 on a real grammar: LR(1) ⟹ NU(item_1).
     assert_eq!(
-        grammar.noncanonically_unambiguous(&parso_json::json_grammar::START, 1),
+        grammar.noncanonically_unambiguous(&parso_json::grammar::json_grammar::START, 1),
         parso_core::nu::NuVerdict::Proven
     );
     let _ = lexer; // constructed and checked
@@ -164,7 +164,7 @@ fn syntax_errors_carry_byte_offsets() {
 
 #[test]
 fn ast_path_names_what_was_expected() {
-    let by_grammar = parso_json::JsonGrammar::new().unwrap();
+    let by_grammar = parso_json::grammar::JsonGrammar::new().unwrap();
     // The LR failures render from the action-table row: friendly names
     // for the JSON vocabulary, the offending byte, capped lists.
     let err = by_grammar.parse_ast("[1,]").unwrap_err().to_string();
@@ -197,7 +197,7 @@ fn serialization_rejects_non_json() {
 
 #[test]
 fn streaming_agrees_with_the_ast_path() {
-    let by_grammar = parso_json::JsonGrammar::new().unwrap();
+    let by_grammar = parso_json::grammar::JsonGrammar::new().unwrap();
     // The streaming deserializer and the LR/AST parser are the same
     // language: every document (and every malformed one) must get the
     // same accept/reject verdict from both.
@@ -281,14 +281,14 @@ fn borrowed_fields_parse_zero_copy() {
 fn generated_scanner_agrees_with_checked_engine() {
     // The lexer!-generated scanner must agree byte-for-byte with the
     // runtime table engine (spans, kinds, error offsets).
-    let engine = parso_json::lexer().compile_bytes().unwrap();
+    let engine = parso_json::grammar::jsontoken::lexer().compile_bytes().unwrap();
     let mut docs: Vec<&str> = DOCS.to_vec();
     docs.extend_from_slice(&[
         "[1,]", "{\"a\":}", "[1] 2", "", "[-]", "\"a\\q\"", "{", "}",
         "[", "{\"a\" 1}", "{\"a\":1,}", "tru", "01", "   ", "[[[]]]",
     ]);
     for doc in &docs {
-        let generated = parso_json::scan(doc);
+        let generated = parso_json::grammar::scan(doc);
         let runtime = engine.lex_str(doc);
         match (generated, runtime) {
             (Ok(a), Ok(b)) => {
@@ -303,60 +303,6 @@ fn generated_scanner_agrees_with_checked_engine() {
     }
 }
 
-#[test]
-fn typed_reader_agrees_with_the_serde_path() {
-    // The `parser!` prototype: same records through the serde walk and
-    // the direct reader — escapes, reordered fields, unknown-field
-    // skipping, duplicates, empty arrays.
-    #[derive(Deserialize, Debug, PartialEq)]
-    struct Mirror {
-        id: u64,
-        name: String,
-        tags: Vec<String>,
-        active: bool,
-        score: f64,
-    }
-    let json = json();
-    let docs = [
-        r#"[{"id": 7, "name": "user7", "tags": ["a", "b", "c"], "active": true, "score": 7.25}]"#,
-        "[]",
-        r#"[{"name":"x","id":1,"score":0.5,"active":false,"tags":[]}]"#,
-        r#"[{"id": 0, "name": "a\"b", "tags": ["x\"y"], "active": false, "score": -2.5e1}]"#,
-        r#"[{"id": 1, "extra": {"nested": [1, 2]}, "name": "n", "tags": ["t"], "active": true, "score": 0}]"#,
-    ];
-    for doc in docs {
-        let via_serde: Vec<Mirror> = json.parse(doc).unwrap();
-        let via_reader = parso_json::oracle::read_entries(doc).unwrap();
-        assert_eq!(via_serde.len(), via_reader.len(), "count on {doc}");
-        for (m, r) in via_serde.iter().zip(via_reader.iter()) {
-            assert_eq!(
-                (m.id, &m.name, &m.tags, m.active, m.score),
-                (r.id, &r.name, &r.tags, r.active, r.score),
-                "divergence on {doc}"
-            );
-        }
-    }
-    // Both reject malformed shapes.
-    for bad in [
-        r#"[{"name": "n", "tags": [], "active": true, "score": 1}]"#,
-        r#"[{"id": "x", "name": "n", "tags": [], "active": true, "score": 1}]"#,
-        "[",
-        r#"[{"id": 1}]"#,
-        r#"[{"id": 1, "name": "n", "tags": ["t"], "active": true, "score": 1},]"#,
-        // serde's derive rejects duplicate fields; the reader matches.
-        r#"[{"id": 1, "id": 2, "name": "n", "tags": ["t"], "active": true, "score": 1}]"#,
-    ] {
-        assert!(
-            parso_json::oracle::read_entries(bad).is_err(),
-            "reader should reject {bad}"
-        );
-        assert!(
-            json.parse::<Vec<Mirror>>(bad).is_err(),
-            "serde path should reject {bad}"
-        );
-    }
-}
-
 // ---------------------------------------------------------------------
 // The decode table pinned to the DSL's own recognizer: `unescape`
 // doubles as the read-time validator under the mask tier's lazy
@@ -367,7 +313,7 @@ fn typed_reader_agrees_with_the_serde_path() {
 // drives the whole enumeration.
 #[test]
 fn unescape_agrees_with_the_str_automaton() {
-    let engine = parso_json::lexer().compile_bytes().unwrap();
+    let engine = parso_json::grammar::jsontoken::lexer().compile_bytes().unwrap();
 
     let lexes_one = |doc: &str| -> bool {
         engine
@@ -382,7 +328,7 @@ fn unescape_agrees_with_the_str_automaton() {
         let doc = format!("\"\\{c}\"");
         let body = format!("\\{c}");
         let dfa_ok = lexes_one(&doc);
-        let dec = parso_json::unescape_value(&body);
+        let dec = parso_json::__private::unescape(&body);
         assert_eq!(
             dfa_ok,
             dec.is_ok(),
@@ -406,7 +352,7 @@ fn unescape_agrees_with_the_str_automaton() {
             "automaton on {form}"
         );
         assert_eq!(
-            parso_json::unescape_value(form).is_ok(),
+            parso_json::__private::unescape(form).is_ok(),
             dec_ok,
             "decode on {form}"
         );
@@ -418,8 +364,8 @@ fn unescape_agrees_with_the_str_automaton() {
     // is not a scalar value) — at READ, on every source, because the
     // batch read path unescapes too. Not a divergence between sources.
     assert!(lexes_one("\"\\ud800\""));
-    assert!(parso_json::unescape_value("\\ud800").is_err());
-    assert!(parso_json::unescape_value("\\ud800\\udc00").is_ok());
+    assert!(parso_json::__private::unescape("\\ud800").is_err());
+    assert!(parso_json::__private::unescape("\\ud800\\udc00").is_ok());
 }
 
 // ---------------------------------------------------------------------
@@ -457,7 +403,7 @@ fn escaped_strings_relex_and_decode_back() {
     for p in &payloads {
         let doc = json.to_string(p).unwrap();
         // one Str token
-        let toks = parso_json::scan(&doc).unwrap();
+        let toks = parso_json::grammar::scan(&doc).unwrap();
         assert_eq!(toks.len(), 1, "token count for {p:?} -> {doc}");
         assert_eq!(toks[0].kind, 0, "the Str kind for {p:?}");
         // no raw control bytes anywhere in the output
@@ -469,7 +415,7 @@ fn escaped_strings_relex_and_decode_back() {
         }
         // decode back to the payload
         let body = &doc[1..doc.len() - 1];
-        let back = parso_json::unescape_value(body).unwrap();
+        let back = parso_json::__private::unescape(body).unwrap();
         assert_eq!(back, p.as_str(), "round trip for {p:?}");
     }
 }
@@ -764,8 +710,8 @@ fn numtext_validates_through_the_grammar_itself() {
 /// only with a recorded reason.
 #[test]
 fn golden_lr_plan() {
-    let grammar = parso_json::grammar();
-    let lr = parso_core::lr::Lr::try_compile(&grammar, &parso_json::json_grammar::START).unwrap();
+    let grammar = parso_json::grammar::json_grammar::grammar();
+    let lr = parso_core::lr::Lr::try_compile(&grammar, &parso_json::grammar::json_grammar::START).unwrap();
     let dump = lr.plan().dump();
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         std::fs::write("tests/plan_golden_lr.txt", &dump).unwrap();
@@ -780,8 +726,8 @@ fn golden_lr_plan() {
 /// with a recorded reason.
 #[test]
 fn golden_parse_plan() {
-    let grammar = parso_json::grammar();
-    let dump = grammar.parse_plan(&parso_json::json_grammar::START).dump();
+    let grammar = parso_json::grammar::json_grammar::grammar();
+    let dump = grammar.parse_plan(&parso_json::grammar::json_grammar::START).dump();
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         std::fs::write("tests/plan_golden_parse.txt", &dump).unwrap();
         return;
@@ -794,8 +740,8 @@ fn golden_parse_plan() {
 /// derives the same from the token's rule at run time, and the two agree.
 #[test]
 fn writers_spell_as_the_lexer_reads() {
-    let by_grammar = parso_json::JsonGrammar::new().unwrap();
-    use parso_json::json_grammar::spelling as sp;
+    let by_grammar = parso_json::grammar::JsonGrammar::new().unwrap();
+    use parso_json::grammar::json_grammar::spelling as sp;
     let bridge = by_grammar.bridge();
     for (terminal, text) in [
         ('{', sp::LBrace),
@@ -828,7 +774,7 @@ impl Lcg {
 #[test]
 fn floats_read_as_str_parse_reads_them() {
     let same = |text: &str| {
-        let (ours, std) = (parso_json::parse_f64(text), text.parse::<f64>().ok());
+        let (ours, std) = (parso_json::__private::parse_f64(text), text.parse::<f64>().ok());
         assert_eq!(ours.map(f64::to_bits), std.map(f64::to_bits), "{text}: {ours:?} and {std:?}");
     };
     for text in [
@@ -909,7 +855,7 @@ fn string_bodies_decode_as_serde_json_decodes_them() {
             }
             body.push_str(pieces[p]);
         }
-        let ours = parso_json::unescape_value(&body);
+        let ours = parso_json::__private::unescape(&body);
         let serde = serde_json::from_str::<String>(&format!("\"{body}\""));
         match (ours, serde) {
             (Ok(ours), Ok(serde)) => {
@@ -935,7 +881,7 @@ fn string_bodies_decode_as_serde_json_decodes_them() {
         ("abc\\", "invalid escape in string"),
         ("\\é", "invalid escape in string"),
     ] {
-        assert_eq!(parso_json::unescape_value(body).unwrap_err().to_string(), why, "{body}");
+        assert_eq!(parso_json::__private::unescape(body).unwrap_err().to_string(), why, "{body}");
     }
 }
 
@@ -946,7 +892,7 @@ fn string_bodies_decode_as_serde_json_decodes_them() {
 /// spaces and one by a tab, and the two must give the same tokens.
 #[test]
 fn the_scan_is_the_table_engines() {
-    let engine = parso_json::lexer().compile_bytes().unwrap();
+    let engine = parso_json::grammar::jsontoken::lexer().compile_bytes().unwrap();
     let mut rng = Lcg(0x5eed_1de7);
     let (mut indented, mut refused) = (0, 0);
     for case in 0..6_000 {
@@ -997,7 +943,7 @@ fn the_scan_is_the_table_engines() {
         let mut verdicts = Vec::new();
         for head in ["[\n  ", "[\n\t "] {
             let doc = format!("{head}{body}");
-            let (ours, theirs) = (parso_json::scan_structural(&doc), engine.lex_str(&doc));
+            let (ours, theirs) = (parso_json::grammar::jsontoken::structural(&doc), engine.lex_str(&doc));
             match (&ours, &theirs) {
                 (Ok(a), Ok(b)) => {
                     assert_eq!(a.kinds.len(), b.len(), "count on {doc:?}");

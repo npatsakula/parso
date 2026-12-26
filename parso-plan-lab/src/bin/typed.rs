@@ -276,9 +276,9 @@ fn json_rows<T>(b: &Bench, name: &str, text: &str)
 where
     T: for<'i> ReadJson<'i> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
 {
-    let tokens = parso_json::scan_structural(text).unwrap().spans.len();
+    let tokens = parso_json::grammar::jsontoken::structural(text).unwrap().spans.len();
     let n = text.len();
-    b.row(name, "scan", n, tokens, || { black_box(parso_json::scan_structural(black_box(text)).unwrap()); });
+    b.row(name, "scan", n, tokens, || { black_box(parso_json::grammar::jsontoken::structural(black_box(text)).unwrap()); });
     b.row(name, "walk", n, tokens, || { black_box(parso_json::read::<Skipped>(black_box(text)).unwrap()); });
     b.row(name, "typed", n, tokens, || { black_box(parso_json::read::<T>(black_box(text)).unwrap()); });
     b.row(name, "serde-skip", n, tokens, || { black_box(serde_json::from_str::<serde::de::IgnoredAny>(black_box(text)).unwrap()); });
@@ -301,13 +301,13 @@ where
 }
 
 fn held_out_rows(b: &Bench, name: &str, text: &str) {
-    let tokens = parso_json::scan_structural(text).unwrap().spans.len();
+    let tokens = parso_json::grammar::jsontoken::structural(text).unwrap().spans.len();
     let n = text.len();
     let ours = parso_json::read::<parso_json::Value>(text).unwrap();
     let written = parso_json::write(&ours).unwrap();
     let again = parso_json::read::<parso_json::Value>(&written).unwrap();
     assert!(ours == again, "{name}: the DOM doesn't write back");
-    b.row(name, "scan", n, tokens, || { black_box(parso_json::scan_structural(black_box(text)).unwrap()); });
+    b.row(name, "scan", n, tokens, || { black_box(parso_json::grammar::jsontoken::structural(black_box(text)).unwrap()); });
     b.row(name, "dom", n, tokens, || { black_box(parso_json::read::<parso_json::Value>(black_box(text)).unwrap()); });
     b.row(name, "serde-dom", n, tokens, || { black_box(serde_json::from_str::<serde_json::Value>(black_box(text)).unwrap()); });
 }

@@ -2,7 +2,11 @@
 //! print through the reversible grammar, render through the proved
 //! bridge — pinned byte-equal to the streaming path.
 
-use super::*;
+use crate::grammar::json_grammar;
+use crate::string::escape_into;
+use crate::Error;
+use crate::Result;
+use serde::Serialize;
 use parso_core::cfg::{Ast, Tok};
 
 fn render(tokens: Vec<Tok<char, JsonTokOwn>>) -> Result<String, Error> {
@@ -10,7 +14,7 @@ fn render(tokens: Vec<Tok<char, JsonTokOwn>>) -> Result<String, Error> {
     // derived from the lexer's own rules at handle construction,
     // never a hand `'t' => "true"` table (the section law's
     // weakest link, closed).
-    let json = crate::JsonGrammar::new()?;
+    let json = crate::grammar::JsonGrammar::new()?;
     let mut out = String::new();
     for token in tokens {
         match token {
@@ -32,7 +36,7 @@ fn render(tokens: Vec<Tok<char, JsonTokOwn>>) -> Result<String, Error> {
 
 
 
-use crate::json_grammar::{Node, Prod};
+use crate::grammar::json_grammar::{Node, Prod};
 
 type AstOwn = Ast<JsonTokOwn, Node, Prod>;
 
@@ -489,8 +493,8 @@ pub(super) fn to_string_reference<T: ?Sized + Serialize>(
     value: &T,
 ) -> Result<String, Error> {
     let ast = value.serialize(RefSer)?;
-    let tokens = grammar()
-        .print(&crate::json_grammar::START, convert_own, &ast)
+    let tokens = json_grammar::grammar()
+        .print(&crate::grammar::json_grammar::START, convert_own, &ast)
         .map_err(|e| Error::custom(format!("printing failed: {e}")))?;
     render(tokens)
 }

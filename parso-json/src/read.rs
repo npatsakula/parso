@@ -1,0 +1,339 @@
+//! [`ReadJson`], [`read`], and the trait for the std types.
+
+use crate::grammar::json_grammar::{self as g, steps as st, Prod};
+use crate::reader::{accept, Reader};
+use crate::string::unescape;
+use crate::Error;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::BuildHasher;
+
+/// A type that reads itself from one value position — hand readers
+/// use the driver machinery; the derive generates the walk itself.
+/// `'i` is the input lifetime: fields of `&'i str` / `Cow<'i, str>`
+/// borrow from the source's input (zero copy when the content is
+/// clean; escaped content owns through `Cow`, and `&'i str` rejects
+/// it — the xml tier lesson, one grammar over).
+pub trait ReadJson<'i>: Sized {
+    fn read(
+        cur: &mut Reader<'i>,
+    ) -> Result<Self, Error>;
+}
+
+/// Reads one json value of `T` and requires the input to end there.
+pub fn read<'i, T: ReadJson<'i>>(input: &'i str) -> Result<T, Error> {
+    let mut cur = Reader::new(input)?;
+    let v = cur.value::<T>()?;
+    if let Some(t) = cur.next_token()? {
+        return Err(Error::syntax(
+            t.start,
+            "trailing characters after the value",
+        ));
+    }
+    Ok(v)
+}
+
+macro_rules! number_via_parse {
+    ($($t:ty),*) => {$(
+        impl<'i> ReadJson<'i> for $t {
+            fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+                let t = cur.pull_value()?;
+                if g::choose_value(t.kind as u8) != Some(Prod::number) {
+                    let found = cur.span_text(t);
+                    let msg = format!(
+                        "expected a number, found `{}`",
+                        found.escape_debug()
+                    );
+                    return Err(cur.error_here(msg));
+                }
+                match cur.span_text(t).parse::<$t>() {
+                    Ok(v) => Ok(v),
+                    Err(_) => {
+                        let msg = format!(
+                            "invalid number `{}`",
+                            cur.span_text(t)
+                        );
+                        Err(cur.error_here(msg))
+                    }
+                }
+            }
+        }
+    )*};
+}
+number_via_parse!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+
+impl<'i> ReadJson<'i> for f64 {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let t = cur.pull_value()?;
+        if g::choose_value(t.kind as u8) != Some(Prod::number) {
+            let found = cur.span_text(t);
+            let msg = format!(
+                "expected a number, found `{}`",
+                found.escape_debug()
+            );
+            return Err(cur.error_here(msg));
+        }
+        match crate::number::parse_f64(cur.span_text(t)) {
+            Some(v) => Ok(v),
+            None => {
+                let msg = format!("invalid number `{}`", cur.span_text(t));
+                Err(cur.error_here(msg))
+            }
+        }
+    }
+}
+
+impl<'i> ReadJson<'i> for bool {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let t = cur.pull_value()?;
+        match g::choose_value(t.kind as u8) {
+            Some(Prod::r#true) => Ok(true),
+            Some(Prod::r#false) => Ok(false),
+            _ => Err(cur.error_here("expected a boolean")),
+        }
+    }
+}
+
+impl<'i> ReadJson<'i> for String {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let t = cur.pull_value()?;
+        if g::choose_value(t.kind as u8) != Some(Prod::string) {
+            let found = cur.span_text(t);
+            let msg = format!(
+                "expected a string, found `{}`",
+                found.escape_debug()
+            );
+            return Err(cur.error_here(msg));
+        }
+        let raw = cur.span_text(t);
+        let decoded = match unescape(&raw[1..raw.len() - 1]) {
+            Ok(d) => d.into_owned(),
+            Err(e) => return Err(Error::syntax(t.start + 1, e.to_string())),
+        };
+        Ok(decoded)
+    }
+}
+
+/// `null` reads `None` at value positions (inside arrays); object
+/// fields are absent-tolerant and null-rejecting through the derive.
+impl<'i, T: ReadJson<'i>> ReadJson<'i> for Option<T> {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        if g::choose_value(cur.peek_kind()?.0 as u8) == Some(Prod::null) {
+            cur.consume_peeked();
+            return Ok(None);
+        }
+        T::read(cur).map(Some)
+    }
+}
+
+/// Repeated elements.
+impl<'i, T: ReadJson<'i>> ReadJson<'i> for Vec<T> {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        if !cur.begin_array()? {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        loop {
+            out.push(cur.value::<T>()?);
+            if !cur.next_element()? {
+                return Ok(out);
+            }
+        }
+    }
+}
+
+/// One object into a map. A repeated key is an error, the same as a repeated field in
+/// a derived struct, where `serde_json` keeps the last one. `insert` hands a repeated
+/// key back.
+fn read_map<'i, V: ReadJson<'i>>(
+    cur: &mut Reader<'i>,
+    mut insert: impl FnMut(String, V) -> Option<String>,
+) -> Result<(), Error> {
+    if !cur.begin_object()? {
+        return Ok(());
+    }
+    loop {
+        let Some(t) = cur.next_key()? else {
+            return Ok(());
+        };
+        // The key's own index: it and its `:` are what was just taken.
+        let at = cur.pos() - 2;
+        let key = cur.decode_key(t)?;
+        let value = cur.value::<V>()?;
+        if let Some(key) = insert(key, value) {
+            return Err(cur.err_at(at, format!("duplicate key `{key}`")));
+        }
+    }
+}
+
+impl<'i, V: ReadJson<'i>> ReadJson<'i> for BTreeMap<String, V> {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        use std::collections::btree_map::Entry;
+        let mut out = BTreeMap::new();
+        read_map(cur, |k, v| match out.entry(k) {
+            Entry::Occupied(e) => Some(e.key().clone()),
+            Entry::Vacant(e) => {
+                e.insert(v);
+                None
+            }
+        })?;
+        Ok(out)
+    }
+}
+
+impl<'i, V: ReadJson<'i>, H: BuildHasher + Default> ReadJson<'i> for HashMap<String, V, H> {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        use std::collections::hash_map::Entry;
+        let mut out = HashMap::default();
+        read_map(cur, |k, v| match out.entry(k) {
+            Entry::Occupied(e) => Some(e.key().clone()),
+            Entry::Vacant(e) => {
+                e.insert(v);
+                None
+            }
+        })?;
+        Ok(out)
+    }
+}
+
+/// Recursive types need indirection; `Box` is transparent (serde
+/// treats it the same way).
+impl<'i, T: ReadJson<'i> + ?Sized> ReadJson<'i> for Box<T> {
+    fn read(
+        cur: &mut Reader<'i>,
+    ) -> Result<Self, Error> {
+        Ok(Box::new(T::read(cur)?))
+    }
+}
+
+/// `&'i str`: the zero-copy read — borrowed when the content is
+/// clean, an honest error when it carries escapes (decoded escapes
+/// cannot borrow; `Cow` owns exactly those).
+impl<'i> ReadJson<'i> for &'i str {
+    fn read(
+        cur: &mut Reader<'i>,
+    ) -> Result<Self, Error> {
+        let t = cur.pull_value()?;
+        if g::choose_value(t.kind as u8) != Some(Prod::string) {
+            let found = cur.span_text(t);
+            let msg = format!(
+                "expected a string, found `{}`",
+                found.escape_debug()
+            );
+            return Err(cur.error_here(msg));
+        }
+        let raw = cur.text_at(t);
+        if raw.as_bytes().contains(&b'\\') {
+            return Err(cur.error_here(
+                "string contains escapes and cannot borrow — use Cow or String",
+            ));
+        }
+        Ok(&raw[1..raw.len() - 1])
+    }
+}
+
+/// `Cow<'i, str>`: borrows when clean, owns exactly the escapes —
+/// tier-two borrowing, json's spelling of the xml lesson.
+impl<'i> ReadJson<'i> for Cow<'i, str> {
+    fn read(
+        cur: &mut Reader<'i>,
+    ) -> Result<Self, Error> {
+        let t = cur.pull_value()?;
+        if g::choose_value(t.kind as u8) != Some(Prod::string) {
+            let found = cur.span_text(t);
+            let msg = format!(
+                "expected a string, found `{}`",
+                found.escape_debug()
+            );
+            return Err(cur.error_here(msg));
+        }
+        let raw = cur.text_at(t);
+        if !raw.as_bytes().contains(&b'\\') {
+            return Ok(Cow::Borrowed(&raw[1..raw.len() - 1]));
+        }
+        Ok(unescape(&raw[1..raw.len() - 1])?)
+    }
+}
+
+// Tuples as ordinary types (composition: Option<(A, B)>,
+// Vec<(K, V)>, …). The derive lowers direct tuple fields inline;
+// these impls serve every other position. Arity 0..=8; the read
+// side carries the same arity messages as the derive's inline arm,
+// and like it asks the grammar what each separator decides.
+impl<'i> ReadJson<'i> for () {
+    fn read(
+        cur: &mut Reader<'i>,
+    ) -> Result<Self, Error> {
+        let v = st::pull(cur);
+        let Ok(st::Choice_value::array(open)) = st::begin_value().choose(v.kind()) else {
+            return Err(cur.tok_err(v.tok(), "expected '['"));
+        };
+        let elements = accept!(cur, open, v).enter();
+        let e = st::pull(cur);
+        let Ok(st::Choice_elements::nil(close)) = elements.choose(e.kind()) else {
+            return Err(cur.tok_err(e.tok(), "expected ']'"));
+        };
+        Ok(accept!(cur, close, e).give(()))
+    }
+}
+
+#[cold]
+fn tuple_short<'i>(cur: &Reader<'i>, have: usize, want: usize) -> Error {
+    cur.error_here(format!("invalid length {have}, expected {want} elements for a tuple"))
+}
+
+macro_rules! tuple_json {
+    ($n:literal; $T0:ident $e0:ident 0 $(, $T:ident $e:ident $i:tt)*) => {
+        impl<'i, $T0: ReadJson<'i> $(, $T: ReadJson<'i>)*> ReadJson<'i> for ($T0, $($T,)*) {
+            fn read(
+                cur: &mut Reader<'i>,
+            ) -> Result<Self, Error> {
+                let v = st::pull(cur);
+                {
+                    let Ok(st::Choice_value::array(open)) = st::begin_value().choose(v.kind()) else {
+                        return Err(cur.tok_err(v.tok(), "expected '['"));
+                    };
+                    let elements = accept!(cur, open, v).enter();
+                    cur.enter()?;
+                    // The first element is looked at and not pulled, another
+                    // reader being the one to take it, and to refuse a token
+                    // no value starts with.
+                    let before = match elements.unless_empty(cur.peek_raw().kind) {
+                        st::Choice_elements::cons(before) => before,
+                        st::Choice_elements::nil(_) => return Err(tuple_short(cur, 0, $n)),
+                    };
+                    let $e0 = <$T0 as ReadJson>::read(cur)?;
+                    let rest = before.delegated().enter();
+                    $(
+                        let s = st::pull(cur);
+                        let before = match rest.choose(s.kind()) {
+                            Ok(st::Choice_elements_rest::more(comma)) => accept!(cur, comma, s).enter().only(),
+                            Ok(st::Choice_elements_rest::nil(_)) => return Err(tuple_short(cur, $i, $n)),
+                            Err(refused) => return Err(cur.refused_held((refused, s.tok()))),
+                        };
+                        if matches!(g::choose_elements(cur.peek_raw().kind), Some(Prod::nil)) {
+                            return Err(tuple_short(cur, $i, $n));
+                        }
+                        let $e = <$T as ReadJson>::read(cur)?;
+                        let rest = before.delegated().enter();
+                    )*
+                    let e = st::pull(cur);
+                    let Ok(st::Choice_elements_rest::nil(close)) = rest.choose(e.kind()) else {
+                        return Err(cur.tok_err(e.tok(), "expected ']'"));
+                    };
+                    let done = accept!(cur, close, e);
+                    cur.exit();
+                    Ok(done.give(($e0, $($e,)*)))
+                }
+            }
+        }
+    };
+}
+tuple_json!(1; T0 e0 0);
+tuple_json!(2; T0 e0 0, T1 e1 1);
+tuple_json!(3; T0 e0 0, T1 e1 1, T2 e2 2);
+tuple_json!(4; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3);
+tuple_json!(5; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4);
+tuple_json!(6; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4, T5 e5 5);
+tuple_json!(7; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4, T5 e5 5, T6 e6 6);
+tuple_json!(8; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4, T5 e5 5, T6 e6 6, T7 e7 7);

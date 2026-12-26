@@ -140,7 +140,7 @@ fn object_walk(
             let store = if f.optional {
                 quote! {
                     #acc = ::core::option::Option::Some(
-                        if ::core::matches!(::parso_json::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::null)) {
+                        if ::core::matches!(::parso_json::__private::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::null)) {
                             let _ = cur.pull_raw();
                             ::core::option::Option::None
                         } else {
@@ -281,7 +281,7 @@ fn object_walk(
                             let raw = cur.borrow_range(ks, ke);
                             if raw.as_bytes().contains(&b'\\') {
                                 let key =
-                                    ::parso_json::unescape_value(raw)?
+                                    ::parso_json::__private::unescape(raw)?
                                         .into_owned();
                                 match key.as_str() {
                                     #( #decoded_arms )*
@@ -368,7 +368,7 @@ fn fixed_array(
                     }
                 };
                 // `[1,]`: what a comma promised isn't there.
-                if ::core::matches!(::parso_json::json_grammar::choose_elements(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
+                if ::core::matches!(::parso_json::__private::json_grammar::choose_elements(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::nil)) {
                     #short
                 }
             }
@@ -414,7 +414,7 @@ fn fixed_array(
 
 /// The grammar's steps, as the emitted code names them.
 fn steps() -> TokenStream2 {
-    quote! { ::parso_json::json_grammar::steps }
+    quote! { ::parso_json::__private::json_grammar::steps }
 }
 
 /// `at.accept(held)`, or the error for the token it refused.
@@ -438,7 +438,7 @@ fn accept_key(at: TokenStream2, held: TokenStream2) -> TokenStream2 {
             ::core::result::Result::Ok(next) => next,
             ::core::result::Result::Err((_, found)) => {
                 return ::core::result::Result::Err(
-                    cur.expected_err(found, ::parso_json::json_grammar::choose_pair_expected_text()),
+                    cur.expected_err(found, ::parso_json::__private::json_grammar::choose_pair_expected_text()),
                 )
             }
         }
@@ -572,7 +572,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
         Some(b) => quote! {
             #[allow(dead_code)]
             fn #slow_fn<#generic_params>(
-                cur: &mut ::parso_json::JsonTyped<#trait_life>,
+                cur: &mut ::parso_json::Reader<#trait_life>,
             ) -> ::core::result::Result<#name #ty_generics, ::parso_json::Error> {
                 #b
             }
@@ -585,7 +585,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
             impl<#generic_params> ::parso_json::ReadJson<#trait_life>
             for #name #ty_generics #where_clause {
                 fn read(
-                    cur: &mut ::parso_json::JsonTyped<#trait_life>,
+                    cur: &mut ::parso_json::Reader<#trait_life>,
                 ) -> ::core::result::Result<#name #ty_generics, ::parso_json::Error> {
                     #read_body
                 }
@@ -643,7 +643,7 @@ fn parse_field(
             })
         })
         .unwrap_or_else(|| syn::ext::IdentExt::unraw(&ident).to_string());
-    if let Some(c) = case
+    if case.is_some()
         && json_name.is_empty()
     {
         return Err(syn::Error::new(
@@ -745,9 +745,6 @@ enum Shape {
     Num { int: bool, float: bool },
     /// `[elem; min..=max]` (Vec: 0..∞; tuple: exact).
     Arr { elem: Box<Shape>, min: u32, max: u32 },
-    /// `{key: shape}` — reads accept superfluous keys; writes emit
-    /// these (Option fields when `Some`).
-    Obj(Vec<(String, Shape)>),
     /// `null` ∪ the inner shape (Option).
     Opt(Box<Shape>),
     /// An opaque payload riding the trait fallback — undecided.
@@ -874,24 +871,6 @@ fn shape_overlap(a: &Shape, b: &Shape) -> Option<String> {
             let w = shape_overlap(e1, e2)?;
             Some(format!("an array of {w}"))
         }
-        (Shape::Obj(k1), Shape::Obj(k2)) => {
-            // a write of k1 emits its keys; a read of k2 requires
-            // k2's — nonempty iff every k2 key is emittable with an
-            // overlapping value
-            let mut witness = Vec::new();
-            for (key, rj) in k2 {
-                let wk = k1
-                    .iter()
-                    .find(|(k, _)| k == key)
-                    .map(|(_, s)| s)?;
-                let w = shape_overlap(wk, rj)?;
-                witness.push(format!("{key}: {w}"));
-            }
-            if witness.is_empty() && !k2.is_empty() {
-                return None;
-            }
-            Some(format!("an object with {}", witness.join(", ")))
-        }
         _ => None,
     }
 }
@@ -922,7 +901,8 @@ fn untagged_body(
     e: &syn::DataEnum,
     enum_attrs: &[syn::Attribute],
 ) -> Result<TokenStream2, syn::Error> {
-    let case = parse_rename_all(enum_attrs)?;
+    // Read for its errors: an untagged variant has no name in the document.
+    parse_rename_all(enum_attrs)?;
     let variants: Vec<&Variant> = e.variants.iter().collect();
     if variants.is_empty() {
         return Err(syn::Error::new(
@@ -1272,7 +1252,7 @@ fn enum_body(
             _ => {
                 let raw = cur.borrow_range(ks, ke);
                 let name = if raw.as_bytes().contains(&b'\\') {
-                    ::parso_json::unescape_value(raw)?.into_owned()
+                    ::parso_json::__private::unescape(raw)?.into_owned()
                 } else {
                     raw.to_owned()
                 };
@@ -1381,7 +1361,7 @@ fn enum_body(
             _ => {
                 let raw = cur.borrow_range(ks, ke);
                 let name = if raw.as_bytes().contains(&b'\\') {
-                    ::parso_json::unescape_value(raw)?.into_owned()
+                    ::parso_json::__private::unescape(raw)?.into_owned()
                 } else {
                     raw.to_owned()
                 };
@@ -1594,7 +1574,7 @@ fn tagged_body(
                     || {
                         let raw = cur.borrow_range(ks, ke);
                         raw.as_bytes().contains(&b'\\')
-                            && &*::parso_json::unescape_value(raw)?
+                            && &*::parso_json::__private::unescape(raw)?
                                 == #tag
                     };
                 if __hit {
@@ -1616,7 +1596,7 @@ fn tagged_body(
                     let ke = v.start + v.len - 1;
                     let raw = cur.borrow_range(ks, ke);
                     let __vname = if raw.as_bytes().contains(&b'\\') {
-                        ::parso_json::unescape_value(raw)?.into_owned()
+                        ::parso_json::__private::unescape(raw)?.into_owned()
                     } else {
                         raw.to_owned()
                     };
@@ -1709,7 +1689,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
     {
         return quote! {{
             let v = cur.pull_raw();
-            if !::core::matches!(::parso_json::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::string))  {
+            if !::core::matches!(::parso_json::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::string))  {
                 return ::core::result::Result::Err(
                     cur.tok_err(v, "expected a string"),
                 );
@@ -1757,13 +1737,13 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             // An `f64` is read by the crate's own conversion, one pass over
             // the digits where that is exact; every other number by `str`'s.
             let parsed = if id == "f64" {
-                quote! { ::parso_json::parse_f64(cur.text_i(v)).ok_or(()) }
+                quote! { ::parso_json::__private::parse_f64(cur.text_i(v)).ok_or(()) }
             } else {
                 quote! { cur.text_i(v).parse::<#t>() }
             };
             quote! {{
                 let v = cur.pull_raw();
-                if !::core::matches!(::parso_json::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::number))  {
+                if !::core::matches!(::parso_json::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::number))  {
                     return ::core::result::Result::Err(
                         cur.tok_err(v, "expected a number"),
                     );
@@ -1784,9 +1764,9 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         }
         "bool" => quote! {{
             let v = cur.pull_raw();
-            match ::parso_json::json_grammar::choose_value(v.kind) {
-                ::core::option::Option::Some(::parso_json::json_grammar::Prod::r#true) => true,
-                ::core::option::Option::Some(::parso_json::json_grammar::Prod::r#false) => false,
+            match ::parso_json::__private::json_grammar::choose_value(v.kind) {
+                ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::r#true) => true,
+                ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::r#false) => false,
                 _ => {
                     return ::core::result::Result::Err(
                         cur.tok_err(v, "expected a boolean"),
@@ -1796,7 +1776,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         }},
         "String" => quote! {{
             let v = cur.pull_raw();
-            if !::core::matches!(::parso_json::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::string))  {
+            if !::core::matches!(::parso_json::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::string))  {
                 return ::core::result::Result::Err(
                     cur.tok_err(v, "expected a string"),
                 );
@@ -1805,7 +1785,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
                 v.start + 1,
                 v.start + v.len - 1,
             );
-            match ::parso_json::unescape_value(body) {
+            match ::parso_json::__private::unescape(body) {
                 ::core::result::Result::Ok(d) => d.into_owned(),
                 ::core::result::Result::Err(e) => {
                     return ::core::result::Result::Err(e)
@@ -1814,7 +1794,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         }},
         "Cow" => quote! {{
             let v = cur.pull_raw();
-            if !::core::matches!(::parso_json::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::string))  {
+            if !::core::matches!(::parso_json::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::string))  {
                 return ::core::result::Result::Err(
                     cur.tok_err(v, "expected a string"),
                 );
@@ -1826,7 +1806,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             if !body.as_bytes().contains(&b'\\') {
                 ::std::borrow::Cow::Borrowed(body)
             } else {
-                match ::parso_json::unescape_value(body) {
+                match ::parso_json::__private::unescape(body) {
                     ::core::result::Result::Ok(d) => d,
                     ::core::result::Result::Err(e) => {
                         return ::core::result::Result::Err(e)
@@ -1838,7 +1818,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             let inner = generic_arg(&seg);
             let inner_expr = val_expr(life, inner);
             quote! {{
-                if ::core::matches!(::parso_json::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::null))  {
+                if ::core::matches!(::parso_json::__private::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::null))  {
                     cur.consume_peeked();
                     ::core::option::Option::None
                 } else {

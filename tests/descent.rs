@@ -153,7 +153,7 @@ proptest! {
 
     #[test]
     fn tuples_skip_what_the_tables_parse(kinds in proptest::collection::vec(kind(), 0..14)) {
-        against_the_tables!(tuples, skip_item, skip_item_expected, &kinds);
+        let _ = against_the_tables!(tuples, skip_item, skip_item_expected, &kinds);
     }
 
     #[test]
@@ -161,12 +161,12 @@ proptest! {
         prop_oneof![Just(words::K_Id), Just(words::K_Plus), Just(words::K_Open), Just(words::K_Close), Just(words::K_Comma)],
         0..10,
     )) {
-        against_the_tables!(follows, skip_s, skip_s_expected, &kinds);
+        let _ = against_the_tables!(follows, skip_s, skip_s_expected, &kinds);
     }
 
     #[test]
     fn lines_skip_what_the_tables_parse(kinds in proptest::collection::vec(kind(), 0..14)) {
-        against_the_tables!(lines, skip_doc, skip_doc_expected, &kinds);
+        let _ = against_the_tables!(lines, skip_doc, skip_doc_expected, &kinds);
     }
 }
 

@@ -37,7 +37,7 @@ fn main() {
 
     let full = time(iters, || json.parse::<Vec<Entry>>(&doc).unwrap().len());
     let value = time(iters, || json.parse::<serde_json::Value>(&doc).unwrap().to_string().len());
-    let byte_lexer = parso_json::lexer().compile_bytes().unwrap();
+    let byte_lexer = parso_json::grammar::jsontoken::lexer().compile_bytes().unwrap();
     let lex = time(iters, || byte_lexer.lex_str(&doc).unwrap().len());
 
     let spans = byte_lexer.lex_str(&doc).unwrap();

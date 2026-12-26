@@ -19,11 +19,13 @@
 //!   Value)>)`): duplicate keys and their order survive, and the
 //!   canonical form is stable under `write ∘ read`.
 
-use crate::json_grammar::spelling as sp;
+use crate::grammar::json_grammar::spelling as sp;
 use std::borrow::Cow;
 
-use crate::typed::{JsonTyped, ReadJson, WriteJson};
-use crate::Error;
+use crate::number::{parse_f64, write_f64};
+use crate::string::{unescape, write_json_string};
+use crate::write::RECORD_HINT;
+use crate::{Error, ReadJson, Reader, WriteJson};
 
 /// A number's token text, **validated by construction** — the enum's
 /// public surface cannot hold garbage. [`NumText::new`] runs the
@@ -45,7 +47,7 @@ impl<'i> NumText<'i> {
         use parso_core::scanner::Scanner;
         // the grammar's baked scanner (the same compiled one-token
         // core the fused cursor rides)
-        type Tok = crate::jsontoken::JsonToken;
+        type Tok = crate::grammar::jsontoken::JsonToken;
         match Tok::scan_one(s.as_bytes(), 0) {
             Ok((1, len)) if len == s.len() => {
                 Some(NumText(Cow::Owned(s.to_owned())))
@@ -94,7 +96,7 @@ impl Value<'_> {
     /// the one `write_f64`, so the `.0` rule applies).
     pub fn num(v: f64) -> Result<Value<'static>, Error> {
         let mut out = String::new();
-        crate::write_f64(&mut out, v)?;
+        write_f64(&mut out, v)?;
         // write_f64's output is grammar-valid by construction
         Ok(Value::Num(NumText::from_scanner(Cow::Owned(out))))
     }
@@ -103,7 +105,7 @@ impl Value<'_> {
     /// out-of-range magnitudes — matching `str::parse`).
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Value::Num(t) => crate::parse_f64(t.as_str()),
+            Value::Num(t) => parse_f64(t.as_str()),
             _ => None,
         }
     }
@@ -135,9 +137,9 @@ macro_rules! step {
 /// another call reads.
 impl<'i> ReadJson<'i> for Value<'i> {
     fn read(
-        cur: &mut JsonTyped<'i>,
+        cur: &mut Reader<'i>,
     ) -> Result<Value<'i>, Error> {
-        use crate::json_grammar::steps::*;
+        use crate::grammar::json_grammar::steps::*;
         let t = pull(cur);
         // What is returned is handed back for the `Root` that only the
         // whole value yields, so no arm can stop before its production does.
@@ -155,7 +157,7 @@ impl<'i> ReadJson<'i> for Value<'i> {
                 if !body.as_bytes().contains(&b'\\') {
                     done.give(Value::Str(Cow::Borrowed(body)))
                 } else {
-                    done.give(Value::Str(crate::unescape_value(body)?))
+                    done.give(Value::Str(unescape(body)?))
                 }
             }
             Choice_value::array(at) => {
@@ -198,7 +200,7 @@ impl<'i> ReadJson<'i> for Value<'i> {
                             let (t_key, at) = step!(cur, at, t);
                             let raw = cur.borrow_range(t_key.start + 1, t_key.start + t_key.len - 1);
                             let key = if raw.as_bytes().contains(&b'\\') {
-                                crate::unescape_value(raw)?
+                                unescape(raw)?
                             } else {
                                 Cow::Borrowed(raw)
                             };
@@ -230,9 +232,9 @@ impl WriteJson for Value<'_> {
             Value::Bool(true) => crate::spell!(out, sp::True),
             Value::Bool(false) => crate::spell!(out, sp::False),
             Value::Num(text) => out.push_str(text.as_str()),
-            Value::Str(s) => crate::write_json_string(s, out),
+            Value::Str(s) => write_json_string(s, out),
             Value::Arr(items) => {
-                out.reserve(items.len().saturating_mul(crate::RECORD_HINT));
+                out.reserve(items.len().saturating_mul(RECORD_HINT));
                 crate::spell!(out, sp::LBracket);
                 let mut first = true;
                 for v in items {
@@ -245,7 +247,7 @@ impl WriteJson for Value<'_> {
                 crate::spell!(out, sp::RBracket);
             }
             Value::Obj(entries) => {
-                out.reserve(entries.len().saturating_mul(crate::RECORD_HINT));
+                out.reserve(entries.len().saturating_mul(RECORD_HINT));
                 crate::spell!(out, sp::LBrace);
                 let mut first = true;
                 for (k, v) in entries {
@@ -253,7 +255,7 @@ impl WriteJson for Value<'_> {
                         crate::spell!(out, sp::Comma);
                     }
                     first = false;
-                    crate::write_json_string(k, out);
+                    write_json_string(k, out);
                     crate::spell!(out, sp::Colon);
                     v.write(out)?;
                 }

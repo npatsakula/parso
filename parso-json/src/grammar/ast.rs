@@ -9,7 +9,8 @@
 //! all in [`JsonGrammar::new`], which is why that costs a millisecond and
 //! a reader costs none.
 
-use crate::{Error, json_grammar, jsontoken, scan};
+use super::{expected_list, json_grammar, jsontoken, scan};
+use crate::Error;
 use parso_core::cfg::{Ast, Grammar, Tok};
 use parso_core::lex::Spanned;
 
@@ -47,7 +48,7 @@ fn lr_error(
             format!("found `{}`", text.escape_debug())
         })
         .unwrap_or_else(|| "found end of input".to_string());
-    let list = crate::expected_list(&pe.expected);
+    let list = expected_list(&pe.expected);
     Error::syntax(offset, format!("expected {list}, {found}"))
 }
 
@@ -79,7 +80,7 @@ pub struct JsonGrammar {
 impl JsonGrammar {
     /// Validates the grammar, proves the bridge and compiles the tables.
     pub fn new() -> Result<JsonGrammar, Error> {
-        let grammar = crate::grammar();
+        let grammar = json_grammar::grammar();
         grammar
             .validate(&json_grammar::START)
             .map_err(|e| Error::custom(format!("grammar failed: {e}")))?;

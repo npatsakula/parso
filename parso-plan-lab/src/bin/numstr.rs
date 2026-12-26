@@ -78,7 +78,7 @@ fn main() {
             });
             let ours_ns = time(passes, floats.len(), || {
                 let mut sum = 0.0f64;
-                for f in &floats { sum += parso_json::parse_f64(f).unwrap(); }
+                for f in &floats { sum += parso_json::__private::parse_f64(f).unwrap(); }
                 black_box(sum);
             });
             let ff_ns = time(passes, floats.len(), || {
@@ -104,7 +104,7 @@ fn main() {
         if !escaped.is_empty() {
             let bytes: usize = escaped.iter().map(|s| s.len()).sum();
             let ours = time(passes, bytes, || {
-                for s in &escaped { black_box(parso_json::unescape_value(s).unwrap()); }
+                for s in &escaped { black_box(parso_json::__private::unescape(s).unwrap()); }
             });
             let quoted: Vec<String> = escaped.iter().map(|s| format!("\"{s}\"")).collect();
             let serde = time(passes, bytes, || {
@@ -115,7 +115,7 @@ fn main() {
         if !plain.is_empty() {
             let bytes: usize = plain.iter().map(|s| s.len()).sum();
             let ours = time(passes, plain.len(), || {
-                for s in &plain { black_box(parso_json::unescape_value(s).unwrap().into_owned()); }
+                for s in &plain { black_box(parso_json::__private::unescape(s).unwrap().into_owned()); }
             });
             let copy = time(passes, plain.len(), || {
                 for s in &plain { black_box(s.to_string()); }

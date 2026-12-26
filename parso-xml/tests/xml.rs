@@ -861,7 +861,6 @@ fn grammar_errors_name_what_was_expected() {
     }
 }
 
-#[test]
 /// An entity-free run is the input's bytes and must borrow, whatever whitespace it holds;
 /// only an entity forces the owned build.
 #[test]
@@ -1101,18 +1100,6 @@ fn external_fixtures_walk_every_tier() {
                 })
                 .collect::<Vec<_>>()
         });
-        let walked = {
-            let mut ev = xml.events(doc);
-            let mut n = 0usize;
-            loop {
-                match ev.next_event() {
-                    Ok(Some(_)) => n += 1,
-                    Ok(None) => break,
-                    Err(_) => break,
-                }
-            }
-            n
-        };
         let dommed = xml.dom(doc).is_ok();
         match &lexed {
             Ok(spans) => {

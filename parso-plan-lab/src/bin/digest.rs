@@ -34,8 +34,8 @@ fn runs(grammar: &str, name: &str, text: &str) -> Vec<(&'static str, String, u64
     let show = |name, ok: bool, d| (name, if ok { "ok".to_string() } else { "err".to_string() }, d);
     match grammar {
         "json" => {
-            let s = parso_json::scan_structural(text).map(|s| (s.spans, s.kinds));
-            let l = parso_json::scan(text);
+            let s = parso_json::grammar::jsontoken::structural(text).map(|s| (s.spans, s.kinds));
+            let l = parso_json::grammar::scan(text);
             let mut out = vec![show("structural", s.is_ok(), digest(&s)), show("lex", l.is_ok(), digest(&l))];
             let skipped = parso_json::read::<Skipped>(text).map(drop).map_err(|e| e.to_string());
             out.push(show("skip", skipped.is_ok(), digest(&skipped)));

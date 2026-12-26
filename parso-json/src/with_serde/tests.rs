@@ -1,6 +1,7 @@
 //! The streaming path vs the reference printer, byte-equal.
 
 use super::*;
+use serde::Serialize;
 
 #[derive(Serialize)]
 enum Shape {
@@ -54,4 +55,19 @@ fn streaming_matches_print_reference() {
             reference::to_string_reference(&shape).unwrap()
         );
     }
+}
+
+#[test]
+fn lex_failures_carry_the_engine_expected_set() {
+    // The facade no longer flattens a lex error into "invalid
+    // token": the engine's set and found byte flow through.
+    let json = crate::Json::new();
+    let err = json.parse::<serde_json::Value>("\"a\\q\"").unwrap_err();
+    let text = err.to_string();
+    assert!(
+        text.contains("byte 0") && text.contains("found `q`"),
+        "got: {text}"
+    );
+    assert!(text.contains("expected"), "got: {text}");
+    assert_eq!(err.offset(), Some(0));
 }

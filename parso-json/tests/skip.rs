@@ -2,14 +2,14 @@
 //! the scan's kinds alone. It must be the grammar: what it passes over is a value by the
 //! LR tables, and a document that is a value is passed over whole.
 
-use parso_json::JsonTyped;
+use parso_json::Reader;
 use proptest::prelude::*;
 
 /// The skip against the LR tables on the same kinds.
 fn is_the_grammar(doc: &str) {
-    let kinds = parso_json::scan_structural(doc).unwrap().kinds;
-    let is_value = |k: &[u8]| parso_json::json_grammar::parse_kinds(k, &mut Vec::new()).is_ok();
-    let mut cur = JsonTyped::new(doc).unwrap();
+    let kinds = parso_json::grammar::jsontoken::structural(doc).unwrap().kinds;
+    let is_value = |k: &[u8]| parso_json::grammar::json_grammar::parse_kinds(k, &mut Vec::new()).is_ok();
+    let mut cur = Reader::new(doc).unwrap();
     match cur.skip_value() {
         Ok(()) => assert!(is_value(&kinds[..cur.pos()]), "skipped {} tokens of {doc:?}", cur.pos()),
         // A value is never the proper prefix of another, so a refusal means the
@@ -21,13 +21,13 @@ fn is_the_grammar(doc: &str) {
         }
     }
     if is_value(&kinds) {
-        let mut cur = JsonTyped::new(doc).unwrap();
+        let mut cur = Reader::new(doc).unwrap();
         assert!(cur.skip_value().is_ok() && cur.pos() == kinds.len(), "{doc:?} is a value");
     }
 }
 
 fn agree(doc: &str) {
-    if parso_json::scan_structural(doc).is_ok() {
+    if parso_json::grammar::jsontoken::structural(doc).is_ok() {
         is_the_grammar(doc);
     }
 }
