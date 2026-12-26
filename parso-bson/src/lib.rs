@@ -53,7 +53,7 @@
 
 pub use error::{Error, Result};
 pub use parso_bson_derive::{ReadBson, WriteBson};
-pub use parso_core::format::{Format, Read, Write};
+pub use parso_core::format::{Format, Key, Read, Write};
 pub use read::{read, read_prefix};
 pub use reader::{Items, Reader, Record, Token};
 pub use value::{Binary, DateTime, Decimal128, Document, ObjectId, Regex, Timestamp, Value};

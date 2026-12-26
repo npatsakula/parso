@@ -8,6 +8,7 @@
 
 use crate::grammar::msgpack::grammar::Prod;
 use crate::Error;
+use parso_core::format::Key;
 
 pub use parso_core::counted::Token;
 
@@ -72,13 +73,23 @@ impl<'i> Reader<'i> {
         Ok(more)
     }
 
-    /// Takes a string and gives its bytes as they are, not held to
-    /// UTF-8: a key, to be matched against names that are.
+    /// Takes a map's key, to be matched against names: a string as its
+    /// bytes, not held to UTF-8, and a key of any other kind taken
+    /// whole, [`Key::Other`].
     #[inline]
-    pub fn key(&mut self) -> Result<&'i [u8], Error> {
-        match self.next_value("a string")? {
-            (Prod::str, token) => Ok(self.lexer().body(token)),
-            (_, token) => Err(self.unexpected(token, "a string")),
+    pub fn key(&mut self) -> Result<Key<'i>, Error> {
+        if self.peek_value() == Some(Prod::str) {
+            let (_, token) = self.next_value("a string")?;
+            return Ok(Key::Text(self.lexer().body(token)));
+        }
+        self.other_key()
+    }
+
+    #[cold]
+    fn other_key(&mut self) -> Result<Key<'i>, Error> {
+        match self.peek_value() {
+            Some(_) => self.skip_value().map(|()| Key::Other),
+            None => Err(self.refused("a key")),
         }
     }
 

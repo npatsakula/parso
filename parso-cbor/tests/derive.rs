@@ -229,7 +229,15 @@ fn fields_absent_unknown_and_twice() {
         refusal::<Loose<'_>>(&[0xa2, 0x62, b'i', b'd', 7, 0x62, b'I', b'D', 8]),
         "syntax error at byte 5: `Loose` has its field `id` twice"
     );
-    assert_eq!(refusal::<Loose<'_>>(&[0xa1, 1, 2]), "syntax error at byte 1: expected a string, found an integer");
+    // A key that is no string names no field, and is skipped with its
+    // value as an unknown name is: an integer, an array, a tagged one.
+    assert_eq!(refusal::<Loose<'_>>(&[0xa1, 1, 2]), "syntax error at byte 0: `Loose` is missing its field `id`");
+    assert_eq!(
+        read::<Loose<'_>>(&[0xa4, 0x62, b'i', b'd', 7, 1, 2, 0x82, 1, 2, 0xc1, 0x80, 0x64, b'n', b'a', b'm', b'e', 0x61, b'n']).unwrap(),
+        Loose { id: 7, name: "n", count: 0, level: 3, note: None }
+    );
+    // A key in chunks is refused: it may be a field's name.
+    assert_eq!(refusal::<Loose<'_>>(&[0xa1, 0x7f, 0x61, b'i', 0xff, 7]), "syntax error at byte 1: expected a key that says its length, found a string");
     assert_eq!(refusal::<Loose<'_>>(&[0x07]), "syntax error at byte 0: expected a map or an array, found an integer");
 
     #[derive(Debug, PartialEq, ReadCbor)]
@@ -242,6 +250,10 @@ fn fields_absent_unknown_and_twice() {
     assert_eq!(
         refusal::<Strict>(&[0xa2, 0x61, b'a', 1, 0x61, b'b', 2]),
         "syntax error at byte 4: `Strict` has no field `b`"
+    );
+    assert_eq!(
+        refusal::<Strict>(&[0xa2, 0x61, b'a', 1, 5, 2]),
+        "syntax error at byte 4: `Strict` has a key that is not text, and no field is named by one"
     );
     assert_eq!(refusal::<Strict>(&[0x82, 1, 2]), "syntax error at byte 2: Strict has more in it than was expected");
     assert_eq!(refusal::<Strict>(&[0x9f, 1, 2, 0xff]), "syntax error at byte 2: Strict has more in it than was expected");

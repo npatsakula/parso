@@ -99,7 +99,7 @@
 pub use datetime::{Date, Datetime, Offset, Time};
 pub use document::MAX_DEPTH;
 pub use error::{Error, Result};
-pub use parso_core::format::{Format, Read, Write};
+pub use parso_core::format::{Format, Key, Read, Write};
 pub use parso_toml_derive::{ReadToml, WriteToml};
 pub use read::{read, Document};
 pub use reader::{Items, Reader, Record};

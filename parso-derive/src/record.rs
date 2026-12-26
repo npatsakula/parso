@@ -20,7 +20,7 @@
 //! `parso_core::format`'s re-exported:
 //!
 //! ```text
-//! krate::{Format, Read, Write, Marker, Error, Reader, Record}
+//! krate::{Format, Key, Read, Write, Marker, Error, Reader, Record}
 //! Error::at(offset: usize, what) -> Error
 //! Record::{Map, Array}
 //! Reader::pos(&self) -> usize
@@ -28,7 +28,7 @@
 //! Reader::skip_value(&mut self) -> Result<(), Error>
 //! Reader::begin_record(&mut self) -> Result<(Record, Items), Error>
 //! Reader::more(&mut self, items: &mut Items) -> Result<bool, Error>
-//! Reader::key(&mut self) -> Result<&'i [u8], Error>
+//! Reader::key(&mut self) -> Result<Key<'i>, Error>   // Key::Other taken whole
 //! Reader::begin_array_of(&mut self, len: usize) -> Result<(), Error>
 //! Reader::end_array_of(&mut self, len: usize) -> Result<(), Error>
 //! Reader::begin_variant(&mut self) -> Result<(&'i str, bool), Error>
@@ -220,7 +220,7 @@ fn read_record(krate: &TokenStream2, path: TokenStream2, shown: &str, fields: &[
             .map(|name| proc_macro2::Literal::byte_string(name.as_bytes()));
         let twice = format!("`{shown}` has its field `{}` twice", f.name);
         quote! {
-            #(#names)|* => {
+            #krate::Key::Text(#(#names)|*) => {
                 if #slot.is_some() {
                     return ::core::result::Result::Err(#krate::Error::at(__key_at, #twice));
                 }
@@ -230,15 +230,18 @@ fn read_record(krate: &TokenStream2, path: TokenStream2, shown: &str, fields: &[
     });
     let unknown = if deny_unknown {
         let message = format!("`{shown}` has no field `{{}}`");
+        let other = format!("`{shown}` has a key that is not text, and no field is named by one");
         quote! {
-            __other => return ::core::result::Result::Err(
+            #krate::Key::Text(__other) => return ::core::result::Result::Err(
                 #krate::Error::at(
                     __key_at,
                     ::std::format!(#message, ::std::string::String::from_utf8_lossy(__other)),
                 ),
             ),
+            #krate::Key::Other => return ::core::result::Result::Err(#krate::Error::at(__key_at, #other)),
         }
     } else {
+        // A key of another kind is taken whole already, its value not.
         quote! { _ => cur.skip_value()?, }
     };
     let by_place = slots.iter().map(|slot| {

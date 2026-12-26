@@ -7,7 +7,7 @@
 //! keys in turn, each before its value.
 
 use crate::document::{Node, Table, What};
-use crate::{Error, Read, Toml};
+use crate::{Error, Key, Read, Toml};
 use std::borrow::Cow;
 
 /// Which of the two a struct is read from.
@@ -171,8 +171,8 @@ impl<'t> Reader<'t> {
 
     /// The next key of the table entered, as the derive compares it.
     #[inline]
-    pub fn key(&mut self) -> Result<&'t [u8], Error> {
-        self.key_str().map(str::as_bytes)
+    pub fn key(&mut self) -> Result<Key<'t>, Error> {
+        self.key_str().map(|key| Key::Text(key.as_bytes()))
     }
 
     /// An enum's variant: its name, and whether it holds a value, which

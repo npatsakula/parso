@@ -10,6 +10,7 @@
 use crate::grammar::argument;
 use crate::grammar::cbor::grammar::Prod;
 use crate::Error;
+use parso_core::format::Key;
 use std::borrow::Cow;
 
 pub use parso_core::counted::Token;
@@ -153,14 +154,25 @@ impl<'i> Reader<'i> {
         }
     }
 
-    /// Takes a string that says its length and gives its bytes as they
-    /// are, not held to UTF-8: a key, to be matched against names that
-    /// are.
+    /// Takes a map's key, to be matched against names: a string that
+    /// says its length as its bytes, not held to UTF-8, and a key of
+    /// any other kind taken whole, [`Key::Other`]. A string in chunks
+    /// is refused.
     #[inline]
-    pub fn key(&mut self) -> Result<&'i [u8], Error> {
-        match self.next_value("a string")? {
-            (Prod::text, token) => Ok(self.lexer().body(token)),
-            (_, token) => Err(self.unexpected(token, "a string")),
+    pub fn key(&mut self) -> Result<Key<'i>, Error> {
+        if self.peek_value() == Some(Prod::text) {
+            let (_, token) = self.next_value("a string")?;
+            return Ok(Key::Text(self.lexer().body(token)));
+        }
+        self.other_key()
+    }
+
+    #[cold]
+    fn other_key(&mut self) -> Result<Key<'i>, Error> {
+        match self.peek_value() {
+            Some(Prod::text_chunks) => Err(self.refused("a key that says its length")),
+            Some(_) => self.skip_value().map(|()| Key::Other),
+            None => Err(self.refused("a key")),
         }
     }
 

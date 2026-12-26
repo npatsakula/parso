@@ -98,7 +98,7 @@
 
 pub use error::{Error, Result};
 pub use parso_cbor_derive::{ReadCbor, WriteCbor};
-pub use parso_core::format::{Format, Read, Write};
+pub use parso_core::format::{Format, Key, Read, Write};
 pub use read::{read, read_prefix};
 pub use reader::{Items, Reader, Record, Token};
 pub use value::{Tagged, Value};

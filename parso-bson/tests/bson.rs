@@ -478,7 +478,7 @@ fn a_reader_is_driven_by_hand() {
                 let mut tags = cur.begin_array().unwrap();
                 let mut read = Vec::new();
                 while cur.more(&mut tags).unwrap() {
-                    assert_eq!(cur.key().unwrap(), read.len().to_string().as_bytes());
+                    assert_eq!(cur.key().unwrap(), parso_bson::Key::Text(read.len().to_string().as_bytes()));
                     read.push(cur.value::<&str>().unwrap());
                 }
                 assert_eq!(read, ["a", "b"]);

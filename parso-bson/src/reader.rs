@@ -13,6 +13,7 @@ use crate::grammar::bson::grammar::Prod;
 use crate::grammar::bson::token::{K_Doc, K_End, K_Stop};
 use crate::grammar::name;
 use crate::Error;
+use parso_core::format::Key;
 
 pub use parso_core::counted::Token;
 
@@ -114,7 +115,13 @@ impl<'i> Reader<'i> {
     /// are, not held to UTF-8: to be matched against names that are.
     /// The element is not taken: its value's read takes it.
     #[inline]
-    pub fn key(&mut self) -> Result<&'i [u8], Error> {
+    pub fn key(&mut self) -> Result<Key<'i>, Error> {
+        self.name().map(Key::Text)
+    }
+
+    /// The element's name, as [`Reader::key`] gives it.
+    #[inline]
+    fn name(&mut self) -> Result<&'i [u8], Error> {
         match self.peek() {
             Some(token) if self.peek_element().is_some() => Ok(name(self.lexer().bytes(token))),
             _ => Err(self.refused("an element")),
@@ -124,7 +131,7 @@ impl<'i> Reader<'i> {
     /// [`Reader::key`] as text, an error where it is not UTF-8.
     pub fn key_str(&mut self) -> Result<&'i str, Error> {
         let at = self.pos() + 1;
-        let name = self.key()?;
+        let name = self.name()?;
         std::str::from_utf8(name).map_err(|e| Error::at(at + e.valid_up_to(), "the name is not UTF-8"))
     }
 

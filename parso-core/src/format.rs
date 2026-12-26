@@ -24,6 +24,18 @@
 
 use std::borrow::Cow;
 
+/// A key of a map that a struct is read from, as a derived read
+/// matches it against its fields' names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key<'i> {
+    /// A text key, its bytes as they are, not held to UTF-8.
+    Text(&'i [u8]),
+    /// A key of another kind, an integer or bytes, already taken: no
+    /// field is named by one, so it is skipped with its value or, where
+    /// unknown keys are refused, refused.
+    Other,
+}
+
 /// A format: what its values are read from and written into.
 pub trait Format {
     /// The cursor a value is read from, over input that lives for `'i`.
