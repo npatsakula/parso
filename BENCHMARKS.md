@@ -46,15 +46,35 @@ verdict — and pinned byte-for-byte against the runtime engine.
 `Value` adds ~+5 ms over typed for both engines (BTreeMap-per-object
 tree) — benchmarking through `Value` mostly benchmarks `Value`.
 
-## Where the gaps live (profiled, perf)
+## Where the gaps live (measured, gperftools via `--profile-time`)
 
-- **Parse 2.3×**: ~1.8 ms lexer interpretation tax (tables vs compiled
-  dispatch — the `lexer!` codegen closes it where grammars are known at
-  compile time) + ~0.6 ms walk dispatch. String allocation for the
-  target (~1.7 ms) is shared floor; `&'de str` fields parse zero-copy.
-- **Serialize 1.85×**: fmt formatting vs hand-rolled emission.
-- Structural cure for both: the proc-macro front end, specializing
-  grammars the way serde_json's authors specialized JSON by hand.
+Anatomy of the 2.84 ms typed parse — 1,510 samples, `pprof` flat/cum,
+shares of total:
+
+| bucket | ms | note |
+|---|---|---|
+| emitted scan loop (`jsontok::lex` flat) | 0.60 | serialized `T[state*256 + byte]` chain, ~4 cycles/byte on non-string bytes |
+| token Vec materialization | 0.30 | 270k × 24 B of stores; growth copies are warm-L3 and cheap (see reserve row below) |
+| serde visitor frames | ~0.45 | `deserialize_any` / `VecVisitor` / `visit_map` flats |
+| our Stream protocol | ~0.40 | `peek` / `expect_kind` / `next_key_seed` per token |
+| strings (keys + values, unescape checks, field eq) | ~0.25 | keys pay `contains('\\')` 50k× on backslash-free text |
+| numbers (`.any()` scan + `str::parse` re-scan) | 0.18 | the fused-values rung is worth less than the 0.3 estimate |
+| allocs + misc | ~0.5 | tags `Vec<String>`, names, memchr |
+
+The emitted scanner standalone: ≈0.98 ms / ~928 MiB/s (new
+`json/stages/scan`, this session). serde_json pays neither the scan
+serialization nor the materialization — no token structs exist — and
+that is the gap. Strings already run simdjson's string trick in scalar
+SWAR at 4 GiB/s; what remains is their stage-1 architecture: classify
+chunks branch-free → mask → compact to positions, numbers as lazy
+class-runs, positions instead of token structs. That structural-index
+template — emittable whenever shape analysis says the grammar is short
+first-byte-disjoint literals plus runs, which covers JSON and most
+practical lexers — is the named next rung. Tuning the automaton cannot
+remove a load→address dependency chain; replacing the walk can.
+
+- **Serialize 1.72×**: fmt-adjacent float formatting vs ryu-class
+  emission; remaining cost sits in serde's `Serialize` machinery.
 
 ## The serialize emission round
 
@@ -84,6 +104,7 @@ losing to the tables (505 vs 686) to beating them (942 vs 693 MiB/s).
 |---|---|---|
 | arena AST | — | avoided: streaming removed its materialization case, depth limits cover drop safety |
 | lazy span cursor | 4.0 → 5.9 ms | reverted: batched scanning beats interleaved |
-| exact size hints | +8% slower | reverted: geometric Vec growth already amortizes |
+| exact size hints (runtime engine) | +8% slower | reverted: geometric Vec growth already amortizes |
+| token-vec reserve len/8 → len/4 (emitted) | −1.7% json scan, −4.5% dsl | kept — but note the flat samples priced the realloc-memcpy bucket at 0.19 ms while the fix bought tens of µs: growth copies are warm-L3; flat-sample share is not wall-clock share, the same-session A/B arbitrates |
 | packed accept-in-transition | −11% / −40% | reverted: mask on the load→address critical path |
 | runtime group interpreter | 515 → 235 MiB/s | reverted: in front of SWAR |

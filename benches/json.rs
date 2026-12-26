@@ -13,6 +13,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use criterion::black_box;
 use criterion::criterion_group;
 use criterion::criterion_main;
+use criterion::profiler::Profiler;
 use criterion::Criterion;
 use criterion::Throughput;
 use parso::cfg::Tok;
@@ -57,6 +58,31 @@ fn convert(t: &JsonTok<'_>) -> &'static str {
     match t {
         JsonTok::Str(_) => "str",
         JsonTok::Num(_) => "num",
+    }
+}
+
+/// gperftools hook, active only under `--profile-time` — criterion calls
+/// start/stop per benchmark in profile mode and never in measurement
+/// mode, so regular numbers are untouched. Writes `<benchmark>.pb` next
+/// to the invocation; analyze with `pprof -top <bench-binary> <pb>`.
+struct Gperf;
+
+impl Profiler for Gperf {
+    fn start_profiling(&mut self, benchmark_id: &str, _dir: &std::path::Path) {
+        let name = benchmark_id.replace(['/', '\\', ' '], "_");
+        cpuprofiler::PROFILER
+            .lock()
+            .unwrap()
+            .start(format!("{name}.pb"))
+            .expect("profiler start");
+    }
+
+    fn stop_profiling(&mut self, _benchmark_id: &str, _dir: &std::path::Path) {
+        cpuprofiler::PROFILER
+            .lock()
+            .unwrap()
+            .stop()
+            .expect("profiler stop");
     }
 }
 
@@ -141,6 +167,11 @@ fn bench_json(c: &mut Criterion) {
     g.bench_function("lex-only", |b| {
         b.iter(|| byte_lexer.lex_str(black_box(&big)).unwrap())
     });
+    // The emitted scanner (lexer! codegen) on the same document — the
+    // top bucket in the gperftools profile of typed parse.
+    g.bench_function("scan", |b| {
+        b.iter(|| parso::json::scan(black_box(&big)).unwrap())
+    });
     g.bench_function("lex+map+lr-parse", |b| {
         b.iter(|| {
             let spans = byte_lexer.lex_str(black_box(&big)).unwrap();
@@ -169,5 +200,9 @@ fn bench_json(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench_json);
+criterion_group! {
+    name = benches;
+    config = Criterion::default().with_profiler(Gperf);
+    targets = bench_json
+}
 criterion_main!(benches);

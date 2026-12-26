@@ -1231,7 +1231,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
             > {
                 let bytes = input.as_bytes();
                 let mut out =
-                    ::std::vec::Vec::with_capacity(bytes.len() / 8 + 1);
+                    ::std::vec::Vec::with_capacity(bytes.len() / 4 + 1);
                 let mut pos = 0usize;
                 'outer: loop {
                     while pos < bytes.len() && WS[bytes[pos] as usize] {
