@@ -220,18 +220,8 @@ impl Gen<'_> {
     /// What a field absent from the input is, where nothing named it.
     fn absent(&self, f: &Field) -> TokenStream2 {
         let krate = self.krate();
-        let member = &f.member;
-        if let Some(e) = &f.default {
-            return quote! { #e };
-        }
-        if self.c.default.is_some() && f.flatten().is_none() && matches!(self.c.body, Body::Struct(_)) {
-            return quote! { __d.#member };
-        }
-        if f.optional() {
-            return quote! { ::core::option::Option::None };
-        }
-        if f.skip() {
-            return quote! { ::core::default::Default::default() };
+        if let Some(absent) = f.absent(self.c.default.is_some() && matches!(self.c.body, Body::Struct(_))) {
+            return absent;
         }
         let name = &f.name;
         quote! {
@@ -529,7 +519,7 @@ impl Gen<'_> {
                 let members = fields.iter().map(|f| {
                     let member = &f.member;
                     if f.skip() {
-                        let d = f.default.as_ref().map_or(quote! { ::core::default::Default::default() }, |e| quote! { #e });
+                        let d = f.place_default();
                         quote! { #member: #d }
                     } else {
                         let r = self.read_value(f);
@@ -584,32 +574,18 @@ impl Gen<'_> {
                 },
             }
         };
-        let body = if let Some(from) = &c.from {
-            quote! { <#from as #read_trait>::read(cur).map(::core::convert::From::from) }
-        } else if let Some(from) = &c.try_from {
-            quote! {
-                let __at = cur.pos();
-                let __v = <#from as #read_trait>::read(cur)?;
-                ::core::convert::TryFrom::try_from(__v).map_err(|e| #krate::Error::custom(e).with_span(__at..cur.pos()))
-            }
+        let via = model::read_via(c, &read_trait, &quote! { #krate::Error }, &quote! { cur.pos() }, &quote! { __at..cur.pos() });
+        let body = if let Some(via) = via {
+            via
         } else {
             match &c.body {
                 Body::Struct(shape) => {
                     let one = c.newtype();
                     match (one, shape) {
-                        (Some(only), _) => {
-                            let members = shape.fields().iter().map(|f| {
-                                let member = &f.member;
-                                if f.member == only.member {
-                                    let r = self.read_value(f);
-                                    quote! { #member: #r? }
-                                } else {
-                                    let d = f.default.as_ref().map_or(quote! { ::core::default::Default::default() }, |e| quote! { #e });
-                                    quote! { #member: #d }
-                                }
-                            });
-                            quote! { ::core::result::Result::Ok(Self { #(#members),* }) }
-                        }
+                        (Some(only), _) => model::newtype_read(c, only, |f| {
+                            let r = self.read_value(f);
+                            quote! { #r? }
+                        }),
                         (None, Shape::Named(fields)) => {
                             let held;
                             (fields_impl, held) = self.fields_impl(fields, &header, &ty_generics, &where_clause);

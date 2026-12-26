@@ -120,30 +120,21 @@ fn flat_ident(field: &syn::Ident) -> syn::Ident {
     quote::format_ident!("__parso_flat_{}", field)
 }
 
-/// What a field absent from the object is: its default, the
-/// container's, `None`, or the error. `prefix` names it in the error.
-fn absent(f: &Field, container_default: bool, prefix: TokenStream2) -> TokenStream2 {
-    let member = &f.member;
-    if let Some(e) = &f.default {
-        return quote! { #e };
-    }
-    if container_default {
-        return quote! { __d.#member };
-    }
-    if f.optional() {
-        return quote! { ::core::option::Option::None };
-    }
-    if f.skip() {
-        return quote! { ::core::default::Default::default() };
+/// What a field absent from the object is (`Field::absent`), or the
+/// error, which names it under `prefix`, the `Fields` read's, where the
+/// field is read through a flatten.
+fn absent(f: &Field, container_default: bool, prefix: Option<TokenStream2>) -> TokenStream2 {
+    if let Some(absent) = f.absent(container_default) {
+        return absent;
     }
     let n = &f.name;
-    if prefix.to_string() == "\"\"" {
+    let Some(prefix) = prefix else {
         return quote! {
             return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Missing {
                 field: ::std::borrow::Cow::Borrowed(#n),
             }))
         };
-    }
+    };
     quote! {
         return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Missing {
             field: if #prefix.is_empty() {
@@ -238,7 +229,7 @@ fn object_walk(
                 let (i, of) = (flat_ident(&f.ident), fields_of(life, &f.ty));
                 return quote! { #member: #of::finish(#i, cur, 0, #prefix)?, };
             }
-            let absent = absent(f, container_default.is_some(), quote! { "" });
+            let absent = absent(f, container_default.is_some(), None);
             if f.skip() {
                 return quote! { #member: #absent, };
             }
@@ -565,11 +556,6 @@ pub fn expand(input: TokenStream) -> TokenStream {
     expand_container(&c).unwrap_or_else(|e| e.to_compile_error()).into()
 }
 
-/// The default of each field read by place but `read`, which is.
-fn place_default(f: &Field) -> TokenStream2 {
-    f.default.as_ref().map_or(quote! { ::core::default::Default::default() }, |e| quote! { #e })
-}
-
 fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
     let name = &c.ident;
     // The trait lifetime: the type's own when it has exactly one, a
@@ -582,32 +568,15 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
     let where_clause = model::where_clause(c, |_| read_trait.clone());
     let mut fields_impl = quote! {};
     let kinds = container_kinds(c, &read_trait);
-    let body = if let Some(from) = &c.from {
-        quote! { <#from as #read_trait>::read(cur).map(::core::convert::From::from) }
-    } else if let Some(from) = &c.try_from {
-        quote! {
-            let __at = cur.byte_pos();
-            let __v = <#from as #read_trait>::read(cur)?;
-            ::core::convert::TryFrom::try_from(__v).map_err(|e| #KRATE::Error::custom(e).with_span(__at as usize..cur.byte_pos() as usize))
-        }
+    let via = model::read_via(c, &read_trait, &quote! { #KRATE::Error }, &quote! { cur.byte_pos() }, &quote! { __at as usize..cur.byte_pos() as usize });
+    let body = if let Some(via) = via {
+        via
     } else {
         match &c.body {
             Body::Struct(shape) => {
                 let one = c.newtype();
                 match (one, shape) {
-                    (Some(only), _) => {
-                        let members = shape.fields().iter().map(|f| {
-                            let member = &f.member;
-                            if f.member == only.member {
-                                let r = field_read(&life, f);
-                                quote! { #member: #r }
-                            } else {
-                                let d = place_default(f);
-                                quote! { #member: #d }
-                            }
-                        });
-                        quote! { ::core::result::Result::Ok(Self { #(#members),* }) }
-                    }
+                    (Some(only), _) => model::newtype_read(c, only, |f| field_read(&life, f)),
                     (None, MShape::Named(fields)) if c.array.is_some() => {
                         let read = tuple_read(&life, quote! { Self }, fields, &format!("`{name}`"));
                         quote! { ::core::result::Result::Ok(#read) }
@@ -704,7 +673,7 @@ fn tuple_read(life: &syn::Lifetime, path: TokenStream2, fields: &[Field], what: 
         .map(|f| {
             let member = &f.member;
             if f.skip() {
-                let d = place_default(f);
+                let d = f.place_default();
                 quote! { #member: #d }
             } else {
                 let b = &binds[k];
@@ -800,7 +769,7 @@ fn fields_impl_of(
             return quote! { #member: #KRATE::__private::Rest::new() };
         }
         if f.skip() {
-            let a = absent(f, c.default.is_some(), quote! { __prefix });
+            let a = absent(f, c.default.is_some(), Some(quote! { __prefix }));
             return quote! { #member: #a };
         }
         let s = &slots[k];
@@ -809,7 +778,7 @@ fn fields_impl_of(
             let of = fields_of(life, &f.ty);
             return quote! { #member: #of::finish(#s, cur, __at, &[__prefix, #prefix].concat())? };
         }
-        let a = absent(f, c.default.is_some(), quote! { __prefix });
+        let a = absent(f, c.default.is_some(), Some(quote! { __prefix }));
         quote! {
             #member: match #s {
                 ::core::option::Option::Some(__v) => __v,

@@ -253,14 +253,25 @@ impl Field {
         std::iter::once(self.name.as_str()).chain(self.aliases.iter().map(String::as_str))
     }
 
-    /// What an absent field is, as an expression, where it has one:
-    /// its default, or `None` for an `Option`.
-    pub fn absent(&self) -> Option<TokenStream2> {
-        match (&self.default, self.optional()) {
-            (Some(e), _) => Some(quote! { #e }),
-            (None, true) => Some(quote! { ::core::option::Option::None }),
-            (None, false) => None,
-        }
+    /// What a field not read is, by place, in a tuple or beside a
+    /// newtype's one field: its default, or `Default::default()`.
+    pub fn place_default(&self) -> TokenStream2 {
+        self.default.as_ref().map_or(quote! { ::core::default::Default::default() }, |e| quote! { #e })
+    }
+
+    /// What an absent field is, as an expression, where it has one: its
+    /// default, the container's (`__d`, where `container_default`), `None`
+    /// for an `Option`, or a `skip`ped field's `Default`. `None` is the
+    /// error of a field missing, which each format words.
+    pub fn absent(&self, container_default: bool) -> Option<TokenStream2> {
+        let member = &self.member;
+        Some(match &self.default {
+            Some(e) => quote! { #e },
+            None if container_default => quote! { __d.#member },
+            None if self.optional() => quote! { ::core::option::Option::None },
+            None if self.skip() => quote! { ::core::default::Default::default() },
+            None => return None,
+        })
     }
 }
 
@@ -1177,6 +1188,33 @@ pub fn echoed_params(generics: &syn::Generics) -> Vec<TokenStream2> {
         .collect()
 }
 
+/// The body of a `Read` impl's `read` for a type read `from` or
+/// `try_from` another, or `None` for one read as itself: `at` is the
+/// reader's position in the format's spelling, `span` the span from
+/// `__at` to where the other type's read ended.
+pub fn read_via(c: &Container, read_trait: &TokenStream2, error: &TokenStream2, at: &TokenStream2, span: &TokenStream2) -> Option<TokenStream2> {
+    if let Some(from) = &c.from {
+        return Some(quote! { <#from as #read_trait>::read(cur).map(::core::convert::From::from) });
+    }
+    let from = c.try_from.as_ref()?;
+    Some(quote! {
+        let __at = #at;
+        let __v = <#from as #read_trait>::read(cur)?;
+        ::core::convert::TryFrom::try_from(__v).map_err(|e| #error::custom(e).with_span(#span))
+    })
+}
+
+/// A newtype read (`Container::newtype`): `only` by `read`, an expression
+/// of its type, the others their `place_default`.
+pub fn newtype_read(c: &Container, only: &Field, read: impl Fn(&Field) -> TokenStream2) -> TokenStream2 {
+    let members = c.fields().iter().map(|f| {
+        let member = &f.member;
+        let value = if f.member == only.member { read(f) } else { f.place_default() };
+        quote! { #member: #value }
+    });
+    quote! { ::core::result::Result::Ok(Self { #(#members),* }) }
+}
+
 /// The `where` clause of an impl: the type's own, and for each of its
 /// type parameters `bound` of it (`T: Read<'i, Json>`), or in place of
 /// those the container's `bound = "…"`.
@@ -1235,7 +1273,7 @@ mod tests {
     #[test]
     fn defaults_are_expressions() {
         let c = parsed("struct S { #[parso(default)] a: u8, #[parso(default = 8080)] b: u16, #[parso(default = Self::port())] c: u16 }", Fmt::Json);
-        let shown: Vec<String> = c.fields().iter().map(|f| f.absent().unwrap().to_string()).collect();
+        let shown: Vec<String> = c.fields().iter().map(|f| f.absent(false).unwrap().to_string()).collect();
         assert_eq!(shown, [":: core :: default :: Default :: default ()", "8080", "Self :: port ()"]);
     }
 
