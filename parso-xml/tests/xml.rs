@@ -255,7 +255,8 @@ fn first_drafts_are_rejected_by_the_checks() {
     assert_eq!(lexed[1].1, vec!['a', '/'], "{lexed:?}");
 
     // The shipped set, for contrast: all six checks pass.
-    assert!(Lexer::new('\t', ws(), parso_xml::regexes()).is_ok());
+    let emitted = parso_xml::lexer().expect("the checks re-run, Ok");
+    assert!(Lexer::new('\t', ws(), emitted.regexes().to_vec()).is_ok());
 }
 
 // ---------------------------------------------------------------------
@@ -1099,4 +1100,16 @@ fn external_fixtures_walk_every_tier() {
     // The corpus is non-trivial: both verdicts occur.
     assert!(accepted > 5, "accepted {accepted}");
     assert!(rejected >= 1, "rejected {rejected}");
+}
+
+/// The scanner↔parser bridge (C1) runs at every `Xml::new` — this
+/// format's mapping is declared (`terminal '<' = Lt; …`) and proved
+/// closed; the print spellings are derived from the rules, free
+/// vocabulary included (`\\`'s token is `LtSlash`, spelled `</`).
+#[test]
+fn the_bridge_proves_at_construction() {
+    let xml = parso_xml::Xml::new().expect("the bridge closes");
+    assert_eq!(xml.bridge().exact_spelling('\\'), Some("</"));
+    assert_eq!(xml.bridge().exact_spelling('?'), Some("/>"));
+    assert_eq!(xml.bridge().exact_spelling('W'), None);
 }

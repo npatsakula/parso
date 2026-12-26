@@ -146,21 +146,22 @@ lexer! {
     }
 }
 
-// Token-kind indices: the lexer's regex order, which is the DSL
-// declaration order (the differential suites pin this mapping).
-pub const K_WORD: usize = 0;
-pub const K_ENTITY: usize = 1;
-pub const K_EQ: usize = 2;
-pub const K_SLASH: usize = 3;
-pub const K_LT: usize = 4;
-pub const K_LTSLASH: usize = 5;
-pub const K_GT: usize = 6;
-pub const K_SLASHGT: usize = 7;
-pub const K_ATTRDQ: usize = 8;
-pub const K_ATTRSQ: usize = 9;
-pub const K_COMMENT: usize = 10;
-pub const K_CDATA: usize = 11;
-pub const K_PI: usize = 12;
+// Token-kind indices: the emitted ABI (xmllex's named consts, rung
+// 1) — patterns need const paths so the cast lives in each item;
+// the declaration order is pinned by the differential suites.
+pub const K_WORD: usize = xmllex::K_Word as usize;
+pub const K_ENTITY: usize = xmllex::K_Entity as usize;
+pub const K_EQ: usize = xmllex::K_Eq as usize;
+pub const K_SLASH: usize = xmllex::K_Slash as usize;
+pub const K_LT: usize = xmllex::K_Lt as usize;
+pub const K_LTSLASH: usize = xmllex::K_LtSlash as usize;
+pub const K_GT: usize = xmllex::K_Gt as usize;
+pub const K_SLASHGT: usize = xmllex::K_SlashGt as usize;
+pub const K_ATTRDQ: usize = xmllex::K_AttrDq as usize;
+pub const K_ATTRSQ: usize = xmllex::K_AttrSq as usize;
+pub const K_COMMENT: usize = xmllex::K_Comment as usize;
+pub const K_CDATA: usize = xmllex::K_Cdata as usize;
+pub const K_PI: usize = xmllex::K_PI as usize;
 
 /// The characters excluded from `Word` — tag punctuation (`<`, `>`,
 /// `/` — a Word containing `/` would eat the `/>` of a self-closing
@@ -170,107 +171,6 @@ pub const K_PI: usize = 12;
 pub const WORD_EXCLUDED: &[char] = &[
     '<', '>', '/', '&', '=', '"', '\'', ' ', '\t', '\n', '\r',
 ];
-
-/// The entity grammar shared by the `Entity` token and the attribute
-/// bodies: one of the five predefined names, or a decimal/hex
-/// character reference, between `&` and `;`.
-fn entity() -> Re<char> {
-    let digit = Re::set('0'..='9');
-    let hex = Re::set(('0'..='9').chain('a'..='f').chain('A'..='F'));
-    let body = Re::union_all([
-        Re::sym('#').concat(digit.plus()),
-        Re::string("#x".chars()).concat(hex.plus()),
-        Re::string("lt".chars()),
-        Re::string("gt".chars()),
-        Re::string("amp".chars()),
-        Re::string("quot".chars()),
-        Re::string("apos".chars()),
-    ]);
-    Re::sym('&').concat(body).concat(Re::sym(';'))
-}
-
-/// The XML token set as one runtime regex per token, mirroring the DSL
-/// above token for token — the runtime engine the differential suites
-/// race against.
-pub fn regexes() -> Vec<Re<char>> {
-    let word = Re::not_set(WORD_EXCLUDED.iter().copied()).plus();
-    let eq = Re::sym('=');
-    let slash = Re::sym('/');
-    let lt = Re::sym('<');
-    let lt_slash = Re::string("</".chars());
-    let gt = Re::sym('>');
-    let slash_gt = Re::string("/>".chars());
-    let attr = |quote: char| {
-        let plain = Re::not_set([quote, '<', '>', '&']);
-        Re::sym(quote)
-            .concat(plain.union(entity()).star())
-            .concat(Re::sym(quote))
-    };
-    // Comment bodies may not contain `--` (a trailing lone `-` is
-    // fine: `<!--a--->` is content `a-`), PI bodies may not contain
-    // `?>` (trailing `?` runs fine), CDATA bodies may not contain
-    // `]]>` (trailing `]` runs fine). The bodies are derived from the
-    // run DFAs, so they are exact — including the trailing runs before
-    // the close, which the textbook idioms miss (a `]*`-free body
-    // cannot end in `]` at all, silently rejecting legal content like
-    // `arr[1]`), and whose classic three-alternative form is
-    // *unsound*: with `]]` + a tail class that still admits `]`, the
-    // body can spell `]]]` then `>`, a `]]>` substring — exactly what
-    // construction check 5 reported, three drafts in a row, as `Cdata`
-    // plus the separator extending into `Cdata`. The run char leaves
-    // the tail class: `[^'>' ']']`, `[^'?' '>']`.
-    let comment_body = Re::not_set(['-'])
-        .union(Re::sym('-').concat(Re::not_set(['-'])));
-    let comment = Re::string("<!--".chars())
-        .concat(comment_body.star())
-        .concat(Re::sym('-').opt())
-        .concat(Re::string("-->".chars()));
-    let bracket = Re::sym(']');
-    let cdata_body = Re::not_set([']'])
-        .union(bracket.clone().concat(Re::not_set([']'])))
-        .union(
-            bracket
-                .clone()
-                .concat(bracket.clone())
-                .concat(bracket.clone().star())
-                .concat(Re::not_set(['>', ']'])),
-        );
-    let cdata = Re::string("<![CDATA[".chars())
-        .concat(cdata_body.star())
-        .concat(bracket.clone().opt())
-        .concat(bracket.star())
-        .concat(Re::string("]]>".chars()));
-    let q = Re::sym('?');
-    let pi_body = Re::not_set(['?']).union(
-        q.clone()
-            .concat(q.clone().star())
-            .concat(Re::not_set(['?', '>'])),
-    );
-    let pi = Re::string("<?".chars())
-        .concat(pi_body.star())
-        .concat(q.star())
-        .concat(Re::string("?>".chars()));
-    vec![
-        word,
-        entity(),
-        eq,
-        slash,
-        lt,
-        lt_slash,
-        gt,
-        slash_gt,
-        attr('"'),
-        attr('\''),
-        comment,
-        cdata,
-        pi,
-    ]
-}
-
-/// The XML whitespace: the four literal characters.
-pub fn whitespace() -> Re<char> {
-    Re::set([' ', '\t', '\n', '\r'])
-}
 
 /// The batch producer for the event walk: the emitted scanner (baked
 /// tables, zero construction), mapped to spans. The enum's declaration
@@ -282,7 +182,7 @@ fn emitted_spans(input: &str) -> Result<Vec<Spanned>, Error> {
         .map(|v| {
             v.into_iter()
                 .map(|(k, r)| Spanned {
-                    kind: k as usize,
+                    kind: k.kind_index() as usize,
                     start: r.start,
                     len: r.end - r.start,
                 })
@@ -291,10 +191,14 @@ fn emitted_spans(input: &str) -> Result<Vec<Spanned>, Error> {
         .map_err(Error::from_lex)
 }
 
-/// Constructs the XML lexer at runtime, running the six reversible
-/// lexer checks — the same checks `lexer!` ran at compile time.
+/// Constructs the XML lexer — the DSL's own emission, built from
+/// the same parsed rules the six reversible-lexer construction
+/// checks validated at expansion (the checks re-run,
+/// deterministically Ok). The rule list has ONE source: the
+/// `lexer!` invocation — the hand `Re<char>` mirror this delegate
+/// replaced was this format's copy of the bridge's facts.
 pub fn lexer() -> Result<Lexer<char>, LexCtorError> {
-    Lexer::new('\t', whitespace(), regexes())
+    xmllex::lexer()
 }
 
 // The element-structure grammar: mixed content as a nil/cons list over
@@ -317,6 +221,18 @@ grammar! {
         label Comment = "a comment";
         label Cdata = "a CDATA section";
         label PI = "a processing instruction";
+        // The scanner↔parser bridge (C1): every exact terminal linked
+        // to the token that produces it. The vocabulary is free —
+        // `</` is the grammar's `\`, `/>` its `?`, a text `/` its
+        // `/` — and first-char equality is deliberately NOT a
+        // check (`Lt`/`LtSlash` share `<`, `Slash`/`SlashGt` share
+        // `/`); the closure proof runs on kinds, not bytes.
+        terminal '<' = Lt;
+        terminal '\\' = LtSlash;
+        terminal '?' = SlashGt;
+        terminal '>' = Gt;
+        terminal '=' = Eq;
+        terminal '/' = Slash;
 
         rule document {
             misc element misc = "document",
@@ -392,33 +308,63 @@ fn convert(t: &XmlTok<'_>) -> &'static str {
     }
 }
 
-/// Maps byte-engine spans to CFG tokens: payloads for the seven
-/// text-bearing kinds, exact characters for the six punctuation
-/// tokens — one terminal per token, spelled however the grammar's
-/// vocabulary likes (the way json maps its `true` token to `t`):
-/// `</` is the grammar's `\`, a text `/` its `/`, `/>` its `?`.
-fn map_tokens<'a>(input: &'a str, spans: &[Spanned]) -> Vec<Tok<char, XmlTok<'a>>> {
-    spans
-        .iter()
-        .map(|s| {
+impl Xml {
+    /// Maps byte-engine spans to CFG tokens through the PROVED
+    /// bridge. The dispatch is on the EMITTED KIND ENUM — one
+    /// variant per token, total by macro construction — so a token
+    /// added to the lexer is a COMPILE ERROR here until this facade
+    /// grows its arm (never a string match on payload names, never
+    /// a catch-all: the old `_ => Tok::Exact('?')` folded `SlashGt`
+    /// and any lexer-grown kind into `/>`'s stand-in). Payload arms
+    /// build this facade's own exhaustive `XmlTok`; the exact arms
+    /// take their char from the BRIDGE's proved kind→terminal data —
+    /// the grammar's free vocabulary (`</` is its `\`, `/>` its
+    /// `?`) is never spelled in code. Published for benchmarks and
+    /// direct use.
+    pub fn map_tokens<'a>(
+        &self,
+        input: &'a str,
+        spans: &[Spanned],
+    ) -> Result<Vec<Tok<char, XmlTok<'a>>>, Error> {
+        use parso_core::compat::Term;
+        use xmllex::XmlLex as K;
+        let mut out = Vec::with_capacity(spans.len());
+        for s in spans {
             let text = &input[s.start..s.start + s.len];
-            match s.kind {
-                K_WORD => Tok::Payload(XmlTok::Word(text)),
-                K_ENTITY => Tok::Payload(XmlTok::Entity(text)),
-                K_ATTRDQ => Tok::Payload(XmlTok::AttrDq(text)),
-                K_ATTRSQ => Tok::Payload(XmlTok::AttrSq(text)),
-                K_COMMENT => Tok::Payload(XmlTok::Comment(text)),
-                K_CDATA => Tok::Payload(XmlTok::Cdata(text)),
-                K_PI => Tok::Payload(XmlTok::PI(text)),
-                K_EQ => Tok::Exact('='),
-                K_SLASH => Tok::Exact('/'),
-                K_LT => Tok::Exact('<'),
-                K_LTSLASH => Tok::Exact('\\'),
-                K_GT => Tok::Exact('>'),
-                _ => Tok::Exact('?'),
-            }
-        })
-        .collect()
+            // the kind is inside the proved mapping (the bridge's
+            // own totality — kinds beyond it cannot come from the
+            // scanner this handle lexed with)
+            let term = self.bridge.term_of(s.kind).ok_or_else(|| {
+                Error::custom(format!(
+                    "token kind {} is outside the proved bridge",
+                    s.kind
+                ))
+            })?;
+            let t = match xmllex::kind_of(s.kind) {
+                K::Word => Tok::Payload(XmlTok::Word(text)),
+                K::Entity => Tok::Payload(XmlTok::Entity(text)),
+                K::AttrDq => Tok::Payload(XmlTok::AttrDq(text)),
+                K::AttrSq => Tok::Payload(XmlTok::AttrSq(text)),
+                K::Comment => Tok::Payload(XmlTok::Comment(text)),
+                K::Cdata => Tok::Payload(XmlTok::Cdata(text)),
+                K::PI => Tok::Payload(XmlTok::PI(text)),
+                K::Eq | K::Slash | K::Lt | K::LtSlash | K::Gt
+                | K::SlashGt => match term {
+                    Term::Exact(c) => Tok::Exact(*c),
+                    Term::Payload(_) => {
+                        return Err(Error::custom(format!(
+                            "kind {} is declared exact in the \
+                             bridge but carries a payload — the \
+                             declarations drifted from the facade",
+                            s.kind
+                        )))
+                    }
+                },
+            };
+            out.push(t);
+        }
+        Ok(out)
+    }
 }
 
 /// Renders an LR failure in the house format: the byte offset of the
@@ -474,6 +420,11 @@ pub struct Xml {
     byte_lexer: ByteLexer,
     grammar: Grammar<char, &'static str, &'static str, &'static str, &'static str>,
     lr: Option<parso_core::lr::Lr<char, &'static str, &'static str, &'static str>>,
+    /// The PROVED scanner↔parser bridge (C1): kind↔terminal bijection
+    /// plus derived print spellings, closed at construction — a
+    /// drifted mapping is a construction failure, never a silent
+    /// misparse (`</` lexed but read as `?`'s stand-in, say).
+    bridge: parso_core::compat::Bridge<&'static str>,
     max_depth: u32,
 }
 
@@ -498,14 +449,36 @@ impl Xml {
         grammar
             .validate(&"document")
             .map_err(|e| Error::custom(format!("grammar failed: {e}")))?;
+        // The closure proof (C1): the declared mapping vs the runtime
+        // lexer's rules and the grammar's vocabulary — bijection both
+        // directions, every exact terminal's spelling derived from
+        // its rule (`LtSlash` prints "</", the grammar's `\`).
+        let bridge = parso_core::compat::Bridge::new(
+            &grammar,
+            lexer.regexes(),
+            &xml_grammar::TERMINALS,
+            &xml_grammar::TERMINAL_KINDS,
+        )
+        .map_err(|e| {
+            Error::custom(format!("scanner↔parser bridge failed: {e}"))
+        })?;
         let lr = parso_core::lr::Lr::try_compile(&grammar, &"document");
         Ok(Xml {
             lexer,
             byte_lexer,
             grammar,
             lr,
+            bridge,
             max_depth,
         })
+    }
+
+    /// The PROVED scanner↔parser bridge — kind→terminal lookup and
+    /// the rule-derived print spellings, for consumers and tests.
+    pub fn bridge(
+        &self,
+    ) -> &parso_core::compat::Bridge<&'static str> {
+        &self.bridge
     }
 
     /// The byte-level token stream: spans and offsets are bytes.
@@ -567,7 +540,7 @@ impl Xml {
         input: &'a str,
     ) -> Result<Ast<XmlTok<'a>, &'static str, &'static str>, Error> {
         let spans = self.lex(input)?;
-        let tokens = map_tokens(input, &spans);
+        let tokens = self.map_tokens(input, &spans)?;
         let mut asts = match &self.lr {
             Some(lr) => match lr.parse(&convert, &tokens) {
                 Ok(ast) => vec![ast],

@@ -324,6 +324,14 @@ impl Json {
 
     /// Lexes and parses a whole document to the named-AST form (the
     /// deserialization-free half of [`Json::parse`]).
+    /// The PROVED scanner↔parser bridge — kind→terminal lookup and
+    /// the rule-derived print spellings, for consumers and tests.
+    pub fn bridge(
+        &self,
+    ) -> &parso_core::compat::Bridge<&'static str> {
+        &self.bridge
+    }
+
     pub fn parse_ast<'a>(
         &self,
         input: &'a str,
@@ -382,41 +390,46 @@ impl Json {
 }
 
 impl Json {
-    /// Spans → grammar tokens, through the PROVED bridge: the
-    /// kind→terminal half is `self.bridge` (no hand-mapped chars, no
-    /// kind numbers, **no catch-all** — a kind outside the bridge is
-    /// a construction failure, caught at [`Json::new`]). The one
-    /// format-owned step left is the payload constructor: this
-    /// facade's own `JsonTok` (exhaustive over its variants, so a
-    /// new payload kind is a compile error here, not a silent
-    /// neighbor). Published for benchmarks and direct use.
+    /// Spans → grammar tokens, through the PROVED bridge. The
+    /// dispatch is on the EMITTED KIND ENUM — one variant per token,
+    /// total by macro construction — so a token added to the lexer
+    /// is a COMPILE ERROR here until this facade grows its arm
+    /// (never a string match on payload names, never a catch-all:
+    /// the retired `_ => Tok::Exact('n')` arm would have parsed a
+    /// lexer-grown kind as null). The exact arms take their char
+    /// from the BRIDGE's proved kind→terminal data — the grammar's
+    /// vocabulary (`'t'` for the `true` token) is never spelled in
+    /// code. Published for benchmarks and direct use.
     pub fn map_tokens<'a>(
         &self,
         input: &'a str,
         spans: &[Spanned],
     ) -> Result<Vec<Tok<char, JsonTok<'a>>>, Error> {
+        use jsontok::JsonTok as K;
         use parso_core::compat::Term;
         let mut out = Vec::with_capacity(spans.len());
         for s in spans {
+            let text = &input[s.start..s.start + s.len];
+            // the kind is inside the proved mapping (the bridge's
+            // own totality)
             let term = self.bridge.term_of(s.kind).ok_or_else(|| {
                 Error::custom(format!(
                     "token kind {} is outside the proved bridge",
                     s.kind
                 ))
             })?;
-            let t = match term {
-                Term::Exact(c) => Tok::Exact(*c),
-                Term::Payload(name) => match *name {
-                    "Str" => Tok::Payload(JsonTok::Str(
-                        &input[s.start..s.start + s.len],
-                    )),
-                    "Num" => Tok::Payload(JsonTok::Num(
-                        &input[s.start..s.start + s.len],
-                    )),
-                    other => {
+            let t = match jsontok::kind_of(s.kind) {
+                K::Str => Tok::Payload(JsonTok::Str(text)),
+                K::Num => Tok::Payload(JsonTok::Num(text)),
+                K::LBrace | K::RBrace | K::LBracket | K::RBracket
+                | K::Comma | K::Colon | K::True | K::False
+                | K::Null => match term {
+                    Term::Exact(c) => Tok::Exact(*c),
+                    Term::Payload(_) => {
                         return Err(Error::custom(format!(
-                            "token kind {} (`{other}`) carries text \
-                             but this facade builds no payload for it",
+                            "kind {} is declared exact in the \
+                             bridge but carries a payload — the \
+                             declarations drifted from the facade",
                             s.kind
                         )))
                     }
