@@ -358,6 +358,24 @@ fn escape_check(
     }
 }
 
+/// A rung of the structural arm's ladder: as `escape_check`, leaving
+/// the rung (`'one`) and not the scan, so the arm can ask the byte
+/// after the escape itself.
+fn escape_step(
+    cond: TokenStream2,
+    mark: &TokenStream2,
+    var: &TokenStream2,
+    advance: TokenStream2,
+) -> TokenStream2 {
+    quote! {
+        if #cond {
+            #mark
+            #var += #advance;
+            break 'one;
+        }
+    }
+}
+
 /// The escape ladder — the one emitter for the escape dispatch: on
 /// the escape mark, try each rung (simple follows, hex runs), then
 /// take the site's tail. The structural arm's tail re-verifies the
@@ -817,12 +835,11 @@ pub(super) fn structural_arm_code(
                             Escape::Simple(f) => {
                                 let m =
                                     class_matches(f, quote! { bytes[j + 1] });
-                                checks.push(escape_check(
+                                checks.push(escape_step(
                                     quote! { j + 1 < bytes.len() && #m },
                                     &mark,
                                     &var,
                                     quote! { 2 },
-                                    "scan",
                                 ));
                             }
                             Escape::Hex {
@@ -836,7 +853,7 @@ pub(super) fn structural_arm_code(
                                     digits,
                                     quote! { bytes[j + 2 + k] },
                                 );
-                                checks.push(escape_check(
+                                checks.push(escape_step(
                                     quote! {
                                         j + 2 + #n <= bytes.len()
                                             && bytes[j + 1] == #mk
@@ -845,7 +862,6 @@ pub(super) fn structural_arm_code(
                                     &mark,
                                     &var,
                                     quote! { 2 + #n },
-                                    "scan",
                                 ));
                             }
                         }
@@ -870,7 +886,26 @@ pub(super) fn structural_arm_code(
                             ),
                         );
                     };
-                    escape_ladder(&var, e0, &checks, tail)
+                    // An escape is most often followed by another
+                    // (`\uXXXX` text is one a character), and going
+                    // back to the body skip to be handed the same
+                    // byte is a call a character; so the byte after
+                    // an escape is asked here, and only one that
+                    // isn't the mark goes back.
+                    quote! {
+                        if bytes[j] == #e0 {
+                            'esc: loop {
+                                'one: {
+                                    #(#checks)*
+                                    #tail
+                                }
+                                if j < bytes.len() && bytes[j] == #e0 {
+                                    continue 'esc;
+                                }
+                                continue 'scan;
+                            }
+                        }
+                    }
                 }
                 None => quote! {},
             };

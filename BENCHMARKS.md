@@ -2452,3 +2452,72 @@ both the price of finding a number and then reading it; a conversion in the scan
 own pass is the rung that would take it and isn't this one. `twitterescaped` at
 0.95, where a `\u` still costs about three and a half nanoseconds, a
 `char` pushed each.
+
+## Indents (2026-11-13, M4 Max, parso-plan-lab)
+
+Two things the batch scan did a byte at a time or a call at a time, found by asking
+what the corpus is made of: `citm_catalog` is 71% whitespace in runs of 17 to 29,
+`mesh.pretty` 52% in runs of 10, `twitter` 26%, `github_events` 18%, `mesh` and
+`random` 10% in gaps of one byte, and `canada`, `numbers` and `twitterescaped` have
+none; and `twitterescaped` is `\uXXXX` a character, each sending the string arm back to
+`find_any_of` to be handed the byte it stood on. The rule was the house one: kept only
+if no document is slower past the base's layout spread. Everything is `ab.py` against
+37339aa, four layouts, 3 rounds of 15 passes, median layout, MB/s; `scan` is the scan
+alone and `typed` the derived read.
+
+**What is kept.** A string's escapes are chained: after an escape the arm asks the next
+byte itself, and only one that isn't the mark goes back to the body skip. And where a
+space and a line end are both whitespace the scan is emitted twice, `__structural_plain`
+with the table loop it had and `__structural_indented`, which takes one byte by the
+table, a second, and then eight spaces at a compare; `structural` asks a document of a
+kilobyte or more for its first line end within 64 bytes and runs the second when two
+spaces follow it. Each is `#[inline(never)]`.
+
+| document | scan, base | scan | Δ (spread) | typed, base | typed | Δ (spread) |
+|---|---:|---:|---:|---:|---:|---:|
+| `twitter` | 3,222 | 3,354 | +4.1% (5.4%) | 1,945 | 1,990 | +2.3% (1.6%) |
+| `twitterescaped` | 1,954 | 2,728 | +39.6% (3.2%) | 1,206 | 1,467 | +21.6% (1.9%) |
+| `citm_catalog` | 2,782 | 4,117 | +48.0% (7.1%) | 1,904 | 2,467 | +29.6% (5.3%) |
+| `canada` | 2,772 | 2,746 | −0.9% (1.2%) | 680 | 680 | −0.1% (0.4%) |
+| `numbers` | 2,266 | 2,266 | +0.0% (1.1%) | 906 | 906 | +0.0% (0.9%) |
+| `mesh` | 1,990 | 1,986 | −0.2% (2.1%) | 882 | 878 | −0.4% (1.4%) |
+| `mesh.pretty` | 2,450 | 2,595 | +5.9% (3.4%) | 1,294 | 1,337 | +3.3% (2.3%) |
+| `github_events` | 3,557 | 3,561 | +0.1% (0.5%) | 2,220 | 2,236 | +0.7% (3.7%) |
+| `random` | 2,308 | 2,300 | −0.3% (2.4%) | 846 | 840 | −0.7% (0.7%) |
+
+`random` typed stands at its spread, not past it; in three runs of that document alone
+before the scans were put out of line it read −0.5%, +0.1% and −1.1%, and in two after,
++0.0% and −0.2%. It has no escape and no indent, so what runs for it is the scan it had
+at another address. `github_events` is indented by two spaces under a `[`, most of its
+whitespace the one byte after a colon, and gains nothing. Against serde_json, taking the
+last section's ratios times these, not a run of its own: `twitterescaped` 0.95 to about
+1.16, `citm_catalog` 1.14 to about 1.48, `mesh.pretty` 0.93 to about 0.96.
+
+**Why two scans.** The skip in the one scan, four shapes, each losing on documents it
+has nothing to do for:
+
+| shape | `citm_catalog` scan | `mesh` scan, typed | `random` scan, typed | `canada` scan, typed |
+|---|---:|---:|---:|---:|
+| A: a byte, a byte, then words; one scan | +50.7% | −3.2% (1.0%), −2.3% (1.1%) | −3.2% (1.8%), −0.6% (2.3%) | −0.6% (1.4%), −0.5% (0.9%) |
+| B: the word step inside the table loop | +46.1% | −10.5% (2.4%), −5.2% (0.6%) | −10.4% (2.0%), −3.1% (2.1%) | not run |
+| C: `\n` asked first, words in a function out of line | +38.9% | −20.3% (4.7%), −11.3% (2.0%) | −24.0% (2.8%), −11.6% (6.4%) | −18.6% (0.8%), −5.4% (2.2%) |
+| C inline: `\n` asked first, words in place | +48.6% | −17.1% (5.2%), −8.3% (1.5%) | −24.0% (1.8%), −10.2% (0.5%) | −11.3% (1.4%), −3.9% (0.9%) |
+
+A is the shape kept, in a scan of its own. For a gap of one byte it makes the same two
+tests the table loop makes, and `mesh` still read 2% to 3% slower with it in the one
+scan, in two runs; `canada` has no whitespace at all and lost 11% to 19% to a compare
+before the loop. So the loss is not the work added but what the loop becomes with it,
+and no shape was found that left it alone. Two scans cost the size of one more, and a
+document that begins compact and turns indented reads at the old speed, as does one
+under a kilobyte.
+
+**Receipts.** `both_scans_are_the_table_engines` in parso-json's suite: 6,000 token
+soups of 1,100 bytes behind a head that picks one scan and behind one of the same
+length that picks the other, indents of 0 to 40 spaces with tabs and `\r\n`, escapes
+chained one to four, wrong ones and ones cut by an end left anywhere past the first
+kilobyte, each scan held to the table engine's spans, kinds and error and to the other.
+The macro tests pin two scans where a space and a line end are whitespace, one where
+either is missing, and the question as spelled, since which scan ran can't be seen from
+outside. Fifteen seeded mutants: six in the word loop, five in the choice, four in the
+chain; thirteen caught at first, and the two that sent every document or none to the
+indented scan lived until the question was pinned.

@@ -939,3 +939,84 @@ fn string_bodies_decode_as_serde_json_decodes_them() {
         assert_eq!(parso_json::unescape_value(body).unwrap_err().to_string(), why, "{body}");
     }
 }
+
+/// The scan is emitted twice, one stepping over an indent eight spaces at a compare, and
+/// which runs is asked of a document's first line end. Both are held here to the table
+/// engine, on the same token soup behind a head that picks the one and behind a head of
+/// the same length that picks the other: indents of nothing to forty spaces, tabs and
+/// `\r\n` among them, strings whose escapes follow one another, escapes that are wrong
+/// and escapes cut by the end, which is left anywhere past the first kilobyte so the
+/// last word of an indent is every length.
+#[test]
+fn both_scans_are_the_table_engines() {
+    let json = json();
+    let engine = json.lexer().compile_bytes().unwrap();
+    let mut rng = Lcg(0x5eed_1de7);
+    let (mut indented, mut refused) = (0, 0);
+    for case in 0..6_000 {
+        let mut body = String::new();
+        while body.len() < 1_100 {
+            match rng.next(12) {
+                0..=2 => {
+                    body.push('\n');
+                    for _ in 0..rng.next(41) {
+                        body.push(' ');
+                    }
+                    match rng.next(8) {
+                        0 => body.push('\t'),
+                        1 => body.push_str("\r\n"),
+                        _ => {}
+                    }
+                }
+                3 => body.push(' '),
+                4..=6 => body.push_str(["{", "}", "[", "]", ",", ":"][rng.next(6)]),
+                7 if rng.next(300) == 0 => body.push_str(["1e", "tru", "-", "?"][rng.next(4)]),
+                7 => body.push_str(["true", "false", "null", "0", "-12.5e3", "17"][rng.next(6)]),
+                _ => {
+                    body.push('"');
+                    for _ in 0..rng.next(6) {
+                        match rng.next(10) {
+                            0..=3 => body.push_str(["a", "indent", "é", "  ", "x y z, w"][rng.next(5)]),
+                            4..=5 => body.push_str(["\\n", "\\\\", "\\\"", "\\/", "\\t"][rng.next(5)]),
+                            6..=8 => {
+                                for _ in 0..1 + rng.next(4) {
+                                    body.push_str(["\\u00e9", "\\uD83D", "\\uDE00", "\\uffff"][rng.next(4)]);
+                                }
+                            }
+                            _ if rng.next(60) == 0 => body.push_str(["\\q", "\\u12G4", "\\u12", "\\", "\n"][rng.next(5)]),
+                            _ => {}
+                        }
+                    }
+                    body.push('"');
+                }
+            }
+        }
+        if case % 3 == 0 {
+            let mut cut = 1_024 + rng.next(body.len() - 1_024);
+            while !body.is_char_boundary(cut) {
+                cut += 1;
+            }
+            body.truncate(cut);
+        }
+        let mut verdicts = Vec::new();
+        for head in ["[\n  ", "[\n\t "] {
+            let doc = format!("{head}{body}");
+            let (ours, theirs) = (parso_json::scan_structural(&doc), engine.lex_str(&doc));
+            match (&ours, &theirs) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.kinds.len(), b.len(), "count on {doc:?}");
+                    for ((&(start, end), &kind), y) in a.spans.iter().zip(&a.kinds).zip(b) {
+                        assert_eq!((kind as usize, start as usize, (end - start) as usize), (y.kind, y.start, y.len), "{doc:?}");
+                    }
+                }
+                (Err(a), Err(b)) => assert_eq!(a, b, "error on {doc:?}"),
+                _ => panic!("verdict on {doc:?}: {:?} and {:?}", ours.as_ref().map(|s| s.kinds.len()), theirs.as_ref().map(Vec::len)),
+            }
+            verdicts.push(ours.map(|s| (s.spans, s.kinds)).map_err(|e| e.offset));
+        }
+        assert_eq!(verdicts[0], verdicts[1], "the two scans on {body:?}");
+        indented += 1;
+        refused += verdicts[0].is_err() as usize;
+    }
+    assert!(indented == 6_000 && refused > 1_000 && refused < 5_000, "{refused} refused");
+}

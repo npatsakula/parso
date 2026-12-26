@@ -579,6 +579,43 @@ fn ws_skip_code(
     }
 }
 
+/// The whitespace skip of the batch scan where a space is whitespace:
+/// one byte by the table, a second, and only then an indent taken eight
+/// spaces at a compare, with the table loop for what is left.
+///
+/// A pretty-printed document is mostly indents (`citm_catalog` is 71%
+/// whitespace in runs of 17 to 29, `mesh.pretty` 52% in runs of 10), and
+/// the table loop steps over them a byte at a time. A gap of one byte,
+/// the space after a colon or a comma, never reaches the word loop, and
+/// a document with no whitespace pays the first test alone, which it
+/// paid before. Even so it cost documents with nothing to skip a few
+/// percent as the only scan, and three other shapes cost more, so it is
+/// emitted as a scan of its own (BENCHMARKS.md, "Indents").
+fn indent_skip_code(pos: TokenStream2) -> TokenStream2 {
+    quote! {
+        if #pos < bytes.len() && WS[bytes[#pos] as usize] {
+            #pos += 1;
+            if #pos < bytes.len() && WS[bytes[#pos] as usize] {
+                #pos += 1;
+                const SPACES: u64 = 0x2020_2020_2020_2020;
+                while let ::core::option::Option::Some(word) = bytes.get(#pos..#pos + 8) {
+                    let word: [u8; 8] = word.try_into().expect("eight bytes");
+                    let other = u64::from_le_bytes(word) ^ SPACES;
+                    if other == 0 {
+                        #pos += 8;
+                    } else {
+                        #pos += (other.trailing_zeros() / 8) as usize;
+                        break;
+                    }
+                }
+                while #pos < bytes.len() && WS[bytes[#pos] as usize] {
+                    #pos += 1;
+                }
+            }
+        }
+    }
+}
+
 /// The whitespace must be a plain character set; its smallest character
 /// is the separator the construction checks need.
 fn ws_chars(expr: &Expr) -> syn::Result<Vec<char>> {
@@ -1261,6 +1298,10 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
         ws_skip_code(&runtime, ws_all_ascii, quote! { *pos });
     let structural_ws_skip =
         ws_skip_code(&runtime, ws_all_ascii, quote! { i });
+    // A second scan for a document that is indented, chosen by its first
+    // line end; see `indent_skip_code`.
+    let structural_indent_skip = (ws_bytes.contains(&b' ') && ws_bytes.contains(&b'\n'))
+        .then(|| indent_skip_code(quote! { i }));
 
     // -----------------------------------------------------------------
     // The structural template: when the whole grammar is strictly
@@ -1339,7 +1380,90 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                     .map(|b| b as u8)
                     .collect();
                 let starts_set = byte_set_expr(&runtime, starts);
+                let scan_fn = |name: &str, ws_skip: &TokenStream2| {
+                    let name = format_ident!("{}", name);
+                    quote! {
+                        // Out of line: inlined into the one that
+                        // chooses, the two scans share a frame and
+                        // neither is the loop it was alone.
+                        #[inline(never)]
+                        fn #name(
+                            input: &str,
+                        ) -> ::core::result::Result<
+                            Structural,
+                            #runtime::lex::LexError,
+                        > {
+                            let bytes = input.as_bytes();
+                            let mut out = ::std::vec::Vec::with_capacity(
+                                bytes.len() / 3 + 1,
+                            );
+                            // One byte per token — the dense grammars
+                            // (json: a token every ~1.6 bytes) blow the
+                            // spans heuristic and pay a mid-scan realloc
+                            // otherwise; a full-length reserve is one
+                            // byte of input per byte of input and never
+                            // grows.
+                            let mut kinds = ::std::vec::Vec::with_capacity(
+                                bytes.len(),
+                            );
+                            let mut i = 0usize;
+                            'outer: while i < bytes.len() {
+                                #ws_skip
+                                if i >= bytes.len() {
+                                    break;
+                                }
+                                let start = i;
+                                match bytes[i] {
+                                    #(#arm_code)*
+                                    _ => {
+                                        const STARTS: #runtime::lex::ByteSet =
+                                            #starts_set;
+                                        return ::core::result::Result::Err(
+                                            #runtime::lex::LexError {
+                                                offset: start,
+                                                expected: #runtime::lex::Expected::Bytes(STARTS),
+                                                found: ::core::option::Option::Some(bytes[start]),
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            ::core::result::Result::Ok(Structural {
+                                spans: out,
+                                kinds,
+                            })
+                        }
+                    }
+                };
+                let plain = scan_fn("__structural_plain", &structural_ws_skip);
+                // The same scan twice where an indent can be skipped by
+                // the word: the skip costs the scan of a document with
+                // one space a gap or none whatever its shape
+                // (BENCHMARKS.md, "Indents"), so which scan runs is asked
+                // of the document, once, at its first line end. A
+                // document under a kilobyte isn't asked. The two differ
+                // in how whitespace is stepped over and in nothing a
+                // caller can see.
+                let (indented, choose) = match &structural_indent_skip {
+                    ::core::option::Option::Some(skip) => (
+                        scan_fn("__structural_indented", skip),
+                        quote! {
+                            let bytes = input.as_bytes();
+                            if bytes.len() >= 1024
+                                && let ::core::option::Option::Some(p) =
+                                    bytes[..64].iter().position(|&b| b == b'\n')
+                                && bytes[p + 1] == b' '
+                                && bytes[p + 2] == b' '
+                            {
+                                return __structural_indented(input);
+                            }
+                        },
+                    ),
+                    ::core::option::Option::None => (quote! {}, quote! {}),
+                };
                 quote! {
+                    #plain
+                    #indented
                     /// simdjson-style stage 1 for this grammar (the
                     /// shape gate ran at compile time), emitted as
                     /// code — constant arms, no descriptor to
@@ -1356,45 +1480,8 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                         Structural,
                         #runtime::lex::LexError,
                     > {
-                        let bytes = input.as_bytes();
-                        let mut out = ::std::vec::Vec::with_capacity(
-                            bytes.len() / 3 + 1,
-                        );
-                        // One byte per token — the dense grammars
-                        // (json: a token every ~1.6 bytes) blow the
-                        // spans heuristic and pay a mid-scan realloc
-                        // otherwise; a full-length reserve is one
-                        // byte of input per byte of input and never
-                        // grows.
-                        let mut kinds = ::std::vec::Vec::with_capacity(
-                            bytes.len(),
-                        );
-                        let mut i = 0usize;
-                        'outer: while i < bytes.len() {
-                            #structural_ws_skip
-                            if i >= bytes.len() {
-                                break;
-                            }
-                            let start = i;
-                            match bytes[i] {
-                                #(#arm_code)*
-                                _ => {
-                                    const STARTS: #runtime::lex::ByteSet =
-                                        #starts_set;
-                                    return ::core::result::Result::Err(
-                                        #runtime::lex::LexError {
-                                            offset: start,
-                                            expected: #runtime::lex::Expected::Bytes(STARTS),
-                                            found: ::core::option::Option::Some(bytes[start]),
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                        ::core::result::Result::Ok(Structural {
-                            spans: out,
-                            kinds,
-                        })
+                        #choose
+                        __structural_plain(input)
                     }
                 }
             },
@@ -4406,6 +4493,41 @@ mod plan_attr_tests {
         assert!(out.contains("pub const S_Open : & str = \"<\" ;"), "{out}");
         assert!(out.contains("pub const S_Close : & str = \"/>\" ;"), "{out}");
         assert!(!out.contains("const S_Name"), "{out}");
+    }
+
+    /// Where a space and a line end are both whitespace the scan is
+    /// emitted twice, the second with an indent taken by the word, and
+    /// `structural` asks a document of a kilobyte which it is; where
+    /// either is missing there is one scan and nothing asked. A string's
+    /// escapes are chained in each.
+    #[test]
+    fn an_indented_document_has_a_scan_of_its_own() {
+        let lexer = |ws: TokenStream2| {
+            expand(quote! {
+                T { ws = #ws; Str = '"' ([^'"' '\\'] | '\\' ['"' '\\' 'n'])* '"'; Comma = ','; Open = '['; Close = ']'; }
+            })
+        };
+        let out = lexer(quote! { [' ' '\n' '\t'] });
+        assert_eq!(out.matches("fn __structural_plain").count(), 1, "{out}");
+        assert_eq!(out.matches("fn __structural_indented").count(), 1, "{out}");
+        assert_eq!(out.matches("0x2020_2020_2020_2020").count(), 1, "{out}");
+        assert_eq!(out.matches("# [inline (never)] fn __structural_").count(), 2, "{out}");
+        assert!(out.contains("bytes . len () >= 1024"), "{out}");
+        // Which scan runs can't be seen from outside, so the question is
+        // pinned as it is spelled.
+        assert!(
+            out.contains(
+                "bytes [.. 64] . iter () . position (| & b | b == b'\\n') && bytes [p + 1] == b' ' && bytes [p + 2] == b' ' { return __structural_indented (input) ; }"
+            ),
+            "{out}"
+        );
+        assert_eq!(out.matches("continue 'esc").count(), 2, "{out}");
+        for ws in [quote! { [' ' '\t'] }, quote! { ['\n' '\t'] }] {
+            let out = lexer(ws);
+            assert_eq!(out.matches("fn __structural_plain").count(), 1, "{out}");
+            assert!(!out.contains("__structural_indented") && !out.contains("0x2020"), "{out}");
+            assert_eq!(out.matches("continue 'esc").count(), 1, "{out}");
+        }
     }
 
     fn numbers(attr: TokenStream2) -> String {
