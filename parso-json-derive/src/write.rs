@@ -186,8 +186,11 @@ fn write_expr(val: TokenStream2, ty: &syn::Type) -> TokenStream2 {
         "i8" | "i16" | "i32" | "i64" | "isize" => quote! {{
             #KRATE::__private::write_i64(out, *#val as i64);
         }},
-        "f32" | "f64" => quote! {{
-            #KRATE::__private::write_f64(out, *#val as f64)?;
+        "f32" => quote! {{
+            #KRATE::__private::write_f32(out, *#val)?;
+        }},
+        "f64" => quote! {{
+            #KRATE::__private::write_f64(out, *#val)?;
         }},
         "bool" => quote! {{
             out.push_str(if *#val { "true" } else { "false" });
@@ -231,10 +234,7 @@ fn write_expr(val: TokenStream2, ty: &syn::Type) -> TokenStream2 {
             };
             let elem = write_expr(quote! { v }, inner);
             quote! {{
-                out.reserve(
-                    (#val).len()
-                        .saturating_mul(#KRATE::__private::RECORD_HINT),
-                );
+                out.reserve(#KRATE::__private::room(&(#val)[..]));
                 #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::LBracket);
                 let mut first = true;
                 for v in #val {

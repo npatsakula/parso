@@ -294,7 +294,10 @@ fn visit_num<'de, V: Visitor<'de>>(
             visitor.visit_i64(x)
         }
     } else {
-        visitor.visit_f64(crate::number::parse_f64(t).unwrap_or(f64::NAN))
+        match crate::number::parse_f64(t) {
+            Some(x) => visitor.visit_f64(x),
+            None => Err(Error::custom(format!("{t} is out of range of f64"))),
+        }
     }
 }
 

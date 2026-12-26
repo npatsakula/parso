@@ -3,8 +3,9 @@
 
 use crate::{Error, Result};
 
-/// A JSON number's text as an `f64`, correctly rounded: `None` only for
-/// text `str::parse` refuses too, which the lexer's `Num` never is.
+/// A JSON number's text as an `f64`, correctly rounded: `None` for text
+/// `str::parse` refuses, which the lexer's `Num` never is, and for a
+/// number past `f64::MAX`, which JSON has no text for when written.
 ///
 /// A number of at most seventeen bytes after its sign whose digits are an integer of at
 /// most 2^53 and whose power of ten is at most 22 either way is exact in
@@ -30,7 +31,7 @@ pub fn parse_f64(text: &str) -> Option<f64> {
     {
         return Some(v);
     }
-    text.parse::<f64>().ok()
+    text.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// Eight ASCII digits as their number, or `None` where one of the eight
@@ -164,7 +165,18 @@ pub fn write_i64(out: &mut String, v: i64) {
 /// core's shortest-round-trip text, and the `.0` suffix that keeps
 /// integers-as-floats lexing as `Num` on the way back.
 pub fn write_f64(out: &mut String, v: f64) -> Result<()> {
-    if !v.is_finite() {
+    write_float(out, v.is_finite(), v)
+}
+
+/// An `f32` by its own shortest text, `0.1` and not the `f64`'s
+/// `0.10000000149011612`.
+pub fn write_f32(out: &mut String, v: f32) -> Result<()> {
+    write_float(out, v.is_finite(), v)
+}
+
+#[inline]
+fn write_float(out: &mut String, finite: bool, v: impl std::fmt::Display) -> Result<()> {
+    if !finite {
         return Err(Error::custom("floats must be finite"));
     }
     let text = v.to_string();

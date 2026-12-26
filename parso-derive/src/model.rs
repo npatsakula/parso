@@ -742,6 +742,9 @@ fn parse_field(
             }
             "alias" => {
                 let v = str_of(&s.value);
+                if v.is_empty() {
+                    return Err(syn::Error::new_spanned(str_lit(&s.value), "a name cannot be empty"));
+                }
                 if s.own {
                     own_aliases.get_or_insert_with(Vec::new).push(v);
                 } else {
@@ -863,6 +866,9 @@ fn parse_variant(v: &syn::Variant, case: Option<Case>, fmt: Fmt, own: &[OwnKey])
             }
             "alias" => {
                 let n = str_of(&s.value);
+                if n.is_empty() {
+                    return Err(syn::Error::new_spanned(str_lit(&s.value), "a name cannot be empty"));
+                }
                 if s.own { own_aliases.get_or_insert_with(Vec::new).push(n) } else { aliases.push(n) }
             }
             "index" => {
@@ -1249,6 +1255,8 @@ mod tests {
             ("enum E { A, #[parso(name = \"A\")] B }", "`E` has two variants named `A`: `A` and `B`"),
             ("#[parso(tag = \"t\", untagged)] enum E { A }", "an enum cannot be both `untagged` and `tag = \"…\"`"),
             ("#[parso(tag = \"\")] enum E { A }", "the tag key cannot be empty"),
+            ("struct S { #[parso(alias = \"\")] a: u8 }", "a name cannot be empty"),
+            ("enum E { #[parso(alias = \"\")] A }", "a name cannot be empty"),
             ("#[parso(tag = \"kind\")] enum E { V { kind: u8 } }", "the tag key `kind` collides"),
             ("#[parso(tag = \"t\")] enum E { V(u8, u8) }", "an enum with `tag`"),
             ("struct S { #[parso(prefix = \"a_\")] a: u8 }", "`prefix` is said of a `flatten` field"),

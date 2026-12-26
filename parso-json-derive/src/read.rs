@@ -1621,6 +1621,9 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             // the digits where that is exact; every other number by `str`'s.
             let parsed = if id == "f64" {
                 quote! { #KRATE::__private::parse_f64(cur.text_i(v)).ok_or(()) }
+            } else if id == "f32" {
+                // Past `f32::MAX` is no number an `f32` is written as.
+                quote! { cur.text_i(v).parse::<f32>().ok().filter(|x| x.is_finite()).ok_or(()) }
             } else {
                 quote! { cur.text_i(v).parse::<#t>() }
             };

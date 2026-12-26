@@ -37,6 +37,22 @@ macro_rules! spell {
 /// growth).
 pub const RECORD_HINT: usize = 96;
 
+/// The room given up front to `items`: [`RECORD_HINT`] each for a record,
+/// less for a smaller element (a byte's text is at most four, `255,`),
+/// so a long `Vec<u8>` is not given 96 bytes an element.
+#[inline]
+pub fn room<T>(items: &[T]) -> usize {
+    items.len().saturating_mul(RECORD_HINT.min(4 * std::mem::size_of::<T>() + 4))
+}
+
+/// The room given up front to a sequence of elements of a kind not
+/// known, held to 65,536 records' (6 MiB): what more there is, the
+/// string grows into.
+#[inline]
+pub fn room_unknown(len: usize) -> usize {
+    len.min(1 << 16) * RECORD_HINT
+}
+
 /// Writes one value to a fresh string (the `read` twin).
 pub fn write<T: Write<Json> + ?Sized>(value: &T) -> Result<String, Error> {
     let mut out = String::new();
@@ -166,7 +182,7 @@ write_int!(u8 => write_u64, u16 => write_u64, u32 => write_u64,
 impl Write<Json> for f32 {
     #[inline]
     fn write(&self, out: &mut String) -> Result<(), Error> {
-        write_f64(out, *self as f64)
+        crate::number::write_f32(out, *self)
     }
 }
 impl Write<Json> for f64 {
@@ -245,7 +261,7 @@ impl<V: Write<Json>, H> Write<Json> for HashMap<String, V, H> {
 
 impl<T: Write<Json>> Write<Json> for Vec<T> {
     fn write(&self, out: &mut String) -> Result<(), Error> {
-        out.reserve(self.len().saturating_mul(RECORD_HINT));
+        out.reserve(room(self));
         crate::spell!(out, sp::LBracket);
         let mut first = true;
         for v in self {

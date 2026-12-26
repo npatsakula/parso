@@ -111,8 +111,8 @@ impl<'i> Read<'i, Json> for f32 {
             return Err(mistyped(cur, t, "a number"));
         }
         match cur.span_text(t).parse::<f32>() {
-            Ok(v) => Ok(v),
-            Err(_) => Err(out_of_range(cur, t, "f32")),
+            Ok(v) if v.is_finite() => Ok(v),
+            _ => Err(out_of_range(cur, t, "f32")),
         }
     }
 }

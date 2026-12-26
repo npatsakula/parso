@@ -24,7 +24,7 @@ use std::borrow::Cow;
 
 use crate::number::{parse_f64, write_f64};
 use crate::string::{unescape, write_json_string};
-use crate::write::RECORD_HINT;
+use crate::write::room_unknown;
 use crate::{Error, Json, Read, Reader, Write};
 
 /// A number's token text, **validated by construction** — the enum's
@@ -106,8 +106,8 @@ impl Value<'_> {
         Ok(Value::Num(NumText::from_scanner(Cow::Owned(out))))
     }
 
-    /// The number as `f64` (parses the token text; `inf` for
-    /// out-of-range magnitudes — matching `str::parse`).
+    /// The number as `f64` (parses the token text; `None` past
+    /// `f64::MAX`, which no `f64` written as JSON is).
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Num(t) => parse_f64(t.as_str()),
@@ -376,7 +376,7 @@ impl Write<Json> for Value<'_> {
             Value::Num(text) => out.push_str(text.as_str()),
             Value::Str(s) => write_json_string(s, out),
             Value::Arr(items) => {
-                out.reserve(items.len().saturating_mul(RECORD_HINT));
+                out.reserve(room_unknown(items.len()));
                 crate::spell!(out, sp::LBracket);
                 let mut first = true;
                 for v in items {
@@ -389,7 +389,7 @@ impl Write<Json> for Value<'_> {
                 crate::spell!(out, sp::RBracket);
             }
             Value::Obj(entries) => {
-                out.reserve(entries.len().saturating_mul(RECORD_HINT));
+                out.reserve(room_unknown(entries.len()));
                 crate::spell!(out, sp::LBrace);
                 let mut first = true;
                 for (k, v) in entries {

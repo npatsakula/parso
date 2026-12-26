@@ -85,9 +85,9 @@ mod write;
 #[doc(hidden)]
 pub mod __private {
     pub use crate::grammar::json_grammar;
-    pub use crate::number::{parse_f64, write_f64, write_i64, write_u64};
+    pub use crate::number::{parse_f64, write_f32, write_f64, write_i64, write_u64};
     pub use crate::string::{unescape, write_json_string};
-    pub use crate::write::RECORD_HINT;
+    pub use crate::write::room;
     pub use parso_core::error::nearest;
     pub use parso_core::format::{kind, Fields, Key, Keys, Rest, WriteFields};
 

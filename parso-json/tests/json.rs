@@ -769,11 +769,12 @@ impl Lcg {
 
 /// `parse_f64` is `str::parse` to the bit, on numbers in and out of the case it reads
 /// itself: digits up to and past nineteen, integers around 2^53, powers of ten around
-/// 22 either way, zeros in front and behind, and text that is no JSON number.
+/// 22 either way, zeros in front and behind, and text that is no JSON number; but for
+/// a number past `f64::MAX`, which it refuses where `str::parse` says infinity.
 #[test]
 fn floats_read_as_str_parse_reads_them() {
     let same = |text: &str| {
-        let (ours, std) = (parso_json::__private::parse_f64(text), text.parse::<f64>().ok());
+        let (ours, std) = (parso_json::__private::parse_f64(text), text.parse::<f64>().ok().filter(|v| v.is_finite()));
         assert_eq!(ours.map(f64::to_bits), std.map(f64::to_bits), "{text}: {ours:?} and {std:?}");
     };
     for text in [

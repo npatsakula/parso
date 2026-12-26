@@ -51,9 +51,9 @@ both behaviors pinned byte-level.
   dispatch, no AST, no tree.
 - Shared single sources (the serde `Ser` delegates to the same fns,
   so paths cannot drift): `write_u64`/`write_i64` (the divide-loop
-  itoa), `write_f64` (core shortest-round-trip + the `.0` rule +
+  itoa), `write_f64`/`write_f32` (core shortest-round-trip, each of its own width, + the `.0` rule +
   non-finite rejection), `write_json_string` (quote + the derived
-  escaper), `RECORD_HINT` (the measured reserve).
+  escaper), `room` (the measured reserve, 96 bytes a record and less for a smaller element; 6 MiB at most where the element is not known).
 
 ## The escape tier (where the grammar feeds the writer)
 

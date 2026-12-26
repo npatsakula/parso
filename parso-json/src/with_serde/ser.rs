@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::number::{write_f64, write_i64, write_u64};
 use crate::string::{escape_into, write_json_string};
-use crate::write::RECORD_HINT;
+use crate::write::room_unknown;
 use crate::{Error, Result};
 
 pub(crate) struct Ser<'a> {
@@ -63,7 +63,7 @@ impl<'a> serde::Serializer for Ser<'a> {
         Ok(())
     }
     fn serialize_f32(self, v: f32) -> Result<()> {
-        self.serialize_f64(v as f64)
+        crate::number::write_f32(self.out, v)
     }
     fn serialize_f64(self, v: f64) -> Result<()> {
         write_f64(self.out, v)
@@ -139,7 +139,7 @@ impl<'a> serde::Serializer for Ser<'a> {
         // document (measured ~9% of typed to_string in growth plus
         // memcpy).
         if let Some(n) = len {
-            self.out.reserve(n.saturating_mul(RECORD_HINT));
+            self.out.reserve(room_unknown(n));
         }
         crate::spell!(self.out, sp::LBracket);
         Ok(Compound { out: self.out, first: true })
