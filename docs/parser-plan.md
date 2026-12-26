@@ -97,7 +97,7 @@ On a failure the stream is at the kind that didn't fit, the same position
 the tables give. The expected set is the failing state's own: where an
 empty production was taken on the way there, what that production could
 have started with is not listed, so the set can be smaller than
-`parse_reference`'s. `tests/descent.rs` holds verdict and position to
+`parse_reference`'s. `tests/steps.rs` holds verdict and position to
 `parse_kinds`, and the set only to being non-empty.
 
 JSON's `skip_value` is this recognizer for `value`. Measured cost in
@@ -225,7 +225,7 @@ What types don't hold, and tests still do:
   them freely. `#[must_use]` warns on the plain case.
 
 `tests/steps.rs` holds readers written with nothing but steps to
-`parse_kinds` and to `skip` on the three grammars of `tests/descent.rs`:
+`parse_kinds` and to `skip` on its three grammars:
 verdict and position always, the tokens handed over being the input's
 payload tokens in order, and a refusal being the plan's row. Sugar is
 reachable here where it isn't for `choose`: what `sep`, `?` and `*`
