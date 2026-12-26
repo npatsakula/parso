@@ -345,6 +345,26 @@ fn byte_matches(bytes: &[u8], x: TokenStream2) -> TokenStream2 {
     quote! { matches!(#x, #(#pats)|*) }
 }
 
+/// A `ByteSet` const-expression from raw bytes, grouped into ranges —
+/// the baked form of every expected set the structural arms report.
+fn byte_set_expr(runtime: &TokenStream2, bytes: Vec<u8>) -> TokenStream2 {
+    let ranges = byte_ranges(bytes);
+    let mut expr = quote! { #runtime::lex::ByteSet::empty() };
+    for (lo, hi) in ranges {
+        expr = quote! { #expr.union(#runtime::lex::ByteSet::range(#lo, #hi)) };
+    }
+    expr
+}
+
+/// The bytes that continue a delimited body: every ASCII byte plus the
+/// UTF-8 lead bytes (both exit bytes — close quote, escape mark —
+/// transition productively too, so nothing is subtracted).
+fn body_continue_expr(runtime: &TokenStream2) -> TokenStream2 {
+    let mut bs: Vec<u8> = (0..=0x7f).collect();
+    bs.extend(0xc2..=0xf4);
+    byte_set_expr(runtime, bs)
+}
+
 /// `bytes[at..].starts_with(lit)` as an inline compare chain —
 /// `starts_with` becomes a libc call, which measured 5% of the scan.
 fn inline_starts(
@@ -403,11 +423,6 @@ fn structural_arm_code(
         Escape, Run as RunShape, SeqPart, Stage, StructuralArm,
     };
     let pat = arm_pattern(dispatch, k);
-    let err = quote! {
-        return ::core::result::Result::Err(
-            #runtime::lex::LexError::at(start),
-        )
-    };
     match arm {
         StructuralArm::Lit(lit) => {
             if lit.len() == 1 {
@@ -425,13 +440,25 @@ fn structural_arm_code(
                     quote! { i },
                     lit,
                 );
+                // The mismatch error walks the literal again (cold) —
+                // the expected set is the byte at the divergence index,
+                // exactly the engine's filtered live row.
+                let arr = lit_bytes(lit);
                 quote! {
                     #pat => {
+                        const LITS: [&[u8]; 1] = [#arr];
                         if #cond {
                             out.push((start as u32, (start + #n) as u32));
                             i += #n;
                         } else {
-                            #err
+                            return ::core::result::Result::Err(
+                                #runtime::lex::lit_mismatch_error(
+                                    &LITS,
+                                    bytes,
+                                    start,
+                                    start,
+                                ),
+                            );
                         }
                         continue 'outer;
                     }
@@ -478,6 +505,44 @@ fn structural_arm_code(
         StructuralArm::Delimited(d) => {
             let open_n = d.open.len();
             let close_n = d.close.len();
+            // Baked error data: the open/close literals for lcp walks,
+            // the body-continue set, and the escape structure.
+            let open_lit = lit_bytes(&d.open);
+            let close_lit = lit_bytes(&d.close);
+            let body_cont = body_continue_expr(runtime);
+            let esc_const = match &d.escapes {
+                Some((esc0, kinds)) => {
+                    let e0 = *esc0 as u32 as u8;
+                    let mut simple: Vec<u8> = Vec::new();
+                    let mut hex = Vec::new();
+                    for kind in kinds {
+                        match kind {
+                            Escape::Simple(f) => {
+                                simple.extend(f.iter().map(|c| *c as u32 as u8));
+                            }
+                            Escape::Hex { marker, digits, count } => {
+                                let mk = *marker as u32 as u8;
+                                let set = byte_set_expr(
+                                    runtime,
+                                    digits.iter().map(|c| *c as u32 as u8).collect(),
+                                );
+                                let cnt = *count as u8;
+                                hex.push(quote! { (#mk, #set, #cnt) });
+                            }
+                        }
+                    }
+                    let simple_set = byte_set_expr(runtime, simple);
+                    quote! {
+                        const ESC: &#runtime::lex::EscapeSpec =
+                            &#runtime::lex::EscapeSpec {
+                                esc0: #e0,
+                                simple: #simple_set,
+                                hex: &[#(#hex),*],
+                            };
+                    }
+                }
+                None => quote! {},
+            };
             let needle = byte_matches(&d.needles, quote! { bytes[j] });
             let close_cond = inline_starts(
                 quote! { bytes },
@@ -485,6 +550,24 @@ fn structural_arm_code(
                 &d.close,
             );
             let nd = d.needles.clone();
+            // When esc0 == close0 an escape position is also a valid
+            // close: record the last one so an EOF failure can
+            // backtrack to the longest accepting close (`'''` lexes as
+            // `''` + error, exactly like the tables).
+            let esc0_is_close = matches!(&d.escapes, Some((e0, _)) if !d.close.is_empty() && *e0 == d.close[0]);
+            let alt_close_decl = if esc0_is_close {
+                quote! {
+                    let mut alt_close: ::core::option::Option<usize> =
+                        ::core::option::Option::None;
+                }
+            } else {
+                quote! {}
+            };
+            let mark = if esc0_is_close {
+                quote! { alt_close = ::core::option::Option::Some(j); }
+            } else {
+                quote! {}
+            };
             let esc_block = match &d.escapes {
                 Some((esc0, kinds)) => {
                     let e0 = *esc0 as u32 as u8;
@@ -496,6 +579,7 @@ fn structural_arm_code(
                                     class_matches(f, quote! { bytes[j + 1] });
                                 checks.push(quote! {
                                     if j + 1 < bytes.len() && #m {
+                                        #mark
                                         j += 2;
                                         continue 'scan;
                                     }
@@ -517,6 +601,7 @@ fn structural_arm_code(
                                         && bytes[j + 1] == #mk
                                         && (0..#n).all(|k| #dm)
                                     {
+                                        #mark
                                         j += 2 + #n;
                                         continue 'scan;
                                     }
@@ -536,7 +621,14 @@ fn structural_arm_code(
                                 i = j;
                                 continue 'outer;
                             }
-                            #err
+                            return ::core::result::Result::Err(
+                                #runtime::lex::escape_error(
+                                    ESC,
+                                    bytes,
+                                    start,
+                                    j,
+                                ),
+                            );
                         }
                     }
                 }
@@ -547,10 +639,51 @@ fn structural_arm_code(
                 quote! { i },
                 &d.open,
             );
+            let alt_fallback = if esc0_is_close {
+                let close_at_p = inline_starts(
+                    quote! { bytes },
+                    quote! { p },
+                    &d.close,
+                );
+                quote! {
+                    if let ::core::option::Option::Some(p) = alt_close
+                        && #close_at_p
+                    {
+                        j = p + #close_n;
+                        out.push((start as u32, j as u32));
+                        i = j;
+                        continue 'outer;
+                    }
+                }
+            } else {
+                quote! {}
+            };
+            let open_err = quote! {
+                return ::core::result::Result::Err(
+                    #runtime::lex::lit_mismatch_error(&[OPEN], bytes, start, start),
+                )
+            };
+            let body_err = quote! {
+                return ::core::result::Result::Err(#runtime::lex::LexError {
+                    offset: start,
+                    expected: #runtime::lex::Expected::Bytes(BODY_CONT),
+                    found: None,
+                })
+            };
+            let close_err = quote! {
+                return ::core::result::Result::Err(
+                    #runtime::lex::lit_mismatch_error(&[CLOSE], bytes, start, j),
+                )
+            };
             quote! {
                 #pat => {
+                    const OPEN: &[u8] = #open_lit;
+                    const CLOSE: &[u8] = #close_lit;
+                    const BODY_CONT: #runtime::lex::ByteSet = #body_cont;
+                    #esc_const
+                    #alt_close_decl
                     if !(#open_cond) {
-                        #err
+                        #open_err
                     }
                     let mut j = i + #open_n;
                     'scan: loop {
@@ -594,7 +727,8 @@ fn structural_arm_code(
                             j += 1;
                         }
                         if j >= bytes.len() {
-                            #err
+                            #alt_fallback
+                            #body_err
                         }
                         #esc_block
                         if #close_cond {
@@ -603,7 +737,7 @@ fn structural_arm_code(
                             i = j;
                             continue 'outer;
                         }
-                        #err
+                        #close_err
                     }
                 }
             }
@@ -622,6 +756,10 @@ fn structural_arm_code(
                     }
                     Stage::Run(cs) => {
                         let m = class_matches(cs, quote! { bytes[i] });
+                        let set = byte_set_expr(
+                            runtime,
+                            cs.iter().map(|c| *c as u32 as u8).collect(),
+                        );
                         body.push(quote! {
                             if i < bytes.len() && #m {
                                 i += 1;
@@ -629,7 +767,13 @@ fn structural_arm_code(
                                     i += 1;
                                 }
                             } else {
-                                #err
+                                return ::core::result::Result::Err(
+                                    #runtime::lex::LexError {
+                                        offset: start,
+                                        expected: #runtime::lex::Expected::Bytes(#set),
+                                        found: bytes.get(i).copied(),
+                                    },
+                                );
                             }
                         });
                     }
@@ -637,6 +781,10 @@ fn structural_arm_code(
                         let l = *lit as u32 as u8;
                         let hm = class_matches(head, quote! { bytes[i] });
                         let rm = class_matches(rest, quote! { bytes[i] });
+                        let mut bytes_set: Vec<u8> =
+                            head.iter().map(|c| *c as u32 as u8).collect();
+                        bytes_set.push(l);
+                        let set = byte_set_expr(runtime, bytes_set);
                         body.push(quote! {
                             if i < bytes.len() && bytes[i] == #l {
                                 i += 1;
@@ -646,7 +794,13 @@ fn structural_arm_code(
                                     i += 1;
                                 }
                             } else {
-                                #err
+                                return ::core::result::Result::Err(
+                                    #runtime::lex::LexError {
+                                        offset: start,
+                                        expected: #runtime::lex::Expected::Bytes(#set),
+                                        found: bytes.get(i).copied(),
+                                    },
+                                );
                             }
                         });
                     }
@@ -933,6 +1087,14 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                         structural_arm_code(arm, &dispatch, k, &runtime)
                     })
                     .collect();
+                // The wildcard's expected set: every byte that starts
+                // some token — the filtered start row, baked as a
+                // constant.
+                let starts: Vec<u8> = (0..256u32)
+                    .filter(|&b| dispatch[b as usize] != 0)
+                    .map(|b| b as u8)
+                    .collect();
+                let starts_set = byte_set_expr(&runtime, starts);
                 quote! {
                     /// simdjson-style stage 1 for this grammar (the
                     /// shape gate ran at compile time), emitted as
@@ -965,9 +1127,17 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                             let start = i;
                             match bytes[i] {
                                 #(#arm_code)*
-                                _ => return ::core::result::Result::Err(
-                                    #runtime::lex::LexError::at(start),
-                                ),
+                                _ => {
+                                    const STARTS: #runtime::lex::ByteSet =
+                                        #starts_set;
+                                    return ::core::result::Result::Err(
+                                        #runtime::lex::LexError {
+                                            offset: start,
+                                            expected: #runtime::lex::Expected::Bytes(STARTS),
+                                            found: ::core::option::Option::Some(bytes[start]),
+                                        },
+                                    )
+                                }
                             }
                         }
                         ::core::result::Result::Ok(out)
@@ -1707,7 +1877,13 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                     }
                     ::core::option::Option::None => {
                         return ::core::result::Result::Err(
-                            #runtime::lex::LexError::at(start),
+                            #runtime::lex::stuck_error(
+                                &__PARSO_M_T,
+                                &__PARSO_M_ACC,
+                                __PARSO_M_START,
+                                bytes,
+                                start,
+                            ),
                         );
                     }
                 }

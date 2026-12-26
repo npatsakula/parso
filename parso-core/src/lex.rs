@@ -260,9 +260,90 @@ fn escape_byte(b: u8) -> String {
 
 impl std::error::Error for LexError {}
 
+/// The error for a failed maximal-munch attempt over a set of literals
+/// (an emitted `Lit` arm, or a delimited open/close that matched a
+/// prefix and then diverged): the expected set is the next byte of
+/// every literal sharing the longest matched prefix — exactly what the
+/// automaton's live row is at the same point. `offset` is reported as
+/// given; the walk starts at `from` (the two coincide for whole-token
+/// failures).
+pub fn lit_mismatch_error(
+    lits: &[&[u8]],
+    bytes: &[u8],
+    offset: usize,
+    from: usize,
+) -> LexError {
+    let inp = &bytes[from.min(bytes.len())..];
+    let lcp = |lit: &[u8]| inp.iter().zip(lit).take_while(|(a, b)| a == b).count();
+    let best = lits.iter().map(|l| lcp(l)).max().unwrap_or(0);
+    let mut set = ByteSet::empty();
+    for lit in lits {
+        let k = lcp(lit);
+        if k == best && k < lit.len() {
+            set = set.union(ByteSet::single(lit[k]));
+        }
+    }
+    LexError {
+        offset,
+        expected: Expected::Bytes(set),
+        found: bytes.get(from + best).copied(),
+    }
+}
+
+/// The baked escape structure of a `Delimited` arm — the data
+/// [`escape_error`] walks. Every field is `const`-constructible so the
+/// emitted scanners bake one at compile time.
+pub struct EscapeSpec {
+    /// The escape mark byte.
+    pub esc0: u8,
+    /// Continuation bytes of the simple escapes.
+    pub simple: ByteSet,
+    /// `(marker, digit set, digit count)` per hex escape.
+    pub hex: &'static [(u8, ByteSet, u8)],
+}
+
+/// The error for a failed escape inside a delimited token: `j` is the
+/// position of the escape mark, `offset` the token start. Mirrors the
+/// automaton walk — after the mark the live row is the simple
+/// continuations plus hex markers; past a marker it is the digit set.
+pub fn escape_error(spec: &EscapeSpec, bytes: &[u8], offset: usize, j: usize) -> LexError {
+    let err = |set: ByteSet, found: Option<u8>| LexError {
+        offset,
+        expected: Expected::Bytes(set),
+        found,
+    };
+    let markers = spec
+        .hex
+        .iter()
+        .fold(ByteSet::empty(), |s, &(m, _, _)| s.union(ByteSet::single(m)));
+    let follow = spec.simple.union(markers);
+    let Some(&b1) = bytes.get(j + 1) else {
+        return err(follow, None);
+    };
+    for &(marker, digits, count) in spec.hex {
+        if b1 != marker {
+            continue;
+        }
+        for k in 0..count as usize {
+            match bytes.get(j + 2 + k) {
+                None => return err(digits, None),
+                Some(&d) if !digits.contains(d) => return err(digits, Some(d)),
+                _ => {}
+            }
+        }
+        // A fully matched hex escape never fails here; fall through.
+    }
+    err(follow, Some(b1))
+}
+
 /// Knows how to find a symbol outside a given finite set — see
 /// [`Probe`](crate::re::Probe); re-exported here for convenience.
 pub use crate::re::Probe;
+
+/// The merged-tables expected-set computation (see
+/// [`crate::bytes`]'s private module for why it lives there);
+/// re-exported because the emitted scanners call it through `lex`.
+pub use crate::bytes::stuck_error;
 
 /// A token as a span into the caller's input, zero-copy: `kind` is the
 /// token-regex index, `start`/`len` are in symbols from the start of

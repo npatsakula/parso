@@ -123,10 +123,15 @@ proptest! {
         let Some(byte) = lexer.compile_bytes() else {
             panic!("compile_bytes declined an all-ASCII configuration")
         };
-        prop_assert_eq!(
-            lexer.lex_spans(input.iter().cloned()),
-            byte.lex_str(&input.into_iter().collect::<String>())
-        );
+        // Errors are pinned by offset: the byte engine computes an
+        // expected set, the char engines report position only.
+        let char_r = lexer.lex_spans(input.iter().cloned());
+        let byte_r = byte.lex_str(&input.into_iter().collect::<String>());
+        match (char_r, byte_r) {
+            (Ok(a), Ok(b)) => prop_assert_eq!(a, b),
+            (Err(a), Err(b)) => prop_assert_eq!(a.offset, b.offset),
+            (a, b) => panic!("verdict divergence: {a:?} vs {b:?}"),
+        }
     }
 }
 

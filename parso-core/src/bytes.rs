@@ -28,6 +28,8 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 
+use crate::lex::ByteSet;
+use crate::lex::Expected;
 use crate::lex::LexError;
 use crate::lex::Lexer;
 use crate::lex::Spanned;
@@ -347,6 +349,181 @@ fn detect_run(transitions: &[u32], row_base: usize, s: u32) -> Option<RunSkip> {
         n: n as u8,
         high_exits,
     })
+}
+
+/// The [`LexError`] for a maximal-munch attempt over the merged tables
+/// that matched nothing: rescans from `from` (cold — this runs only
+/// when lexing already failed), finds the last live state, and reports
+/// the bytes that could have continued it toward a match plus the
+/// killing byte. The single source of this computation: the runtime
+/// engine and the emitted inline-tables fallback both call here, so
+/// their errors are equal by construction.
+///
+/// The expected set is the live row filtered by acceptance-
+/// reachability: a byte counts only when some continuation from it
+/// completes a token. Without the filter the UTF-8 decoder dimension
+/// keeps dead detours "alive" — after `tru` the raw row would claim
+/// every lead byte `0xc2..=0xf4` continues, though no token starting
+/// with those bytes exists.
+pub fn stuck_error(
+    transitions: &[u32],
+    accepting: &[u32],
+    start: u32,
+    bytes: &[u8],
+    from: usize,
+) -> LexError {
+    let mut state = start;
+    let mut i = from;
+    while i < bytes.len() {
+        let next = transitions[state as usize * 256 + bytes[i] as usize];
+        // Stop at dead *or unproductive* transitions: a UTF-8 decoder
+        // detour keeps dead walks "alive" for bytes (a lead byte whose
+        // character kills every component), and reporting from inside
+        // such a detour would blame the second byte of a character no
+        // token could ever start.
+        if next == 0 || !reaches(transitions, accepting, next) {
+            break;
+        }
+        state = next;
+        i += 1;
+    }
+    let mut set = ByteSet::empty();
+    let row = state as usize * 256;
+    for b in 0..=255u8 {
+        let next = transitions[row + b as usize];
+        if next != 0 && reaches(transitions, accepting, next) {
+            set = set.union(ByteSet::single(b));
+        }
+    }
+    LexError {
+        offset: from,
+        expected: Expected::Bytes(set),
+        found: bytes.get(i).copied(),
+    }
+}
+
+/// Whether any accepting state is reachable from `from` by non-dead
+/// transitions (live-row filtering; cold path). `accepting` uses the
+/// merged-tables tag format: nonzero = accepting.
+fn reaches(transitions: &[u32], accepting: &[u32], from: u32) -> bool {
+    if accepting[from as usize] != 0 {
+        return true;
+    }
+    let mut seen = vec![false; accepting.len()];
+    seen[from as usize] = true;
+    let mut stack = vec![from];
+    while let Some(s) = stack.pop() {
+        let row = s as usize * 256;
+        for b in 0..=255u8 {
+            let next = transitions[row + b as usize];
+            if next != 0 && !seen[next as usize] {
+                if accepting[next as usize] != 0 {
+                    return true;
+                }
+                seen[next as usize] = true;
+                stack.push(next);
+            }
+        }
+    }
+    false
+}
+
+/// The same reachability over one component DFA's bool tags.
+fn dfa_reaches(dfa: &ByteDfa, from: u32) -> bool {
+    if dfa.accepting[from as usize] {
+        return true;
+    }
+    let mut seen = vec![false; dfa.accepting.len()];
+    seen[from as usize] = true;
+    let mut stack = vec![from];
+    while let Some(s) = stack.pop() {
+        let row = s as usize * 256;
+        for b in 0..=255u8 {
+            let next = dfa.transitions[row + b as usize];
+            if next != 0 && !seen[next as usize] {
+                if dfa.accepting[next as usize] {
+                    return true;
+                }
+                seen[next as usize] = true;
+                stack.push(next);
+            }
+        }
+    }
+    false
+}
+
+/// The per-token-scan mirror of [`stuck_error`] for lexers whose merged
+/// automaton blew the state cap: advance all components in lockstep
+/// (the same semantics as `scan_tokens_at`) and stop where the last
+/// one dies. The union of productive live component rows at the
+/// stopping point is the merged automaton's row for the same walk.
+fn stuck_error_tokens(tokens: &[ByteDfa], bytes: &[u8], from: usize) -> LexError {
+    let mut states: Vec<u32> = tokens.iter().map(|d| d.start).collect();
+    let mut i = from;
+    loop {
+        // Expected from the components still alive before this byte.
+        let mut set = ByteSet::empty();
+        for (dfa, &s) in tokens.iter().zip(&states) {
+            if s == 0 {
+                continue;
+            }
+            let row = s as usize * 256;
+            for b in 0..=255u8 {
+                let next = dfa.transitions[row + b as usize];
+                if next != 0 && dfa_reaches(dfa, next) {
+                    set = set.union(ByteSet::single(b));
+                }
+            }
+        }
+        match bytes.get(i) {
+            None => {
+                return LexError {
+                    offset: from,
+                    expected: Expected::Bytes(set),
+                    found: None,
+                }
+            }
+            Some(&b) => {
+                let mut any_alive = false;
+                for (dfa, s) in tokens.iter().zip(&mut states) {
+                    if *s != 0 {
+                        *s = dfa.trans(*s, b);
+                        any_alive |= *s != 0 && dfa_reaches(dfa, *s);
+                    }
+                }
+                if !any_alive {
+                    return LexError {
+                        offset: from,
+                        expected: Expected::Bytes(set),
+                        found: Some(b),
+                    };
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+/// The byte lexer's failure constructor: merged tables when present,
+/// per-token walk otherwise. Cold path — the accepting tags convert to
+/// the shared `u32` format here.
+fn stuck_error_lex(
+    merged: &Option<MergedByteDfa>,
+    tokens: &[ByteDfa],
+    bytes: &[u8],
+    from: usize,
+) -> LexError {
+    match merged {
+        Some(m) => {
+            let acc: Vec<u32> = m
+                .accepting
+                .iter()
+                .map(|a| a.map_or(0, |k| k as u32 + 1))
+                .collect();
+            stuck_error(&m.transitions, &acc, m.start, bytes, from)
+        }
+        None => stuck_error_tokens(tokens, bytes, from),
+    }
 }
 
 impl MergedByteDfa {
@@ -742,7 +919,9 @@ impl ByteLexer {
                     out.push(Spanned { kind, start: pos, len });
                     pos += len;
                 }
-                None => return Err(LexError::at(pos)),
+                None => {
+                    return Err(stuck_error_lex(&self.merged, &self.tokens, bytes, pos))
+                }
             }
         }
     }
@@ -785,7 +964,7 @@ impl ByteLexer {
                 *pos += len;
                 Ok(Some(span))
             }
-            None => Err(LexError::at(*pos)),
+            None => Err(stuck_error_lex(&self.merged, &self.tokens, bytes, *pos)),
         }
     }
 

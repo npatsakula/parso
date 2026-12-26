@@ -442,8 +442,15 @@ fn byte_lexer_matches_char_lexer() {
             (Err(e1), Err(e2)) => {
                 // Offsets agree when the prefix is ASCII; inputs with
                 // multi-byte chars before the error differ by design.
+                // Expected sets differ BY DESIGN across engines: the
+                // byte engine computes them, the char engine reports
+                // position only — so the pin is the offset.
                 if input.is_ascii() {
-                    assert_eq!(e1, e2, "byte/char error divergence on {input:?}");
+                    assert_eq!(
+                        e1.offset,
+                        e2.offset,
+                        "byte/char error divergence on {input:?}"
+                    );
                 }
             }
             (Ok(cs), Ok(bs)) => {
@@ -529,6 +536,7 @@ fn byte_lexer_whitespace_dfa_path() {
         let byte_spans = byte.lex_str(input);
         let project = |r: Result<Vec<parso::lex::Spanned>, parso::lex::LexError>| {
             r.map(|v| v.into_iter().map(|t| (t.kind, t.start, t.len)).collect::<Vec<_>>())
+                .map_err(|e| e.offset)
         };
         assert_eq!(
             project(char_spans),
