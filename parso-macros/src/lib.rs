@@ -51,6 +51,7 @@ use syn::parse::{Parse, ParseStream};
 use syn::{Ident, Lit, Token};
 
 use parso_core::re::Re;
+use parso_dsl::grammar::{Alt, Assoc, Item as SeqItem, Named, Rule, Terminal, Tier, NEXT_TIER};
 use parso_dsl::lexer::{expand_ranges, Expr, ExprKind, Then};
 use parso_dsl::Pos;
 
@@ -2381,39 +2382,6 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
 // engine remains the permissive tier — ambiguity surfaced as a
 // multi-parse, never ordered away — for callers that want it.
 
-/// One sequence element before sugar lowering.
-#[derive(Clone)]
-enum SeqItem {
-    Char(char),
-    Ref(Ident),
-    /// `[ … ]`, `x?`, `( … )?` — optional.
-    Opt(Vec<SeqItem>),
-    /// `( … )*` / `( … )+`, `x*` / `x+`.
-    Rep { items: Vec<SeqItem>, plus: bool },
-    /// `( a | b )` — wraps in a fresh nonterminal.
-    Group(Vec<Vec<SeqItem>>),
-    /// `sep(x, ',')` / `sep1(x, ',')` — items with a separator between
-    /// them and none after the last; `plus` needs at least one item.
-    Sep { item: Vec<SeqItem>, sep: Vec<SeqItem>, plus: bool },
-    /// A tier of a rule that has them, by its nonterminal's name: what a
-    /// production's own rule becomes at its ends, and a tier's name
-    /// wherever it is said.
-    Tier(String),
-}
-
-/// The label of the production that takes a tier to the next one. No
-/// rule can write it.
-const NEXT_TIER: &str = "$next";
-
-/// How the operators of a tier group: `a - b - c` from the left, `a -> b
-/// -> c` from the right, `a == b == c` not at all.
-#[derive(Clone, Copy, PartialEq)]
-enum Assoc {
-    Left,
-    Right,
-    None,
-}
-
 /// `left {`, `right name {`: a tier's opening, if one stands here.
 fn peek_tier(input: ParseStream<'_>) -> Option<Assoc> {
     let fork = input.fork();
@@ -2429,10 +2397,14 @@ fn peek_tier(input: ParseStream<'_>) -> Option<Assoc> {
 }
 
 /// The productions of a rule's body or of a tier's: `seq = "label",`.
-fn parse_alts(body: ParseStream<'_>, label_spans: &mut Vec<(String, proc_macro2::Span)>) -> syn::Result<Vec<(Vec<SeqItem>, String)>> {
+fn parse_alts(
+    body: ParseStream<'_>,
+    label_spans: &mut Vec<(String, proc_macro2::Span)>,
+    spans: &mut Spans,
+) -> syn::Result<Vec<Alt>> {
     let mut alts = Vec::new();
     while !body.is_empty() && peek_tier(body).is_none() {
-        let items = parse_seq(body)?;
+        let items = parse_seq(body, spans)?;
         body.parse::<Token![=]>()?;
         let prod: syn::LitStr = body.parse()?;
         if body.peek(Token![,]) {
@@ -2441,29 +2413,9 @@ fn parse_alts(body: ParseStream<'_>, label_spans: &mut Vec<(String, proc_macro2:
         if !label_spans.iter().any(|(l, _)| *l == prod.value()) {
             label_spans.push((prod.value(), prod.span()));
         }
-        alts.push((items, prod.value()));
+        alts.push(Alt { items, label: prod.value(), pos: spans.at(prod.span()) });
     }
     Ok(alts)
-}
-
-/// Every name in `items` that is a tier's, as that tier.
-fn name_tiers(items: &mut [SeqItem], named: &[(String, String)]) {
-    for item in items {
-        match item {
-            SeqItem::Ref(id) => {
-                if let Some((_, nt)) = named.iter().find(|(name, _)| id == name) {
-                    *item = SeqItem::Tier(nt.clone());
-                }
-            }
-            SeqItem::Char(_) | SeqItem::Tier(_) => {}
-            SeqItem::Opt(inner) | SeqItem::Rep { items: inner, .. } => name_tiers(inner, named),
-            SeqItem::Group(alts) => alts.iter_mut().for_each(|alt| name_tiers(alt, named)),
-            SeqItem::Sep { item, sep, .. } => {
-                name_tiers(item, named);
-                name_tiers(sep, named);
-            }
-        }
-    }
 }
 
 struct GrammarInput {
@@ -2499,13 +2451,18 @@ struct GrammarInput {
     steps: Option<proc_macro2::Span>,
     /// `reader;`: a cursor of the grammar's own for a reader by hand.
     reader: Option<proc_macro2::Span>,
-    rules: Vec<(Ident, Vec<(Vec<SeqItem>, String)>)>,
-    /// The tiers of rules that have them, the first aside, which is the
-    /// rule: `(nonterminal, rule, productions)`.
-    tiers: Vec<(String, String, Vec<(Vec<SeqItem>, String)>)>,
+    /// The grammar as it is written, which `parso-dsl` lowers and
+    /// checks: every field above is for what is emitted, and says
+    /// again something of this.
+    model: parso_dsl::grammar::Grammar,
+    spans: Spans,
 }
 
-fn parse_seq(input: ParseStream<'_>) -> syn::Result<Vec<SeqItem>> {
+fn named(spans: &mut Spans, name: &Ident) -> Named {
+    Named { name: name.to_string(), pos: spans.at(name.span()) }
+}
+
+fn parse_seq(input: ParseStream<'_>, spans: &mut Spans) -> syn::Result<Vec<SeqItem>> {
     let mut items = Vec::new();
     while !(input.is_empty()
         || input.peek(Token![=])
@@ -2515,7 +2472,7 @@ fn parse_seq(input: ParseStream<'_>) -> syn::Result<Vec<SeqItem>> {
         if input.peek(syn::token::Bracket) {
             let content;
             syn::bracketed!(content in input);
-            items.push(SeqItem::Opt(parse_seq(&content)?));
+            items.push(SeqItem::Opt(parse_seq(&content, spans)?));
         } else if input.peek(syn::token::Paren) {
             let content;
             syn::parenthesized!(content in input);
@@ -2528,7 +2485,7 @@ fn parse_seq(input: ParseStream<'_>) -> syn::Result<Vec<SeqItem>> {
                 }
                 let mut inner = Vec::new();
                 while !content.is_empty() && !content.peek(Token![|]) {
-                    inner.extend(parse_seq(&content)?);
+                    inner.extend(parse_seq(&content, spans)?);
                 }
                 alts.last_mut().unwrap().extend(inner);
             }
@@ -2566,7 +2523,7 @@ fn parse_seq(input: ParseStream<'_>) -> syn::Result<Vec<SeqItem>> {
             input.parse::<Ident>()?;
             let content;
             syn::parenthesized!(content in input);
-            let item = parse_seq(&content)?;
+            let item = parse_seq(&content, spans)?;
             if item.is_empty() {
                 return Err(content.error("a separated list needs an item before the `,`"));
             }
@@ -2574,7 +2531,7 @@ fn parse_seq(input: ParseStream<'_>) -> syn::Result<Vec<SeqItem>> {
                 return Err(content.error("expected `,` and then the separator"));
             }
             content.parse::<Token![,]>()?;
-            let sep = parse_seq(&content)?;
+            let sep = parse_seq(&content, spans)?;
             if sep.is_empty() {
                 return Err(content.error(
                     "a separated list needs a separator; for none, write `x*` or `x+`",
@@ -2586,7 +2543,7 @@ fn parse_seq(input: ParseStream<'_>) -> syn::Result<Vec<SeqItem>> {
             items.push(SeqItem::Sep { item, sep, plus });
         } else {
             let id: Ident = input.parse()?;
-            items.push(postfix(input, SeqItem::Ref(id))?);
+            items.push(postfix(input, SeqItem::Ref(id.to_string(), spans.at(id.span())))?);
         }
     }
     Ok(items)
@@ -2643,12 +2600,29 @@ impl Parse for GrammarInput {
             ast: None,
             steps: None,
             reader: None,
-            rules: Vec::new(),
-            tiers: Vec::new(),
             label_spans: Vec::new(),
+            model: parso_dsl::grammar::Grammar {
+                name: String::new(),
+                pos: Pos(0),
+                tokens: None,
+                start: None,
+                labels: Vec::new(),
+                token_labels: Vec::new(),
+                terminals: Vec::new(),
+                ignores: Vec::new(),
+                nesting: None,
+                rules: Vec::new(),
+                skips: Vec::new(),
+                chooses: Vec::new(),
+                tables: false,
+                ast: false,
+                steps: false,
+                reader: false,
+            },
+            spans: Spans::default(),
         };
-        // A tier that has a name, and the nonterminal it is.
-        let mut named: Vec<(String, String)> = Vec::new();
+        let mut spans = Spans::default();
+        let mut rules: Vec<Rule> = Vec::new();
         while !content.is_empty() {
             let kw: Ident = content.parse()?;
             match kw.to_string().as_str() {
@@ -2685,68 +2659,32 @@ impl Parse for GrammarInput {
                     // the tier itself on the side its operators group to
                     // and the next tier on the other; anywhere else the
                     // rule is the whole of it.
-                    let mut blocks: Vec<(Assoc, Vec<(Vec<SeqItem>, String)>)> = Vec::new();
-                    let mut names: Vec<Option<Ident>> = Vec::new();
+                    let mut tiers: Vec<Tier> = Vec::new();
                     while let Some(assoc) = peek_tier(&body) {
                         let _: Ident = body.parse()?;
-                        names.push(body.parse()?);
+                        let name: Option<Ident> = body.parse()?;
                         let tier;
                         let brace = syn::braced!(tier in body);
-                        let alts = parse_alts(&tier, &mut out.label_spans)?;
+                        let alts = parse_alts(&tier, &mut out.label_spans, &mut spans)?;
                         if alts.is_empty() || !tier.is_empty() {
                             return Err(syn::Error::new(brace.span.join(), "a tier is productions, at least one, and no tier"));
                         }
-                        blocks.push((assoc, alts));
+                        tiers.push(Tier { assoc, name: name.map(|name| named(&mut spans, &name)), alts });
                     }
-                    let alts = parse_alts(&body, &mut out.label_spans)?;
+                    let alts = parse_alts(&body, &mut out.label_spans, &mut spans)?;
                     if !body.is_empty() {
                         return Err(body.error("tiers stand before the productions that are in none"));
                     }
                     if alts.is_empty() {
-                        let what = if blocks.is_empty() {
+                        let what = if tiers.is_empty() {
                             "a rule needs at least one alternative"
                         } else {
                             "after its tiers a rule needs the productions that are in none: what an operand is at its tightest"
                         };
                         return Err(syn::Error::new(rule.span(), what));
                     }
-                    if blocks.is_empty() {
-                        out.rules.push((rule, alts));
-                        continue;
-                    }
-                    let tier_nt = |i: usize| if i == 0 { rule.to_string() } else { format!("{rule}$lvl{i}") };
-                    let tier_item = |i: usize| if i == 0 { SeqItem::Ref(rule.clone()) } else { SeqItem::Tier(tier_nt(i)) };
-                    for (i, name) in names.iter().enumerate() {
-                        if let Some(name) = name {
-                            if named.iter().any(|(n, _)| name == n) {
-                                return Err(syn::Error::new(name.span(), "two tiers have this name"));
-                            }
-                            named.push((name.to_string(), tier_nt(i)));
-                        }
-                    }
-                    let count = blocks.len();
-                    for (i, (assoc, mut alts)) in blocks.into_iter().enumerate() {
-                        for (items, _) in &mut alts {
-                            let own = |item: &SeqItem| matches!(item, SeqItem::Ref(id) if *id == rule);
-                            if items.len() == 1 && own(&items[0]) {
-                                return Err(syn::Error::new(rule.span(), "a production of a tier that is the rule alone: the next tier is reached without one"));
-                            }
-                            let last = items.len() - 1;
-                            if own(&items[0]) {
-                                items[0] = tier_item(if assoc == Assoc::Left { i } else { i + 1 });
-                            }
-                            if last > 0 && own(&items[last]) {
-                                items[last] = tier_item(if assoc == Assoc::Right { i } else { i + 1 });
-                            }
-                        }
-                        alts.push((vec![tier_item(i + 1)], NEXT_TIER.to_string()));
-                        if i == 0 {
-                            out.rules.push((rule.clone(), alts));
-                        } else {
-                            out.tiers.push((tier_nt(i), rule.to_string(), alts));
-                        }
-                    }
-                    out.tiers.push((tier_nt(count), rule.to_string(), alts));
+                    // What its tiers make of a rule is `parso-dsl`'s to say.
+                    rules.push(Rule { name: rule.to_string(), pos: spans.at(rule.span()), tiers, alts });
                 }
                 "terminal" => {
                     let c: syn::LitChar = content.parse()?;
@@ -2815,133 +2753,45 @@ impl Parse for GrammarInput {
                 }
             }
         }
-        for (_, alts) in &mut out.rules {
-            alts.iter_mut().for_each(|(items, _)| name_tiers(items, &named));
-        }
-        for (_, _, alts) in &mut out.tiers {
-            alts.iter_mut().for_each(|(items, _)| name_tiers(items, &named));
-        }
+        let path = out.tokens_path.as_ref().map(|path| quote! { #path }.to_string().replace(' ', ""));
+        out.model = parso_dsl::grammar::Grammar {
+            name: out.name.to_string(),
+            pos: spans.at(out.name.span()),
+            tokens: path,
+            start: out.start.as_ref().map(|start| named(&mut spans, start)),
+            labels: out.labels.clone(),
+            token_labels: out.token_labels.clone(),
+            terminals: out.terminals.iter().map(|(c, id)| Terminal { exact: *c, token: named(&mut spans, id) }).collect(),
+            ignores: out.ignores.iter().map(|id| named(&mut spans, id)).collect(),
+            nesting: out.nesting,
+            rules,
+            skips: out.skips.iter().map(|id| named(&mut spans, id)).collect(),
+            chooses: out.chooses.iter().map(|id| named(&mut spans, id)).collect(),
+            tables: out.tables,
+            ast: out.ast.is_some(),
+            steps: out.steps.is_some(),
+            reader: out.reader.is_some(),
+        };
+        out.spans = spans;
         Ok(out)
     }
 }
 
-/// A lowering row: `(node, nt, prod, symbols)` with symbols over the
-/// core `Sym` vocabulary.
-type Row = (
-    String,
-    String,
-    Option<String>,
-    Vec<parso_core::cfg::Sym<char, String, String>>,
-);
-
-/// Lowers one sequence, emitting fresh-nt rows into `rows`.
-fn lower_seq(
-    items: &[SeqItem],
-    rule: &str,
-    rows: &mut Vec<Row>,
-    rule_names: &std::collections::BTreeSet<String>,
-    token_refs: &mut Vec<String>,
-    counter: &mut usize,
-) -> Vec<parso_core::cfg::Sym<char, String, String>> {
-    use parso_core::cfg::Sym;
-    let mut syms = Vec::new();
-    for item in items {
-        match item {
-            SeqItem::Char(c) => syms.push(Sym::Exact(*c)),
-            SeqItem::Tier(nt) => syms.push(Sym::NonTerm(nt.clone())),
-            SeqItem::Ref(id) => {
-                let name = id.to_string();
-                if rule_names.contains(&name) {
-                    syms.push(Sym::NonTerm(name));
-                } else {
-                    token_refs.push(name.clone());
-                    syms.push(Sym::Payload(name));
-                }
-            }
-            SeqItem::Opt(inner) => {
-                let nt = format!("{rule}$opt{}", fresh(counter));
-                let body =
-                    lower_seq(inner, rule, rows, rule_names, token_refs, counter);
-                rows.push((nt.clone(), nt.clone(), Some("empty".into()), vec![]));
-                rows.push((nt.clone(), nt.clone(), Some("some".into()), body));
-                syms.push(Sym::NonTerm(nt));
-            }
-            SeqItem::Rep { items: inner, plus } => {
-                let nt = format!("{rule}$rep{}", fresh(counter));
-                let body =
-                    lower_seq(inner, rule, rows, rule_names, token_refs, counter);
-                let mut more = body.clone();
-                more.push(Sym::NonTerm(nt.clone()));
-                if *plus {
-                    rows.push((nt.clone(), nt.clone(), Some("one".into()), body));
-                } else {
-                    rows.push((nt.clone(), nt.clone(), Some("empty".into()), vec![]));
-                }
-                rows.push((nt.clone(), nt.clone(), Some("more".into()), more));
-                syms.push(Sym::NonTerm(nt));
-            }
-            SeqItem::Sep { item, sep, plus } => {
-                // `x (s x)*` behind one nonterminal, the tail behind
-                // another: after a separator an item has to follow, so
-                // no trailing separator, and one token of lookahead
-                // tells every production apart.
-                let n = fresh(counter);
-                let nt = format!("{rule}$sep{n}");
-                let tail = format!("{rule}$tail{n}");
-                let body = lower_seq(item, rule, rows, rule_names, token_refs, counter);
-                let between = lower_seq(sep, rule, rows, rule_names, token_refs, counter);
-                let mut more = between;
-                more.extend(body.iter().cloned());
-                more.push(Sym::NonTerm(tail.clone()));
-                rows.push((tail.clone(), tail.clone(), Some("empty".into()), vec![]));
-                rows.push((tail.clone(), tail.clone(), Some("more".into()), more));
-                let mut some = body;
-                some.push(Sym::NonTerm(tail));
-                if !*plus {
-                    rows.push((nt.clone(), nt.clone(), Some("empty".into()), vec![]));
-                }
-                rows.push((nt.clone(), nt.clone(), Some("some".into()), some));
-                syms.push(Sym::NonTerm(nt));
-            }
-            SeqItem::Group(alts) => {
-                // A group wraps in a fresh nonterminal with one
-                // `alt{i}` production per alternative: the core model
-                // keys productions by (node, prod), so two symbol
-                // sequences cannot share the enclosing rule's prod
-                // name.
-                let nt = format!("{rule}$grp{}", fresh(counter));
-                for (i, alt) in alts.iter().enumerate() {
-                    let body =
-                        lower_seq(alt, rule, rows, rule_names, token_refs, counter);
-                    rows.push((
-                        nt.clone(),
-                        nt.clone(),
-                        Some(format!("alt{i}")),
-                        body,
-                    ));
-                }
-                syms.push(Sym::NonTerm(nt));
-            }
-        }
-    }
-    syms
-}
-
 /// The first place each name in `items` is written, sugar looked into.
-fn collect_ref_spans(items: &[SeqItem], out: &mut Vec<(String, proc_macro2::Span)>) {
+fn collect_ref_spans(items: &[SeqItem], spans: &Spans, out: &mut Vec<(String, proc_macro2::Span)>) {
     for item in items {
         match item {
             SeqItem::Char(_) | SeqItem::Tier(_) => {}
-            SeqItem::Ref(id) => {
+            SeqItem::Ref(id, pos) => {
                 if !out.iter().any(|(n, _)| id == n) {
-                    out.push((id.to_string(), id.span()));
+                    out.push((id.clone(), spans.span(*pos)));
                 }
             }
-            SeqItem::Opt(inner) | SeqItem::Rep { items: inner, .. } => collect_ref_spans(inner, out),
-            SeqItem::Group(alts) => alts.iter().for_each(|alt| collect_ref_spans(alt, out)),
+            SeqItem::Opt(inner) | SeqItem::Rep { items: inner, .. } => collect_ref_spans(inner, spans, out),
+            SeqItem::Group(alts) => alts.iter().for_each(|alt| collect_ref_spans(alt, spans, out)),
             SeqItem::Sep { item, sep, .. } => {
-                collect_ref_spans(item, out);
-                collect_ref_spans(sep, out);
+                collect_ref_spans(item, spans, out);
+                collect_ref_spans(sep, spans, out);
             }
         }
     }
@@ -2951,11 +2801,6 @@ fn collect_ref_spans(items: &[SeqItem], out: &mut Vec<(String, proc_macro2::Span
 fn spanned_token(prefix: &str, name: &str, spans: &[(String, proc_macro2::Span)]) -> Ident {
     let span = spans.iter().find(|(n, _)| n == name).map_or_else(proc_macro2::Span::call_site, |(_, s)| *s);
     Ident::new(&format!("{prefix}{name}"), span)
-}
-
-fn fresh(counter: &mut usize) -> usize {
-    *counter += 1;
-    *counter
 }
 
 #[proc_macro]
@@ -3052,333 +2897,53 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         Ok(r) => r,
         Err(e) => return e.to_compile_error(),
     };
-    let start = match &parsed.start {
-        Some(s) => s,
-        None => {
-            return syn::Error::new(parsed.name.span(), "grammar! needs `start <rule>;`")
-                .to_compile_error()
-        }
+    // What the grammar lowers to, and what is refused of it before the
+    // engine sees it: its tiers, its start, a rule twice or out of
+    // reach, the scanner↔parser bridge's vocabulary.
+    let lowered = match parsed.model.lower() {
+        Ok(lowered) => lowered,
+        Err(e) => return parsed.spans.error(&e).to_compile_error(),
     };
-    let rule_names: std::collections::BTreeSet<String> =
-        parsed.rules.iter().map(|(id, _)| id.to_string()).collect();
-    if rule_names.len() != parsed.rules.len() {
-        // Find the duplicate for a precise message.
-        for (i, (id, _)) in parsed.rules.iter().enumerate() {
-            if parsed.rules[i + 1..].iter().any(|(other, _)| other == id) {
-                return syn::Error::new(id.span(), "duplicate rule").to_compile_error();
-            }
-        }
-        unreachable!()
-    }
-    if !rule_names.contains(&start.to_string()) {
-        return syn::Error::new(start.span(), "start names no rule").to_compile_error();
-    }
-
-    // ---- the scanner↔parser bridge (C1's syntactic half) --------
-    // Presence-gated: zero `terminal` declarations keep today's
-    // linkage (payload markers only — pure-CFG grammars and formats
-    // not yet migrated ride undeclared); any declaration opts the
-    // WHOLE grammar into closure discipline. The value proof
-    // (bijection + spellings) runs at runtime construction
-    // (parso_core::compat::Bridge); these are the checks the macro
-    // can see.
-    // A grammar that asks for a reader over a lexer is tied to its
-    // kinds by its payloads alone where it has no exact terminal: a
-    // format whose every token carries something, protobuf's.
-    let strict_bridge =
-        !parsed.terminals.is_empty() || (parsed.reader.is_some() && parsed.tokens_path.is_some());
-    if strict_bridge && parsed.tokens_path.is_none() {
-        return syn::Error::new(
-            parsed.name.span(),
-            "terminal declarations need a `tokens <module>;` path — \
-             they name variants of a lexer!",
-        )
-        .to_compile_error();
-    }
-    {
-        let mut seen_char = std::collections::BTreeSet::new();
-        let mut seen_var = std::collections::BTreeSet::new();
-        for (c, id) in &parsed.terminals {
-            if !seen_char.insert(*c) {
-                return syn::Error::new(
-                    id.span(),
-                    format!("terminal '{c}' is declared twice — one \
-                             char, one token"),
-                )
-                .to_compile_error();
-            }
-            if !seen_var.insert(id.to_string()) {
-                return syn::Error::new(
-                    id.span(),
-                    format!(
-                        "`{id}` backs two terminals — one token, one \
-                         terminal",
-                    ),
-                )
-                .to_compile_error();
-            }
-            if rule_names.contains(&id.to_string()) {
-                return syn::Error::new(
-                    id.span(),
-                    format!("`{id}` is a rule, not a lexer token"),
-                )
-                .to_compile_error();
-            }
-        }
-    }
-
-    // Lower every rule, distributing groups first.
-    let mut rows: Vec<Row> = Vec::new();
-    let mut token_refs: Vec<String> = Vec::new();
-    let mut counter = 0usize;
-    for (rule, alts) in &parsed.rules {
-        let rule_name = rule.to_string();
-        let mut seen_prods = std::collections::BTreeSet::new();
-        for (items, prod) in alts {
-            if !seen_prods.insert(prod.clone()) {
-                return syn::Error::new(
-                    rule.span(),
-                    format!("duplicate production `{prod}` in rule `{rule_name}`"),
-                )
-                .to_compile_error();
-            }
-            let syms = lower_seq(
-                items,
-                &rule_name,
-                &mut rows,
-                &rule_names,
-                &mut token_refs,
-                &mut counter,
-            );
-            rows.push((rule_name.clone(), rule_name.clone(), Some(prod.clone()), syms));
-        }
-    }
-    // The tiers of a rule are nonterminals of their own, and what sugar
-    // lowers to in them is named after the rule.
-    for (nt, rule, alts) in &parsed.tiers {
-        for (items, prod) in alts {
-            let syms = lower_seq(items, rule, &mut rows, &rule_names, &mut token_refs, &mut counter);
-            rows.push((nt.clone(), nt.clone(), Some(prod.clone()), syms));
-        }
-    }
-
-    // Unreachable rules: the start's closure over NonTerm edges.
-    let mut reach = std::collections::BTreeSet::new();
-    reach.insert(start.to_string());
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (_, nt, _, syms) in &rows {
-            if reach.contains(nt) {
-                for sym in syms {
-                    if let parso_core::cfg::Sym::NonTerm(n) = sym {
-                        if reach.insert(n.clone()) {
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for (rule, _) in &parsed.rules {
-        let name = rule.to_string();
-        if !reach.contains(&name) {
-            return syn::Error::new(rule.span(), "unreachable rule").to_compile_error();
-        }
-    }
-
-    // The bridge's vocabulary checks (still presence-gated): every
-    // exact char the rules use is declared, every declaration is
-    // used, and a variant cannot be both an exact terminal and a
-    // payload.
-    if strict_bridge {
-        let declared: std::collections::BTreeSet<char> =
-            parsed.terminals.iter().map(|(c, _)| *c).collect();
-        let used: std::collections::BTreeSet<char> = rows
-            .iter()
-            .flat_map(|(_, _, _, syms)| syms.iter())
-            .filter_map(|s| match s {
-                parso_core::cfg::Sym::Exact(c) => Some(*c),
-                _ => None,
-            })
-            .collect();
-        for c in &used {
-            if !declared.contains(c) {
-                return syn::Error::new(
-                    parsed.name.span(),
-                    format!(
-                        "the grammar uses '{c}' but no `terminal \
-                         '{c}' = …;` declares it — closure \
-                         discipline is on: declare every exact \
-                         terminal",
-                    ),
-                )
-                .to_compile_error();
-            }
-        }
-        for (c, id) in &parsed.terminals {
-            if !used.contains(c) {
-                return syn::Error::new(
-                    id.span(),
-                    format!(
-                        "terminal '{c}' (`{id}`) is declared but no \
-                         rule uses it — dead vocabulary",
-                    ),
-                )
-                .to_compile_error();
-            }
-            if token_refs.contains(&id.to_string()) {
-                return syn::Error::new(
-                    id.span(),
-                    format!(
-                        "`{id}` cannot be both an exact terminal and \
-                         a payload (it is also used bare in a rule)",
-                    ),
-                )
-                .to_compile_error();
-            }
-        }
-    }
+    let start = parsed.start.as_ref().expect("a lowered grammar has its start");
+    let (rows, token_refs, strict_bridge) = (&lowered.rows, &lowered.token_refs, lowered.strict_bridge);
 
     // Compile-time construction: the same engine the runtime uses.
-    use parso_core::cfg::{Grammar, Sym};
-    let core_rows: Vec<(
-        &str,
-        &str,
-        Option<&str>,
-        Vec<Sym<char, &str, &str>>,
-    )> = rows
-        .iter()
-        .map(|(node, nt, prod, syms)| {
-            (
-                node.as_str(),
-                nt.as_str(),
-                prod.as_deref(),
-                syms.iter().map(sym_ref).collect(),
-            )
-        })
-        .collect();
-    let grammar: Grammar<char, &str, &str, &str, &str> =
-        match Grammar::from_prods(core_rows) {
-            Ok(g) => g,
-            Err(e) => {
-                return syn::Error::new(
-                    parsed.name.span(),
-                    format!("the grammar fails construction: {e}"),
-                )
-                .to_compile_error()
-            }
-        };
+    use parso_core::cfg::Sym;
+    let grammar = match lowered.built() {
+        Ok(grammar) => grammar,
+        Err(e) => return parsed.spans.error(&e).to_compile_error(),
+    };
     let start_str = start.to_string();
-    if let Err(e) = grammar.validate(&start_str.as_str()) {
-        return syn::Error::new(
-            parsed.name.span(),
-            format!("the grammar fails validation: {e}"),
-        )
-        .to_compile_error();
-    }
-    // The ambiguity stance (the original's `contextFree`: reject at
-    // construction, never resolve silently). First the empty-language
-    // gate — the exact productivity fixed point, because an
-    // LR-promotable grammar can still derive nothing. Then: LR(1)-
-    // conflict-free promotion is itself an unambiguity proof — those
-    // grammars pay nothing more. Anything the promotion declines (a
-    // conflict, or the state cap) must pass the noncanonical test, a
-    // proof that reaches past LR(1). What no proof clears is a COMPILE
-    // ERROR, with a witness when the search finds one: a clean bounded
-    // search is not acceptance, or a grammar ambiguous one token past
-    // the bound would slip through. The core `Grammar` + forest engine
-    // remain the permissive tier for callers that want ambiguity
-    // surfaced instead of rejected.
+    // The ambiguity stance: what no proof clears is a COMPILE ERROR,
+    // in `parso-dsl`'s words (`Lowered::refusal`).
     let dump = std::env::var_os("PARSO_DUMP").is_some();
     let start_nt = start_str.as_str();
-    let describe_sym = |sym: &parso_core::cfg::Sym<char, &str, &str>| match sym {
-        parso_core::cfg::Sym::Exact(c) => format!("'{c}'"),
-        parso_core::cfg::Sym::Payload(p) => p.to_string(),
-        parso_core::cfg::Sym::NonTerm(n) => n.to_string(),
-    };
-    let describe_position = |pos: &parso_core::nu::Position<char, &str, &str>| {
-        let mut parts: Vec<String> =
-            pos.rhs.iter().map(&describe_sym).collect();
-        parts.insert(pos.dot.min(parts.len()), "•".to_string());
-        format!("{} → {}", pos.lhs.unwrap_or("start"), parts.join(" "))
-    };
     if dump {
         // What one token decides top-down, beside the verdict below.
         // Nonterminals print in name order here: this grammar is the
         // macro's own, over strings.
         eprint!("grammar {}: {}", parsed.name, grammar.parse_plan(&start_nt).dump());
     }
-    match grammar.certify(&start_nt) {
-        parso_core::nu::Certificate::EmptyLanguage => {
-            return syn::Error::new(
-                parsed.name.span(),
-                "the grammar derives no terminal string \
-                 (empty language)",
-            )
-            .to_compile_error();
+    let certificate = grammar.certify(&start_nt);
+    if let Some(e) = lowered.refusal(&certificate) {
+        return parsed.spans.error(&e).to_compile_error();
+    }
+    match certificate {
+        parso_core::nu::Certificate::Lr1 if dump => {
+            eprintln!(
+                "grammar {}: LR(1)-clean — unambiguous by construction",
+                parsed.name
+            );
         }
-        parso_core::nu::Certificate::Lr1 => {
-            if dump {
-                eprintln!(
-                    "grammar {}: LR(1)-clean — unambiguous by construction",
-                    parsed.name
-                );
-            }
+        parso_core::nu::Certificate::Noncanonical { lookahead } if dump => {
+            eprintln!(
+                "grammar {}: not LR(1); proven unambiguous by the \
+                 noncanonical test with {lookahead} lookahead — the \
+                 forest engine serves this grammar",
+                parsed.name
+            );
         }
-        parso_core::nu::Certificate::Noncanonical { lookahead } => {
-            if dump {
-                eprintln!(
-                    "grammar {}: not LR(1); proven unambiguous by the \
-                     noncanonical test with {lookahead} lookahead — the \
-                     forest engine serves this grammar",
-                    parsed.name
-                );
-            }
-        }
-        parso_core::nu::Certificate::Ambiguous(witness) => {
-            let w = witness
-                .iter()
-                .map(|t| match t {
-                    parso_core::cfg::Tok::Exact(c) => format!("'{c}'"),
-                    parso_core::cfg::Tok::Payload(p) => p.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            return syn::Error::new(
-                parsed.name.span(),
-                format!(
-                    "the grammar is ambiguous: `{w}` parses to two or \
-                     more trees (the DSL rejects ambiguous grammars — \
-                     parso_core::cfg::Grammar with the forest engine is \
-                     the permissive tier)"
-                ),
-            )
-            .to_compile_error();
-        }
-        parso_core::nu::Certificate::Unproven { conflict, searched } => {
-            let at = match &conflict {
-                Some((x, y)) => format!(
-                    "the positions `{}` and `{}` may be two trees of one \
-                     sentence",
-                    describe_position(x),
-                    describe_position(y)
-                ),
-                None => "the proof ran out of budget".to_string(),
-            };
-            return syn::Error::new(
-                parsed.name.span(),
-                format!(
-                    "cannot prove the grammar unambiguous: it is not \
-                     LR(1), and {at}; no ambiguous string of up to \
-                     {searched} tokens was found, which is not a proof \
-                     (the DSL accepts only proven grammars — \
-                     parso_core::cfg::Grammar with the forest engine is \
-                     the permissive tier)"
-                ),
-            )
-            .to_compile_error();
-        }
+        _ => {}
     }
 
     // ---- the typed vocabulary --------------------------------------
@@ -3428,13 +2993,13 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     };
     let mut node_vocab: Vec<(proc_macro2::Ident, String)> = Vec::new();
     let mut prod_vocab: Vec<(proc_macro2::Ident, String)> = Vec::new();
-    for (_, nt, _, _) in &rows {
-        let span = parsed.rules.iter().find(|(r, _)| r == nt).map(|(r, _)| r.span());
+    for (_, nt, _, _) in rows {
+        let span = lowered.rules.iter().find(|(r, _, _)| r == nt).map(|(_, pos, _)| parsed.spans.span(*pos));
         if let Err(e) = vocab(&mut node_vocab, nt, span) {
             return e.to_compile_error();
         }
     }
-    for (_, _, prod, _) in &rows {
+    for (_, _, prod, _) in rows {
         if let Some(p) = prod
             && let Err(e) = vocab(&mut prod_vocab, p, parsed.label_spans.iter().find(|(l, _)| l == p).map(|(_, s)| *s))
         {
@@ -3496,9 +3061,9 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     // lexer doesn't have is an error under the name and not under the
     // whole `grammar!`, and an editor goes from it to the token.
     let mut ref_spans: Vec<(String, proc_macro2::Span)> = Vec::new();
-    for alts in parsed.rules.iter().map(|(_, alts)| alts).chain(parsed.tiers.iter().map(|(_, _, alts)| alts)) {
+    for alts in lowered.rules.iter().map(|(_, _, alts)| alts).chain(lowered.tiers.iter().map(|(_, _, alts)| alts)) {
         for (items, _) in alts {
-            collect_ref_spans(items, &mut ref_spans);
+            collect_ref_spans(items, &parsed.spans, &mut ref_spans);
         }
     }
     let token_label_arms = parsed.token_labels.iter().map(|(name, text)| {
@@ -3534,7 +3099,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         // exacts — order is not semantic (the runtime bridge is
         // kind-indexed), only determinism is
         let mut payloads: Vec<&String> = Vec::new();
-        for t in &token_refs {
+        for t in token_refs {
             if !payloads.contains(&t) {
                 payloads.push(t);
             }
@@ -3818,7 +3383,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             }
             let tokens = parsed.tokens_path.as_ref().expect("the direct tier has `tokens`");
             let rule_spans: Vec<(String, proc_macro2::Span)> =
-                parsed.rules.iter().map(|(rule, _)| (rule.to_string(), rule.span())).collect();
+                lowered.rules.iter().map(|(rule, pos, _)| (rule.clone(), parsed.spans.span(*pos))).collect();
             let spans = ast::NameSpans { rules: &rule_spans, labels: &parsed.label_spans };
             let ignored: Vec<Ident> = parsed.ignores.iter().map(|id| Ident::new(&format!("K_{id}"), id.span())).collect();
             // A limit on nesting is counted by the fold, so the tree is
@@ -3965,14 +3530,6 @@ fn variant_of(name: &str) -> proc_macro2::Ident {
     }
     syn::parse_str::<proc_macro2::Ident>(&format!("r#{sanitized}"))
         .expect("sanitized names are ident-shaped")
-}
-
-fn sym_ref(s: &parso_core::cfg::Sym<char, String, String>) -> parso_core::cfg::Sym<char, &str, &str> {
-    match s {
-        parso_core::cfg::Sym::Exact(c) => parso_core::cfg::Sym::Exact(*c),
-        parso_core::cfg::Sym::Payload(p) => parso_core::cfg::Sym::Payload(p),
-        parso_core::cfg::Sym::NonTerm(n) => parso_core::cfg::Sym::NonTerm(n),
-    }
 }
 
 #[cfg(test)]

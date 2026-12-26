@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bytes;
+pub mod grammar;
 pub mod lexer;
 
 /// Where in its source a part of a description stands. What the number
