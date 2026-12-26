@@ -77,9 +77,21 @@ remaining gap to serde_json is float formatting (core Grisu vs
 ryu) — deferred with the number-formatting rung (Lemire/ryu, the
 same rung the read side queued).
 
+## Enums (externally tagged)
+
+The four forms, byte-identical to the serde `Ser` (the three-way pin
+extends to them): unit `"Unit"`, newtype `{"Circle":2.5}`, tuple
+`{"Pair":[-1,"x"]}`, struct `{"Rect":{"w":3,"h":4}}` — every name
+through the shared escaper, `V()` writes `{"V":[]}` and `V {}`
+writes `{"V":{}}`, variant renames ride `#[field = "…"]`. The
+field/object emitters are shared with structs verbatim (one
+spelling, no drift); `Option` fields inside struct variants write
+absent like struct fields, `Option<T>` inside payloads writes
+`null` at value positions.
+
 ## Non-goals (recorded)
 
-Enums, maps, char stay on the serde path (this tier mirrors
+Maps and char stay on the serde path (this tier mirrors
 `ReadJson`'s surface — symmetric derives, one attribute). ryu-class
 float formatting is a separate measured rung. Streaming write (a
 `Write`-sink twin) follows when a consumer needs it. XML's write

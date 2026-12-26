@@ -411,6 +411,7 @@ fn write_then_read_round_trips() {
         score: f64,
         note: Option<String>,
         opt_list: Vec<Option<u8>>,
+        shape: Shape,
     }
 
     let corpus = vec![
@@ -422,6 +423,7 @@ fn write_then_read_round_trips() {
             score: 1.5,
             note: Some("n".into()),
             opt_list: vec![Some(3), None, Some(0)],
+            shape: Shape::Unit,
         },
         Round {
             id: 0,
@@ -431,6 +433,7 @@ fn write_then_read_round_trips() {
             score: -2.5e10,
             note: None,
             opt_list: Vec::new(),
+            shape: Shape::Pair(-1, "p\"q".into()),
         },
     ];
     for v in &corpus {
@@ -463,6 +466,8 @@ fn write_then_read_round_trips() {
 mod write_roundtrip_props {
     use proptest::prelude::*;
 
+    use super::Shape;
+
     #[derive(
         parso_json::ReadJson,
         parso_json::WriteJson,
@@ -477,6 +482,7 @@ mod write_roundtrip_props {
         active: bool,
         score: f64,
         note: Option<String>,
+        shape: Shape,
     }
 
     proptest! {
@@ -496,6 +502,16 @@ mod write_roundtrip_props {
                 proptest::collection::vec(any::<char>(), 0..6)
                     .prop_map(|cs| cs.into_iter().collect::<String>()),
             ),
+            shape in prop_oneof![
+                Just(Shape::Unit),
+                proptest::num::f64::NORMAL.prop_map(Shape::Circle),
+                (any::<u64>(), any::<u64>()).prop_map(|(w, h)| {
+                    Shape::Rect { w, h }
+                }),
+                (any::<i32>(), proptest::collection::vec(any::<char>(), 0..8)
+                    .prop_map(|cs| cs.into_iter().collect::<String>()))
+                    .prop_map(|(a, b)| Shape::Pair(a, b)),
+            ],
         ) {
             let v = Round {
                 id,
@@ -504,6 +520,7 @@ mod write_roundtrip_props {
                 active,
                 score,
                 note: note.clone(),
+                shape,
             };
             let doc = parso_json::write(&v).unwrap();
             let back = parso_json::read::<Round>(&doc)

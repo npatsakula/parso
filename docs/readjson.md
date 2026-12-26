@@ -106,3 +106,34 @@ ours.
 Streaming `Read` (json's `Step` driver comes with the msgpack round,
 not this one), arbitrary-precision numbers, serde-derive attribute
 compatibility beyond renames and options.
+
+
+## Enums (externally tagged)
+
+`#[derive(ReadJson)]` on enums reads the two externally tagged
+shapes, matching the serde-compat path's contract phrase-for-phrase
+where the shapes coincide:
+
+- a **bare string** names a unit variant (`"Unit"`; any other
+  variant name there dies with `expected a unit variant`);
+- a **one-entry object** `{"Tag": …}` names the others: the newtype
+  payload inline, tuple variants positionally with arity checks
+  (`invalid length 1, expected 2 elements for variant \`Pair\``),
+  struct variants through the shared object walk (duplicate/missing
+  field messages verbatim). The closing brace is enforced —
+  multi-entry objects die at the comma. Unknown names get the
+  in-house `unknown variant \`X\`, expected one of …` message, with
+  escaped spellings decoded first (the cold path, like field keys).
+
+**The tag object pushes a depth+path frame** (`f_enter` + `f_key`) —
+not a style choice: recursive newtype enums (`enum E { N(Box<E>) }`
+over `{"N":{"N":…}}`) would otherwise recurse through the payload
+with zero depth increments, a stack overflow before any guard fires
+(pinned by the `Deep` trap at 200 deep). The frame also keeps the
+fused source's maintained path equal to the batch's reconstructed
+one (`.shape.Rect.w`). `Box<T>` impls exist on both traits —
+recursive types need them.
+
+Non-goals: untagged and tag-attribute forms (backtracking the pull
+protocol is a protocol change, not a derive feature — recorded);
+`#[serde(tag)]`-style configuration is a different product decision.
