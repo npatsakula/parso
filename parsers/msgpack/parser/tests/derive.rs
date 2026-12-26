@@ -3,6 +3,7 @@
 //! tests/record.rs.
 
 use parso_msgpack::{read, write, Msgpack, Read, ReadMsgpack, WriteMsgpack};
+use parso_test_support::msgpack::refusal;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, ReadMsgpack, WriteMsgpack, Serialize, Deserialize)]
@@ -16,10 +17,6 @@ enum Shape {
     Empty,
     Dot(Point),
     Line(Point, Point),
-}
-
-fn refusal<'i, T: Read<'i, Msgpack> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
-    read::<T>(bytes).unwrap_err().to_string()
 }
 
 #[test]

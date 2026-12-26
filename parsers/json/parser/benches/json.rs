@@ -17,6 +17,7 @@ use criterion::Criterion;
 use criterion::Throughput;
 use parso_json::Json;
 use parso_json::grammar::JsonTok;
+use parso_test_support::Rng;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -50,18 +51,16 @@ fn big_doc(entries: usize) -> String {
     out
 }
 
-/// A small seeded generator, so random corpora are the same every run.
-/// `big_doc` repeats one shape, which the branch predictor learns, so
-/// verdicts need these too.
-struct Rng(u64);
+/// A small seeded generator (`Rng`), so random corpora are the same
+/// every run. `big_doc` repeats one shape, which the branch predictor
+/// learns, so verdicts need these too: the pieces of a JSON document.
+trait JsonGen {
+    fn ws(&mut self, out: &mut String);
+    fn string(&mut self, out: &mut String, max: u64);
+    fn number(&mut self, out: &mut String);
+}
 
-impl Rng {
-    fn below(&mut self, n: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % n
-    }
+impl JsonGen for Rng {
     fn ws(&mut self, out: &mut String) {
         for _ in 0..self.below(3) {
             out.push([' ', ' ', '\n', '\t'][self.below(4) as usize]);

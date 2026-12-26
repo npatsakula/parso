@@ -6,6 +6,8 @@ pub mod derived;
 pub mod docs;
 pub mod logs;
 pub mod profile;
+mod row;
+pub use row::row;
 
 use std::path::Path;
 

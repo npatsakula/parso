@@ -7,11 +7,8 @@ use der::asn1::{OctetString as TheirOctets, SetOfVec};
 use der::{Decode, Encode};
 use parso_der::{oid, read, write, Oid, OctetString, Raw, ReadDer, SetOf, WriteDer};
 use proptest::prelude::*;
+use parso_test_support::cases;
 use std::borrow::Cow;
-
-fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)
-}
 
 /// `Basic ::= SEQUENCE { ca BOOLEAN DEFAULT FALSE, depth INTEGER DEFAULT 8,
 ///                       [0] EXPLICIT INTEGER DEFAULT 1 }`

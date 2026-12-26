@@ -12,6 +12,7 @@ use parso::lex::{LexError, Spanned};
 use parso_core::nu::Certificate;
 use parso_core::re::Re;
 use proptest::prelude::*;
+use parso_test_support::cases_or;
 use rmpv::Value;
 use std::sync::LazyLock;
 
@@ -256,10 +257,6 @@ fn shown(value: &Option<Value>) -> String {
     format!("{value:?}")
 }
 
-fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000)
-}
-
 /// Damage: where, the byte, and how, an overwrite, an insert or a cut.
 type Hit = (prop::sample::Index, u8, u8);
 
@@ -298,7 +295,7 @@ fn one_token_decides_the_grammar_and_the_tables_build() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(cases()))]
+    #![proptest_config(ProptestConfig::with_cases(cases_or(20_000)))]
 
     #[test]
     fn a_value_reads_as_rmpv_reads_it(v in value(), wider in 0u8..3) {
@@ -350,7 +347,7 @@ fn engines_agree(bytes: &[u8]) -> Result<(), TestCaseError> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(cases()))]
+    #![proptest_config(ProptestConfig::with_cases(cases_or(20_000)))]
 
     #[test]
     fn the_tables_lex_as_the_derivatives_do(
@@ -430,7 +427,7 @@ fn waiving_takes_only_the_ends(bytes: &[u8], mask: &[bool]) -> Result<(), TestCa
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(cases()))]
+    #![proptest_config(ProptestConfig::with_cases(cases_or(20_000)))]
 
     #[test]
     fn a_waived_end_is_the_only_token_not_handed_out(
@@ -739,7 +736,7 @@ mod emitted {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(cases()))]
+        #![proptest_config(ProptestConfig::with_cases(cases_or(20_000)))]
 
         #[test]
         fn the_emitted_tables_lex_as_the_engine_does(
@@ -884,7 +881,7 @@ mod parsed {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(cases()))]
+        #![proptest_config(ProptestConfig::with_cases(cases_or(20_000)))]
 
         #[test]
         fn the_typed_tree_is_the_value(v in value(), wider in 0u8..3) {
@@ -1115,7 +1112,7 @@ fn extent_engines_agree(bytes: &[u8]) -> Result<(), TestCaseError> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(cases()))]
+    #![proptest_config(ProptestConfig::with_cases(cases_or(20_000)))]
 
     #[test]
     fn a_container_of_bytes_closes_where_they_stop(
@@ -1306,7 +1303,7 @@ mod topped {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(cases()))]
+        #![proptest_config(ProptestConfig::with_cases(cases_or(20_000)))]
 
         #[test]
         fn under_a_top_form_any_bytes_lex_alike(
@@ -1410,7 +1407,7 @@ fn a_string_entered_is_the_container_it_would_be_said_as() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(cases()))]
+    #![proptest_config(ProptestConfig::with_cases(cases_or(20_000)))]
 
     #[test]
     fn any_bytes_entered_are_what_they_are_said_as(

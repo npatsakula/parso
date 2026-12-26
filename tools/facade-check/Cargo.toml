@@ -21,6 +21,8 @@ rmp-serde = "1"
 ciborium = "0.2"
 bson = { version = "3", features = ["serde"] }
 proptest = "1"
+# Dev-only: what the tests share (`cases`, `Trickle`).
+parso-test-support = { path = "../test-support" }
 
 [features]
 # The serde bridge (`Serde`): the facade's own `serde` feature, off for

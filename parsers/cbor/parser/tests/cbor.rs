@@ -7,6 +7,8 @@ use ciborium::value::Value as Theirs;
 use parso_cbor::grammar::cbor::token;
 use parso_cbor::grammar::{cbor, half, put};
 use parso_cbor::{read, write, Cbor, Read, Reader, Tagged, Value, Write};
+use parso_test_support::cbor::{reference_lexer, refusal};
+use parso_test_support::Pieces;
 use proptest::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::borrow::Cow;
@@ -304,10 +306,6 @@ fn what_is_put_lexes_as_its_token() {
     }
 }
 
-fn refusal<'i, T: Read<'i, Cbor> + Debug>(bytes: &'i [u8]) -> String {
-    read::<T>(bytes).unwrap_err().to_string()
-}
-
 #[test]
 fn a_value_of_the_wrong_kind_is_said_by_both_names() {
     assert_eq!(refusal::<u8>(b"\x61a"), "expected an integer, found a string at byte 0");
@@ -573,13 +571,6 @@ fn a_reader_is_driven_by_hand() {
     assert_eq!(read::<Point>(&[0xa1, 0x61, b'x', 1]).unwrap_err().to_string(), "missing field `y` at byte 4");
 }
 
-/// The reference lexer, built once: `token::lexer()` builds and checks it
-/// on each call.
-fn reference_lexer() -> &'static parso_core::counted::CountedLexer {
-    static LEXER: std::sync::LazyLock<parso_core::counted::CountedLexer> = std::sync::LazyLock::new(token::lexer);
-    &LEXER
-}
-
 #[test]
 fn nested_indefinite_chunks_are_refused() {
     // A tag, then `7f`: an indefinite text whose chunks are `63 00 20 20`
@@ -590,21 +581,6 @@ fn nested_indefinite_chunks_are_refused() {
     let e = read::<Value<'_>>(&bytes).unwrap_err();
     assert!(matches!(e.kind(), parso_core::error::ErrorKind::Type { expected, found } if expected == "a string's chunk" && found == "a string"), "{e:?}");
     assert!(theirs_read::<Theirs>(&bytes).is_some());
-}
-
-/// A source that gives at most `most` bytes a read, as a link does.
-struct Pieces<'a> {
-    bytes: &'a [u8],
-    most: usize,
-}
-
-impl std::io::Read for Pieces<'_> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.bytes.len().min(self.most).min(out.len());
-        out[..n].copy_from_slice(&self.bytes[..n]);
-        self.bytes = &self.bytes[n..];
-        Ok(n)
-    }
 }
 
 /// Values as `Buffered` with `ends` reads them, a piece of `most` bytes

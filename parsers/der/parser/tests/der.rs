@@ -11,13 +11,11 @@ use parso_der::{
     read, write, BitString, Class, Explicit, GeneralizedTime, Implicit, Integer, OctetString, Oid, Raw, Der, Read,
     Reader, SetOf, Tag, UtcTime, Value, Write,
 };
+use parso_test_support::der::{reference_lexer, refusal};
 use proptest::prelude::*;
+use parso_test_support::cases;
 use std::borrow::Cow;
 use std::fmt::Debug;
-
-fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)
-}
 
 /// One value four ways: both writers give the same bytes, and each
 /// reader gives the value back from them.
@@ -242,10 +240,6 @@ proptest! {
             prop_assert_eq!(write(&read).expect("writes"), bytes);
         }
     }
-}
-
-fn refusal<'i, T: Read<'i, Der> + Debug>(bytes: &'i [u8]) -> String {
-    read::<T>(bytes).unwrap_err().to_string()
 }
 
 /// Where an error is and what it says, its path first: "at `id`: 2: …".
@@ -475,11 +469,4 @@ fn an_item_that_reads_nothing_is_refused() {
     let said = "at `[0]`: 2: expected an item of the sequence, found a value that is none of them";
     assert_eq!(placed::<Vec<Nothing>>(&[0x30, 0x02, 0x05, 0x00]), said);
     assert_eq!(placed::<SetOf<Nothing>>(&[0x31, 0x02, 0x05, 0x00]), said);
-}
-
-/// The reference lexer, built once: `token::lexer()` builds and checks it
-/// on each call.
-fn reference_lexer() -> &'static parso_core::counted::CountedLexer {
-    static LEXER: std::sync::LazyLock<parso_core::counted::CountedLexer> = std::sync::LazyLock::new(token::lexer);
-    &LEXER
 }

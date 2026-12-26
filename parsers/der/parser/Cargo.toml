@@ -11,6 +11,8 @@ parso-der-derive = { path = "../derive", version = "0.1.0" }
 
 [dev-dependencies]
 proptest = "1"
+# Dev-only: what the suites share (`cases`, `refusal`, the reference lexer, the stack runner).
+parso-test-support = { path = "../../../tools/test-support", features = ["der"] }
 # The oracle: what the readers and writers are held to.
 der = { version = "0.8", features = ["derive", "alloc", "oid"] }
 spki = "=0.8.1"

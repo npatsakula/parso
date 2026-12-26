@@ -9,6 +9,7 @@ use parso_bson::{
     read, write, Binary, DateTime, Decimal128, JavaScriptWithScope, ObjectId, Read, Reader, Regex,
     Timestamp, Value, Write,
 };
+use parso_test_support::bson::{reference_lexer, refusal};
 use proptest::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::borrow::Cow;
@@ -242,10 +243,6 @@ fn the_formats_own_values_are_fields() {
     assert_eq!((stamp.time, stamp.increment), (5, 6));
 }
 
-fn refusal<'i, T: Read<'i, parso_bson::Bson> + Debug>(bytes: &'i [u8]) -> String {
-    read::<T>(bytes).unwrap_err().to_string()
-}
-
 /// Where an error is and what it says, its path first: "at `id`: 2: …".
 fn placed<'i, T: Read<'i, parso_bson::Bson> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
     let e = read::<T>(bytes).unwrap_err();
@@ -384,13 +381,6 @@ fn a_reader_is_driven_by_hand() {
     }
     assert_eq!(seen, ["id", "tags", "skipped", "last"]);
     assert!(cur.is_done().unwrap());
-}
-
-/// The reference lexer, built once: `token::lexer()` builds and checks it
-/// on each call.
-fn reference_lexer() -> &'static parso_core::counted::CountedLexer {
-    static LEXER: std::sync::LazyLock<parso_core::counted::CountedLexer> = std::sync::LazyLock::new(token::lexer);
-    &LEXER
 }
 
 /// A document of one string element whose name is `n` bytes.

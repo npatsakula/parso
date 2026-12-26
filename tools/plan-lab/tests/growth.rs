@@ -3,6 +3,7 @@
 //! (macOS on Apple silicon; elsewhere bytes only) and in bytes allocated.
 //! Never wall time. A cost that is quadratic in the input is sixteen.
 
+use parso_test_support::Trickle;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Mutex;
@@ -264,18 +265,6 @@ fn der_name_display() {
         let name = parso_der::read::<parso_der::x509::Name<'_>>(&name).unwrap();
         assert_eq!(name.to_string().len(), n + 3);
     });
-}
-
-/// A source that gives a byte a read.
-struct Trickle<'a>(&'a [u8]);
-
-impl std::io::Read for Trickle<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.0.len().min(buf.len()).min(1);
-        buf[..n].copy_from_slice(&self.0[..n]);
-        self.0 = &self.0[n..];
-        Ok(n)
-    }
 }
 
 /// A head of 4, 16 and 64 KiB that comes a byte a read is scanned for

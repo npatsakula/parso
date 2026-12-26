@@ -4,6 +4,7 @@
 //! its byte — and a reader written by hand.
 
 use parso_xml::{Cdata, ElementHead, Error, ErrorKind, Event, EventSource, ReadXml, Typed, Xml};
+use parso_test_support::Rng;
 use std::io::Cursor;
 
 /// An error's byte, message and path in one line, `byte 9: … (path: a.b[0])`, for
@@ -468,16 +469,6 @@ fn what_a_reader_by_name_refuses() {
     assert_eq!(read.books[0].text, "ac");
 }
 
-/// The generators' source of choices, a linear congruential one.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self, n: usize) -> usize {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((self.0 >> 33) as usize) % n
-    }
-}
-
 /// Documents written by a generator that knows what they hold: the children of a
 /// shelf in a shuffled order, the optional ones there or not, unasked ones and
 /// comments among them, text cut into runs, CDATA and references.
@@ -486,9 +477,9 @@ fn generated_shelves_read_as_what_was_written() {
     // Text as a document writes it and as it reads: runs, CDATA, references, a comment.
     fn text(r: &mut Rng) -> (String, String) {
         let (mut wrote, mut reads) = (String::new(), String::new());
-        for _ in 0..1 + r.next(4) {
-            let word = ["a", "bc", "d e", "x-y", "9"][r.next(5)];
-            match r.next(5) {
+        for _ in 0..1 + r.below_usize(4) {
+            let word = ["a", "bc", "d e", "x-y", "9"][r.below_usize(5)];
+            match r.below_usize(5) {
                 0 => {
                     wrote.push_str(&format!("<![CDATA[{word}<&]]>"));
                     reads.push_str(&format!("{word}<&"));
@@ -510,10 +501,10 @@ fn generated_shelves_read_as_what_was_written() {
         (wrote, reads)
     }
     fn entry(r: &mut Rng, tag: &str) -> (String, Entry) {
-        let n = r.next(1000) as u32;
-        let lang = (r.next(2) == 0).then(|| ["en", "la"][r.next(2)].to_string());
+        let n = r.below_usize(1000) as u32;
+        let lang = (r.below_usize(2) == 0).then(|| ["en", "la"][r.below_usize(2)].to_string());
         let (wrote, reads) = text(r);
-        let attrs = match (&lang, r.next(2)) {
+        let attrs = match (&lang, r.below_usize(2)) {
             (Some(l), 0) => format!(" lang=\"{l}\" n='{n}'"),
             (Some(l), _) => format!(" n=\"{n}\" lang='{l}' other=\"x\""),
             (None, _) => format!(" n='{n}'"),
@@ -534,26 +525,26 @@ fn generated_shelves_read_as_what_was_written() {
         let mut pieces: Vec<(String, Piece)> = Vec::new();
         let (w, t) = text(&mut r);
         pieces.push((format!("<title>{w}</title>"), Piece::Title(t)));
-        if r.next(2) == 0 {
+        if r.below_usize(2) == 0 {
             let (w, t) = text(&mut r);
             pieces.push((format!("<note>{w}</note>"), Piece::Note(t)));
             optional += 1;
         }
-        for _ in 0..r.next(4) {
+        for _ in 0..r.below_usize(4) {
             let (w, e) = entry(&mut r, "book");
             pieces.push((w, Piece::Book(e)));
         }
-        for _ in 0..r.next(4) {
-            let piece = match r.next(4) {
+        for _ in 0..r.below_usize(4) {
+            let piece = match r.below_usize(4) {
                 0 => {
-                    let n = r.next(100) as u32;
+                    let n = r.below_usize(100) as u32;
                     (format!("<star>{n}</star>"), Mark::Star(n))
                 }
                 1 => {
                     let (w, e) = entry(&mut r, "flag");
                     (w, Mark::Flagged(e))
                 }
-                2 => (["<empty/>", "<empty></empty>", "<empty> <!-- c --> </empty>"][r.next(3)].to_string(), Mark::Empty),
+                2 => (["<empty/>", "<empty></empty>", "<empty> <!-- c --> </empty>"][r.below_usize(3)].to_string(), Mark::Empty),
                 _ => {
                     let (w, t) = text(&mut r);
                     (format!("<dogEar>{w}</dogEar>"), Mark::DogEar(t))
@@ -561,24 +552,24 @@ fn generated_shelves_read_as_what_was_written() {
             };
             pieces.push((piece.0, Piece::Mark(piece.1)));
         }
-        for _ in 0..r.next(3) {
-            let w = ["<x/>", "<x a='1'><title>not ours</title><book n='0'>nor this</book></x>", "<!-- c -->", "<?pi d?>", "<books><book n='1'>z</book></books>"][r.next(5)];
+        for _ in 0..r.below_usize(3) {
+            let w = ["<x/>", "<x a='1'><title>not ours</title><book n='0'>nor this</book></x>", "<!-- c -->", "<?pi d?>", "<books><book n='1'>z</book></books>"][r.below_usize(5)];
             pieces.push((w.to_string(), Piece::Nothing));
             unasked += 1;
         }
         // Fisher–Yates: the order the document has is the order `Vec`s must come back in.
         for i in (1..pieces.len()).rev() {
-            pieces.swap(i, r.next(i + 1));
+            pieces.swap(i, r.below_usize(i + 1));
         }
-        let id = r.next(50) as u32;
-        let label = (r.next(2) == 0).then(|| "l b".to_string());
+        let id = r.below_usize(50) as u32;
+        let label = (r.below_usize(2) == 0).then(|| "l b".to_string());
         let mut want = Shelf { id, label: label.clone(), title: String::new(), note: None, books: Vec::new(), marks: Vec::new() };
         let mut doc = match &label {
             Some(l) => format!("<shelf id='{id}' label=\"{l}\">"),
             None => format!("<shelf id=\"{id}\">"),
         };
         for (wrote, piece) in pieces {
-            doc.push_str(["", "\n  ", " "][r.next(3)]);
+            doc.push_str(["", "\n  ", " "][r.below_usize(3)]);
             doc.push_str(&wrote);
             match piece {
                 Piece::Title(t) => want.title = t,
@@ -588,11 +579,11 @@ fn generated_shelves_read_as_what_was_written() {
                 Piece::Nothing => {}
             }
         }
-        doc.push_str(["", "\n"][r.next(2)]);
+        doc.push_str(["", "\n"][r.below_usize(2)]);
         doc.push_str("</shelf>");
         assert_eq!(shelf(&doc).unwrap_or_else(|e| panic!("case {case}: {e}\n{doc}")), want, "case {case}\n{doc}");
         if case % 10 == 0 {
-            let window = [1, 3, 16, 256][r.next(4)];
+            let window = [1, 3, 16, 256][r.below_usize(4)];
             let streamed = Typed::new(xml.events_reader(doc.as_bytes()).with_window(window)).element::<Shelf>("shelf");
             assert_eq!(streamed.unwrap(), want, "case {case}, window {window}\n{doc}");
         }
@@ -711,29 +702,29 @@ fn strict_is_lax_where_nothing_is_unasked() {
         // reader in document order meets is the one the error names.
         let mut first_unasked: Option<String> = None;
         let mut doc = String::new();
-        let depth = 1 + r.next(3);
+        let depth = 1 + r.below_usize(3);
         let mut tails = Vec::new();
         for level in 0..depth {
             let tag = if level == 0 { "shelf" } else { "inner" };
             doc.push_str(&format!("<{tag} id='{level}'"));
-            if r.next(8) == 0 {
-                let a = ["label", "Id", "xmllang"][r.next(3)];
+            if r.below_usize(8) == 0 {
+                let a = ["label", "Id", "xmllang"][r.below_usize(3)];
                 doc.push_str(&format!(" {a}='v'"));
                 first_unasked.get_or_insert(format!("unknown attribute `{a}`"));
             }
-            if r.next(4) == 0 {
+            if r.below_usize(4) == 0 {
                 doc.push_str(" xmlns:p='urn:p'");
             }
             doc.push('>');
             let mut pieces = vec!["<title>t</title>".to_string()];
-            for _ in 0..r.next(3) {
-                pieces.push(["<book n='1'>b</book>", "<star>2</star>", "<empty/>", "<!-- c -->"][r.next(4)].to_string());
+            for _ in 0..r.below_usize(3) {
+                pieces.push(["<book n='1'>b</book>", "<star>2</star>", "<empty/>", "<!-- c -->"][r.below_usize(4)].to_string());
             }
             let mut after = Vec::new();
             for piece in pieces {
-                if r.next(2) == 0 { doc.push_str(&piece) } else { after.push(piece) }
-                if r.next(12) == 0 {
-                    let x = ["x", "titles", "shelf"][r.next(3)];
+                if r.below_usize(2) == 0 { doc.push_str(&piece) } else { after.push(piece) }
+                if r.below_usize(12) == 0 {
+                    let x = ["x", "titles", "shelf"][r.below_usize(3)];
                     doc.push_str(&format!("<{x}><title>not ours</title></{x}>"));
                     first_unasked.get_or_insert(format!("unknown element `{x}`"));
                 }
@@ -746,7 +737,7 @@ fn strict_is_lax_where_nothing_is_unasked() {
         for (tag, after) in tails.into_iter().rev() {
             for piece in after {
                 doc.push_str(&piece);
-                if r.next(12) == 0 {
+                if r.below_usize(12) == 0 {
                     doc.push_str("<late/>");
                     late.get_or_insert("unknown element `late`".to_string());
                 }

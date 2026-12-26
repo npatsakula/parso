@@ -10,6 +10,7 @@
 //! order.
 
 use proptest::prelude::*;
+use parso_test_support::cases_or;
 use prost::Message;
 use std::collections::BTreeMap;
 
@@ -205,10 +206,6 @@ mod p {
     }
 }
 
-fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(2048)
-}
-
 fn text() -> impl Strategy<Value = String> {
     prop_oneof![Just(String::new()), "[a-z]{1,8}", "\\PC{0,24}"]
 }
@@ -386,7 +383,7 @@ where
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(cases()))]
+    #![proptest_config(ProptestConfig::with_cases(cases_or(2048)))]
 
     #[test]
     fn an_order_is_written_as_prost_writes_it(order in order()) {

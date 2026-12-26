@@ -19,6 +19,8 @@ serde = ["parso-format/serde"]
 
 [dev-dependencies]
 proptest = "1"
+# Dev-only: what the suites share (`cases`, `refusal`, the reference lexer, the stack runners).
+parso-test-support = { path = "../../../tools/test-support", features = ["bson"] }
 # The oracle: what the readers and writers are held to.
 bson = { version = "3", features = ["serde", "serde_json-1"] }
 serde_json = "1"

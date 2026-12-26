@@ -1,11 +1,7 @@
 //! Elements as deep as the default lets them be, and deeper.
 
 use parso_xml::{Any, Limits};
-
-/// `run` on a thread of 1 MiB.
-fn small(run: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new().stack_size(1 << 20).spawn(run).unwrap().join().unwrap();
-}
+use parso_test_support::small;
 
 /// Elements built by hand one past the depth the reader reads, or
 /// 100,000 deep, the document element among them, are refused by the

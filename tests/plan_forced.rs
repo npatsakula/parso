@@ -5,6 +5,7 @@
 #![cfg(feature = "macros")]
 
 use parso::lex::LexError;
+use parso_test_support::Rng;
 
 type Out = Result<(Vec<(u32, u32)>, Vec<u8>), LexError>;
 
@@ -205,24 +206,6 @@ moded!(ModedDefault);
 moded!(Moded1, states = 1);
 moded!(Moded2, states = 2);
 moded!(Moded4, states = 4);
-
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-    fn digits(&mut self, out: &mut String, n: u64) {
-        for _ in 0..n {
-            out.push((b'0' + self.below(10) as u8) as char);
-        }
-    }
-}
 
 /// Run lengths 0–24 cross every word boundary the walks have.
 fn rich_token(r: &mut Rng, out: &mut String) {

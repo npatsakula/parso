@@ -3,13 +3,11 @@
 
 #![allow(dead_code)]
 
+#[allow(unused_imports)]
+pub use parso_test_support::cases;
 use ciborium::value::Value as Theirs;
 use parso_cbor::grammar::{half, put};
 use proptest::prelude::*;
-
-pub fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)
-}
 
 pub fn theirs_written<T: serde::Serialize>(value: &T) -> Vec<u8> {
     let mut out = Vec::new();

@@ -2,14 +2,11 @@
 //! bytes out and the same value back, and the same verdict on damage.
 
 use parso_protobuf::{read, write, Fixed, ReadProto, Sint, WriteProto};
+use parso_test_support::cases;
 use prost::Message;
 use proptest::prelude::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-
-fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)
-}
 
 /// A message both crates derive: `prost` by its attributes, this
 /// crate by the fields' types, numbered in order.

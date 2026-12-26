@@ -1,12 +1,8 @@
 //! A value as deep as the default lets one be, and one built deeper.
 
 use parso_der::{Format, Tag, Value};
+use parso_test_support::small;
 use std::borrow::Cow;
-
-/// `run` on a thread of 1 MiB.
-fn small(run: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new().stack_size(1 << 20).spawn(run).unwrap().join().unwrap();
-}
 
 /// A value built by hand one past the depth the reader reads, or
 /// 100,000 deep, is refused by the write, on a thread of 1 MiB; one at

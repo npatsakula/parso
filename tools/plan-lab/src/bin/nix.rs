@@ -16,10 +16,9 @@
 //! again; what one refuses alone is counted and shown.
 //!
 //! usage: `nix DIR [PASSES] [SHOWN] [DAMAGE]`
-use parso_plan_lab::counters;
+use parso_plan_lab::row;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -31,26 +30,6 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
             _ => {}
         }
     }
-}
-
-fn row(stage: &str, size: usize, passes: usize, mut f: impl FnMut()) {
-    let runs: Vec<([u64; 4], f64)> = (0..passes)
-        .map(|_| {
-            let (before, t0) = (counters::retired(), Instant::now());
-            f();
-            let (seconds, after) = (t0.elapsed().as_secs_f64(), counters::retired());
-            (std::array::from_fn(|i| after[i] - before[i]), seconds)
-        })
-        .collect();
-    let a_byte = |n: u64| n as f64 / size as f64;
-    let instructions = a_byte(runs.iter().map(|(r, _)| r[0]).min().expect("a run"));
-    let on_p = runs.iter().filter(|(r, _)| r[2] as f64 >= 0.999 * r[0] as f64).map(|(r, _)| r[1]).min();
-    let cycles = match on_p {
-        Some(cycles) => format!("{:8.2}  ", a_byte(cycles)),
-        None => format!("{:8.2} E", a_byte(runs.iter().map(|(r, _)| r[1]).min().expect("a run"))),
-    };
-    let fastest = runs.iter().map(|(_, s)| *s).fold(f64::INFINITY, f64::min);
-    println!("{:<20} {stage:<12} {instructions:8.2} {cycles} {:8.0}", "nixpkgs.nix", size as f64 / fastest / 1e6);
 }
 
 fn main() {
@@ -182,7 +161,7 @@ fn main() {
         return;
     }
     eprintln!("{} files both take, {size} bytes", both.len());
-    row("scan", size, passes, || {
+    row("nixpkgs.nix", "scan", size, passes, || {
         for text in &both {
             black_box(parso_nix::grammar::nix::token::structural(black_box(text)).unwrap());
         }
@@ -200,7 +179,7 @@ fn main() {
         .collect();
     let tokens: usize = lexed.iter().map(|(k, _)| k.len()).sum();
     eprintln!("{tokens} tokens the rules see, {:.2} bytes a token", size as f64 / tokens as f64);
-    row("tape", size, passes, || {
+    row("nixpkgs.nix", "tape", size, passes, || {
         let mut tape = Vec::new();
         for (kinds, _) in &lexed {
             tape.clear();
@@ -220,23 +199,23 @@ fn main() {
             .sum();
         eprintln!("{reductions} reductions, {:.2} a token", reductions as f64 / tokens as f64);
     }
-    row("tree", size, passes, || {
+    row("nixpkgs.nix", "tree", size, passes, || {
         for text in &both {
             black_box(parso_nix::parse(black_box(text)).unwrap());
         }
     });
     // The same tree with no places in it.
-    row("tree ()", size, passes, || {
+    row("nixpkgs.nix", "tree ()", size, passes, || {
         for text in &both {
             black_box(parso_nix::syntax::parse_as::<()>(black_box(text)).unwrap());
         }
     });
-    row("lossless", size, passes, || {
+    row("nixpkgs.nix", "lossless", size, passes, || {
         for text in &both {
             black_box(parso_nix::lossless(black_box(text)).unwrap());
         }
     });
-    row("rnix", size, passes, || {
+    row("nixpkgs.nix", "rnix", size, passes, || {
         for text in &both {
             black_box(rnix::Root::parse(black_box(text)));
         }

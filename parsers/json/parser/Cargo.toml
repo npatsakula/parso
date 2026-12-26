@@ -31,6 +31,8 @@ serde = { version = "1", features = ["derive"] }
 # the differential in tests/json.rs would take for ours; the feature is
 # its correctly rounded reading, as `str::parse` is.
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# Dev-only: what the suites and benches share (`Rng`, the stack runners).
+parso-test-support = { path = "../../../tools/test-support" }
 
 # The gperftools hook behind `--profile-time`, under `RUSTFLAGS="--cfg gperf"`
 # (benches/support/gperf.rs).

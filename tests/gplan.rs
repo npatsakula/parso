@@ -4,6 +4,7 @@
 use parso_core::cfg::{Grammar, Sym, Tok};
 use parso_core::gplan::Conflict;
 use parso::lr::Lr;
+use parso_test_support::cases_or;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 
@@ -55,13 +56,8 @@ fn taken(g: &G, tokens: &[Tok<char, char>]) -> bool {
     lr.parse_tape(&convert, tokens, &mut Vec::new()).is_ok()
 }
 
-/// `PROPTEST_CASES` for a long soak.
-fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(1024)
-}
-
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(cases()))]
+    #![proptest_config(ProptestConfig::with_cases(cases_or(1024)))]
 
     /// LL(1) is inside LR(1), so a plan that calls the grammar predictive
     /// has tables to be checked against.

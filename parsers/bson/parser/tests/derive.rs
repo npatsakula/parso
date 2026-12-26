@@ -2,7 +2,8 @@
 //! of every shape against the `bson` crate is parso-facade-check's
 //! tests/record.rs.
 
-use parso_bson::{read, write, Bson, Read, ReadBson, Value, WriteBson};
+use parso_bson::{read, write, ReadBson, Value, WriteBson};
+use parso_test_support::bson::refusal;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, ReadBson, WriteBson, Serialize, Deserialize)]
@@ -16,10 +17,6 @@ enum Shape {
     Empty,
     Dot(Point),
     Line(Point, Point),
-}
-
-fn refusal<'i, T: Read<'i, Bson> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
-    read::<T>(bytes).unwrap_err().to_string()
 }
 
 /// A document of these elements.

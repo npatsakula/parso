@@ -2,12 +2,9 @@
 //! widths, and a newtype under `ext = N`.
 
 use parso_msgpack::{read, write, Ext, ReadMsgpack, Timestamp, WriteMsgpack};
+use parso_test_support::cases;
 use proptest::prelude::*;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)
-}
 
 fn theirs(v: &rmpv::Value) -> Vec<u8> {
     let mut out = Vec::new();

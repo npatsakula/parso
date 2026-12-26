@@ -16,6 +16,8 @@ serde = ["parso-format/serde"]
 
 [dev-dependencies]
 proptest = "1"
+# Dev-only: what the suites share (`cases`, `refusal`, `Pieces`, the stack runners).
+parso-test-support = { path = "../../../tools/test-support", features = ["msgpack"] }
 # The oracles: what the readers and writers are held to.
 rmp-serde = "1"
 rmpv = "1"

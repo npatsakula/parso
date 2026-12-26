@@ -2,7 +2,8 @@
 //! of every shape against `ciborium` is parso-facade-check's
 //! tests/record.rs.
 
-use parso_cbor::{read, read_canonical, write, write_canonical, Cbor, Read, ReadCbor, WriteCbor};
+use parso_cbor::{read, read_canonical, write, write_canonical, ReadCbor, WriteCbor};
+use parso_test_support::cbor::refusal;
 use serde::{Deserialize, Serialize};
 
 mod common;
@@ -19,10 +20,6 @@ enum Shape {
     Empty,
     Dot(Point),
     Line(Point, Point),
-}
-
-fn refusal<'i, T: Read<'i, Cbor> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
-    read::<T>(bytes).unwrap_err().to_string()
 }
 
 #[test]

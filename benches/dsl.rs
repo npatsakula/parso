@@ -17,6 +17,7 @@ use criterion::Throughput;
 #[path = "support/gperf.rs"]
 mod gperf;
 use parso::lex::Lexer;
+use parso_test_support::Rng;
 use parso::lexer;
 use parso_core::re::Re;
 
@@ -152,28 +153,16 @@ fn doc(kb: usize) -> String {
     line.repeat(kb)
 }
 
-/// A small seeded generator, so random corpora are the same every run.
-/// The periodic documents let the branch predictor learn the input, so
-/// every verdict needs these too.
-struct Rng(u64);
+/// A small seeded generator (`Rng`), so random corpora are the same
+/// every run. The periodic documents let the branch predictor learn the
+/// input, so every verdict needs these too.
+trait Dsl {
+    /// The white space of a `calc` program: a space or a line feed, then
+    /// now and then one more.
+    fn ws(&mut self, out: &mut String);
+}
 
-impl Rng {
-    fn below(&mut self, n: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % n
-    }
-    fn digits(&mut self, out: &mut String, len: u64) {
-        for _ in 0..len {
-            out.push(char::from(b'0' + self.below(10) as u8));
-        }
-    }
-    fn letters(&mut self, out: &mut String, len: u64) {
-        for _ in 0..len {
-            out.push(char::from(b'a' + self.below(26) as u8));
-        }
-    }
+impl Dsl for Rng {
     fn ws(&mut self, out: &mut String) {
         out.push(if self.below(4) == 0 { '\n' } else { ' ' });
         if self.below(4) == 0 {

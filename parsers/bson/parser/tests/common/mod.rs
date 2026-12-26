@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+#[allow(unused_imports)]
+pub use parso_test_support::cases;
 use bson::{Bson, Document as Theirs};
 use parso_bson::{
     write, Binary, DateTime, Decimal128, Document, JavaScriptWithScope, ObjectId, Regex, Timestamp,
@@ -10,10 +12,6 @@ use parso_bson::{
 };
 use proptest::prelude::*;
 use std::borrow::Cow;
-
-pub fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)
-}
 
 /// What `bson` reads, if it reads all of the input.
 pub fn theirs_read(mut input: &[u8]) -> Option<Theirs> {

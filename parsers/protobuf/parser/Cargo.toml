@@ -21,5 +21,7 @@ tonic = ["dep:tonic", "dep:bytes"]
 
 [dev-dependencies]
 proptest = "1"
+# Dev-only: what the suites share (`cases`, `refusal`, the reference lexer).
+parso-test-support = { path = "../../../tools/test-support", features = ["protobuf"] }
 # The oracle: what the readers and writers are held to.
 prost = "0.14"

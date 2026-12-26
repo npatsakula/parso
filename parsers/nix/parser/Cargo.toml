@@ -10,3 +10,5 @@ parso-macros = { path = "../../../core/macros", version = "0.1.0" }
 [dev-dependencies]
 # The parser this one is held to, on what it takes and what it refuses.
 rnix = "0.15"
+# Dev-only: what the suites share (the stack runner).
+parso-test-support = { path = "../../../tools/test-support" }

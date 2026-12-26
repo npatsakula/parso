@@ -5,10 +5,7 @@
 use der::{Decode, Encode};
 use parso_der::{read, write, Der, GeneralizedTime, Read, ReadDer, UtcTime, WriteDer};
 use proptest::prelude::*;
-
-fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)
-}
+use parso_test_support::cases;
 
 #[derive(Debug, Clone, PartialEq, ReadDer, WriteDer)]
 enum Name {

@@ -5,6 +5,7 @@
 use parso_core::cfg::{Ambiguity, Grammar, Sym, Tok};
 use parso::lr::Lr;
 use parso_core::nu::NuVerdict;
+use parso_test_support::cases_or;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 
@@ -81,16 +82,8 @@ fn cycles_without_a_token(g: &G) -> bool {
     })
 }
 
-/// `PROPTEST_CASES` for a long soak.
-fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1024)
-}
-
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(cases()))]
+    #![proptest_config(ProptestConfig::with_cases(cases_or(1024)))]
 
     /// Theorem 2, checked against the parser: a proof means no string
     /// the search can reach has two trees.

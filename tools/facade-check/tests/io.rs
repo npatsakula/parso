@@ -3,6 +3,7 @@
 //! out for a reader.
 
 use parso::ErrorKind;
+use parso_test_support::Trickle;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[derive(parso::json::ReadJson, parso::json::WriteJson)]
@@ -272,18 +273,6 @@ fn json_values_one_after_another_and_a_line_each() {
     assert_eq!(read[2].as_ref().unwrap(), &A { a: 3 });
     assert_eq!(read[3].as_ref().unwrap_err().offset(), Some(41));
     assert_eq!(read[4].as_ref().unwrap(), &A { a: 5 });
-}
-
-/// A socket that gives one byte a read.
-struct Trickle<'a>(&'a [u8]);
-
-impl std::io::Read for Trickle<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.0.len().min(1).min(buf.len());
-        buf[..n].copy_from_slice(&self.0[..n]);
-        self.0 = &self.0[n..];
-        Ok(n)
-    }
 }
 
 /// Values written one after another, read back from a source that

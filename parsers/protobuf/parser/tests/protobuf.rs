@@ -5,15 +5,12 @@
 use parso_protobuf::grammar::proto as grammar;
 use parso_protobuf::grammar::proto::token;
 use parso_protobuf::grammar::{number, put, unzigzag, varint, varint_of, wire, zigzag};
-use parso_protobuf::{read, write, Field, Proto, Read, Reader, Value};
+use parso_protobuf::{read, write, Field, Reader, Value};
+use parso_test_support::protobuf::{reference_lexer, refusal};
 use prost::encoding::{decode_key, skip_field, DecodeContext};
 use proptest::prelude::*;
+use parso_test_support::cases;
 use std::borrow::Cow;
-use std::fmt::Debug;
-
-fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)
-}
 
 /// Whether `prost` passes over these bytes as fields, to their end.
 fn theirs_takes(mut bytes: &[u8]) -> bool {
@@ -180,10 +177,6 @@ fn what_is_put_lexes_as_its_token() {
     assert_eq!(std::mem::size_of_val(token::scanner()), 0);
 }
 
-fn refusal<'i, T: Read<'i, Proto> + Debug>(bytes: &'i [u8]) -> String {
-    read::<T>(bytes).unwrap_err().to_string()
-}
-
 /// Each refusal at its byte, and each one `prost`'s too.
 #[test]
 fn the_traps() {
@@ -340,11 +333,4 @@ fn nesting_is_read_to_the_limit_and_refused_past_it() {
     let mut cur = Reader::new(&many);
     cur.skip().unwrap();
     assert!(cur.is_done().unwrap());
-}
-
-/// The reference lexer, built once: `token::lexer()` builds and checks it
-/// on each call.
-fn reference_lexer() -> &'static parso_core::counted::CountedLexer {
-    static LEXER: std::sync::LazyLock<parso_core::counted::CountedLexer> = std::sync::LazyLock::new(token::lexer);
-    &LEXER
 }

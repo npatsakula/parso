@@ -15,6 +15,7 @@ use parso_core::cfg::{Ast, CfgError, Grammar, Sym, Tok};
 use parso::lr::{ExpectedTerm, Lr, ParseError, RuleId, Term};
 use parso::tape::{Reduction, RuleShape, RuleSym, Tree};
 use proptest::prelude::*;
+use parso_test_support::Rng;
 
 parso::lexer! {
     Words {
@@ -188,18 +189,6 @@ parso::grammar! {
 
 const KIND_COUNT: u8 = words::K_Bang + 2;
 
-/// A pseudo-random source, for the loops over many random grammars.
-struct Rng(u64);
-
-impl Rng {
-    fn below(&mut self, n: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 % n as u64) as usize
-    }
-}
-
 /// Choices proptest drew, taken in turn, the first once they run out:
 /// a failing walk shrinks to the fewest and smallest.
 struct Draws<'a>(std::slice::Iter<'a, usize>);
@@ -357,24 +346,24 @@ type G = Grammar<u8, u8, u8, u8, u8>;
 fn random_grammar(r: &mut Rng) -> Option<G> {
     let mut rows = Vec::new();
     // Half start from a chain of links, which pure chance rarely builds.
-    if r.below(2) == 0 {
+    if r.below_usize(2) == 0 {
         rows.push((0, 0, None, vec![Sym::NonTerm(1)]));
         rows.push((0, 1, None, vec![Sym::Exact(0), Sym::NonTerm(0), Sym::Exact(1)]));
         rows.push((0, 1, Some(100), vec![Sym::Payload(0)]));
     }
-    for key in 0..1 + r.below(6) as u8 {
-        let nt = r.below(4) as u8;
+    for key in 0..1 + r.below_usize(6) as u8 {
+        let nt = r.below_usize(4) as u8;
         let mut syms = Vec::new();
-        for _ in 0..r.below(4) {
-            syms.push(match r.below(3) {
-                0 => Sym::Exact(r.below(3) as u8),
-                1 => Sym::Payload(r.below(2) as u8),
-                _ => Sym::NonTerm(r.below(4) as u8),
+        for _ in 0..r.below_usize(4) {
+            syms.push(match r.below_usize(3) {
+                0 => Sym::Exact(r.below_usize(3) as u8),
+                1 => Sym::Payload(r.below_usize(2) as u8),
+                _ => Sym::NonTerm(r.below_usize(4) as u8),
             });
         }
         let nts = syms.iter().filter(|s| matches!(s, Sym::NonTerm(_))).count();
         let payloads = syms.iter().filter(|s| matches!(s, Sym::Payload(_))).count();
-        let link = nts == 1 && payloads == 0 && r.below(3) > 0;
+        let link = nts == 1 && payloads == 0 && r.below_usize(3) > 0;
         // One node for all: a link has to stay inside its node.
         rows.push((0, nt, (!link).then_some(key), syms));
     }
@@ -402,15 +391,15 @@ fn the_tree_rebuilds_lr_parse_on_random_grammars() {
                 break;
             }
             let pos = toks.len() as u32;
-            toks.push(match choices[r.below(choices.len())] {
+            toks.push(match choices[r.below_usize(choices.len())] {
                 ExpectedTerm::Term(Term::Exact(e)) => Tok::Exact(*e),
                 ExpectedTerm::Term(Term::Payload(p)) => Tok::Payload((pos, *p)),
                 ExpectedTerm::Eof => unreachable!(),
             });
         }
         // Some inputs get one extra token, so errors are compared too.
-        if r.below(4) == 0 {
-            toks.push(Tok::Exact(r.below(3) as u8));
+        if r.below_usize(4) == 0 {
+            toks.push(Tok::Exact(r.below_usize(3) as u8));
         }
         let mut tape = Vec::new();
         match (lr.parse(&convert, &toks), lr.parse_tape(&convert, &toks, &mut tape)) {
@@ -468,19 +457,19 @@ fn merged_tables_and_tables_without_units_are_the_canonical_ones() {
                     break;
                 }
                 let pos = toks.len() as u32;
-                toks.push(match choices[r.below(choices.len())] {
+                toks.push(match choices[r.below_usize(choices.len())] {
                     ExpectedTerm::Term(Term::Exact(e)) => Tok::Exact(*e),
                     ExpectedTerm::Term(Term::Payload(p)) => Tok::Payload((pos, *p)),
                     ExpectedTerm::Eof => unreachable!(),
                 });
             }
             // Damage: a token put in, taken out or changed, some of the time.
-            if !toks.is_empty() && r.below(2) == 0 {
-                let at = r.below(toks.len());
-                match r.below(3) {
+            if !toks.is_empty() && r.below_usize(2) == 0 {
+                let at = r.below_usize(toks.len());
+                match r.below_usize(3) {
                     0 => drop(toks.remove(at)),
-                    1 => toks.insert(at, Tok::Exact(r.below(4) as u8)),
-                    _ => toks[at] = Tok::Payload((at as u32, r.below(4) as u8)),
+                    1 => toks.insert(at, Tok::Exact(r.below_usize(4) as u8)),
+                    _ => toks[at] = Tok::Payload((at as u32, r.below_usize(4) as u8)),
                 }
             }
             let want = canonical.parse(&convert, &toks);

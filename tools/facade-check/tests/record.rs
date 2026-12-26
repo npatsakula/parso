@@ -5,14 +5,11 @@
 //! serde crate reads or refuses it.
 
 use parso::cbor::{canonical, read_canonical, write_canonical};
+use parso_test_support::cases;
 use proptest::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)
-}
 
 /// The three byte formats' derives, and serde's.
 macro_rules! maps {

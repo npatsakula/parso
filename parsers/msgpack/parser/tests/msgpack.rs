@@ -4,14 +4,12 @@
 use parso_msgpack::grammar::msgpack::token;
 use parso_msgpack::grammar::put;
 use parso_msgpack::{read, write, Integer, Msgpack, Read, Reader, Value, Write};
+use parso_test_support::msgpack::refusal;
+use parso_test_support::{cases, Pieces};
 use proptest::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
-
-fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)
-}
 
 /// One value four ways: both writers give the same bytes, and each
 /// reader gives the value back from them.
@@ -278,10 +276,6 @@ fn what_is_put_lexes_as_its_token() {
     }
 }
 
-fn refusal<'i, T: Read<'i, Msgpack> + Debug>(bytes: &'i [u8]) -> String {
-    read::<T>(bytes).unwrap_err().to_string()
-}
-
 #[test]
 fn a_value_of_the_wrong_kind_is_said_by_both_names() {
     assert_eq!(refusal::<u8>(b"\xa1a"), "expected an integer, found a string at byte 0");
@@ -441,21 +435,6 @@ fn a_float_is_read_where_it_is_the_number_exactly() {
     assert_eq!(read::<f64>(&write(&i64::MIN).unwrap()).unwrap(), -9223372036854775808.0);
     assert_eq!(read::<f32>(&write(&16777216u32).unwrap()).unwrap(), 16777216.0);
     assert!(read::<f32>(&write(&16777217u32).unwrap()).is_err());
-}
-
-/// A source that gives at most `most` bytes a read, as a link does.
-struct Pieces<'a> {
-    bytes: &'a [u8],
-    most: usize,
-}
-
-impl std::io::Read for Pieces<'_> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.bytes.len().min(self.most).min(out.len());
-        out[..n].copy_from_slice(&self.bytes[..n]);
-        self.bytes = &self.bytes[n..];
-        Ok(n)
-    }
 }
 
 /// An array of a quarter million pairs coming 1460 bytes a read, then a

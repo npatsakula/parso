@@ -1,0 +1,27 @@
+[package]
+name = "parso-test-support"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# What the crates' tests, benches and the lab share, and nothing else
+# depends on it: the proptest case count, the generators' source of
+# choices, sources that give a few bytes or one a read, the runners that
+# hold a deep value to a small thread's stack, and — per format, behind a
+# feature of the format's name, so that a consumer builds the parsers
+# alone that it names — what a read refuses bytes with and the reference
+# lexer an emitted scanner is held to.
+[dependencies]
+parso-core = { path = "../../core/core" }
+parso-cbor = { path = "../../parsers/cbor/parser", optional = true }
+parso-msgpack = { path = "../../parsers/msgpack/parser", optional = true }
+parso-bson = { path = "../../parsers/bson/parser", optional = true }
+parso-protobuf = { path = "../../parsers/protobuf/parser", optional = true }
+parso-der = { path = "../../parsers/der/parser", optional = true }
+
+[features]
+cbor = ["dep:parso-cbor"]
+msgpack = ["dep:parso-msgpack"]
+bson = ["dep:parso-bson"]
+protobuf = ["dep:parso-protobuf"]
+der = ["dep:parso-der"]
