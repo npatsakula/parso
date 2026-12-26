@@ -9,6 +9,7 @@
 //! pairwise disjointness (lexer check 2) makes the longest match
 //! unique — so the group maximum *is* the global maximal munch.
 
+use crate::lex::LexError;
 use crate::re::Re;
 
 /// A run matcher: `C+` (or `[A][B]*` with `A ⊆ B`), optionally minus
@@ -408,7 +409,25 @@ fn staged(re: &Re<char>) -> Option<Staged> {
     let Re::Concat(parts) = re else {
         return None;
     };
-    let stages: Vec<Stage> = parts.iter().map(stage_of).collect::<Option<_>>()?;
+    let mut stages: Vec<Stage> = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        // `C+` flattened by the concat constructor into a class
+        // directly followed by a `Star` of a superset (the same
+        // coalescing `seq_parts` does inside trial stages).
+        if matches!(parts[i], Re::Sym(_) | Re::Set(_))
+            && let Some(Re::Star(tail)) = parts.get(i + 1)
+            && let (Some(head), Some(rest)) =
+                (char_class(&parts[i]), char_class(tail))
+            && head.iter().all(|c| rest.contains(c))
+        {
+            stages.push(Stage::Run(rest));
+            i += 2;
+            continue;
+        }
+        stages.push(stage_of(&parts[i])?);
+        i += 1;
+    }
     if stages.is_empty() {
         return None;
     }
@@ -438,17 +457,37 @@ fn staged(re: &Re<char>) -> Option<Staged> {
 #[allow(dead_code)]
 fn stage_of(re: &Re<char>) -> Option<Stage> {
     match re {
-        // `-?` — canonicalized to Union({Eps, Sym/Set}) with Eps first.
+        // Optional trial stage: Union({Eps, Concat(parts)}) — must be
+        // matched before the optional-char arm, which would otherwise
+        // reject (a Concat is not a Sym) and swallow the alternative.
         Re::Union(set)
             if set.len() == 2
                 && matches!(set.first(), Some(Re::Eps))
-                && matches!(set.last(), Some(Re::Sym(_) | Re::Set(_))) =>
+                && matches!(set.last(), Some(Re::Concat(_))) =>
         {
-            match set.last().expect("len == 2") {
-                Re::Sym(c) => Some(Stage::OptChar(vec![*c])),
-                Re::Set(cs) => Some(Stage::OptChar(cs.iter().copied().collect())),
-                _ => unreachable!(),
-            }
+            let Re::Concat(parts) = set.last().expect("len == 2") else {
+                unreachable!()
+            };
+            let parts = seq_parts(parts)?;
+            Some(Stage::OptSeq(parts))
+        }
+        // An optional char class: Eps plus any number of Sym/Set
+        // members (`-?` is two, `('+'|'-')?` three — the constructor
+        // keeps symbol unions unmerged).
+        Re::Union(set) if matches!(set.first(), Some(Re::Eps)) => {
+            let cs = set
+                .iter()
+                .skip(1)
+                .map(|r| match r {
+                    Re::Sym(c) => Some(vec![*c]),
+                    Re::Set(members) => {
+                        Some(members.iter().copied().collect::<Vec<char>>())
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<Vec<char>>>>()?;
+            let flat = cs.concat();
+            (!flat.is_empty()).then_some(Stage::OptChar(flat))
         }
         // A bare class run.
         Re::Sym(c) => Some(Stage::Run(vec![*c])),
@@ -465,20 +504,6 @@ fn stage_of(re: &Re<char>) -> Option<Stage> {
             } else {
                 None
             }
-        }
-        // Optional trial stage: Union({Eps, Concat(parts)}) — must be
-        // matched before the first-digit arm, which would otherwise
-        // reject (Eps is not Sym) and swallow the alternative.
-        Re::Union(set)
-            if set.len() == 2
-                && matches!(set.first(), Some(Re::Eps))
-                && matches!(set.last(), Some(Re::Concat(_))) =>
-        {
-            let Re::Concat(parts) = set.last().expect("len == 2") else {
-                unreachable!()
-            };
-            let parts = seq_parts(parts)?;
-            Some(Stage::OptSeq(parts))
         }
         // First-digit rule: Union({Sym(lit), Concat([head, Star(rest)])}).
         Re::Union(set) if set.len() == 2 => {
@@ -547,16 +572,37 @@ fn seq_parts(parts: &[Re<char>]) -> Option<Vec<SeqPart>> {
                     i += 1;
                 }
             }
-            Re::Union(set)
-                if set.len() == 2
-                    && matches!(set.first(), Some(Re::Eps))
-                    && matches!(set.last(), Some(Re::Sym(_) | Re::Set(_))) =>
-            {
-                match set.last().expect("len == 2") {
-                    Re::Sym(c) => out.push(SeqPart::OptChar(vec![*c])),
-                    Re::Set(cs) => out.push(SeqPart::OptChar(cs.iter().copied().collect())),
-                    _ => unreachable!(),
-                }
+            Re::Union(set) if matches!(set.first(), Some(Re::Eps)) => {
+                // Optional char class: Eps plus any number of Sym/Set
+                // members (`('+'|'-')?` stays a three-member union).
+                let cs = set
+                    .iter()
+                    .skip(1)
+                    .map(|r| match r {
+                        Re::Sym(c) => Some(vec![*c]),
+                        Re::Set(members) => {
+                            Some(members.iter().copied().collect::<Vec<char>>())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<Vec<char>>>>()?;
+                out.push(SeqPart::OptChar(cs.concat()));
+                i += 1;
+            }
+            Re::Union(set) => {
+                // A required char class the constructor kept as a
+                // symbol union: `('e' | 'E')`.
+                let cs = set
+                    .iter()
+                    .map(|r| match r {
+                        Re::Sym(c) => Some(vec![*c]),
+                        Re::Set(members) => {
+                            Some(members.iter().copied().collect::<Vec<char>>())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<Vec<char>>>>()?;
+                out.push(SeqPart::Char(cs.concat()));
                 i += 1;
             }
             Re::Star(tail) => {
@@ -630,6 +676,458 @@ pub fn plan(regexes: &[Re<char>]) -> Plan {
         dispatch[b as usize] = (idx + 1) as u8;
     }
     Plan { dispatch, groups }
+}
+
+/// The structural grammar descriptor — simdjson's stage-1
+/// architecture, one validating pass over the document producing
+/// `(start, end)` pairs, one per token, eight bytes each, kinds
+/// derivable from first bytes. Valid only when every token reduces to
+/// one of the four member shapes and their first-byte sets are
+/// pairwise disjoint (the strict dispatch of data grammars — JSON,
+/// TOML-ish, S-expr; operator-munch grammars like `==` vs `=`
+/// deliberately keep the group/automaton path). `structural_plan`
+/// refuses everything else, and the `lexer!` macro emits the scan only
+/// when the compile-time check passes.
+#[derive(Debug, Clone)]
+pub struct Structural {
+    /// Whitespace table (ASCII), skipped between tokens — one lookup
+    /// per byte; a `contains` over the byte list compiled to memchr
+    /// calls and measured 7% of the typed parse.
+    pub ws: Box<[bool; 256]>,
+    /// Byte → arm index + 1; 0 means the byte starts no token.
+    pub dispatch: [u8; 256],
+    /// One arm per token, indexed by token kind.
+    pub arms: Vec<Arm>,
+}
+
+/// The extent scanner for one token shape — the shape data compiled to
+/// byte tables: class tests are one lookup, not a linear `contains`
+/// (the reference scanners' `contains` measured 8× slower per number).
+#[derive(Debug, Clone)]
+pub enum Arm {
+    /// A fixed literal (punctuation or keyword), as bytes.
+    Lit(Vec<u8>),
+    /// A class run `C+` minus exclusions, table baked in.
+    Run {
+        table: Box<[bool; 256]>,
+        excluded: Vec<Vec<u8>>,
+    },
+    /// Open/body/escapes/close, compiled.
+    Delimited(CDelimited),
+    /// Staged maximal munch (numbers), classes compiled.
+    Staged(Vec<CStage>),
+}
+
+/// A compiled staged arm.
+#[derive(Debug, Clone)]
+pub enum CStage {
+    OptChar(Box<[bool; 256]>),
+    Run(Box<[bool; 256]>),
+    /// First-digit rule: the literal byte or head·rest*.
+    FirstDigit {
+        lit: u8,
+        head: Box<[bool; 256]>,
+        rest: Box<[bool; 256]>,
+    },
+    OptSeq(Vec<CPart>),
+}
+
+#[derive(Debug, Clone)]
+pub enum CPart {
+    Char(Box<[bool; 256]>),
+    OptChar(Box<[bool; 256]>),
+    Run {
+        table: Box<[bool; 256]>,
+        min1: bool,
+    },
+}
+
+/// A compiled delimited arm: the body loop tests one table per byte
+/// (`scan_delimited`'s `needles.contains` compiled), escapes carry
+/// their own tables.
+#[derive(Debug, Clone)]
+pub struct CDelimited {
+    open: Vec<u8>,
+    close: Vec<u8>,
+    /// The escape marker byte, when the token has escapes.
+    esc0: Option<u8>,
+    escapes: Vec<CEscape>,
+    /// True on the ASCII bytes that exit the body loop.
+    needle: Box<[bool; 256]>,
+}
+
+#[derive(Debug, Clone)]
+pub enum CEscape {
+    Simple(Box<[bool; 256]>),
+    Hex {
+        marker: u8,
+        digits: Box<[bool; 256]>,
+        count: usize,
+    },
+}
+
+fn cdelim(d: &Delimited) -> Option<CDelimited> {
+    let mut needle = Box::new([false; 256]);
+    for &n in &d.needles {
+        needle[n as usize] = true;
+    }
+    let (esc0, escapes) = match &d.escapes {
+        None => (None, Vec::new()),
+        Some((e0, kinds)) => {
+            let mut cs = Vec::with_capacity(kinds.len());
+            for k in kinds {
+                cs.push(match k {
+                    Escape::Simple(f) => {
+                        CEscape::Simple(class_table(f)?)
+                    }
+                    Escape::Hex {
+                        marker,
+                        digits,
+                        count,
+                    } => CEscape::Hex {
+                        marker: bytes_of(&[*marker])?[0],
+                        digits: class_table(digits)?,
+                        count: *count,
+                    },
+                });
+            }
+            (Some(bytes_of(&[*e0])?[0]), cs)
+        }
+    };
+    Some(CDelimited {
+        open: bytes_of(&d.open)?,
+        close: bytes_of(&d.close)?,
+        esc0,
+        escapes,
+        needle,
+    })
+}
+
+/// `scan_delimited` semantics over the compiled tables: chunk-skip the
+/// body one table load per byte, escapes greedy, close verified.
+fn scan_cdelim(d: &CDelimited, bytes: &[u8], start: usize) -> Option<usize> {
+    if !lit_match(bytes, start, &d.open) {
+        return None;
+    }
+    let mut i = start + d.open.len();
+    loop {
+        while i < bytes.len() && !d.needle[bytes[i] as usize] {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None; // unterminated
+        }
+        let n = bytes[i];
+        // Escapes first: greedy, and a locally-failed escape is not
+        // fatal — when esc₀ == close₀ the same byte may still close
+        // the token (SQL `''`); the close verify below decides.
+        if d.esc0 == Some(n) {
+            let mut handled = false;
+            for e in &d.escapes {
+                match e {
+                    CEscape::Simple(t) => {
+                        if i + 1 < bytes.len()
+                            && t[bytes[i + 1] as usize]
+                        {
+                            i += 2;
+                            handled = true;
+                            break;
+                        }
+                    }
+                    CEscape::Hex {
+                        marker,
+                        digits,
+                        count,
+                    } => {
+                        let count = *count;
+                        if i + 2 + count <= bytes.len()
+                            && bytes[i + 1] == *marker
+                            && (0..count)
+                                .all(|k| digits[bytes[i + 2 + k] as usize])
+                        {
+                            i += 2 + count;
+                            handled = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if handled {
+                continue;
+            }
+        }
+        if lit_match(bytes, i, &d.close) {
+            return Some(i + d.close.len() - start);
+        }
+        return None;
+    }
+}
+
+fn class_table(cs: &[char]) -> Option<Box<[bool; 256]>> {
+    let mut t = Box::new([false; 256]);
+    for &c in cs {
+        let u = c as u32;
+        if u >= 128 {
+            return None;
+        }
+        t[u as usize] = true;
+    }
+    Some(t)
+}
+
+fn bytes_of(chars: &[char]) -> Option<Vec<u8>> {
+    chars
+        .iter()
+        .map(|c| ((*c as u32) < 128).then_some(*c as u32 as u8))
+        .collect()
+}
+
+fn cstages(st: &Staged) -> Option<Vec<CStage>> {
+    st.stages
+        .iter()
+        .map(|s| match s {
+            Stage::OptChar(cs) => Some(CStage::OptChar(class_table(cs)?)),
+            Stage::Run(cs) => Some(CStage::Run(class_table(cs)?)),
+            Stage::FirstDigit { lit, head, rest } => {
+                Some(CStage::FirstDigit {
+                    lit: bytes_of(&[*lit])?[0],
+                    head: class_table(head)?,
+                    rest: class_table(rest)?,
+                })
+            }
+            Stage::OptSeq(parts) => Some(CStage::OptSeq(
+                parts
+                    .iter()
+                    .map(|p| match p {
+                        SeqPart::Char(cs) => {
+                            Some(CPart::Char(class_table(cs)?))
+                        }
+                        SeqPart::OptChar(cs) => {
+                            Some(CPart::OptChar(class_table(cs)?))
+                        }
+                        SeqPart::Run { class, min1 } => Some(CPart::Run {
+                            table: class_table(class)?,
+                            min1: *min1,
+                        }),
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            )),
+        })
+        .collect()
+}
+
+/// Builds the structural descriptor, or `None` when the grammar is not
+/// strictly first-byte dispatchable: an unrecognized token shape, a
+/// first-byte collision between tokens, non-ASCII shape contents (the
+/// scan is byte-level), or more than 254 tokens.
+pub fn structural_plan(regexes: &[Re<char>], ws: &[u8]) -> Option<Structural> {
+    if regexes.len() > 254 || ws.iter().any(|&b| b >= 0x80) {
+        return None;
+    }
+    let firsts: Vec<[bool; 128]> = regexes.iter().map(first_ascii).collect();
+    let mut arms: Vec<Arm> = Vec::with_capacity(regexes.len());
+    for re in regexes {
+        let arm = if let Some(lit) = literal(re) {
+            Arm::Lit(bytes_of(&lit)?)
+        } else if let Some(d) = delimited(re) {
+            Arm::Delimited(cdelim(&d)?)
+        } else if let Some(st) = staged(re) {
+            Arm::Staged(cstages(&st)?)
+        } else if let Some(run) = run(re) {
+            Arm::Run {
+                table: class_table(&run.class)?,
+                excluded: run
+                    .excluded
+                    .iter()
+                    .map(|e| bytes_of(e))
+                    .collect::<Option<Vec<_>>>()?,
+            }
+        } else {
+            return None;
+        };
+        arms.push(arm);
+    }
+    let mut dispatch = [0u8; 256];
+    for b in 0..128usize {
+        let owners: Vec<usize> = (0..regexes.len())
+            .filter(|&k| firsts[k][b])
+            .collect();
+        match owners[..] {
+            [] => {}
+            [k] => dispatch[b] = (k + 1) as u8,
+            _ => return None, // first bytes collide: keep the group path
+        }
+    }
+    let mut ws_table = Box::new([false; 256]);
+    for &b in ws {
+        ws_table[b as usize] = true;
+    }
+    Some(Structural {
+        ws: ws_table,
+        dispatch,
+        arms,
+    })
+}
+
+/// Literal compare as a byte loop: whole-slice equality compiles to a
+/// memcmp call, which per token measured more than the scan itself.
+fn lit_match(bytes: &[u8], start: usize, lit: &[u8]) -> bool {
+    if bytes.len() - start < lit.len() {
+        return false;
+    }
+    for (k, &l) in lit.iter().enumerate() {
+        if bytes[start + k] != l {
+            return false;
+        }
+    }
+    true
+}
+
+impl Arm {
+    /// The match length at `start`, or `None` when the token fails —
+    /// the same algorithms the group arms inline (`scan`, the run
+    /// walk-back, `scan_delimited`), with staged classes as table
+    /// lookups (`scan_staged` semantics).
+    fn scan(&self, bytes: &[u8], start: usize) -> Option<usize> {
+        match self {
+            Arm::Lit(lit) => {
+                let len = lit.len();
+                lit_match(bytes, start, lit).then_some(len)
+            }
+            Arm::Run { table, excluded } => {
+                let mut i = start;
+                while i < bytes.len() && table[bytes[i] as usize] {
+                    i += 1;
+                }
+                let mut len = i - start;
+                'walk: while len > 0 {
+                    for e in excluded {
+                        if e.len() == len
+                            && &bytes[start..start + len] == &e[..]
+                        {
+                            len -= 1;
+                            continue 'walk;
+                        }
+                    }
+                    break;
+                }
+                (len > 0).then_some(len)
+            }
+            Arm::Delimited(d) => scan_cdelim(d, bytes, start),
+            Arm::Staged(stages) => scan_cstaged(stages, bytes, start),
+        }
+    }
+}
+
+/// `scan_staged` with compiled classes: one table load per byte
+/// instead of a linear class membership search.
+fn scan_cstaged(
+    stages: &[CStage],
+    bytes: &[u8],
+    start: usize,
+) -> Option<usize> {
+    let mut i = start;
+    for stage in stages {
+        match stage {
+            CStage::OptChar(t) => {
+                if i < bytes.len() && t[bytes[i] as usize] {
+                    i += 1;
+                }
+            }
+            CStage::Run(t) => {
+                if i < bytes.len() && t[bytes[i] as usize] {
+                    i += 1;
+                    while i < bytes.len() && t[bytes[i] as usize] {
+                        i += 1;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            CStage::FirstDigit { lit, head, rest } => {
+                if i < bytes.len() && bytes[i] == *lit {
+                    i += 1; // the literal branch consumes exactly one
+                } else if i < bytes.len() && head[bytes[i] as usize] {
+                    i += 1;
+                    while i < bytes.len() && rest[bytes[i] as usize] {
+                        i += 1;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            CStage::OptSeq(parts) => {
+                let mut j = i;
+                let mut ok = true;
+                for part in parts {
+                    match part {
+                        CPart::Char(t) => {
+                            if j < bytes.len() && t[bytes[j] as usize] {
+                                j += 1;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        CPart::OptChar(t) => {
+                            if j < bytes.len() && t[bytes[j] as usize] {
+                                j += 1;
+                            }
+                        }
+                        CPart::Run { table, min1 } => {
+                            if j < bytes.len()
+                                && table[bytes[j] as usize]
+                            {
+                                j += 1;
+                                while j < bytes.len()
+                                    && table[bytes[j] as usize]
+                                {
+                                    j += 1;
+                                }
+                            } else if *min1 {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if ok {
+                    i = j;
+                }
+            }
+        }
+    }
+    Some(i - start)
+}
+
+/// One validating pass: `(start, end)` pairs, one per token. Errors
+/// carry the token-start offset, the same convention as the emitted
+/// `lex`. Numbers keep engine maximal-munch semantics through
+/// `scan_staged`'s all-or-nothing backtracking (`1e` is the number `1`,
+/// then `e` fails as a token).
+pub fn structural_scan(
+    g: &Structural,
+    input: &str,
+) -> Result<Vec<(u32, u32)>, LexError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 4 + 1);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if g.ws[b as usize] {
+            i += 1;
+            continue;
+        }
+        let len = match g.dispatch[b as usize] {
+            0 => return Err(LexError { offset: i }),
+            a => g.arms[(a - 1) as usize]
+                .scan(bytes, i)
+                .ok_or(LexError { offset: i })?,
+        };
+        out.push((i as u32, (i + len) as u32));
+        i += len;
+    }
+    Ok(out)
 }
 
 /// The group scan: each contender's longest match, then the maximum.

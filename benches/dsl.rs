@@ -209,6 +209,9 @@ fn bench_dsl(c: &mut Criterion) {
     group.bench_function("nums/emitted", |b| {
         b.iter(|| nums::lex(black_box(&num_text)).unwrap())
     });
+    group.bench_function("nums/structural", |b| {
+        b.iter(|| nums::structural(black_box(&num_text)).unwrap())
+    });
     group.bench_function("nums/tables", |b| {
         b.iter(|| num_tables.lex_str(black_box(&num_text)).unwrap())
     });

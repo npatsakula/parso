@@ -509,3 +509,62 @@ mod staged_props {
         }
     }
 }
+
+#[test]
+fn structural_scan_matches_lex() {
+    // A grammar using every structural arm — delimited, staged, run,
+    // literals — with pairwise-disjoint first bytes. The emitted
+    // structural pass must agree with the emitted `lex` exactly:
+    // spans, kinds, verdicts and error offsets.
+    parso::lexer! {
+        Data {
+            ws     = [' ' '\t' '\n' '\r'];
+            Str    = '"' ( [^'"' '\\'] | '\\' ['"' '\\' '/' 'b' 'f' 'n' 'r' 't'] | '\\' 'u' ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] )* '"';
+            Num    = '-'? ('0' | ['1'..='9'] ['0'..='9']*) ('.' ['0'..='9']+)? (('e' | 'E') ('+' | '-')? ['0'..='9']+)?;
+            Ident  = ['A'..='Z'] ['A'..='Z' '0'..='9']*;
+            LBrace = "{";
+            RBrace = "}";
+            Comma  = ",";
+            True   = "true";
+            Null   = "null";
+        }
+    }
+    let docs = [
+        "0", "-17", "3.25", "-2.5e10", "1e-3", "1E+3", "1e00",
+        r#""\"q\"""#,
+        r#""A\u00e9""#,
+        r#""\u00e9\u4e2d""#,
+        "\u{e9}\u{4e2d} \u{1f600}",
+        r#""\ud83d\ude00""#,
+        r#"{ "k" : 1 , "j" : [ true , null ] }"#,
+        "ABC A12",
+        "12ABC 0.5e3 -7",
+        r#""a\qb""#,
+    ];
+    let traps = [
+        "1e", "1e+", "1.", "0.5e", "01", "0x1", "-", "- 1", "1e5x",
+        "1.x", "tru", "truu", "nul", "t", "fals", r#""abc"#,
+        r#""abc\"#, r#"""#, r#""a\qb""#, "{ } extra", "@", "AB@",
+        "{}@",
+    ];
+    for doc in docs.iter().chain(traps.iter()) {
+        match (data::structural(doc), data::lex(doc)) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a.len(), b.len(), "count on {doc:?}");
+                for ((s, e), (k, r)) in a.iter().zip(b.iter()) {
+                    assert_eq!(*s as usize, r.start, "start on {doc:?}");
+                    assert_eq!(*e as usize, r.end, "end on {doc:?}");
+                    assert_eq!(
+                        data::kind_at(doc, *s as usize),
+                        *k,
+                        "kind on {doc:?}"
+                    );
+                }
+            }
+            (Err(e1), Err(e2)) => {
+                assert_eq!(e1, e2, "error offset on {doc:?}");
+            }
+            (a, b) => panic!("verdict divergence on {doc:?}: {a:?} vs {b:?}"),
+        }
+    }
+}

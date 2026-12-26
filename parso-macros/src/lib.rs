@@ -463,6 +463,77 @@ pub fn lexer(input: TokenStream) -> TokenStream {
         .collect();
     let dispatch: Vec<u8> = plan.dispatch.clone();
 
+    // -----------------------------------------------------------------
+    // The structural template: when the whole grammar is strictly
+    // first-byte dispatchable — every token a literal, delimited,
+    // staged or run shape, no first-byte collisions, ASCII shapes —
+    // the module also emits the simdjson-style stage-1 scan: one
+    // validating pass, one (start, end) pair per token.
+    let structural_code = {
+        let ws_bytes: Vec<u8> =
+            ws_chars.iter().map(|c| *c as u32 as u8).collect();
+        parso_core::shape::structural_plan(&lowered, &ws_bytes).map(|s| {
+            let kind_table: Vec<u8> = (0..256usize)
+                .map(|b| {
+                    if b < 128 && s.dispatch[b] != 0 {
+                        s.dispatch[b] - 1
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let ws_lit = ws_bytes.clone();
+            quote! {
+                static __PARSO_STRUCTURAL:
+                    ::std::sync::OnceLock<#runtime::shape::Structural>
+                    = ::std::sync::OnceLock::new();
+
+                /// simdjson-style stage 1 for this grammar (the shape
+                /// gate ran at compile time): one validating pass, one
+                /// `(start, end)` pair per token, eight bytes each;
+                /// kinds come from first bytes through
+                /// [`STRUCTURAL_KIND`]. Errors carry token-start
+                /// offsets, the same convention as [`lex`].
+                pub fn structural(
+                    input: &str,
+                ) -> ::core::result::Result<
+                    ::std::vec::Vec<(u32, u32)>,
+                    #runtime::lex::LexError,
+                > {
+                    #runtime::shape::structural_scan(
+                        __PARSO_STRUCTURAL.get_or_init(|| {
+                            #runtime::shape::structural_plan(
+                                &::std::vec![#(#runtime_regexes),*],
+                                &[#(#ws_lit),*],
+                            )
+                            .expect(
+                                "the grammar is structural: \
+                                 checked at compile time",
+                            )
+                        }),
+                        input,
+                    )
+                }
+
+                /// First byte → token index; first bytes are pairwise
+                /// disjoint (the compile-time gate), so one lookup
+                /// decides the kind of the token at any start.
+                #[allow(non_upper_case_globals)]
+                pub const STRUCTURAL_KIND: [u8; 256] =
+                    [#(#kind_table),*];
+
+                /// The kind of the token starting at `start`.
+                pub fn kind_at(input: &str, start: usize) -> #name {
+                    kind_of(
+                        STRUCTURAL_KIND
+                            [input.as_bytes()[start] as usize]
+                            as usize,
+                    )
+                }
+            }
+        })
+    };
+
     // Group code: run scans + literal comparisons + the walk-back,
     // exactly the algorithm of `shape::scan`, unrolled per group.
     let group_arms: Vec<TokenStream2> = plan
@@ -1274,6 +1345,8 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                     #fallback_code
                 }
             }
+
+            #structural_code
         }
     };
     expanded.into()

@@ -18,6 +18,7 @@
 pub use parso_core::cfg;
 pub use parso_core::lex;
 pub use parso_core::re;
+pub use parso_core::shape;
 
 #[cfg(feature = "serde")]
 pub mod json;
