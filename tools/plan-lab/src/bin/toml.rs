@@ -55,10 +55,6 @@ where
     row(name, "scan", n, passes, || {
         black_box(parso_toml::grammar::tomllex::structural(black_box(text)).unwrap());
     });
-    row(name, "tree", n, passes, || {
-        let scan = parso_toml::grammar::tomllex::structural(black_box(text)).unwrap();
-        black_box(parso_toml::grammar::toml_grammar::ast::parse_tokens(text, &scan.spans, &scan.kinds).unwrap());
-    });
     row(name, "parse", n, passes, || {
         black_box(parso_toml::Document::parse(black_box(text)).unwrap());
     });

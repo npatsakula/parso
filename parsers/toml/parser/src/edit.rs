@@ -723,7 +723,8 @@ fn env_value(text: &str) -> Result<String, Error> {
     let line = format!("v = {text}");
     if let Ok(doc) = crate::Document::parse(&line) {
         if let Ok(crate::Value::Table(table)) = doc.read::<crate::Value>() {
-            if let (1, Some(value)) = (table.len(), table.get("v")) {
+            if let [(key, value)] = &table[..] {
+                debug_assert_eq!(key, "v");
                 return crate::write::value_text(value);
             }
         }

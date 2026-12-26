@@ -62,8 +62,22 @@ fn values() -> impl Strategy<Value = Value<'static>> {
     })
 }
 
-fn tables(of: impl Strategy<Value = Value<'static>>) -> impl Strategy<Value = BTreeMap<Cow<'static, str>, Value<'static>>> {
-    proptest::collection::btree_map(strings().prop_map(Cow::Owned), of, 0..5)
+fn tables(of: impl Strategy<Value = Value<'static>>) -> impl Strategy<Value = Vec<(Cow<'static, str>, Value<'static>)>> {
+    proptest::collection::btree_map(strings().prop_map(Cow::Owned), of, 0..5).prop_map(|table| table.into_iter().collect())
+}
+
+/// `value` with each table's keys in order: a writer puts a table's
+/// tables after its other keys, so a document read back has them so.
+fn sorted<'t>(value: &Value<'t>) -> Value<'t> {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+        Value::Table(table) => {
+            let mut table: Vec<_> = table.iter().map(|(k, v)| (k.clone(), sorted(v))).collect();
+            table.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Table(table)
+        }
+        other => other.clone(),
+    }
 }
 
 fn to_theirs(value: &Value) -> toml::Value {
@@ -87,7 +101,7 @@ proptest! {
         let value = Value::Table(table);
         let text = write(&value).unwrap();
         let doc = Document::parse(&text).map_err(|e| TestCaseError::fail(format!("{e} in {text:?}")))?;
-        prop_assert_eq!(&doc.read::<Value>().unwrap(), &value, "{}", text);
+        prop_assert_eq!(sorted(&doc.read::<Value>().unwrap()), sorted(&value), "{}", text);
         let theirs: toml::Table = toml::from_str(&text).map_err(|e| TestCaseError::fail(format!("{e} in {text:?}")))?;
         prop_assert_eq!(toml::Value::Table(theirs), to_theirs(&value), "{}", text);
     }
@@ -98,10 +112,10 @@ proptest! {
         let value = Value::Table(table);
         let text = toml::to_string(&to_theirs(&value)).unwrap();
         let doc = Document::parse(&text).map_err(|e| TestCaseError::fail(format!("{e} in {text:?}")))?;
-        prop_assert_eq!(&doc.read::<Value>().unwrap(), &value, "{}", text);
+        prop_assert_eq!(sorted(&doc.read::<Value>().unwrap()), sorted(&value), "{}", text);
         let pretty = toml::to_string_pretty(&to_theirs(&value)).unwrap();
         let doc = Document::parse(&pretty).map_err(|e| TestCaseError::fail(format!("{e} in {pretty:?}")))?;
-        prop_assert_eq!(&doc.read::<Value>().unwrap(), &value, "{}", pretty);
+        prop_assert_eq!(sorted(&doc.read::<Value>().unwrap()), sorted(&value), "{}", pretty);
     }
 
     /// Any text at all is read alike or refused alike.
@@ -155,7 +169,7 @@ tags = [{ a = 1 }, 2]
     let doc = Document::parse(text).unwrap();
     let value: Value = doc.read().unwrap();
     let written = write(&value).unwrap();
-    assert_eq!(Document::parse(&written).unwrap().read::<Value>().unwrap(), value);
+    assert_eq!(sorted(&Document::parse(&written).unwrap().read::<Value>().unwrap()), sorted(&value));
     // A struct's fields are written in their order, plain ones first.
     #[derive(Debug, PartialEq, ReadToml, WriteToml)]
     struct Small {

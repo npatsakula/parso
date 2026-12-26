@@ -72,7 +72,7 @@
 //! let server: Server = doc.get("server")?;
 //! assert_eq!((server.host, server.ports), ("localhost", vec![80, 443]));
 //! let whole: parso_toml::Value = doc.read()?;
-//! assert!(matches!(whole, parso_toml::Value::Table(table) if table.contains_key("server")));
+//! assert!(matches!(whole, parso_toml::Value::Table(table) if table.iter().any(|(key, _)| key == "server")));
 //! # Ok::<(), parso_toml::Error>(())
 //! ```
 //!

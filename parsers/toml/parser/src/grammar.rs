@@ -1,5 +1,6 @@
 //! TOML as parso sees it: the tokens in `lexer!`, in modes, and the
-//! rules in `grammar!`, which gives the tree a document is built from.
+//! rules in `grammar!`, whose tables say whether the tokens are a
+//! document; `document.rs` builds it from the tokens.
 
 use parso_macros::{grammar, lexer};
 
@@ -102,7 +103,6 @@ grammar! {
     toml_grammar {
         tokens tomllex;
         start document;
-        ast;
         terminal '#' = Hash;
         terminal '.' = Dot;
         terminal '=' = Eq;

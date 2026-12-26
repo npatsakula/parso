@@ -321,8 +321,21 @@ fn toml_is_read_as_emitted() {
 
     let emitted = Emitted {
         kinds: &|kinds, tape| toml_grammar::parse_kinds(kinds, tape).map_err(refused),
-        parse: &|input| Some(toml_grammar::ast::parse(text_of(input)?).err()),
-        names_rules: true,
+        // TOML's grammar asks for no tree: what a parse would say, as JSON's.
+        parse: &|input| {
+            let input = text_of(input)?;
+            let scan = match tomllex::structural(input) {
+                Ok(scan) => scan,
+                Err(e) => return Some(Some(e.into_syntax(input.len()))),
+            };
+            let Err(e) = toml_grammar::parse_kinds(&scan.kinds, &mut Vec::new()) else { return Some(None) };
+            let expected: Vec<String> = e.expected.iter().map(toml_grammar::describe_expected).collect();
+            Some(Some(match scan.spans.get(e.pos) {
+                Some(&(from, to)) => unexpected(from as usize, expected.clone(), Some(&input[from as usize..to as usize])),
+                None => unexpected(input.len(), expected.clone(), None::<&str>),
+            }))
+        },
+        names_rules: false,
     };
     let (cases, taken) = parsed(&handle, &emitted, &docs, 40);
     again(Handle::from_parts(&lexer, &text::grammar(toml_grammar::DSL).unwrap()).unwrap().with_backend(compiled()), &emitted, &docs, 40, (cases, taken));

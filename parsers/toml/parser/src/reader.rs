@@ -40,7 +40,7 @@ pub struct Reader<'t> {
 
 #[derive(Clone)]
 enum Open<'t> {
-    Table(std::collections::btree_map::Iter<'t, Cow<'t, str>, Node<'t>>),
+    Table(std::slice::Iter<'t, (Cow<'t, str>, Node<'t>)>),
     Array(std::slice::Iter<'t, Node<'t>>),
 }
 
@@ -72,9 +72,9 @@ impl<'t> Reader<'t> {
     /// there is no next.
     pub fn pos(&self) -> usize {
         match (self.next, self.open.last()) {
-            (Some(node), _) => node.at,
-            (None, Some(Open::Array(items))) => items.as_slice().first().map_or(self.at, |node| node.at),
-            (None, Some(Open::Table(pairs))) => pairs.clone().next().map_or(self.at, |(_, node)| node.at),
+            (Some(node), _) => node.at(),
+            (None, Some(Open::Array(items))) => items.as_slice().first().map_or(self.at, |node| node.at()),
+            (None, Some(Open::Table(pairs))) => pairs.clone().next().map_or(self.at, |(_, node)| node.at()),
             (None, None) => self.at,
         }
     }
@@ -94,14 +94,14 @@ impl<'t> Reader<'t> {
                 _ => return Err(Error::custom("a value was read where the document has none").with_span(self.at..self.at)),
             },
         };
-        self.at = node.at;
+        self.at = node.at();
         Ok(node)
     }
 
     /// An error at `node` for a reader that wanted something else.
     #[cold]
     pub(crate) fn unexpected(node: &Node<'_>, expected: &str) -> Error {
-        Error::mismatch(node.at, expected.to_owned(), node.what.name())
+        Error::mismatch(node.at(), expected.to_owned(), node.what.name())
     }
 
     /// Reads one value of `T`.

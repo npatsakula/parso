@@ -3,7 +3,6 @@
 use crate::document::What;
 use crate::{Datetime, Error, Read, Reader, Toml, Write, Writer};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 /// Any TOML value. A string borrows from the document it was read from.
 #[derive(Clone, Debug, PartialEq)]
@@ -14,8 +13,9 @@ pub enum Value<'t> {
     Boolean(bool),
     Datetime(Datetime),
     Array(Vec<Value<'t>>),
-    /// The keys in order, which is not the order they were written in.
-    Table(BTreeMap<Cow<'t, str>, Value<'t>>),
+    /// The keys in the order the document has them, each once: a list,
+    /// as every format's map is, which a table of few keys costs least.
+    Table(Vec<(Cow<'t, str>, Value<'t>)>),
 }
 
 /// Reads as deep as a document nests, which is [`Format::LIMITS`](crate::Format::LIMITS)
@@ -37,9 +37,9 @@ impl<'t> Read<'t, Toml> for Value<'t> {
                 Value::Array(out)
             }
             What::Table(table) => {
-                let mut out = BTreeMap::new();
+                let mut out = Vec::with_capacity(table.len());
                 for (key, node) in table {
-                    out.insert(Cow::Borrowed(&**key), Reader::new(node).value()?);
+                    out.push((Cow::Borrowed(&**key), Reader::new(node).value()?));
                 }
                 Value::Table(out)
             }
@@ -56,7 +56,13 @@ impl Write<Toml> for Value<'_> {
             Value::Boolean(b) => out.boolean(*b),
             Value::Datetime(datetime) => out.datetime(datetime),
             Value::Array(items) => items.write(out),
-            Value::Table(table) => table.write(out),
+            Value::Table(table) => {
+                out.table(table.len())?;
+                table.iter().try_for_each(|(key, value)| {
+                    out.string(key)?;
+                    value.write(out)
+                })
+            }
         }
     }
 }

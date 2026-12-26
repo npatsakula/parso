@@ -5,20 +5,20 @@
 //! table to an array only headers made.
 
 use crate::datetime::Datetime;
-use crate::grammar::toml_grammar::ast::{Document, Fields, Item, Items, Key, Line, Pair, Part, Value};
 use crate::grammar::{toml_grammar, tomllex};
 use crate::{text, Error, ErrorKind, Expected, Found};
 use parso_core::lr::ParseError;
 use parso_core::modes::ModedLexError;
 use parso_core::syntax::{unexpected, Lexing};
 use std::borrow::Cow;
-use std::collections::btree_map::Entry;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 /// A value and the byte it stands at.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Node<'i> {
-    pub at: usize,
+    /// Where it stands: a byte of an input the lexer's spans, of `u32`,
+    /// say is no longer than 4 GiB.
+    from: u32,
     /// What made it, which is what may still add to it.
     how: How,
     pub what: What<'i>,
@@ -35,7 +35,104 @@ pub(crate) enum What<'i> {
     Table(Table<'i>),
 }
 
-pub(crate) type Table<'i> = BTreeMap<Cow<'i, str>, Node<'i>>;
+/// A table's keys and values in the order the document has them: a
+/// list, which a table of few keys is quickest to look in and costs
+/// least (a `BTreeMap` of one key held some 800 bytes), with an index of
+/// the keys once it holds more than [`FEW`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Table<'i> {
+    pairs: Vec<(Cow<'i, str>, Node<'i>)>,
+    index: Option<Box<HashMap<Cow<'i, str>, usize>>>,
+}
+
+/// How many keys a table is looked through for one, and not indexed.
+const FEW: usize = 16;
+
+pub(crate) enum Entry<'a, 'i> {
+    Occupied(&'a mut Node<'i>),
+    Vacant(Vacant<'a, 'i>),
+}
+
+pub(crate) struct Vacant<'a, 'i> {
+    table: &'a mut Table<'i>,
+    name: Cow<'i, str>,
+}
+
+impl<'a, 'i> Vacant<'a, 'i> {
+    pub fn insert(self, node: Node<'i>) -> &'a mut Node<'i> {
+        let Vacant { table, name } = self;
+        let at = table.pairs.len();
+        match &mut table.index {
+            Some(index) => {
+                index.insert(name.clone(), at);
+            }
+            None if at == FEW => {
+                let index = table.pairs.iter().enumerate().map(|(k, (key, _))| (key.clone(), k));
+                let mut index: HashMap<_, _> = index.collect();
+                index.insert(name.clone(), at);
+                table.index = Some(Box::new(index));
+            }
+            None => {}
+        }
+        table.pairs.push((name, node));
+        &mut table.pairs[at].1
+    }
+}
+
+impl<'i> Table<'i> {
+    pub fn new() -> Self {
+        Table::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.pairs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+
+    fn find(&self, name: &str) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.get(name).copied(),
+            None => self.pairs.iter().position(|(key, _)| key == name),
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Node<'i>> {
+        self.find(name).map(|k| &self.pairs[k].1)
+    }
+
+    pub fn entry<'a>(&'a mut self, name: Cow<'i, str>) -> Entry<'a, 'i> {
+        match self.find(&name) {
+            Some(k) => Entry::Occupied(&mut self.pairs[k].1),
+            None => Entry::Vacant(Vacant { table: self, name }),
+        }
+    }
+
+    /// The keys and values, in the document's order.
+    pub fn iter(&self) -> std::slice::Iter<'_, (Cow<'i, str>, Node<'i>)> {
+        self.pairs.iter()
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Node<'i>> {
+        self.pairs.iter_mut().map(|(_, node)| node)
+    }
+}
+
+impl PartialEq for Table<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.pairs == other.pairs
+    }
+}
+
+impl<'t, 'i> IntoIterator for &'t Table<'i> {
+    type Item = &'t (Cow<'i, str>, Node<'i>);
+    type IntoIter = std::slice::Iter<'t, (Cow<'i, str>, Node<'i>)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.pairs.iter()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum How {
@@ -67,6 +164,17 @@ impl What<'_> {
     }
 }
 
+impl<'i> Node<'i> {
+    fn new(at: usize, how: How, what: What<'i>) -> Self {
+        Node { from: at as u32, how, what }
+    }
+
+    /// The byte it stands at.
+    pub(crate) fn at(&self) -> usize {
+        self.from as usize
+    }
+}
+
 /// What a node is, as a refusal to add to it says.
 fn held(node: &Node<'_>) -> &'static str {
     match (&node.how, &node.what) {
@@ -76,30 +184,37 @@ fn held(node: &Node<'_>) -> &'static str {
 }
 
 fn table(at: usize, how: How) -> Node<'static> {
-    Node { at, how, what: What::Table(Table::new()) }
+    Node::new(at, how, What::Table(Table::new()))
 }
 
-/// Reads `input` into its root table.
+/// Reads `input` into its root table. The grammar's tables say whether
+/// the tokens are a document, and the document is then built from the
+/// tokens: no tree of the grammar's is made, which held some 400 bytes
+/// an array's item.
 pub(crate) fn parse(input: &str, depth: usize) -> Result<Node<'_>, Error> {
     let (scan, _) = tomllex::structural_open(input).map_err(|e| no_token(input, e))?;
     nesting(&scan, depth)?;
     // An input that ends in a mode ends in a comment, or the grammar refuses it.
-    let Document::Document(first, rest) =
-        toml_grammar::ast::parse_tokens(input, &scan.spans, &scan.kinds).map_err(|e| refused(input, &scan, &e))?;
-    let build = Build { input, max: depth };
+    toml_grammar::parse_kinds(&scan.kinds, &mut Vec::new()).map_err(|e| refused(input, &scan, &e))?;
+    let build = Build { input, spans: &scan.spans, kinds: &scan.kinds, max: depth };
     let mut root = Table::new();
     let mut current = &mut root;
     // The tables the last header made, the level its lines are at.
     let mut level = 0;
-    for line in std::iter::once(first).chain(rest.into_iter().map(|(_, line)| line)) {
-        match line {
-            Line::Blank => {}
-            Line::Pair(pair) => build.pair(current, pair, level)?,
-            Line::Table(open, key) => (current, level) = build.header(&mut root, open, key, false)?,
-            Line::Tables(open, key) => (current, level) = build.header(&mut root, open, key, true)?,
+    let mut i = 0;
+    while let Some(&kind) = scan.kinds.get(i) {
+        match kind {
+            tomllex::K_Header | tomllex::K_Tables => {
+                let key = i + 1;
+                i = after_key(&scan.kinds, key) + 1;
+                (current, level) = build.header(&mut root, key, kind == tomllex::K_Tables)?;
+            }
+            tomllex::K_Bare | tomllex::K_Quoted | tomllex::K_Literal => i = build.pair(current, i, level)?,
+            // A line's end, a comment.
+            _ => i += 1,
         }
     }
-    Ok(Node { at: 0, how: How::Header, what: What::Table(root) })
+    Ok(Node::new(0, How::Header, What::Table(root)))
 }
 
 /// Refuses arrays and inline tables nested past `max`, 128 unless
@@ -165,47 +280,50 @@ fn no_token(input: &str, e: ModedLexError) -> Error {
     }
 }
 
-struct Build<'i> {
+struct Build<'i, 's> {
     input: &'i str,
+    spans: &'s [(u32, u32)],
+    kinds: &'s [u8],
     /// The levels a document may nest: a table for each part of a header
     /// and of a dotted key but its last, an array and an inline table
     /// each. Each step down is given the level it is at.
     max: usize,
 }
 
-impl<'i> Build<'i> {
-    /// Where a token's text stands in the input.
-    fn at(&self, text: &str) -> usize {
-        text.as_ptr() as usize - self.input.as_ptr() as usize
+impl<'i> Build<'i, '_> {
+    /// Where token `i` stands in the input.
+    fn at(&self, i: usize) -> usize {
+        self.spans[i].0 as usize
     }
 
-    /// One part of a key: its name and where it stands.
-    fn part(&self, part: Part<'i>) -> Result<(Cow<'i, str>, usize), Error> {
-        Ok(match part {
-            Part::Bare(name) => (Cow::Borrowed(name), self.at(name)),
-            Part::Literal(token) => (Cow::Borrowed(text::literal(token)), self.at(token)),
-            Part::Quoted(token) => (text::basic(token, self.at(token))?, self.at(token)),
+    /// Token `i`'s text.
+    fn text(&self, i: usize) -> &'i str {
+        let (from, to) = self.spans[i];
+        &self.input[from as usize..to as usize]
+    }
+
+    /// The key part at token `i`: its name and where it stands.
+    fn part(&self, i: usize) -> Result<(Cow<'i, str>, usize), Error> {
+        let (token, at) = (self.text(i), self.at(i));
+        Ok(match self.kinds[i] {
+            tomllex::K_Quoted => (text::basic(token, at)?, at),
+            tomllex::K_Literal => (Cow::Borrowed(text::literal(token)), at),
+            _ => (Cow::Borrowed(token), at),
         })
     }
 
-    /// `[key]`, or `[[key]]` for `tables`: the table the lines after it add to.
-    fn header<'t>(
-        &self,
-        root: &'t mut Table<'i>,
-        open: &'i str,
-        key: Key<'i>,
-        tables: bool,
-    ) -> Result<(&'t mut Table<'i>, usize), Error> {
-        let at = self.at(open);
-        let Key::Key(_, rest) = &key;
-        let level = self.nest(at, 0, rest.len() + 1)?;
-        let (parts, last) = split(key);
+    /// `[key]`, or `[[key]]` for `tables`, the key's first part at token
+    /// `key`: the table the lines after it add to.
+    fn header<'t>(&self, root: &'t mut Table<'i>, key: usize, tables: bool) -> Result<(&'t mut Table<'i>, usize), Error> {
+        let at = self.at(key - 1);
+        let last = after_key(self.kinds, key) - 1;
+        let level = self.nest(at, 0, (last - key) / 2 + 1)?;
         let mut within = root;
-        for part in parts {
+        for part in (key..last).step_by(2) {
             let (name, name_at) = self.part(part)?;
             let node = match within.entry(name) {
                 Entry::Vacant(vacant) => vacant.insert(table(at, How::Passed)),
-                Entry::Occupied(occupied) => occupied.into_mut(),
+                Entry::Occupied(node) => node,
             };
             within = match node {
                 Node { how: How::Passed | How::Header | How::Dotted, what: What::Table(table), .. } => table,
@@ -223,12 +341,11 @@ impl<'i> Build<'i> {
         let node = match within.entry(name) {
             Entry::Vacant(vacant) => match tables {
                 false => vacant.insert(table(at, How::Header)),
-                true => vacant.insert(Node { at, how: How::Header, what: What::Array(vec![table(at, How::Header)]) }),
+                true => vacant.insert(Node::new(at, How::Header, What::Array(vec![table(at, How::Header)]))),
             },
-            Entry::Occupied(occupied) => {
-                let node = occupied.into_mut();
+            Entry::Occupied(node) => {
                 match (tables, &mut *node) {
-                    (false, Node { how: how @ How::Passed, what: What::Table(_), at: was }) => (*how, *was) = (How::Header, at),
+                    (false, Node { how: how @ How::Passed, what: What::Table(_), from }) => (*how, *from) = (How::Header, at as u32),
                     (true, Node { how: How::Header, what: What::Array(items), .. }) => items.push(table(at, How::Header)),
                     _ => {
                         let what = match (&node.what, node.how) {
@@ -237,7 +354,7 @@ impl<'i> Build<'i> {
                             (What::Array(_), How::Header) => "array of tables",
                             _ => "key",
                         };
-                        return Err(twice(self.input, name_at, what, node.at));
+                        return Err(twice(self.input, name_at, what, node.at()));
                     }
                 }
                 node
@@ -254,22 +371,22 @@ impl<'i> Build<'i> {
         Ok((table, level))
     }
 
-    /// `key = value` in `within`: the key's parts before its last are
-    /// tables of dotted keys, made here or by an earlier line.
-    fn pair(&self, mut within: &mut Table<'i>, pair: Pair<'i>, mut level: usize) -> Result<(), Error> {
-        let Pair::Pair(key, _, value) = pair;
-        let (parts, last) = split(key);
-        for part in parts {
+    /// `key = value` in `within`, the key at token `i`: the key's parts
+    /// before its last are tables of dotted keys, made here or by an
+    /// earlier line. The token after the value is where the walk goes on.
+    fn pair(&self, mut within: &mut Table<'i>, i: usize, mut level: usize) -> Result<usize, Error> {
+        let last = after_key(self.kinds, i) - 1;
+        for part in (i..last).step_by(2) {
             let (name, name_at) = self.part(part)?;
             level = self.nest(name_at, level, 1)?;
             let node = match within.entry(name) {
                 Entry::Vacant(vacant) => vacant.insert(table(name_at, How::Dotted)),
-                Entry::Occupied(occupied) => occupied.into_mut(),
+                Entry::Occupied(node) => node,
             };
             within = match node {
                 Node { how: How::Dotted | How::Passed, what: What::Table(table), .. } => table,
                 Node { what: What::Table(_), .. } => {
-                    return Err(twice(self.input, name_at, "table", node.at));
+                    return Err(twice(self.input, name_at, "table", node.at()));
                 }
                 node => {
                     return Err(Error::mismatch(name_at, format!("{} to be a table to add to", shown(self.input, name_at)), held(node)));
@@ -277,12 +394,18 @@ impl<'i> Build<'i> {
             };
         }
         let (name, name_at) = self.part(last)?;
+        // `=`, and a space it may have after it.
+        let mut at = last + 2;
+        if self.kinds[at] == tomllex::K_Pad {
+            at += 1;
+        }
         match within.entry(name) {
             Entry::Vacant(vacant) => {
-                vacant.insert(self.value(value.into(), level)?);
-                Ok(())
+                let (node, next) = self.value(at, level)?;
+                vacant.insert(node);
+                Ok(next)
             }
-            Entry::Occupied(was) => Err(twice(self.input, name_at, "key", was.get().at)),
+            Entry::Occupied(was) => Err(twice(self.input, name_at, "key", was.at())),
         }
     }
 
@@ -295,99 +418,111 @@ impl<'i> Build<'i> {
         }
     }
 
-    /// What stands after `=` or in an array.
-    fn value(&self, item: Item<'i>, level: usize) -> Result<Node<'i>, Error> {
-        let token = token_of(&item);
-        let at = self.at(token);
-        let what = match item {
-            Item::String(token) => What::String(text::basic(token, at)?),
-            Item::Lines(token) => What::String(text::lines(token, at)?),
-            Item::Literal(token) => What::String(Cow::Borrowed(text::literal(token))),
-            Item::RawLines(token) => What::String(Cow::Borrowed(text::raw_lines(token))),
-            Item::Integer(token) => What::Integer(text::integer(token, at)?),
-            Item::Float(token) => What::Float(text::float(token, at)?),
-            Item::Boolean(token) => What::Boolean(token == "true"),
-            Item::DateTime(token) | Item::Date(token) | Item::Time(token) => What::Datetime(Datetime::parse(token, at)?),
-            Item::Zoned(_) => return Err(Error::syntax(at, "a date and a space before a time with an offset", "none")),
-            Item::Array(_, items) => What::Array(self.items(items, level + 1)?),
-            Item::Inline(_, fields) => What::Table(self.fields(fields, self.nest(at, level, 1)?)?),
-        };
-        Ok(Node { at, how: How::Value, what })
-    }
-
-    /// An array's items. The grammar says of each whether a comma is
-    /// after it; here only the last may be without one, but for a date
-    /// and the time a space after it, which are one value.
-    fn items(&self, items: Items<'i>, level: usize) -> Result<Vec<Node<'i>>, Error> {
-        let Items::Items(_, items) = items;
-        let mut out: Vec<Node<'i>> = Vec::with_capacity(items.len());
-        // The date before this item with no comma between, if that is what was there.
-        let mut date: Option<&'i str> = None;
-        let mut comma = true;
-        for (item, _, after) in items {
-            let token = token_of(&item);
-            let at = self.at(token);
-            match (comma, date, &item) {
-                (true, _, _) => out.push(self.value(item, level)?),
-                (false, Some(date), Item::Time(_) | Item::Zoned(_))
-                    if self.input.as_bytes()[at - 1] == b' ' && self.at(date) + date.len() + 1 == at =>
-                {
-                    let from = self.at(date);
-                    let node = out.last_mut().expect("the date is there");
-                    node.what = What::Datetime(Datetime::parse(&self.input[from..at + token.len()], from)?);
-                }
-                (false, ..) => return Err(Error::syntax(at, "',' between an array's items", word_at(self.input, at))),
+    /// The value after `=` or in an array at token `i`, and the token
+    /// after it.
+    #[allow(non_upper_case_globals)]
+    fn value(&self, i: usize, level: usize) -> Result<(Node<'i>, usize), Error> {
+        use tomllex::*;
+        let (token, at) = (self.text(i), self.at(i));
+        let what = match self.kinds[i] {
+            K_Str | K_AStr => What::String(text::basic(token, at)?),
+            K_MlStr | K_AMlStr => What::String(text::lines(token, at)?),
+            K_LitStr | K_ALitStr => What::String(Cow::Borrowed(text::literal(token))),
+            K_MlLitStr | K_AMlLitStr => What::String(Cow::Borrowed(text::raw_lines(token))),
+            K_Int | K_AInt => What::Integer(text::integer(token, at)?),
+            K_Float | K_AFloat => What::Float(text::float(token, at)?),
+            K_Bool | K_ABool => What::Boolean(token == "true"),
+            K_AZoned => return Err(Error::syntax(at, "a date and a space before a time with an offset", "none")),
+            K_Array | K_Nested => {
+                let (items, next) = self.items(i + 1, level + 1)?;
+                return Ok((Node::new(at, How::Value, What::Array(items)), next));
             }
-            date = match item_date(self.input, at, token) {
-                true => Some(token),
-                false => None,
-            };
-            comma = after.is_some();
-        }
-        Ok(out)
+            K_Inline | K_Table => {
+                let (fields, next) = self.fields(i + 1, self.nest(at, level, 1)?)?;
+                return Ok((Node::new(at, How::Value, What::Table(fields)), next));
+            }
+            // A date, a time, or both.
+            _ => What::Datetime(Datetime::parse(token, at)?),
+        };
+        Ok((Node::new(at, How::Value, what), i + 1))
     }
 
-    /// An inline table's pairs, a comma after each but the last, which
-    /// may have one.
-    fn fields(&self, fields: Fields<'i>, level: usize) -> Result<Table<'i>, Error> {
-        let Fields::Fields(_, pairs) = fields;
+    /// An array's items from token `i` to its `]`, and the token after
+    /// that. The grammar lets a comma follow each item or not; here only
+    /// the last may be without one, but for a date and the time a space
+    /// after it, which are one value.
+    fn items(&self, mut i: usize, level: usize) -> Result<(Vec<Node<'i>>, usize), Error> {
+        let mut out: Vec<Node<'i>> = Vec::new();
+        // The date before this item with no comma between, if that is what was there.
+        let mut date: Option<usize> = None;
+        let mut comma = true;
+        loop {
+            match self.kinds[i] {
+                tomllex::K_End => return Ok((out, i + 1)),
+                tomllex::K_Line | tomllex::K_Note => i += 1,
+                tomllex::K_Sep => (comma, date, i) = (true, None, i + 1),
+                kind => {
+                    let (token, at) = (self.text(i), self.at(i));
+                    match (comma, date, kind) {
+                        (true, ..) => {
+                            let (node, next) = self.value(i, level)?;
+                            out.push(node);
+                            date = (kind == tomllex::K_ADate).then_some(at);
+                            i = next;
+                        }
+                        (false, Some(from), tomllex::K_ATime | tomllex::K_AZoned)
+                            if from + 11 == at && self.input.as_bytes()[at - 1] == b' ' =>
+                        {
+                            let node = out.last_mut().expect("the date is there");
+                            node.what = What::Datetime(Datetime::parse(&self.input[from..at + token.len()], from)?);
+                            (date, i) = (None, i + 1);
+                        }
+                        (false, ..) => return Err(Error::syntax(at, "',' between an array's items", word_at(self.input, at))),
+                    }
+                    comma = false;
+                }
+            }
+        }
+    }
+
+    /// An inline table's pairs from token `i` to its `}`, and the token
+    /// after that: a comma after each but the last, which may have one.
+    fn fields(&self, mut i: usize, level: usize) -> Result<(Table<'i>, usize), Error> {
         let mut table = Table::new();
         let mut comma = true;
-        for (pair, _, after) in pairs {
-            if !comma {
-                let Pair::Pair(Key::Key(first, _), ..) = &pair;
-                let at = match *first {
-                    Part::Bare(token) | Part::Literal(token) | Part::Quoted(token) => self.at(token),
-                };
-                return Err(Error::syntax(at, "',' between an inline table's keys", word_at(self.input, at)));
+        loop {
+            match self.kinds[i] {
+                tomllex::K_EndInline => break,
+                tomllex::K_Comma => (comma, i) = (true, i + 1),
+                tomllex::K_Bare | tomllex::K_Quoted | tomllex::K_Literal => {
+                    if !comma {
+                        return Err(Error::syntax(self.at(i), "',' between an inline table's keys", word_at(self.input, self.at(i))));
+                    }
+                    i = self.pair(&mut table, i, level)?;
+                    comma = false;
+                }
+                // A line's end, a comment.
+                _ => i += 1,
             }
-            self.pair(&mut table, pair, level)?;
-            comma = after.is_some();
         }
         // What dotted keys made in it is closed with it.
         close(&mut table);
-        Ok(table)
+        Ok((table, i + 1))
     }
 }
 
-/// A key's parts before its last, and its last.
+/// The token after a key whose first part is token `i`: parts with a
+/// dot between.
+fn after_key(kinds: &[u8], mut i: usize) -> usize {
+    while kinds.get(i + 1) == Some(&tomllex::K_Dot) {
+        i += 2;
+    }
+    i + 1
+}
+
 #[cold]
 fn too_deep(at: usize, max: usize) -> Error {
     Error::limit(at, "nesting", max)
-}
-
-fn split(key: Key<'_>) -> (impl Iterator<Item = Part<'_>>, Part<'_>) {
-    let Key::Key(first, mut rest) = key;
-    let (first, last) = match rest.pop() {
-        Some(last) => (Some(first), last),
-        None => (None, first),
-    };
-    (first.into_iter().chain(rest), last)
-}
-
-/// Whether the token at `at` is a date alone, which a time may follow.
-fn item_date(input: &str, at: usize, token: &str) -> bool {
-    token.len() == 10 && input.as_bytes()[at + 4] == b'-'
 }
 
 /// An inline table is whole at its `}`: nothing adds to the tables its
@@ -429,43 +564,4 @@ fn shown(input: &str, at: usize) -> String {
         _ => rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(rest.len()),
     };
     format!("`{}`", &rest[..end])
-}
-
-/// The token an item starts with.
-fn token_of<'i>(item: &Item<'i>) -> &'i str {
-    match *item {
-        Item::String(token)
-        | Item::Lines(token)
-        | Item::Literal(token)
-        | Item::RawLines(token)
-        | Item::Integer(token)
-        | Item::Float(token)
-        | Item::Boolean(token)
-        | Item::DateTime(token)
-        | Item::Date(token)
-        | Item::Time(token)
-        | Item::Zoned(token)
-        | Item::Array(token, _)
-        | Item::Inline(token, _) => token,
-    }
-}
-
-/// A value after `=` is an array's item in the other mode's tokens.
-impl<'i> From<Value<'i>> for Item<'i> {
-    fn from(value: Value<'i>) -> Item<'i> {
-        match value {
-            Value::String(token) => Item::String(token),
-            Value::Lines(token) => Item::Lines(token),
-            Value::Literal(token) => Item::Literal(token),
-            Value::RawLines(token) => Item::RawLines(token),
-            Value::Integer(token) => Item::Integer(token),
-            Value::Float(token) => Item::Float(token),
-            Value::Boolean(token) => Item::Boolean(token),
-            Value::DateTime(token) => Item::DateTime(token),
-            Value::Date(token) => Item::Date(token),
-            Value::Time(token) => Item::Time(token),
-            Value::Array(token, items) => Item::Array(token, items),
-            Value::Inline(token, fields) => Item::Inline(token, fields),
-        }
-    }
 }

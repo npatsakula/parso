@@ -12,6 +12,6 @@ parsers/msgpack/parser/src/grammar.rs 0 parser! 693817 bytes 501b39f2a85e1ac3
 parsers/protobuf/parser/src/grammar.rs 0 parser! 630421 bytes 3ede3cb9ae90bf1f
 parsers/protobuf/schema/src/syntax.rs 0 parser! 1415854 bytes efc8b08ea3995dc3
 parsers/toml/parser/src/grammar.rs 0 lexer! 633156 bytes b001cda4bfb54934
-parsers/toml/parser/src/grammar.rs 1 grammar! 1120348 bytes af554fd9610bbba2
+parsers/toml/parser/src/grammar.rs 1 grammar! 219171 bytes bf59369309b89e6f
 parsers/xml/parser/src/grammar.rs 0 lexer! 403684 bytes 406004ea4164d544
 parsers/xml/parser/src/grammar.rs 1 grammar! 285234 bytes 594f3fe59d02c6fb

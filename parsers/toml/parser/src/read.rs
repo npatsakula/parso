@@ -78,7 +78,7 @@ macro_rules! integers {
                 };
                 match <$t>::try_from(n) {
                     Ok(n) => Ok(n),
-                    Err(_) => Err(Error::range(node.at, n, stringify!($t))),
+                    Err(_) => Err(Error::range(node.at(), n, stringify!($t))),
                 }
             }
         }
