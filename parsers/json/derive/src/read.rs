@@ -78,13 +78,16 @@ fn acc_ident(field: &syn::Ident) -> syn::Ident {
 }
 
 /// A field's value read where it stands, an expression of its type: by
-/// its `with` module, or a present null as `None` for an `Option`, or
+/// its `as` adapter, or a present null as `None` for an `Option`, or
 /// the type's own read.
 fn field_read(krate: &TokenStream2, life: &syn::Lifetime, f: &Field) -> TokenStream2 {
     // The walk's reads are values, their errors returned early.
+    let (marker, of_life) = (quote! { #krate::Json }, &quote! { #life });
     let custom = emit::custom_read(
         f,
         krate,
+        of_life,
+        &marker,
         |ty| val_expr(krate, life, ty),
         |from| val_expr(krate, life, &syn::parse_quote! { #krate::Spanned<#from> }),
         true,
@@ -98,7 +101,7 @@ fn field_read(krate: &TokenStream2, life: &syn::Lifetime, f: &Field) -> TokenStr
         return quote! { ::core::option::Option::Some(#expr) };
     }
     if f.optional() {
-        // What the `Option` holds is read by its `with` module or as the
+        // What the `Option` holds is read by its `as` adapter or as the
         // type it is `from`, where it says one.
         let expr = custom.unwrap_or_else(|| {
             val_expr(krate, life, f.inner_ty.as_ref().expect("an Option's type"))
@@ -2789,7 +2792,7 @@ mod digest_tests {
                 "conversions",
                 quote! {
                     struct C {
-                        #[parso(with = w)] a: u32,
+                        #[parso(as = w)] a: u32,
                         #[parso(from = u8)] b: u16,
                         #[parso(try_from = i64)] c: i8,
                         #[parso(into = Wide)] d: u32,

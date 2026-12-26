@@ -39,7 +39,7 @@ const SPEC: parso_derive::model::Spec = parso_derive::model::Spec {
         ),
         (
             &[parso_derive::model::Place::Field],
-            &["default", "from", "try_from", "into", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "with", "validate", "flatten", "prefix", "key", "rest", "bytes"],
+            &["default", "from", "try_from", "into", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "as", "validate", "flatten", "prefix", "key", "rest", "bytes"],
             ": a field is named, an attribute or the text",
         ),
         (

@@ -298,13 +298,13 @@ pub fn bind(v: &Var) -> TokenStream2 {
 }
 
 /// The kinds of value the field's read takes, `Read::KINDS`'s bits: any
-/// value, where the field is read another way — its `with` module, `from`
+/// value, where the field is read another way — its `as` adapter, `from`
 /// or `try_from`, or skipped in this direction alone by its place, its
 /// value read and dropped. A field the format reads as its byte string
 /// takes the bytes kind, an `Option` of one a null too.
 pub fn field_kinds(krate: &TokenStream2, f: &Field, read: &TokenStream2) -> TokenStream2 {
     let (kind, ty) = (quote! { #krate::__private::kind }, &f.ty);
-    if f.placed() || f.with.is_some() || f.from.is_some() {
+    if f.placed() || f.adapted().is_some() || f.from.is_some() {
         return quote! { #kind::ANY };
     }
     if f.bytes {
@@ -314,13 +314,13 @@ pub fn field_kinds(krate: &TokenStream2, f: &Field, read: &TokenStream2) -> Toke
 }
 
 /// The kinds of value the field's write makes, `Read::WRITTEN`'s bits:
-/// any value, where the field is written another way — its `with`
-/// module, `from`, `try_from` or `into`. A field the format writes as
+/// any value, where the field is written another way — its `as`
+/// adapter, `from`, `try_from` or `into`. A field the format writes as
 /// its byte string makes the bytes kind, an `Option` of one a null
 /// too. A field skipped for reading alone is written as any other.
 pub fn field_written(krate: &TokenStream2, f: &Field, read: &TokenStream2) -> TokenStream2 {
     let (kind, ty) = (quote! { #krate::__private::kind }, &f.ty);
-    if f.with.is_some() || f.from.is_some() || f.into.is_some() {
+    if f.adapted().is_some() || f.from.is_some() || f.into.is_some() {
         return quote! { #kind::ANY };
     }
     if f.bytes {
@@ -472,7 +472,7 @@ pub fn container_written(c: &Container, krate: &TokenStream2, read: &TokenStream
     }
 }
 
-/// A field's value read by its `with` module, or as the type it is
+/// A field's value read by its `as` adapter, or as the type it is
 /// `from` or `try_from`, where it says one. `read` makes the read of a
 /// type as the format's derive emits it — a `Result` of it, or an
 /// expression of it where the walk returns its errors early (`?`),
@@ -482,10 +482,16 @@ pub fn container_written(c: &Container, krate: &TokenStream2, read: &TokenStream
 /// the value taken with the error already returned. A `validate` the
 /// field says is [`validated_read`]'s, which wants the read as a
 /// `Result` whatever the walk does, so an early one is wrapped to a
-/// `Result` and unwrapped after.
+/// `Result` and unwrapped after. The adapter's read is
+/// `<A as ReadAs<'life, Marker, T>>::read_as(cur)`, `Marker` the type
+/// that is the format and `life` the read's lifetime, both as the
+/// derive names them.
+#[allow(clippy::too_many_arguments)]
 pub fn custom_read(
     f: &Field,
     krate: &TokenStream2,
+    life: &TokenStream2,
+    marker: &TokenStream2,
     read: impl Fn(&syn::Type) -> TokenStream2,
     spanned: impl Fn(&syn::Type) -> TokenStream2,
     early: bool,
@@ -503,11 +509,14 @@ pub fn custom_read(
             false => read,
         });
     }
-    Some(match (&f.with, &f.from) {
-        (Some(with), _) => match early {
-            true => quote! { #with::read(cur)? },
-            false => quote! { #with::read(cur) },
-        },
+    Some(match (f.adapted(), &f.from) {
+        (Some((a, t)), _) => {
+            let call = quote! { <#a as #krate::ReadAs<#life, #marker, #t>>::read_as(cur) };
+            match early {
+                true => quote! { #call? },
+                false => call,
+            }
+        }
         (None, Some((from, false))) => {
             let held = read(from);
             match early {
@@ -534,14 +543,22 @@ pub fn custom_read(
 }
 
 /// The write of `v`, a reference to a field's value or to what an
-/// `Option` holds, by its `with` module or as the type it is `into`,
-/// where it says one: a statement. `as_into` writes a value of the
-/// `into` type — the format's `Write` of it, or the write the format's
-/// own derive says of the type — given the value made of `v` and the
-/// type it is made into.
-pub fn custom_write(f: &Field, v: &TokenStream2, as_into: impl Fn(&syn::Type, &TokenStream2) -> TokenStream2) -> Option<TokenStream2> {
-    Some(match (&f.with, &f.into) {
-        (Some(with), _) => quote! { #with::write(#v, out)?; },
+/// `Option` holds, by its `as` adapter or as the type it is `into`,
+/// where it says one: a statement. The adapter's is
+/// `<A as WriteAs<Marker, T>>::write_as(v, out)?`, `Marker` the type
+/// that is the format as the derive names it; `as_into` writes a value
+/// of the `into` type — the format's `Write` of it, or the write the
+/// format's own derive says of the type — given the value made of `v`
+/// and the type it is made into.
+pub fn custom_write(
+    f: &Field,
+    krate: &TokenStream2,
+    marker: &TokenStream2,
+    v: &TokenStream2,
+    as_into: impl Fn(&syn::Type, &TokenStream2) -> TokenStream2,
+) -> Option<TokenStream2> {
+    Some(match (f.adapted(), &f.into) {
+        (Some((a, t)), _) => quote! { <#a as #krate::WriteAs<#marker, #t>>::write_as(#v, out)?; },
         (None, Some(into)) => {
             let held = quote! { ::core::convert::Into::<#into>::into(::core::clone::Clone::clone(#v)) };
             as_into(into, &held)

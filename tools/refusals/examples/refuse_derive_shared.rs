@@ -1,7 +1,7 @@
 // The shared attributes, refused where they say what cannot be done:
 // each item is one refusal, said at the key.
 use parso::cbor::ReadCbor;
-use parso::json::ReadJson;
+use parso::json::{ByFromStr, ReadJson, Text};
 use parso::msgpack::ReadMsgpack;
 use parso::toml::WriteToml;
 
@@ -92,12 +92,41 @@ enum AliasNoTag {
     A { x: i64 },
 }
 
-// `validate` checks what a field's type reads, which a `with` module
-// does by itself.
+// A field's adapter reads and writes it alone: not beside `from`,
+// `into`, `validate`, `flatten` or `rest`.
 #[derive(ReadJson)]
-struct ValidateWith {
-    #[parso(with = m, validate = m::check)]
+struct AsBesideFrom {
+    #[parso(as = secs, from = u16)]
     a: i64,
+}
+
+// An `Option` field's adapter is one of an `Option`.
+#[derive(ReadJson)]
+struct AsOfOption {
+    #[parso(as = secs)]
+    a: Option<i64>,
+}
+
+// A `Vec` field's adapter is one of a `Vec`.
+#[derive(ReadJson)]
+struct AsOfVec {
+    #[parso(as = secs)]
+    a: Vec<i64>,
+}
+
+// `as` takes a type.
+#[derive(ReadJson)]
+struct AsNoType {
+    #[parso(as)]
+    a: i64,
+}
+
+// An adapter the field's type has no `ReadAs` for: the trait's own
+// refusal, E0277 at the field.
+#[derive(ReadJson)]
+struct AsWrong {
+    #[parso(as = Vec<Text<ByFromStr>>)]
+    a: u32,
 }
 
 // A `Vec` in scope that is not std's, spelt as std's one segment: a

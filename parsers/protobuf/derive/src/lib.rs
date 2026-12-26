@@ -55,7 +55,7 @@ const SPEC: Spec = Spec {
         ),
         (
             &[MPlace::Field],
-            &["default", "from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "with", "validate", "flatten", "prefix", "rest", "bytes"],
+            &["default", "from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "as", "validate", "flatten", "prefix", "rest", "bytes"],
             ": a field is numbered, `key = n`, a `oneof`, or `unpacked`",
         ),
         (

@@ -49,8 +49,10 @@ const SPEC: Spec = Spec {
         OwnKey { key: "implicit", places: &[Place::Field, Place::Variant], valued: true },
         OwnKey { key: "oid", places: &[Place::Variant], valued: true },
     ],
-    // Of the shared namespace, `default` on a field alone: every other
-    // key, where it may stand, refused.
+    // Of the shared namespace, `default` and `as` on a field: every
+    // other key, where it may stand, refused. `as` is read — the field
+    // still read and written as its own type until this derive emits
+    // the adapter's call, which needs the adapter's DER tags first.
     refuses: &[
         (
             &[Place::Container],
@@ -59,7 +61,7 @@ const SPEC: Spec = Spec {
         ),
         (
             &[Place::Field],
-            &["from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "with", "validate", "flatten", "prefix", "key", "rest", "bytes"],
+            &["from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "validate", "flatten", "prefix", "key", "rest", "bytes"],
             ": a field is under its own tag, `explicit = n` or `implicit = n`, and may have a `default`; a variant may be chosen by its `oid`",
         ),
         (

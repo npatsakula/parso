@@ -112,24 +112,19 @@ mod again {
 
 /// `read_bound` and `write_bound` replace the inferred bounds of one
 /// impl; `crate`, in the format's own namespace, names the format's
-/// crate as the emitted code reaches it.
+/// crate as the emitted code reaches it. The field is read and written
+/// by its adapter, `as = Parsed`: any `FromStr` and `Display` type as
+/// its text — before, the adapter was a `with` module of two functions.
 #[test]
 fn bounds_of_one_direction_and_the_crate() {
     #[derive(Debug, PartialEq, json::ReadJson, json::WriteJson)]
-    #[parso(read_bound = "T: std::str::FromStr", write_bound = "T: std::fmt::Display")]
+    #[parso(
+        read_bound = "T: std::str::FromStr<Err: std::fmt::Display> + std::fmt::Display",
+        write_bound = "T: std::str::FromStr<Err: std::fmt::Display> + std::fmt::Display"
+    )]
     struct Text<T> {
-        #[parso(with = text)]
+        #[parso(as = parso::json::Parsed)]
         v: T,
-    }
-    mod text {
-        use parso::json::{Error, Read, Reader, Write};
-        pub fn read<T: std::str::FromStr>(cur: &mut Reader<'_>) -> Result<T, Error> {
-            let s = <String as Read<'_, parso::json::Json>>::read(cur)?;
-            s.parse().map_err(|_| Error::custom("not parsed"))
-        }
-        pub fn write<T: std::fmt::Display>(v: &T, out: &mut String) -> Result<(), Error> {
-            Write::<parso::json::Json>::write(&v.to_string(), out)
-        }
     }
     let v: Text<u8> = json::read(r#"{"v":"7"}"#).unwrap();
     assert_eq!(json::write(&v).unwrap(), r#"{"v":"7"}"#);

@@ -42,7 +42,7 @@
 //! `Error = Error` and `WriteError = Error`:
 //!
 //! ```text
-//! krate::{Format, Key, Read, Write, Marker, Error, Reader, Record}, Key and Record parso-core's
+//! krate::{Format, Key, Read, ReadAs, Write, WriteAs, Marker, Error, Reader, Record}, Key and Record parso-core's
 //! krate::__private::{kind, Fields, WriteFields, Rest, FromBytes, ToBytes, read_bytes, write_bytes, write_raw}
 //! Reader: Clone
 //! Reader::{pos, value, skip_value, begin_record, more, key, raw_since,
@@ -146,12 +146,16 @@ impl Gen<'_> {
 
     /// An expression, a `Result`, reading the field's value at the cursor.
     fn read_value(&self, f: &Field) -> TokenStream2 {
-        let (krate, ty) = (self.krate(), &f.ty);
+        let (krate, ty, marker) = (self.krate(), &f.ty, self.f.marker());
+        let life = &self.life;
+        let life = &quote! { #life };
         // The read of a type as this format emits it: a `Result` of it.
         let read = |ty: &syn::Type| quote! { cur.value::<#ty>() };
         if let Some(read) = emit::custom_read(
             f,
             krate,
+            life,
+            &marker,
             read,
             |from| quote! { cur.value::<#krate::Spanned<#from>>() },
             false,
@@ -206,10 +210,10 @@ impl Gen<'_> {
 
     /// A statement writing the value `access`, a reference, is.
     fn write_value(&self, f: &Field, access: &TokenStream2) -> TokenStream2 {
-        let (krate, write) = (self.krate(), self.f.write_fn());
+        let (krate, write, marker) = (self.krate(), self.f.write_fn(), self.f.marker());
         // The write of a value of the type a field is `into`: this
         // format's `Write` of it.
-        let custom = |v: &TokenStream2| emit::custom_write(f, v, |_, held| quote! { #write(&#held, out)?; });
+        let custom = |v: &TokenStream2| emit::custom_write(f, krate, &marker, v, |_, held| quote! { #write(&#held, out)?; });
         if let Some(one) = custom(&quote! { __v }) {
             match (f.optional(), self.f.spec.null) {
                 (true, true) => quote! {
@@ -2072,7 +2076,7 @@ mod tests {
                 "conversions",
                 quote! {
                     struct C {
-                        #[parso(with = w)] a: u32,
+                        #[parso(as = w)] a: u32,
                         #[parso(from = u8)] b: u16,
                         #[parso(try_from = i64)] c: i8,
                         #[parso(into = Wide)] d: u32,
@@ -2124,6 +2128,32 @@ mod tests {
             differ.len(),
             lines.lines().count(),
             differ.iter().take(4).copied().collect::<Vec<_>>().join("\n"),
+        );
+    }
+
+    /// A field's adapter, `as = A`: the read and the write go through
+    /// `ReadAs` and `WriteAs` of the field's type, the format's marker
+    /// and the read's lifetime named through the crate the walk
+    /// resolves. One `Option` is stripped from both, the null the
+    /// read's own wrapper takes.
+    #[test]
+    fn a_field_s_adapter_is_read_and_written_through_the_traits() {
+        let src = quote! { struct S { #[parso(as = W)] a: u32, #[parso(as = Option<W>)] b: Option<u32> } };
+        let out = expand_read(src.clone(), &msgpack()).to_string();
+        let said: String = out.split_whitespace().collect();
+        assert!(
+            said.contains("<Was::parso_msgpack::ReadAs<'i,::parso_msgpack::Msgpack,u32>>::read_as(cur)"),
+            "{out}"
+        );
+        assert!(
+            said.contains("::read_as(cur).map(::core::option::Option::Some)"),
+            "an `Option` field's adapter, one `Option` stripped: {out}"
+        );
+        let out = expand_write(src, &msgpack()).to_string();
+        let said: String = out.split_whitespace().collect();
+        assert!(
+            said.contains("<Was::parso_msgpack::WriteAs<::parso_msgpack::Msgpack,u32>>::write_as"),
+            "{out}"
         );
     }
 

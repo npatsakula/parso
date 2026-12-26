@@ -31,7 +31,7 @@ use syn::Ident;
 pub enum Leaf {
     /// A field's type, walked by the format's own analysis.
     Ty(syn::Type),
-    /// A field read and written another way — `with`, `from`,
+    /// A field read and written another way — `as`, `from`,
     /// `try_from` or `into` — whose payload is not the model's to
     /// know. A field the format reads and writes as its own byte
     /// string is [`Leaf::Bytes`]: the kind of it is the format's.
@@ -200,9 +200,9 @@ fn tuple_fields(fields: &[Field], writing: bool) -> Vec<&Field> {
 
 /// What a field is to the meeting: its type, the format's byte string
 /// where the field is read as one, or a type the derive cannot see
-/// into — `with`, `from`, `try_from` or `into`.
+/// into — `as`, `from`, `try_from` or `into`.
 fn leaf_of(f: &Field) -> Leaf {
-    if f.with.is_some() || f.from.is_some() || f.into.is_some() {
+    if f.adapted().is_some() || f.from.is_some() || f.into.is_some() {
         return Leaf::Any;
     }
     if f.bytes {

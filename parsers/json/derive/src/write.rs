@@ -14,12 +14,14 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{DeriveInput, Ident};
 
-/// A field's value written, `access` a reference to it: by its `with`
-/// module, or as its type is.
+/// A field's value written, `access` a reference to it: by its `as`
+/// adapter, or as its type is.
 fn value_of(krate: &TokenStream2, f: &Field, access: TokenStream2, ty: &syn::Type) -> TokenStream2 {
     // The write of a value of the type a field is `into`: the write
     // this derive says of the type.
-    let custom = |v: &TokenStream2| emit::custom_write(f, v, |into, held| write_expr(krate, quote! { &#held }, into));
+    let marker = quote! { #krate::Json };
+    let custom =
+        |v: &TokenStream2| emit::custom_write(f, krate, &marker, v, |into, held| write_expr(krate, quote! { &#held }, into));
     match custom(&quote! { __v }) {
         // What the `Option` holds is written so.
         Some(one) if f.optional() => quote! {
@@ -76,7 +78,8 @@ fn field_block(krate: &TokenStream2, f: &Field, access: TokenStream2) -> TokenSt
         None => inner,
     };
     if f.optional() && !f.keep_none {
-        let value = emit::custom_write(f, &quote! { v }, |into, held| write_expr(krate, quote! { &#held }, into)).unwrap_or_else(|| {
+        let marker = quote! { #krate::Json };
+        let value = emit::custom_write(f, krate, &marker, &quote! { v }, |into, held| write_expr(krate, quote! { &#held }, into)).unwrap_or_else(|| {
             write_expr( krate,
                 quote! { v },
                 f.inner_ty.as_ref().expect("an Option's type"),

@@ -162,8 +162,10 @@ pub struct Field {
     /// is read by its place.
     pub(crate) skip_read: bool,
     pub(crate) skip_write: bool,
-    /// Read by `module::read` and written by `module::write`.
-    pub with: Option<syn::Path>,
+    /// Read and written by its adapter, `as = A`: `ReadAs` and
+    /// `WriteAs` of the field's type, one `Option` stripped from both
+    /// ([`Field::adapted`]).
+    pub as_ty: Option<syn::Type>,
     /// Read as another type and made this one, `From` or `TryFrom`, the
     /// second `true` for `try_from`.
     pub from: Option<(syn::Type, bool)>,
@@ -240,6 +242,21 @@ impl Field {
     /// `Some(None)`, as only a format with a null can tell apart.
     pub fn nested(&self) -> bool {
         self.inner_ty.as_ref().is_some_and(|t| inside(t, "Option").is_some())
+    }
+
+    /// The field's adapter and the type it reads, `as = A` of a `T`:
+    /// one `Option` stripped from both, so an `Option` field's adapter
+    /// is one of an `Option` and the null is the read's own wrapper.
+    /// `None` where the field has no adapter.
+    pub fn adapted(&self) -> Option<(&syn::Type, &syn::Type)> {
+        let a = self.as_ty.as_ref()?;
+        let (a, t) = match self.inner_ty.as_ref() {
+            // An `Option` field's adapter is one of an `Option`, checked
+            // at parse; a field that is not one keeps its adapter whole.
+            Some(t) => (inside(a, "Option")?, t),
+            None => (a, &self.ty),
+        };
+        Some((a, t))
     }
 
     /// Every name it is read by.
@@ -764,7 +781,7 @@ const KEYS: &[(&str, &[Place], Kind)] = &[
     ("skip_if", &[Place::Field], Kind::Path),
     ("keep_none", &[Place::Field], Kind::Flag),
     ("required", &[Place::Field], Kind::Flag),
-    ("with", &[Place::Field], Kind::Path),
+    ("as", &[Place::Field], Kind::Type),
     ("validate", &[Place::Container, Place::Field], Kind::Path),
     ("flatten", &[Place::Field], Kind::Flag),
     ("prefix", &[Place::Field], Kind::Str),
@@ -1167,7 +1184,7 @@ fn parse_field(
         required: false,
         skip_read: false,
         skip_write: false,
-        with: None,
+        as_ty: None,
         from: None,
         into: None,
         validate: None,
@@ -1236,9 +1253,9 @@ fn parse_field(
                 field.keep_none = true;
                 keep_none_at = Some(s.span);
             }
-            "with" => {
-                if let Value::Path(p) = s.value {
-                    field.with = Some(p)
+            "as" => {
+                if let Value::Type(t) = s.value {
+                    field.as_ty = Some(t)
                 }
             }
             "from" | "try_from" => {
@@ -1295,8 +1312,8 @@ fn parse_field(
     {
         return Err(syn::Error::new(*span, "`prefix` is said of a `flatten` field, the names of whose fields it begins"));
     }
-    if let Some(span) = validate_at.filter(|_| field.with.is_some() || field.bytes || flatten || rest || skip) {
-        return Err(syn::Error::new(span, "`validate` checks a value read by its type, `from` or `try_from`: a `with` module checks its own, and a `flatten`, `rest`, `skip` or `bytes` field is not read so"));
+    if let Some(span) = validate_at.filter(|_| field.bytes || flatten || rest || skip) {
+        return Err(syn::Error::new(span, "`validate` checks a value read by its type, `from` or `try_from`: a `flatten`, `rest`, `skip` or `bytes` field is not read so"));
     }
     if field.skip_if.is_some() && (flatten || rest) {
         let span = field.said.get("skip_if").map(|s| s.span).unwrap_or(field.span);
@@ -1305,15 +1322,24 @@ fn parse_field(
             "`skip_if` is not said of a `flatten` or `rest` field: those write many pairs of their own, and no one pair is the field's to leave out",
         ));
     }
-    if field.with.is_some() && flatten {
-        let span = field.said.get("with").map(|s| s.span).unwrap_or(field.span);
-        return Err(syn::Error::new(
-            span,
-            "a field is read and written by its `with` module, or flattened into its parent's keys, not both",
-        ));
-    }
-    if field.with.is_some() && (field.from.is_some() || field.into.is_some()) {
-        return Err(syn::Error::new_spanned(&field.ty, "a field is read and written by its `with` module, or `from` and `into` another type, not both"));
+    if field.as_ty.is_some() {
+        let span = field.said.get("as").map(|s| s.span).unwrap_or(field.span);
+        if field.from.is_some() || field.into.is_some() || field.validate.is_some() || flatten || rest {
+            return Err(syn::Error::new(
+                span,
+                "a field is read and written by its adapter, `as`, alone: not beside `from`, `into`, `validate`, `flatten` or `rest`",
+            ));
+        }
+        // The containers an adapter composes, one `Option` stripped from
+        // both sides: an `Option` field's adapter is one of an `Option`
+        // (the null is the read's own wrapper), and after that strip a
+        // `Vec` field's one of a `Vec`.
+        if field.optional() && inside(field.as_ty.as_ref().expect("said"), "Option").is_none() {
+            return Err(syn::Error::new(span, "an `Option` field's adapter is one of an `Option`: `as = Option<…>`"));
+        }
+        if field.adapted().is_some_and(|(a, t)| inside(t, "Vec").is_some() && inside(a, "Vec").is_none()) {
+            return Err(syn::Error::new(span, "a `Vec` field's adapter is one of a `Vec`: `as = Vec<…>`"));
+        }
     }
     if spec.by_name && f.ident.is_none() && field.default.is_some() && !skip {
         let span = field.said.get("default").map(|s| s.span).unwrap_or(field.span);
@@ -1322,7 +1348,7 @@ fn parse_field(
             "`default` is said of a field read by its name or key, which can be absent: a field read by its place is always there, the array's count being exact",
         ));
     }
-    if field.nested() && field.with.is_none() {
+    if field.nested() {
         if !spec.null {
             let shown = spec.shown;
             return Err(syn::Error::new_spanned(&field.ty, format!("{shown} has no null to tell `Some(None)` from a field left out")));
@@ -1868,8 +1894,8 @@ fn check(c: &mut Container) -> syn::Result<()> {
 /// are written alike, and the later never reads back.
 fn written_as(shape: &Shape) -> String {
     let fields = shape.fields().iter().filter(|f| !f.skip()).map(|f| {
-        let (with, ty) = (f.with.as_ref().map(|p| quote! { #p }.to_string()), &f.ty);
-        format!("{:?} {:?} {with:?} {} {}", f.name, f.key, f.bytes, quote! { #ty })
+        let (as_ty, ty) = (f.as_ty.as_ref().map(|t| quote! { #t }.to_string()), &f.ty);
+        format!("{:?} {:?} {as_ty:?} {} {}", f.name, f.key, f.bytes, quote! { #ty })
     });
     let fields = fields.collect::<Vec<_>>().join(", ");
     match shape {
@@ -2076,7 +2102,7 @@ pub(crate) mod fixtures {
         ],
         refuses: &[
             (&[Place::Container], &["rename_all_fields", "default", "transparent", "from", "try_from", "into", "bound", "read_bound", "write_bound", "alias_all", "tag", "content", "tag_alias", "content_alias", "untagged", "array", "repr", "expecting", "allow_undecided", "validate"], "; `deny_unknown`, `rename_all` and `ns` are"),
-            (&[Place::Field], &["default", "from", "try_from", "into", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "with", "validate", "flatten", "prefix", "key", "rest", "bytes"], ": a field is named, an attribute or the text"),
+            (&[Place::Field], &["default", "from", "try_from", "into", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "as", "validate", "flatten", "prefix", "key", "rest", "bytes"], ": a field is named, an attribute or the text"),
             (&[Place::Variant], &["rename_all", "alias_all", "alias", "skip", "default", "index", "other"], ": a field is named, an attribute or the text"),
         ],
         passes: &[("ext", "MessagePack", "msgpack")],
@@ -2101,14 +2127,15 @@ pub(crate) mod fixtures {
         ],
         refuses: &[
             (&[Place::Container], &["rename_all", "rename_all_fields", "deny_unknown", "default", "transparent", "from", "try_from", "into", "bound", "read_bound", "write_bound", "alias_all", "tag", "content", "tag_alias", "content_alias", "untagged", "array", "repr", "expecting", "allow_undecided", "validate"], DER_READS_NOTHING),
-            (&[Place::Field], &["from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "with", "validate", "flatten", "prefix", "key", "rest", "bytes"], DER_READS_NOTHING),
+            (&[Place::Field], &["from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "validate", "flatten", "prefix", "key", "rest", "bytes"], DER_READS_NOTHING),
             (&[Place::Variant], &["rename_all", "alias_all", "name", "alias", "skip", "default", "index", "other"], DER_READS_NOTHING),
         ],
         passes: &[("ext", "MessagePack", "msgpack")],
     };
 
-    /// Why a shared key DER does not read is refused: it reads one,
-    /// `default` on a field.
+    /// Why a shared key DER does not read is refused: it reads
+    /// `default` and `as` on a field (an `as` field's adapter not yet
+    /// called by its derive).
     const DER_READS_NOTHING: &str = ": a field is under its own tag, `explicit = n` or `implicit = n`, and may have a `default`; a variant may be chosen by its `oid`";
 
     pub(crate) const PROTO: Spec = Spec {
@@ -2130,7 +2157,7 @@ pub(crate) mod fixtures {
         ],
         refuses: &[
             (&[Place::Container], &["rename_all", "rename_all_fields", "deny_unknown", "default", "transparent", "from", "try_from", "into", "bound", "read_bound", "write_bound", "alias_all", "tag", "content", "tag_alias", "content_alias", "untagged", "array", "repr", "expecting", "allow_undecided", "validate"], PROTO_READS_A_KEY),
-            (&[Place::Field], &["default", "from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "with", "validate", "flatten", "prefix", "rest", "bytes"], PROTO_READS_A_KEY),
+            (&[Place::Field], &["default", "from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "as", "validate", "flatten", "prefix", "rest", "bytes"], PROTO_READS_A_KEY),
             (&[Place::Variant], &["rename_all", "alias_all", "name", "alias", "skip", "default", "index", "other"], PROTO_READS_A_KEY),
         ],
         passes: &[("ext", "MessagePack", "msgpack")],
@@ -2265,8 +2292,6 @@ mod tests {
             ("#[parso(transparent, rename_all = \"camelCase\")] struct S { a: u8 }", "`rename_all` is beside `transparent`"),
             ("#[parso(transparent, deny_unknown)] struct S { a: u8 }", "`deny_unknown` is beside `transparent`"),
             ("#[parso(transparent, default)] struct S { a: u8 }", "`default` is beside `transparent`"),
-            // A field is its `with` module's, or its parent's keys'.
-            ("struct S { #[parso(with = w, flatten)] a: Flat }", "a field is read and written by its `with` module, or flattened into its parent's keys, not both"),
             // A field read by its place is always there: the count is exact.
             ("struct S(#[parso(default)] u8);", "`default` is said of a field read by its name or key"),
             // A variant of fields by place has no fields to rename.
@@ -2295,11 +2320,60 @@ mod tests {
         // `skip_if` beside one is refused where one can stand.
         for (src, fmt, want) in [
             ("struct S { #[parso(skip_if = f, rest)] a: Rest }", &JSON, "`skip_if` is not said of a `flatten` or `rest` field"),
-            ("struct S { #[parso(with = w, flatten)] a: Flat }", &JSON, "a field is read and written by its `with` module, or flattened into its parent's keys, not both"),
+            ("struct S { #[parso(as = A, flatten)] a: Flat }", &JSON, "a field is read and written by its adapter, `as`, alone: not beside `from`, `into`, `validate`, `flatten` or `rest`"),
         ] {
             let got = refusal(src, fmt);
             assert!(got.contains(want), "{src}: {got}");
         }
+    }
+
+    /// An `as` field's adapter is the field's alone, one `Option`
+    /// stripped from both; what it may not be is refused in plain
+    /// words. An adapter that is none for the field's type is the
+    /// trait's to refuse, E0277 (the `AsWrong` row of the refusals):
+    /// the model hands the pair to the emission.
+    #[test]
+    fn an_as_field_s_adapter_is_the_field_s_alone() {
+        for (src, want) in [
+            (
+                "struct S { #[parso(as = A, from = u8)] a: u32 }",
+                "a field is read and written by its adapter, `as`, alone: not beside `from`, `into`, `validate`, `flatten` or `rest`",
+            ),
+            (
+                "struct S { #[parso(as = A, into = u32)] a: u32 }",
+                "a field is read and written by its adapter, `as`, alone: not beside `from`, `into`, `validate`, `flatten` or `rest`",
+            ),
+            (
+                "struct S { #[parso(as = A, validate = v)] a: u32 }",
+                "a field is read and written by its adapter, `as`, alone: not beside `from`, `into`, `validate`, `flatten` or `rest`",
+            ),
+            (
+                "struct S { #[parso(as = A, flatten)] a: Flat }",
+                "a field is read and written by its adapter, `as`, alone: not beside `from`, `into`, `validate`, `flatten` or `rest`",
+            ),
+            (
+                "struct S { #[parso(as = A, rest)] a: Rest }",
+                "a field is read and written by its adapter, `as`, alone: not beside `from`, `into`, `validate`, `flatten` or `rest`",
+            ),
+            ("struct S { #[parso(as = A)] a: Option<u32> }", "an `Option` field's adapter is one of an `Option`: `as = Option<…>`"),
+            ("struct S { #[parso(as = A)] a: Vec<u32> }", "a `Vec` field's adapter is one of a `Vec`: `as = Vec<…>`"),
+            ("struct S { #[parso(as = Option<A>)] a: Option<Vec<u32>> }", "a `Vec` field's adapter is one of a `Vec`: `as = Vec<…>`"),
+            ("struct S { #[parso(as)] a: u32 }", "`as` takes a type: `as = …`"),
+        ] {
+            let got = refusal(src, &JSON);
+            assert!(got.contains(want), "{src}: {got}");
+        }
+        // The pair the emission reads through, one `Option` stripped
+        // from both: `as = A` of a `T`, `as = Option<A>` of an
+        // `Option<T>`. A wrong pair is not the model's to see.
+        let c = parsed(
+            "struct S { #[parso(as = Option<A>)] a: Option<u32>, #[parso(as = Vec<Text<ByFromStr>>)] b: u32 }",
+            &JSON,
+        );
+        let (a, t) = c.fields()[0].adapted().expect("the pair");
+        assert_eq!((quote! { #a }.to_string(), quote! { #t }.to_string()), ("A".to_string(), "u32".to_string()));
+        let (a, _) = c.fields()[1].adapted().expect("the pair");
+        assert_eq!(quote! { #a }.to_string(), "Vec < Text < ByFromStr > >");
     }
 
     /// A variant whose one value is an `Option` is written as null where

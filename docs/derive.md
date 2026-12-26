@@ -51,7 +51,7 @@ the key, with the nearest valid key suggested.
 | `required` | `Option` field | a missing key is an error; a `None` is written as null |
 | `flatten`, `prefix = "…"` | field | the field's own fields are read and written as the parent's; of an `Option`, `None` where none of them is there; a map takes the keys left |
 | `rest` | field | keeps the pairs no field took, and writes them back |
-| `with = module` | field | read by `module::read(cur)`, written by `module::write(&v, out)`; of an `Option`, what it holds, a null `None`; not beside `flatten`, whose keys are the parent's |
+| `as = A` | field | read and written by the adapter `A`, a type of your own implementing `ReadAs` and `WriteAs` of the field's type ([Adapters](#adapters), below); of an `Option`, an adapter of one; not beside `from`, `into`, `validate`, `flatten` or `rest` |
 | `validate = path` | struct, enum, field | once read, `path(&value)` checks it, and its `Err(e)` refuses it at its span, under its path (``at `listeners[1].port`: …``); of a field `from` or `try_from` another type, the converted value; of an `Option`, what it holds |
 | `key = n` | field | an integer key; in protobuf, the field number |
 | `bytes` | field | written as a byte string, not an array of numbers (MessagePack, CBOR, BSON) |
@@ -106,12 +106,15 @@ MessagePack's encoding, so the other derives ignore it in
 is an error). Keys that change what data is read or written are refused
 where a format cannot honour them: `keep_none` and `required` in TOML (no null, nor a `default` beside an `Option`, which would read a left-out `None` back as it, nor a variant whose one value is an `Option` but under a `tag`), `rest`
 in TOML, XML, DER and protobuf, `bytes` in JSON and TOML (no byte
-string), `index` outside MessagePack, CBOR and a tagged JSON enum; say such a key in the namespace of the format that reads
+string), `index` outside MessagePack, CBOR and a tagged JSON enum, `as` in
+XML and protobuf; say such a key in the namespace of the format that reads
 it (`#[cbor(index = 1)]`) when other formats derive the type too. XML reads only `name`, `rename_all`,
-`deny_unknown` and its own keys; DER only `default` on a field;
-protobuf only `key` on a field. Any other shared key is refused by those
-three. In JSON, TOML and BSON, `key = n` is the key spelled as the
-digits of `n`.
+`deny_unknown` and its own keys; DER only `default` and `as` on a field —
+`as` there is accepted, its derive not yet reading through the adapter,
+so the field's own type is read and one with no `Read` of DER is a
+compile error; protobuf only `key` on a field. Any other shared key is
+refused by those three. In JSON, TOML and BSON, `key = n` is the key
+spelled as the digits of `n`.
 
 ## Names
 
@@ -292,10 +295,8 @@ its plain bytes.
 
 ## Conversions
 
-`with = module` reads and writes one field through two functions of
-your own, `read(cur)` over the format's reader and `write(&value, out)`
-into its output buffer. `from`, `try_from` and `into` read or write the
-whole type as another type that implements the trait; `into` needs the
+`from`, `try_from` and `into` read or write the whole type as another
+type that implements the trait; `into` needs the
 type to be `Clone`. A `try_from` error becomes a read error at the
 value. `transparent` reads and writes a struct of one field (others
 `skip`ped) as that field; a tuple struct of one field is already
@@ -303,21 +304,6 @@ transparent. One whose field is itself (through `Option`, `Box`, `Rc`, `Arc`) is
 
 ```rust
 use parso::json::{ReadJson, WriteJson};
-use std::time::Duration;
-
-mod secs {
-    use parso::json::{Error, Json, Read, Reader, Write};
-    use std::time::Duration;
-    pub fn read(cur: &mut Reader<'_>) -> Result<Duration, Error> {
-        <u64 as Read<'_, Json>>::read(cur).map(Duration::from_secs)
-    }
-    pub fn write(d: &Duration, out: &mut String) -> Result<(), Error> {
-        Write::<Json>::write(&d.as_secs(), out)
-    }
-}
-
-#[derive(ReadJson, WriteJson, Debug, PartialEq)]
-struct Job { #[parso(with = secs)] timeout: Duration }
 
 #[derive(ReadJson, WriteJson, Clone, Debug, PartialEq)]
 #[parso(try_from = String, into = String)]
@@ -330,15 +316,53 @@ impl TryFrom<String> for Upper {
 }
 impl From<Upper> for String { fn from(u: Upper) -> String { u.0 } }
 
-let j: Job = parso::json::read(r#"{"timeout": 30}"#).unwrap();
-assert_eq!(j.timeout, Duration::from_secs(30));
-assert_eq!(parso::json::write(&j).unwrap(), r#"{"timeout":30}"#);
 assert_eq!(parso::json::read::<Upper>(r#""OK""#).unwrap(), Upper("OK".into()));
 assert!(parso::json::read::<Upper>(r#""no""#).unwrap_err().to_string().contains("not upper case"));
 ```
 
 A type with type parameters gets a bound per parameter (`T: Read<'i,
 Json>`); `bound = "…"` replaces those bounds with your own.
+
+## Adapters
+
+`as = A` reads and writes one field through an adapter, a type of your
+own implementing `parso::format::ReadAs` and `WriteAs` of the field's
+type — generic over the format, so one is written once and every
+format reads through it, and the field's own type needs no `Read` and
+`Write`: it may be another crate's. `Option`, `Vec`, `Box` and the maps
+of an adapter are the adapters of those of its type, `as =
+BTreeMap<String, Vec<Option<Text<Rfc3339>>>>`, and what most adapters
+are is a text parsed: `Text<P>` of a `TextAdapter`, whose error is said
+where in the input the byte it is about stands; `Parsed` is
+`Text<ByFromStr>`, any `FromStr` and `Display` type. An `Option`
+field's adapter is one of an `Option` (a null is `None`), a `Vec`
+field's one of a `Vec`. Each format crate re-exports the set beside its
+traits.
+
+```rust
+use parso::json::{Error, Json, Read, ReadAs, ReadJson, Reader, Write, WriteAs, WriteJson};
+use std::time::Duration;
+
+/// The adapter a `Duration` is read and written by: seconds.
+struct Secs;
+impl<'i> ReadAs<'i, Json, Duration> for Secs {
+    fn read_as(cur: &mut Reader<'i>) -> Result<Duration, Error> {
+        <u64 as Read<'_, Json>>::read(cur).map(Duration::from_secs)
+    }
+}
+impl WriteAs<Json, Duration> for Secs {
+    fn write_as(d: &Duration, out: &mut String) -> Result<(), Error> {
+        Write::<Json>::write(&d.as_secs(), out)
+    }
+}
+
+#[derive(ReadJson, WriteJson, Debug, PartialEq)]
+struct Job { #[parso(as = Secs)] timeout: Duration }
+
+let j: Job = parso::json::read(r#"{"timeout": 30}"#).unwrap();
+assert_eq!(j.timeout, Duration::from_secs(30));
+assert_eq!(parso::json::write(&j).unwrap(), r#"{"timeout":30}"#);
+```
 
 ## XML
 
@@ -457,11 +481,12 @@ and unknown variants listed. Where they differ:
   the record formats by a `const`'s `assert!` over `Read::WRITTEN` and
   `Read::KINDS` in the read — (`allow_undecided` to
   accept one the check cannot decide); deser takes the first that reads.
-- **Adapters are functions.** `with = module` and the conversions
-  stand where deser has `as = Adapter`, `serialize_as` and
-  `deserialize_as`; there is no adapter of one direction only, and a
-  field's `try_from` needs `TryFrom` (an `IpAddr` from a `String` takes
-  `with`).
+- **Adapters are types, one of both directions.** `as = A` stands
+  where deser has `as = Adapter`, `serialize_as` and
+  `deserialize_as`: one type implementing `ReadAs` and `WriteAs`, not
+  a module of a function each, and no adapter of one direction alone;
+  a field's `try_from` still needs `TryFrom` (a `Uuid` from its text
+  takes `as = Parsed`).
 - **Not taken:** a name given as a constant or macro (`name = ID`):
   names are known at expansion, where CBOR's key order and the checks
   of two names alike are worked out; and a variant's `untagged`, a

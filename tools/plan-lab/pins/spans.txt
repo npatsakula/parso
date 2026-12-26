@@ -34,9 +34,13 @@ refuse_derive_keys.rs:71:5-71:6 a struct written as an array has no keys to `fla
 refuse_derive_keys.rs:84:5-84:11 this field has no number where another field says its own: say every field's, `key = n`, or none
 refuse_derive_keys.rs:90:13-90:18 `bytes` is not read from JSON, which has no byte string: `bytes` is for MessagePack, CBOR and BSON
 refuse_derive_keys.rs:97:5-97:6 in JSON a variant's `index` is the value of its `tag`: it is of an enum with `tag = "…"`
-refuse_derive_shared.rs:116:14-116:22 mismatched types
-refuse_derive_shared.rs:116:24-116:33 mismatched types
-refuse_derive_shared.rs:11:13-11:17 `nmae` is no attribute of a field here (did you mean `name`?); it may be one of: default, from, try_from, into, name, alias, skip, skip_read, skip_write, skip_if, keep_none, required, with, validate, flatten, prefix, key, rest, bytes
+refuse_derive_shared.rs:106:13-106:15 an `Option` field's adapter is one of an `Option`: `as = Option<…>`
+refuse_derive_shared.rs:113:13-113:15 a `Vec` field's adapter is one of a `Vec`: `as = Vec<…>`
+refuse_derive_shared.rs:11:13-11:17 `nmae` is no attribute of a field here (did you mean `name`?); it may be one of: default, from, try_from, into, name, alias, skip, skip_read, skip_write, skip_if, keep_none, required, as, validate, flatten, prefix, key, rest, bytes
+refuse_derive_shared.rs:120:13-120:15 `as` takes a type: `as = …`
+refuse_derive_shared.rs:128:18-128:38 `std::vec::Vec<parso::parso_format::Text<ByFromStr>>` is no adapter that reads a `u32` as Json
+refuse_derive_shared.rs:145:14-145:22 mismatched types
+refuse_derive_shared.rs:145:24-145:33 mismatched types
 refuse_derive_shared.rs:18:13-18:22 TOML has no null to write a `None` as
 refuse_derive_shared.rs:25:8-25:27 TOML has no null to tell `Some(None)` from a field left out
 refuse_derive_shared.rs:31:13-31:21 a `None` written as null (`keep_none`, `required`) is read back as `Some(None)` of an `Option<Option<_>>`
@@ -49,7 +53,7 @@ refuse_derive_shared.rs:69:8-69:12 a type is read `from` one type or `try_from` 
 refuse_derive_shared.rs:75:5-75:6 one variant is `other`, what an unknown name reads as
 refuse_derive_shared.rs:83:9-83:13 `repr` is said of an enum of unit variants, each read and written as its discriminant, by no name, tag or conversion
 refuse_derive_shared.rs:90:9-90:18 `tag_alias` is another key of the tag: say `tag = "…"` too
-refuse_derive_shared.rs:99:23-99:31 `validate` checks a value read by its type, `from` or `try_from`: a `with` module checks its own, and a `flatten`, `rest`, `skip` or `bytes` field is not read so
+refuse_derive_shared.rs:99:13-99:15 a field is read and written by its adapter, `as`, alone: not beside `from`, `into`, `validate`, `flatten` or `rest`
 refuse_flatten.rs:117:9-117:14 evaluation panicked: the key `x` is read by another field too
 refuse_flatten.rs:127:5-127:6 evaluation panicked: the tag key `t` is read by a flattened field of variant `N` too: the tag would be read where the field is and written twice; rename the field or the tag
 refuse_flatten.rs:148:5-148:6 evaluation panicked: the key `k` is read by another field too

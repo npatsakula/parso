@@ -155,6 +155,29 @@ mod json {
         let by_ref: BTreeMap<&String, u8> = nums.iter().map(|(k, v)| (k, *v)).collect();
         assert_eq!(json::write(&by_ref).unwrap(), r#"{"a":1,"b":2}"#);
     }
+
+    /// A derived field's adapter: `#[parso(as = A)]` reads and writes
+    /// the field through `ReadAs` and `WriteAs`, the round trip the
+    /// `Got` row makes and the error it places, `m.a[2]` — the
+    /// prototype's e01 and e02 rows, now said by the derive.
+    #[test]
+    fn a_derived_field_is_read_and_written_by_its_adapter() {
+        type Adapted = BTreeMap<String, Vec<Option<Text<Rfc3339>>>>;
+        type Stamps = BTreeMap<String, Vec<Option<Stamp>>>;
+
+        #[derive(Debug, PartialEq, json::ReadJson, json::WriteJson)]
+        struct Deep {
+            #[parso(as = Adapted)]
+            m: Stamps,
+        }
+
+        let deep = Deep { m: BTreeMap::from([("a".to_string(), vec![Some(Stamp::of(22)), None])]) };
+        assert_eq!(json::read::<Deep>(&json::write(&deep).unwrap()).unwrap(), deep);
+
+        let doc = r#"{"m":{"a":["2026-11-22T10:00:00Z",null,"2026-11-22T10:0X:00Z"]}}"#;
+        let e = json::read::<Deep>(doc).unwrap_err();
+        assert_eq!((e.span(), e.to_string()), (Some(54..54), "at `m.a[2]`: syntax error at byte 54: expected '0'..='9', found `X`".to_string()));
+    }
 }
 
 #[cfg(feature = "toml")]
@@ -211,6 +234,27 @@ mod toml {
         let e = toml::read::<Deep>(doc).unwrap_err();
         assert_eq!((e.span(), e.to_string()), (Some(53..53), "at `m.a[1]`: syntax error at byte 53: expected '0'..='9', found `X`".to_string()));
     }
+
+    /// A derived field's adapter: `#[parso(as = A)]` reads and writes
+    /// the field through `ReadAs` and `WriteAs`, the round trip the
+    /// `Got` row makes — no `None` in TOML's array — and the error it
+    /// places, `m.a[1]` (the prototype's e01 and e02 rows, now said by
+    /// the derive).
+    #[test]
+    fn a_derived_field_is_read_and_written_by_its_adapter() {
+        type Adapted = BTreeMap<String, Vec<Option<Text<Rfc3339>>>>;
+        type Stamps = BTreeMap<String, Vec<Option<Stamp>>>;
+
+        #[derive(Debug, PartialEq, toml::ReadToml, toml::WriteToml)]
+        struct Deep {
+            #[parso(as = Adapted)]
+            m: Stamps,
+        }
+
+        let deep = Deep { m: BTreeMap::from([("a".to_string(), vec![Some(Stamp::of(22))])]) };
+        assert_eq!(toml::read::<Deep>(&toml::write(&deep).unwrap()).unwrap(), deep);
+        assert_eq!(toml::read::<Deep>("[m]\na = [\"2026-11-22T10:00:00Z\"]\n").unwrap(), deep);
+    }
 }
 
 #[cfg(feature = "msgpack")]
@@ -266,6 +310,34 @@ mod msgpack {
         let good = RawDeep { m: BTreeMap::from([("a".to_string(), vec![Some("2026-11-22T10:00:00Z".to_string()), None])]) };
         let deep = msgpack::read::<Deep>(&msgpack::write(&good).unwrap()).unwrap();
         assert_eq!(deep.m.0, BTreeMap::from([("a".to_string(), vec![Some(Stamp::of(22)), None])]));
+
+        let deep = RawDeep { m: BTreeMap::from([("a".to_string(), vec![Some("2026-11-22T10:00:00Z".to_string()), None, Some("2026-11-22T10:0X:00Z".to_string())])]) };
+        let e = msgpack::read::<Deep>(&msgpack::write(&deep).unwrap()).unwrap_err();
+        assert_eq!((e.span(), e.to_string()), (Some(44..44), "at `m[2]`: syntax error at byte 44: expected '0'..='9', found `X`".to_string()));
+    }
+
+    /// A derived field's adapter: `#[parso(as = A)]` reads and writes
+    /// the field through `ReadAs` and `WriteAs`, the round trip the
+    /// `Got` row makes and the error it places, `m[2]` (the
+    /// prototype's e01 and e02 rows, now said by the derive).
+    #[test]
+    fn a_derived_field_is_read_and_written_by_its_adapter() {
+        type Adapted = BTreeMap<String, Vec<Option<Text<Rfc3339>>>>;
+        type Stamps = BTreeMap<String, Vec<Option<Stamp>>>;
+
+        #[derive(Debug, PartialEq, msgpack::ReadMsgpack, msgpack::WriteMsgpack)]
+        struct Deep {
+            #[parso(as = Adapted)]
+            m: Stamps,
+        }
+
+        let deep = Deep { m: BTreeMap::from([("a".to_string(), vec![Some(Stamp::of(22)), None])]) };
+        assert_eq!(msgpack::read::<Deep>(&msgpack::write(&deep).unwrap()).unwrap(), deep);
+
+        #[derive(msgpack::WriteMsgpack)]
+        struct RawDeep {
+            m: BTreeMap<String, Vec<Option<String>>>,
+        }
 
         let deep = RawDeep { m: BTreeMap::from([("a".to_string(), vec![Some("2026-11-22T10:00:00Z".to_string()), None, Some("2026-11-22T10:0X:00Z".to_string())])]) };
         let e = msgpack::read::<Deep>(&msgpack::write(&deep).unwrap()).unwrap_err();
@@ -348,6 +420,34 @@ mod cbor {
         let e = cbor::read::<Deep>(&cbor::write(&deep).unwrap()).unwrap_err();
         assert_eq!((e.span(), e.to_string()), (Some(44..44), "at `m[2]`: syntax error at byte 44: expected '0'..='9', found `X`".to_string()));
     }
+
+    /// A derived field's adapter: `#[parso(as = A)]` reads and writes
+    /// the field through `ReadAs` and `WriteAs`, the round trip the
+    /// `Got` row makes and the error it places, `m[2]` (the
+    /// prototype's e01 and e02 rows, now said by the derive).
+    #[test]
+    fn a_derived_field_is_read_and_written_by_its_adapter() {
+        type Adapted = BTreeMap<String, Vec<Option<Text<Rfc3339>>>>;
+        type Stamps = BTreeMap<String, Vec<Option<Stamp>>>;
+
+        #[derive(Debug, PartialEq, cbor::ReadCbor, cbor::WriteCbor)]
+        struct Deep {
+            #[parso(as = Adapted)]
+            m: Stamps,
+        }
+
+        let deep = Deep { m: BTreeMap::from([("a".to_string(), vec![Some(Stamp::of(22)), None])]) };
+        assert_eq!(cbor::read::<Deep>(&cbor::write(&deep).unwrap()).unwrap(), deep);
+
+        #[derive(cbor::WriteCbor)]
+        struct RawDeep {
+            m: BTreeMap<String, Vec<Option<String>>>,
+        }
+
+        let deep = RawDeep { m: BTreeMap::from([("a".to_string(), vec![Some("2026-11-22T10:00:00Z".to_string()), None, Some("2026-11-22T10:0X:00Z".to_string())])]) };
+        let e = cbor::read::<Deep>(&cbor::write(&deep).unwrap()).unwrap_err();
+        assert_eq!((e.span(), e.to_string()), (Some(44..44), "at `m[2]`: syntax error at byte 44: expected '0'..='9', found `X`".to_string()));
+    }
 }
 
 #[cfg(feature = "bson")]
@@ -401,6 +501,34 @@ mod bson {
         let good = RawDeep { m: BTreeMap::from([("a".to_string(), vec![Some("2026-11-22T10:00:00Z".to_string()), None])]) };
         let deep = bson::read::<Deep>(&bson::write(&good).unwrap()).unwrap();
         assert_eq!(deep.m.0, BTreeMap::from([("a".to_string(), vec![Some(Stamp::of(22)), None])]));
+
+        let deep = RawDeep { m: BTreeMap::from([("a".to_string(), vec![Some("2026-11-22T10:00:00Z".to_string()), None, Some("2026-11-22T10:0X:00Z".to_string())])]) };
+        let e = bson::read::<Deep>(&bson::write(&deep).unwrap()).unwrap_err();
+        assert_eq!((e.span(), e.to_string()), (Some(70..70), "at `m.a[2]`: syntax error at byte 70: expected '0'..='9', found `X`".to_string()));
+    }
+
+    /// A derived field's adapter: `#[parso(as = A)]` reads and writes
+    /// the field through `ReadAs` and `WriteAs`, the round trip the
+    /// `Got` row makes and the error it places, `m.a[2]` (the
+    /// prototype's e01 and e02 rows, now said by the derive).
+    #[test]
+    fn a_derived_field_is_read_and_written_by_its_adapter() {
+        type Adapted = BTreeMap<String, Vec<Option<Text<Rfc3339>>>>;
+        type Stamps = BTreeMap<String, Vec<Option<Stamp>>>;
+
+        #[derive(Debug, PartialEq, bson::ReadBson, bson::WriteBson)]
+        struct Deep {
+            #[parso(as = Adapted)]
+            m: Stamps,
+        }
+
+        let deep = Deep { m: BTreeMap::from([("a".to_string(), vec![Some(Stamp::of(22)), None])]) };
+        assert_eq!(bson::read::<Deep>(&bson::write(&deep).unwrap()).unwrap(), deep);
+
+        #[derive(bson::WriteBson)]
+        struct RawDeep {
+            m: BTreeMap<String, Vec<Option<String>>>,
+        }
 
         let deep = RawDeep { m: BTreeMap::from([("a".to_string(), vec![Some("2026-11-22T10:00:00Z".to_string()), None, Some("2026-11-22T10:0X:00Z".to_string())])]) };
         let e = bson::read::<Deep>(&bson::write(&deep).unwrap()).unwrap_err();

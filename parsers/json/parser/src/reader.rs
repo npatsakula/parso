@@ -247,8 +247,8 @@ impl<'i> Reader<'i> {
         e
     }
 
-    /// An error made outside the reader, a conversion's (`try_from`, a
-    /// `with` module's), given the path to where it stands, as the
+    /// An error made outside the reader, a conversion's (`try_from`, an
+    /// adapter's), given the path to where it stands, as the
     /// reader's own are: ``at `listeners[1].port` ``.
     #[cold]
     pub(crate) fn placed(&self, e: Error) -> Error {

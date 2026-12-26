@@ -1657,19 +1657,23 @@ fn a_null_is_some_none_and_a_field_left_out_none() {
     assert!(read::<Patch>(&text).unwrap_err().to_string().contains("age"));
 }
 
-/// A field's `with` module reads and writes what its `Option` holds, a
-/// null `None`; `try_from` and `into` read and write a field as another
-/// type, a refusal said at the value in the field — before, `with` was
-/// handed the whole `Option` and `try_from` was refused on a field.
+/// A field's adapter reads and writes what its `Option` holds, a null
+/// `None`; `try_from` and `into` read and write a field as another
+/// type, a refusal said at the value in the field — before, the
+/// adapter was a `with` module of two functions, handed the whole
+/// `Option`, and `try_from` was refused on a field.
 #[test]
-fn a_field_is_read_with_a_module_or_as_another_type() {
-    mod secs {
-        use parso_json::{Error, Json, Read, Reader, Write};
-        use std::time::Duration;
-        pub fn read(cur: &mut Reader<'_>) -> Result<Duration, Error> {
-            <u64 as Read<'_, Json>>::read(cur).map(Duration::from_secs)
+fn a_field_is_read_by_its_adapter_or_as_another_type() {
+    use parso_json::{Read, Write};
+    /// The adapter a `Duration` is read and written by: seconds.
+    struct Secs;
+    impl<'i> parso_json::ReadAs<'i, parso_json::Json, std::time::Duration> for Secs {
+        fn read_as(cur: &mut parso_json::Reader<'i>) -> Result<std::time::Duration, parso_json::Error> {
+            <u64 as Read<'_, Json>>::read(cur).map(std::time::Duration::from_secs)
         }
-        pub fn write(d: &Duration, out: &mut String) -> Result<(), Error> {
+    }
+    impl parso_json::WriteAs<parso_json::Json, std::time::Duration> for Secs {
+        fn write_as(d: &std::time::Duration, out: &mut String) -> Result<(), parso_json::Error> {
             Write::<Json>::write(&d.as_secs(), out)
         }
     }
@@ -1688,7 +1692,7 @@ fn a_field_is_read_with_a_module_or_as_another_type() {
     }
     #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
     struct Job {
-        #[parso(with = secs)]
+        #[parso(as = Option<Secs>)]
         every: Option<std::time::Duration>,
         #[parso(try_from = u16, into = u16)]
         port: Port,
