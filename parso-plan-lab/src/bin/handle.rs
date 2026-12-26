@@ -135,6 +135,18 @@ fn main() {
         stages("nix", passes, &read, &|| Handle::build(&text::parser(nix::DSL).unwrap()).unwrap());
     }
 
+    // A handle extended: rules over the tokens there are, the lexer kept,
+    // and a rule that says new text, the lexer built again.
+    {
+        use parso_nix::grammar::nix;
+        let handle = Handle::build(&text::parser(nix::DSL).unwrap()).unwrap();
+        let rules = r#"more { rule expr { "(" "..." ")" = "dots" } }"#;
+        let token = r#"more { rule expr { "[" "|" expr "|" "]" = "bars" } }"#;
+        assert!(handle.extend(rules).unwrap().parse("f (...) x").is_ok() && handle.parse("f (...) x").is_err());
+        assert!(handle.extend(token).unwrap().parse("[| a b |] ++ [ c ]").is_ok());
+        println!("\nextending nix, ms: a rule {:.2}, a rule and a token {:.2}", least(passes, || drop(black_box(handle.extend(rules)))), least(passes, || drop(black_box(handle.extend(token)))));
+    }
+
     println!("\nMB/s                    lex  emitted    parse  emitted");
     let text_of = |docs: Vec<(String, Vec<u8>)>| docs.into_iter().filter_map(|(name, doc)| Some((name, String::from_utf8(doc).ok()?))).collect::<Vec<_>>();
     {

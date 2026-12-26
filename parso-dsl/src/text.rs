@@ -13,7 +13,7 @@ use parso_core::counted::{Count, CountFrom, Written};
 
 use crate::grammar::{Alt, Assoc, Grammar, Item, Named, Rule, Terminal, Tier};
 use crate::lexer::{Expr, ExprKind, Then};
-use crate::parser::{Parser, Tokens};
+use crate::parser::{Extension, Parser, Tokens};
 use crate::tree::{self, Cursor, Delim, Kind, Lit, Tree, number};
 use crate::{Error, Pos, bytes, lexer};
 
@@ -59,15 +59,53 @@ pub fn grammar(src: &str) -> Result<Grammar, Error> {
     tree::read(&trees, end(src), |input| {
         let (name, at) = input.ident()?;
         let (mut content, _) = input.group(Delim::Brace)?;
-        grammar_body(&mut content, name, at, false)
+        grammar_body(&mut content, name, at, false, false)
     })
 }
 
 /// `name { … }` or `bytes name { … }`, a parser: the statements of a
 /// lexer and of a grammar in one body, a rule saying text as itself.
 pub fn parser(src: &str) -> Result<Parser, Error> {
-    let trees = tree::trees(src)?;
-    let whole = end(src);
+    halves(src, 0, |is_bytes, name, name_at, tokens, directives, close| {
+        let tokens = tree::read(tokens, close, |content| {
+            Ok(match is_bytes {
+                true => Tokens::Bytes(bytes_body(content, "Token".to_string(), name_at)?),
+                false => Tokens::Text(lexer_body(content, "Token".to_string(), name_at)?),
+            })
+        })?;
+        let grammar = tree::read(directives, close, |content| grammar_body(content, name.to_string(), name_at, true, false))?;
+        Ok(Parser { tokens, grammar })
+    })
+}
+
+/// What a position of an [`Extension`] is counted from, a byte of its
+/// text being that many past it: so that what a parser extended is
+/// refused for is known to be the extension's or the parser's own.
+pub const EXTENSION: u32 = 1 << 31;
+
+/// `name { … }`, statements to add to a parser: tokens, `let`s, modes,
+/// `keywords`, labels, `ignore`, and rules, as [`parser`] reads them.
+/// It says no `ws` and no `start`, which are the parser's.
+pub fn extension(src: &str) -> Result<Extension, Error> {
+    halves(src, EXTENSION, |is_bytes, name, name_at, tokens, directives, close| {
+        if let (true, Some(first)) = (is_bytes, tokens.first()) {
+            return Err(Error::new(first.at, "a lexer over bytes is not extended: an extension of one is rules alone"));
+        }
+        let (lets, ws, tokens, modes, keywords) = tree::read(tokens, close, lexer_parts)?;
+        if let Some(ws) = ws {
+            return Err(Error::new(ws.pos, "an extension says no `ws`: it is the parser's"));
+        }
+        let grammar = tree::read(directives, close, |content| grammar_body(content, name.to_string(), name_at, true, true))?;
+        Ok(Extension { pos: name_at, lets, tokens, modes, keywords, grammar })
+    })
+}
+
+/// A parser's body by its halves: whether it is over bytes, its name
+/// and where, the statements of the lexer and those of the grammar, the
+/// rules last, and where the body closes.
+fn halves<T>(src: &str, origin: u32, read: impl FnOnce(bool, &str, Pos, &[Tree], &[Tree], Pos) -> Result<T, Error>) -> Result<T, Error> {
+    let trees = tree::trees_from(src, origin)?;
+    let whole = Pos(origin + src.len() as u32);
     let shape = || Error::new(whole, "expected `name { … }` or `pub name { … }`");
     let at = trees.iter().position(|tree| matches!(tree.kind, Kind::Group(Delim::Brace, ..)));
     let at = at.filter(|at| *at > 0 && *at + 1 == trees.len()).ok_or_else(shape)?;
@@ -115,14 +153,7 @@ pub fn parser(src: &str) -> Result<Parser, Error> {
         }
     }
     directives.extend(rules);
-    let tokens = tree::read(&tokens, *close, |content| {
-        Ok(match is_bytes {
-            true => Tokens::Bytes(bytes_body(content, "Token".to_string(), name_at)?),
-            false => Tokens::Text(lexer_body(content, "Token".to_string(), name_at)?),
-        })
-    })?;
-    let grammar = tree::read(&directives, *close, |content| grammar_body(content, name.clone(), name_at, true))?;
-    Ok(Parser { tokens, grammar })
+    read(is_bytes, name, name_at, &tokens, &directives, *close)
 }
 
 /// `pub`, `pub(crate)`, `pub(in path)`, or nothing: passed over.
@@ -152,6 +183,18 @@ struct LexerReader {
 }
 
 fn lexer_body(content: &mut Cursor<'_>, name: String, at: Pos) -> Result<lexer::Lexer, Error> {
+    let (lets, ws, tokens, modes, keywords) = lexer_parts(content)?;
+    let Some(ws) = ws else {
+        return Err(Error::new(at, "the lexer must define `ws = …` (whitespace)"));
+    };
+    Ok(lexer::Lexer { name, pos: at, lets, ws, tokens, modes, keywords })
+}
+
+/// The statements of a lexer: its `let`s, `ws` if it is said, the
+/// tokens of the top level, the modes, and whether `keywords` is said.
+type LexerParts = (Vec<lexer::Let>, Option<Expr>, Vec<lexer::Token>, Vec<lexer::Mode>, bool);
+
+fn lexer_parts(content: &mut Cursor<'_>) -> Result<LexerParts, Error> {
     let mut cx = LexerReader { lets: Vec::new() };
     let mut ws: Option<Expr> = None;
     let mut tokens: Vec<lexer::Token> = Vec::new();
@@ -187,10 +230,7 @@ fn lexer_body(content: &mut Cursor<'_>, name: String, at: Pos) -> Result<lexer::
             tokens.push(lexer::Token { name: ident, pos: ident_at, expr, then });
         }
     }
-    let Some(ws) = ws else {
-        return Err(Error::new(at, "the lexer must define `ws = …` (whitespace)"));
-    };
-    Ok(lexer::Lexer { name, pos: at, lets: cx.lets, ws, tokens, modes, keywords })
+    Ok((cx.lets, ws, tokens, modes, keywords))
 }
 
 impl LexerReader {
@@ -822,7 +862,9 @@ fn path(input: &mut Cursor<'_>) -> Result<String, Error> {
     }
 }
 
-fn grammar_body(content: &mut Cursor<'_>, name: String, at: Pos, text: bool) -> Result<Grammar, Error> {
+/// `text` is whether a rule may say text as itself, and `partial`
+/// whether a rule may be tiers alone, more of a rule there already is.
+fn grammar_body(content: &mut Cursor<'_>, name: String, at: Pos, text: bool, partial: bool) -> Result<Grammar, Error> {
     let mut out = Grammar {
         name,
         pos: at,
@@ -879,7 +921,7 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: Pos, text: bool) -> 
                 if !body.is_empty() {
                     return Err(body.error("tiers stand before the productions that are in none"));
                 }
-                if alts.is_empty() {
+                if alts.is_empty() && !(partial && !tiers.is_empty()) {
                     return Err(Error::new(
                         rule_at,
                         match tiers.is_empty() {

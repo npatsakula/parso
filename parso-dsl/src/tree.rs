@@ -64,6 +64,8 @@ fn is_continue(c: char) -> bool {
 struct Lexer<'a> {
     src: &'a str,
     at: usize,
+    /// What a byte of the text is counted from.
+    origin: u32,
 }
 
 impl Lexer<'_> {
@@ -82,11 +84,11 @@ impl Lexer<'_> {
     }
 
     fn pos(&self) -> Pos {
-        Pos(self.at as u32)
+        Pos(self.origin + self.at as u32)
     }
 
     fn refuse<T>(&self, at: usize, message: &str) -> Result<T, Error> {
-        Err(Error::new(Pos(at as u32), message))
+        Err(Error::new(Pos(self.origin + at as u32), message))
     }
 
     /// Past blanks and comments; a doc comment is the attribute it stands for.
@@ -126,7 +128,7 @@ impl Lexer<'_> {
                 let text = &rest[..end];
                 let doc = (text.starts_with("/**") && !text.starts_with("/***") && text.len() > 4) || text.starts_with("/*!");
                 if doc {
-                    doc_attr(out, Pos(start as u32), text.starts_with("/*!"), text[3..end - 2].to_string());
+                    doc_attr(out, Pos(self.origin + start as u32), text.starts_with("/*!"), text[3..end - 2].to_string());
                 }
                 self.at += end;
             } else {
@@ -416,7 +418,12 @@ fn doc_attr(out: &mut Vec<Tree>, at: Pos, inner: bool, text: String) {
 
 /// The trees of `src`, or where it is no text of tokens.
 pub(crate) fn trees(src: &str) -> Result<Vec<Tree>, Error> {
-    Lexer { src, at: 0 }.trees(None)
+    trees_from(src, 0)
+}
+
+/// [`trees`], a byte of the text being that many past `origin`.
+pub(crate) fn trees_from(src: &str, origin: u32) -> Result<Vec<Tree>, Error> {
+    Lexer { src, at: 0, origin }.trees(None)
 }
 
 /// What was left unread, the first of it, and in which brackets.

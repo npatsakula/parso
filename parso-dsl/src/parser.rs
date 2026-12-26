@@ -7,8 +7,8 @@
 //! error calls it by.
 
 use crate::bytes::{Action, Bytes};
-use crate::grammar::{Alt, Grammar, Item, Named, Terminal};
-use crate::lexer::{Expr, ExprKind, Then, Token};
+use crate::grammar::{Alt, Assoc, Grammar, Item, Named, Terminal};
+use crate::lexer::{Expr, ExprKind, Let, Mode, Then, Token};
 use crate::{Error, Pos};
 
 /// The tokens of a parser: a lexer over text or over bytes.
@@ -24,6 +24,107 @@ pub enum Tokens {
 pub struct Parser {
     pub tokens: Tokens,
     pub grammar: Grammar,
+}
+
+/// Statements to add to a parser: what a parser says, but for `ws` and
+/// `start`, which are the parser's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Extension {
+    pub pos: Pos,
+    pub lets: Vec<Let>,
+    /// Tokens of the top level, after the parser's.
+    pub tokens: Vec<Token>,
+    /// A mode the parser has gets these tokens after its own; another
+    /// is a new mode.
+    pub modes: Vec<Mode>,
+    pub keywords: bool,
+    /// The rules, labels and `ignore`s. A rule the parser has gets the
+    /// productions, and a tier of it, said by its name, those of the
+    /// tier; another is a new rule.
+    pub grammar: Grammar,
+}
+
+impl Parser {
+    /// The parser with `more` added: what its text would be with the
+    /// statements of `more` after its own, a rule or a mode said again
+    /// being the one there is, longer.
+    ///
+    /// What is refused of the whole, an ambiguity, a rule nothing
+    /// reaches, is said at `more`, the parser having been whole without
+    /// it.
+    pub fn extended(&self, more: &Extension) -> Result<Parser, Error> {
+        let mut tokens = self.tokens.clone();
+        let adds_tokens = !more.lets.is_empty() || !more.tokens.is_empty() || !more.modes.is_empty() || more.keywords;
+        match &mut tokens {
+            Tokens::Bytes(_) if adds_tokens => {
+                return Err(Error::new(more.pos, "a lexer over bytes is not extended: an extension of one is rules alone"));
+            }
+            Tokens::Bytes(_) => {}
+            Tokens::Text(lexer) => {
+                let twice = |name: &str, pos: Pos| Error::new(pos, format!("`{name}` is a token of the parser already"));
+                lexer.pos = more.pos;
+                lexer.lets.extend(more.lets.iter().cloned());
+                for token in &more.tokens {
+                    if lexer.tokens.iter().any(|own| own.name == token.name) {
+                        return Err(twice(&token.name, token.pos));
+                    }
+                    lexer.tokens.push(token.clone());
+                }
+                for mode in &more.modes {
+                    let Some(own) = lexer.modes.iter_mut().find(|own| own.name == mode.name) else {
+                        lexer.modes.push(mode.clone());
+                        continue;
+                    };
+                    if let Some(ws) = &mode.ws {
+                        return Err(Error::new(ws.pos, format!("mode `{}` is the parser's, and so is what it skips", mode.name)));
+                    }
+                    for token in &mode.tokens {
+                        if own.tokens.iter().any(|own| own.name == token.name) {
+                            return Err(twice(&token.name, token.pos));
+                        }
+                        own.tokens.push(token.clone());
+                    }
+                }
+                lexer.keywords |= more.keywords;
+            }
+        }
+        let mut grammar = self.grammar.clone();
+        grammar.pos = more.grammar.pos;
+        if let Some(start) = &more.grammar.start {
+            return Err(Error::new(start.pos, "an extension says no `start`: it is the parser's"));
+        }
+        if more.grammar.nesting.is_some() {
+            return Err(Error::new(more.pos, "an extension says no `nesting`: it is the parser's"));
+        }
+        grammar.labels.extend(more.grammar.labels.iter().cloned());
+        grammar.token_labels.extend(more.grammar.token_labels.iter().cloned());
+        grammar.ignores.extend(more.grammar.ignores.iter().cloned());
+        for rule in &more.grammar.rules {
+            let Some(own) = grammar.rules.iter_mut().find(|own| own.name == rule.name) else {
+                grammar.rules.push(rule.clone());
+                continue;
+            };
+            for tier in &rule.tiers {
+                let Some(name) = &tier.name else {
+                    return Err(Error::new(rule.pos, format!("a tier of `{}`, a rule of the parser, is said by its name: `left name {{ … }}`", rule.name)));
+                };
+                let Some(into) = own.tiers.iter_mut().find(|own| own.name.as_ref().is_some_and(|own| own.name == name.name)) else {
+                    return Err(Error::new(name.pos, format!("`{}` has no tier `{}`", rule.name, name.name)));
+                };
+                if into.assoc != tier.assoc {
+                    let side = match into.assoc {
+                        Assoc::Left => "left",
+                        Assoc::Right => "right",
+                        Assoc::None => "none",
+                    };
+                    return Err(Error::new(name.pos, format!("tier `{}` of `{}` is `{side}`", name.name, rule.name)));
+                }
+                into.alts.extend(tier.alts.iter().cloned());
+            }
+            own.alts.extend(rule.alts.iter().cloned());
+        }
+        Ok(Parser { tokens, grammar })
+    }
 }
 
 /// The two halves of a parser.

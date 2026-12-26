@@ -3338,6 +3338,11 @@ and a grammar's part is 32 ms of Nix and nothing of the others. So an extension 
 adds no token need not pay 166 of Nix's 200 ms, and one that adds a token pays the
 pairs of the new token alone if the checks are asked of those.
 
+Extended (`Handle::extend`), Nix: by a production over the tokens there are, 34 ms,
+the lexer kept and the grammar built; by one that says new text, `"|"`, 210 ms, all of
+it again. The checks of the new token alone would be the next 150 ms, and were not
+done.
+
 MB/s, the handle beside what the macro emits of the same description, the same tokens
 and the same reductions (parso-plan-lab tests/handle.rs). JSON's grammar asks for no
 tree, so its emitted parse is the scanner and `parse_kinds`, a tape and no tree; Nix's

@@ -24,7 +24,8 @@ use parso_core::tape::{Child, Reduction, RuleSym};
 
 use crate::grammar::{Grammar, NEXT_TIER, Row};
 use crate::parser::{Parser, Split, Tokens, split};
-use crate::Error;
+use crate::{Error, Pos, text};
+use std::sync::Arc;
 
 enum Scanner {
     Plain(ByteLexer),
@@ -41,8 +42,12 @@ pub struct Scan {
 }
 
 pub struct Handle {
+    /// The description, where the handle is of one parser.
+    parser: Option<Parser>,
+    /// Its lexer, as the scanner was built of it.
+    tokens: Tokens,
     names: Vec<String>,
-    scanner: Scanner,
+    scanner: Arc<Scanner>,
     ignored: Vec<bool>,
     lr: Lr<char, String, String, String>,
     /// A kind's column of the tables, `u32::MAX` for a token no rule names.
@@ -52,6 +57,26 @@ pub struct Handle {
     rules: Vec<Rule>,
     nesting: Option<u32>,
 }
+
+/// What an extension of a handle is refused for, and whether it is said
+/// of the extension's text, `at` a byte of it, or of the parser's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub in_extension: bool,
+    pub at: Pos,
+    pub message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.in_extension {
+            true => write!(f, "the extension is refused: {}", self.message),
+            false => write!(f, "the parser extended is refused: {}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
 
 /// A production as the tables number it.
 struct Rule {
@@ -81,18 +106,50 @@ impl Handle {
     /// description for, in the same words.
     pub fn build(parser: &Parser) -> Result<Handle, Error> {
         let Split { tokens, grammar, spelling } = split(parser)?;
-        Handle::of(&tokens, &grammar, &spelling)
+        let mut handle = Handle::of(&tokens, &grammar, &spelling, None)?;
+        handle.parser = Some(parser.clone());
+        Ok(handle)
+    }
+
+    /// The handle of this parser with the statements of `more` added,
+    /// [`text::extension`]'s: tokens, modes, rules, productions of a
+    /// rule there is and of a tier said by its name. This handle is as
+    /// it was. Where no token is added the lexer is this one's, and
+    /// only the grammar is built.
+    pub fn extend(&self, more: &str) -> Result<Handle, Refused> {
+        let refused = |e: Error| match e.at.0 >= text::EXTENSION {
+            true => Refused { in_extension: true, at: Pos(e.at.0 - text::EXTENSION), message: e.message },
+            false => Refused { in_extension: false, at: e.at, message: e.message },
+        };
+        let Some(parser) = &self.parser else {
+            return Err(Refused {
+                in_extension: false,
+                at: Pos(0),
+                message: "a handle of a lexer and a grammar written apart is not extended".to_string(),
+            });
+        };
+        let more = text::extension(more).map_err(refused)?;
+        let parser = parser.extended(&more).map_err(refused)?;
+        let Split { tokens, grammar, spelling } = split(&parser).map_err(refused)?;
+        let mut handle = Handle::of(&tokens, &grammar, &spelling, Some(self)).map_err(refused)?;
+        handle.parser = Some(parser);
+        Ok(handle)
     }
 
     /// The handle of a lexer and a grammar written apart, as `lexer!`
     /// and `grammar!` take them.
     pub fn from_parts(tokens: &Tokens, grammar: &Grammar) -> Result<Handle, Error> {
-        Handle::of(tokens, grammar, &[])
+        Handle::of(tokens, grammar, &[], None)
     }
 
-    fn of(tokens: &Tokens, grammar: &Grammar, spelling: &[(char, String)]) -> Result<Handle, Error> {
+    /// `before` is a handle whose lexer is taken if it is this one.
+    fn of(tokens: &Tokens, grammar: &Grammar, spelling: &[(char, String)], before: Option<&Handle>) -> Result<Handle, Error> {
         let over_cap = |pos| Error::new(pos, "the lexer's automata are over their cap of states");
-        let (names, scanner): (Vec<String>, Scanner) = match tokens {
+        let (names, scanner): (Vec<String>, Arc<Scanner>) = match tokens {
+            _ if before.is_some_and(|before| before.tokens == *tokens) => {
+                let before = before.expect("just seen");
+                (before.names.clone(), before.scanner.clone())
+            }
             Tokens::Text(lexer) => {
                 let lowered = lexer.lower()?;
                 let names = lowered.modes.iter().flat_map(|mode| &mode.tokens).map(|token| token.name.clone()).collect();
@@ -100,14 +157,14 @@ impl Handle {
                     false => Scanner::Plain(lowered.plain()?.checked.compile_bytes().ok_or_else(|| over_cap(lexer.pos))?),
                     true => Scanner::Moded(lowered.moded()?.checked.compile_bytes().ok_or_else(|| over_cap(lexer.pos))?),
                 };
-                (names, scanner)
+                (names, Arc::new(scanner))
             }
             Tokens::Bytes(lexer) => {
                 let lowered = lexer.lower()?;
                 let mut names: Vec<String> = lowered.tokens.iter().map(|token| token.name.clone()).collect();
                 names.extend(lowered.end.iter().map(|(name, _)| name.clone()));
                 let engine = lowered.checked()?.compile().ok_or_else(|| over_cap(lexer.pos))?;
-                (names, Scanner::Counted(engine))
+                (names, Arc::new(Scanner::Counted(engine)))
             }
         };
         // The grammar is held to what the macro holds it to.
@@ -168,7 +225,7 @@ impl Handle {
                 Rule { name, label: plan.rule_prod(rule).cloned(), syms: plan.rule_syms(rule), sugar, level }
             })
             .collect();
-        Ok(Handle { names, scanner, ignored, lr, cols, said, rules, nesting: grammar.nesting })
+        Ok(Handle { parser: None, tokens: tokens.clone(), names, scanner, ignored, lr, cols, said, rules, nesting: grammar.nesting })
     }
 
     /// The tokens' names, a kind's at its number.
@@ -179,7 +236,7 @@ impl Handle {
     /// The tokens of `input` the grammar sees.
     pub fn lex(&self, input: &str) -> Result<Scan, SyntaxError> {
         let end = input.len();
-        let (tokens, open) = match &self.scanner {
+        let (tokens, open) = match &*self.scanner {
             Scanner::Plain(lexer) => (lexer.lex_str(input).map_err(|e| e.into_syntax(end))?, 0),
             Scanner::Moded(lexer) => lexer.lex_str_open(input).map_err(|e| e.into_syntax(end))?,
             Scanner::Counted(engine) => (engine.lex(input.as_bytes()).map_err(|e| e.into_syntax(end))?, 0),
@@ -189,7 +246,7 @@ impl Handle {
 
     /// [`Handle::lex`] of bytes; a lexer over text takes them as UTF-8.
     pub fn lex_bytes(&self, input: &[u8]) -> Result<Scan, SyntaxError> {
-        match &self.scanner {
+        match &*self.scanner {
             Scanner::Counted(engine) => {
                 let tokens = engine.lex(input).map_err(|e| e.into_syntax(input.len()))?;
                 self.seen(tokens, 0, input.len())
@@ -210,7 +267,7 @@ impl Handle {
 
     /// [`Handle::parse`] of bytes; a lexer over text takes them as UTF-8.
     pub fn parse_bytes(&self, input: &[u8]) -> Result<Tree<'_>, SyntaxError> {
-        if !matches!(self.scanner, Scanner::Counted(_)) {
+        if !matches!(*self.scanner, Scanner::Counted(_)) {
             return match std::str::from_utf8(input) {
                 Ok(text) => self.parse(text),
                 Err(e) => Err(SyntaxError { offset: e.valid_up_to(), message: "the input is not UTF-8".to_string() }),

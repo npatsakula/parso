@@ -127,3 +127,116 @@ fn an_input_is_refused_in_the_grammars_words() {
     assert_eq!(refused("a b # and a comment"), (2, "expected '*', '+' or end of input, found `b`".to_string()));
     assert_eq!(refused("a ? b").0, 2);
 }
+
+const TIERS: &str = r#"calc {
+    ws  = [' ' '\n'];
+    Num = ['0'..='9']+;
+    Id  = ['a'..='z']+;
+    start expr;
+    rule expr {
+        left sum  { expr "+" expr = "add" }
+        left prod { expr "*" expr = "mul" }
+        Num = "num", Id = "id", "(" expr ")" = "paren",
+    }
+}"#;
+
+/// A handle extended is the handle of the text with the statements
+/// added: a production in a tier said by its name, one in none, a
+/// token, a rule. The handle it was made of is as it was.
+#[test]
+fn a_handle_is_extended() {
+    let base = Handle::build(&text::parser(TIERS).unwrap()).unwrap();
+    let more = r#"more {
+        Str = '"' [^'"']* '"';
+        keywords;
+        rule expr {
+            left prod { expr "%" expr = "rem" }
+            Str = "str", "let" Id "=" expr "end" = "bind", call = "call",
+        }
+        rule call { Id "(" sep(expr, ",") ")" = "of" }
+    }"#;
+    let extended = base.extend(more).unwrap();
+    let whole = r#"calc {
+        ws  = [' ' '\n'];
+        Num = ['0'..='9']+;
+        Id  = ['a'..='z']+;
+        Str = '"' [^'"']* '"';
+        keywords;
+        start expr;
+        rule expr {
+            left sum  { expr "+" expr = "add" }
+            left prod { expr "*" expr = "mul", expr "%" expr = "rem" }
+            Num = "num", Id = "id", "(" expr ")" = "paren",
+            Str = "str", "let" Id "=" expr "end" = "bind", call = "call",
+        }
+        rule call { Id "(" sep(expr, ",") ")" = "of" }
+    }"#;
+    let written = text::parser(whole).unwrap();
+    assert_eq!(text::parser(TIERS).unwrap().extended(&text::extension(more).unwrap()).unwrap(), written);
+    let written = Handle::build(&written).unwrap();
+    assert_eq!(extended.kinds(), written.kinds());
+    for input in ["a + b % 2 * f(x, \"s\", g())", "(let x = 1 end % y) + 2", "a % ", "let let = 1 end", "f(a,)", "a + b * c"] {
+        match (extended.parse(input), written.parse(input)) {
+            (Ok(ours), Ok(theirs)) => {
+                assert_eq!(shown(&ours, input), shown(&theirs, input));
+                assert_eq!(ours.tape(), theirs.tape());
+            }
+            (Err(ours), Err(theirs)) => assert_eq!(ours, theirs),
+            _ => panic!("the two part on {input}"),
+        }
+    }
+    let input = "a + b % 2 * f(x)";
+    assert_eq!(
+        shown(&extended.parse(input).unwrap(), input),
+        "(expr.add (expr.id Id:a) (expr.mul (expr.rem (expr.id Id:b) (expr.num Num:2)) (expr.call (call.of Id:f (expr.id Id:x)))))"
+    );
+    // The handle that was extended does not know `%`.
+    assert_eq!(base.parse(input).err().map(|e| e.offset), Some(6));
+    assert_eq!(base.parse("a + b * c").unwrap().tape(), base.extend("none { }").unwrap().parse("a + b * c").unwrap().tape());
+}
+
+/// What an extension is refused for, and that it is said of its own text.
+#[test]
+fn an_extension_is_refused() {
+    let base = Handle::build(&text::parser(TIERS).unwrap()).unwrap();
+    let refused = |more: &str| {
+        let Err(refused) = base.extend(more) else { panic!("taken: {more}") };
+        assert!(refused.in_extension, "{refused}");
+        (more[refused.at.0 as usize..more.len().min(refused.at.0 as usize + 6)].to_string(), refused.message)
+    };
+    let cases = [
+        ("more { rule expr { expr \"-\" expr = \"sub\" } }", "more {", "the grammar is ambiguous: `'(' Id '-' Id '*' Id ')'` parses to two or more trees"),
+        ("more { ws = [' ']; }", "[' '];", "an extension says no `ws`: it is the parser's"),
+        ("more { start expr; }", "expr; ", "an extension says no `start`: it is the parser's"),
+        ("more { nesting 4; }", "more {", "an extension says no `nesting`: it is the parser's"),
+        (
+            "more { rule expr { left { expr \"-\" expr = \"sub\" } } }",
+            "expr {",
+            "a tier of `expr`, a rule of the parser, is said by its name: `left name { … }`",
+        ),
+        ("more { rule expr { left diff { expr \"-\" expr = \"sub\" } } }", "diff {", "`expr` has no tier `diff`"),
+        ("more { rule expr { right sum { expr \"-\" expr = \"sub\" } } }", "sum { ", "tier `sum` of `expr` is `left`"),
+        ("more { Num = ['0'..='7']+; }", "Num = ", "`Num` is a token of the parser already"),
+        (
+            "more { Oct = ['0'..='7']+; rule expr { Oct = \"oct\" } }",
+            "Oct = ",
+            "the lexer fails construction: tokens `Num` and `Oct` both match some text",
+        ),
+        ("more { rule expr { Num = \"num\" } }", "more {", "the grammar fails construction: production `num` used twice"),
+        ("more { rule other { Id = \"id\" } }", "other ", "unreachable rule"),
+        ("more { rule expr { Id Id = } }", "} }", "unexpected end of input, expected string literal"),
+        ("more { rule expr { Word = \"word\" } }", "more {", "a rule names `Word`, which is no rule and no token of the lexer"),
+    ];
+    for (more, at, message) in cases {
+        let (said_at, said) = refused(more);
+        assert_eq!(said_at, at, "{more}");
+        assert!(said.starts_with(message), "{more}: {said}");
+    }
+    let apart = Handle::from_parts(
+        &parso_dsl::parser::Tokens::Text(text::lexer("T { ws = [' ']; A = \"a\"; }").unwrap()),
+        &text::grammar("g { start s; terminal 'a' = A; tokens T; rule s { 'a' = \"a\" } }").unwrap(),
+    );
+    let refused = apart.unwrap().extend("more { }").err().expect("a handle of parts");
+    assert!(!refused.in_extension);
+    assert_eq!(refused.to_string(), "the parser extended is refused: a handle of a lexer and a grammar written apart is not extended");
+}
