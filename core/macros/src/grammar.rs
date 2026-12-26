@@ -102,7 +102,7 @@ impl GrammarInput {
 fn collect_ref_spans(items: &[SeqItem], spans: &Spans, out: &mut Vec<(String, proc_macro2::Span)>) {
     for item in items {
         match item {
-            SeqItem::Char(_) | SeqItem::Tier(_) | SeqItem::Text(..) => {}
+            SeqItem::Char(..) | SeqItem::Tier(_) | SeqItem::Text(..) => {}
             SeqItem::Ref(id, pos) => {
                 if !out.iter().any(|(n, _)| id == n) {
                     out.push((id.clone(), spans.span(*pos)));
@@ -163,7 +163,9 @@ pub(crate) fn expand_grammar(
     let runtime = resolve_runtime()?;
     // What the grammar lowers to, and what is refused of it before the
     // engine sees it: its tiers, its start, a rule twice or out of
-    // reach, the scanner↔parser bridge's vocabulary.
+    // reach, `skip` and `choose` of a rule and once, the scanner↔parser
+    // bridge's vocabulary — each where a handle refuses it too, in the
+    // same words.
     let lowered = parsed.model.lower().map_err(|e| parsed.spans.error(&e))?;
     // The emission's read of the grammar as `parso-dsl` read it: each
     // name by where it stood, which is what an error points at.
@@ -607,19 +609,14 @@ pub(crate) fn expand_grammar(
         // grammar's one wording of a terminal, its `label` words where
         // it says them (see `Grammar::said`).
         let describe_term = |t: &parso_core::lr::ExpectedTerm<char, &str>| parsed.model.said(t);
-        let mut seen = std::collections::BTreeSet::new();
-        let declared = skips
-            .iter()
-            .map(|r| ("skip", r))
-            .chain(chooses.iter().map(|r| ("choose", r)));
+        // `skip x;` and `choose x;` name a rule, once each: `lower`
+        // refused what is neither, by the words a handle refuses it.
+        let declared = skips.iter().map(|r| ("skip", r)).chain(chooses.iter().map(|r| ("choose", r)));
         for (what, rule) in declared {
             let name = rule.to_string();
             let Some(nt) = plan.nonterminals().iter().position(|n| *n == name.as_str()) else {
-                return Err(syn::Error::new(rule.span(), format!("`{what} {name}`: no such rule")).into());
+                unreachable!("`lower` refused `{what} {name}`: no such rule");
             };
-            if !seen.insert((what, name.clone())) {
-                return Err(syn::Error::new(rule.span(), format!("`{what} {name}` is declared twice")).into());
-            }
             if !plan.predictive(nt as u32) {
                 return Err(syn::Error::new(rule.span(), descent::why_not(&plan, nt as u32)).into());
             }

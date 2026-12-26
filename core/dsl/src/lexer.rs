@@ -5,6 +5,7 @@ use parso_core::ir::{LexIr, NoIr};
 use parso_core::lex::{LexCtorError, Lexer as Checked};
 use parso_core::modes::{Mode as CheckedMode, ModeToken, ModedCtorError, ModedLexer, Transition};
 use parso_core::re::{Re, REPEAT_LIMIT};
+use std::collections::BTreeSet;
 
 /// The most tokens a lexer `lexer!` emits declares: an emitted kind is
 /// a byte, and 255 is none. A lexer built while a program runs (a
@@ -541,6 +542,11 @@ pub struct Moded {
 
 impl Lexer {
     pub fn lower(&self) -> Result<Lowered, Error> {
+        // A lexer is tokens: one with none reads nothing, and is said so
+        // at its name, as a `lexer!` says it.
+        if self.tokens.is_empty() {
+            return Err(Error::new(self.pos, "the lexer has no tokens"));
+        }
         // A name is known from its line on, so to no `let` before it.
         let (mut lets, mut sizes, budget) = (Vec::with_capacity(self.lets.len()), Vec::new(), Budget::new());
         for named in &self.lets {
@@ -619,6 +625,13 @@ impl Lowered {
         })
     }
 
+    /// The tokens that are one piece of text, each by name and text:
+    /// what a `terminal '<char>' = <Token>;` says of a character the
+    /// lexer spells as one of them.
+    pub fn spelled(&self) -> Vec<(String, String)> {
+        self.modes.iter().flat_map(|mode| &mode.tokens).filter_map(|token| token.expr.literal().map(|text| (token.name.clone(), text))).collect()
+    }
+
     /// Whether the lexer's kinds fit the byte an emitted lexer holds a
     /// kind in: at most `MAX_TOKENS`, across its modes, 255 being none.
     /// `lexer!` and `parser!` ask it; a lexer built while a program runs
@@ -652,7 +665,8 @@ impl Lowered {
 
     /// Why the lexer was refused, in mode `mode` (`None` for one
     /// without modes): the tokens by their names, a text that shows it
-    /// where one is found, under the later of two tokens. A check's
+    /// where one is found, under the later of two tokens — and the
+    /// earlier of the two marked too, where it is declared. A check's
     /// kinds count across the modes in the order they are written.
     fn ctor_error(&self, e: &LexCtorError, mode: Option<usize>) -> Error {
         use LexCtorError as E;
@@ -666,12 +680,27 @@ impl Lowered {
         // The separator a mode's printing puts after a token.
         let sep = |m: usize| self.modes[m].ws.as_ref().and_then(|ws| ws.ws_chars().ok()).and_then(|c| c.into_iter().min());
         let shown = |text: Option<String>| text.map(|t| format!("`{}`", t.escape_debug()));
-        let (at, what) = match e {
+        // The modes the lexer can be in after a token: its own, the one
+        // it enters, or for a pop any that pushes its own. The separator
+        // printed after the token is one of theirs, which is not the
+        // token's own where a transition stands after it.
+        let mode_of = |target: &str| self.modes.iter().position(|m| m.name == target);
+        let after = |kind: usize| -> BTreeSet<usize> {
+            let own = all[kind].1;
+            match &all[kind].0.then {
+                Then::Stay => BTreeSet::from([own]),
+                Then::Push(target, _) | Then::Goto(target, _) => mode_of(target).into_iter().collect(),
+                Then::Pop => (0..all.len()).filter(|&k| matches!(&all[k].0.then, Then::Push(t, _) if mode_of(t) == Some(own))).map(|k| all[k].1).collect(),
+            }
+        };
+        // The refusal's place and words, and what to say at the other
+        // token, where two are the refusal's.
+        let (at, what, other) = match e {
             E::Nullable => {
                 let m = mode.unwrap_or(0);
                 match self.modes[m].tokens.iter().find(|t| t.expr.re().nullable()) {
-                    Some(t) => (t.pos, format!("token `{}` matches the empty text, so a lexer reading it would not move on", t.name)),
-                    None => (self.modes[m].pos, "whitespace matches the empty text, so a lexer reading it would not move on".to_string()),
+                    Some(t) => (t.pos, format!("token `{}` matches the empty text, so a lexer reading it would not move on", t.name), None),
+                    None => (self.modes[m].pos, "whitespace matches the empty text, so a lexer reading it would not move on".to_string(), None),
                 }
             }
             E::OverlappingTokens(i, j) => match (token(*i), token(*j)) {
@@ -684,30 +713,38 @@ impl Lowered {
                              make them disjoint (a keyword that is also a name is read as the name and told apart after)",
                             a.name, b.name
                         ),
+                        Some((a.pos, format!("`{}` matches {both} too", a.name))),
                     )
                 }
-                _ => (self.pos, e.to_string()),
+                _ => (self.pos, e.to_string(), None),
             },
             E::TokenWhitespaceOverlap(i) => match token(*i) {
-                Some(a) => (a.pos, format!("token `{}` and whitespace can each be read as the start of the other", a.name)),
-                None => (self.pos, e.to_string()),
+                Some(a) => (a.pos, format!("token `{}` and whitespace can each be read as the start of the other", a.name), None),
+                None => (self.pos, e.to_string(), None),
             },
             E::AdjacentTokensConflict(i, j) => match (token(*i), token(*j)) {
                 (Some(a), Some(b)) => {
                     // A text of the longer token that is the shorter, the
-                    // separator, and more.
-                    let text = sep(all[*j].1).and_then(|sep| {
+                    // separator of a mode the lexer is in after it, and
+                    // more.
+                    let text = after(*i).into_iter().filter_map(|m| sep(m)).find_map(|sep| {
                         let printed = a.expr.re().concat(Re::sym(sep)).concat(Re::any().star());
                         b.expr.re().inter(printed).shortest()
                     });
                     let read = shown(text).map(|t| format!(": {t} is read as one `{}`", b.name)).unwrap_or_default();
-                    (b.pos, format!("token `{}` with whitespace after it can be read as the start of token `{}`{read}", a.name, b.name))
+                    (
+                        b.pos,
+                        format!("token `{}` with whitespace after it can be read as the start of token `{}`{read}", a.name, b.name),
+                        Some((a.pos, format!("`{}` with whitespace after it begins `{}`", a.name, b.name))),
+                    )
                 }
-                _ => (self.pos, e.to_string()),
+                _ => (self.pos, e.to_string(), None),
             },
-            _ => (self.pos, e.to_string()),
+            _ => (self.pos, e.to_string(), None),
         };
-        Error::new(at, format!("the lexer fails construction: {within}{what}"))
+        let mut error = Error::new(at, format!("the lexer fails construction: {within}{what}"));
+        error.labels.extend(other.map(|(at, said)| (at.into(), said)));
+        error
     }
 
     fn moded(&self) -> Result<Moded, Error> {

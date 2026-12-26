@@ -61,10 +61,10 @@ impl Spans {
     }
 
     /// A refusal as plain lines, `note: …` and `help: …` after its
-    /// message, at its place; each other place it is about an error of
-    /// its own there, a macro's error having one span. A place of a
-    /// parser a `use` included is at the `use`, with a note of its
-    /// line in the parser.
+    /// message, at its place; what the refusal says at its place is an
+    /// error of its own there, as each other place it is about is, a
+    /// macro's error having one span. A place of a parser a `use`
+    /// included is at the `use`, with a note of its line in the parser.
     pub(crate) fn error(&self, e: &parso_dsl::Error) -> syn::Error {
         let (at, notes) = self.place(e.at);
         let mut message = e.message.clone();
@@ -79,6 +79,9 @@ impl Spans {
             message.push_str(help);
         }
         let mut error = syn::Error::new(self.span(at), message);
+        if !e.label.is_empty() {
+            error.combine(syn::Error::new(self.span(at), e.label.clone()));
+        }
         for (pos, said) in &e.labels {
             let (pos, _) = self.place(*pos);
             error.combine(syn::Error::new(self.span(pos), said));

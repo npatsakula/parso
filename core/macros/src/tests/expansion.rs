@@ -40,7 +40,7 @@ fn what_is_refused_is_said() {
         decls.push(quote! { #n = #lit; });
     }
     for (out, want) in [
-        (grammar(quote! { g { tokens lex; start s; terminal 'a' = A; rule s { 'a' 'b' = "two" } } }), "the grammar uses 'b' but no"),
+        (grammar(quote! { g { tokens lex; start s; terminal 'a' = A; rule s { 'a' 'b' = "two" } } }), "'b' names no token: say `terminal 'b' = …;`"),
         (grammar(quote! { g { tokens lex; start s; terminal 'a' = A; terminal 'b' = B; rule s { 'a' = "one" } } }), "dead vocabulary"),
         (grammar(quote! { g { tokens lex; start s; terminal 'a' = A; terminal 'a' = B; rule s { 'a' = "one" } } }), "terminal 'a' is declared twice"),
         (grammar(quote! { g { tokens lex; start s; terminal 'a' = A; terminal 'b' = A; rule s { 'a' 'b' = "two" } } }), "`A` backs two terminals"),
@@ -72,7 +72,7 @@ fn what_is_refused_is_said() {
         // parso-dsl's refusals, with their words: a witness, the tables'
         // conflict, an empty language, two tokens by name.
         (grammar(quote! { g { start s; rule s { s s = "more", 'a' = "one" } } }), "the grammar is ambiguous"),
-        (grammar(quote! { g { start s; rule s { ( Id? )* = "s", } } }), "may be two trees of one sentence"),
+        (grammar(quote! { g { start s; rule s { ( Id? )* = "s", } } }), "has a cycle: `( Id? )*` derives `( Id? )*` again"),
         (grammar(quote! { g { start s; rule s { 'a' s 'a' = "aa", 'b' s 'b' = "bb", 'a' = "a", 'b' = "b", = "empty", } } }), "no ambiguous string of up to 8 tokens was found, which is not a proof"),
         (grammar(quote! { g { start s; rule s { 'a' s = "more", } } }), "derives no terminal string"),
         (lexer(quote! { Bad { ws = [' ']; Let = "let"; Id = ['a'..='z']+; } }), "tokens `Let` and `Id` both match `let`"),

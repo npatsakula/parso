@@ -169,7 +169,7 @@ fn said(items: &[Item], out: &mut Vec<String>) {
     for item in items {
         match item {
             Item::Ref(name, _) | Item::Tier(name) => out.push(name.clone()),
-            Item::Char(_) | Item::Text(..) => {}
+            Item::Char(..) | Item::Text(..) => {}
             Item::Opt(inner) | Item::Rep { items: inner, .. } => said(inner, out),
             Item::Group(choices) => choices.iter().for_each(|choice| said(&choice.items, out)),
             Item::Named(_, inner) => said(std::slice::from_ref(&**inner), out),
@@ -294,7 +294,7 @@ impl<'a> Walk<'a> {
         match item {
             // An exact terminal is its token: the text a rule wrote, as
             // the lexer reads it.
-            Item::Char(c) => match self.grammar.terminals.iter().find(|t| t.exact == *c) {
+            Item::Char(c, _) => match self.grammar.terminals.iter().find(|t| t.exact == *c) {
                 Some(terminal) => self.tokens.get(&terminal.token.name).cloned().unwrap_or_else(|| Re::sym(*c)),
                 None => Re::sym(*c),
             },

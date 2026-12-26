@@ -147,6 +147,9 @@ struct Built {
     /// Its lexer, as the scanner was built of it.
     tokens: Tokens,
     names: Vec<String>,
+    /// The tokens that are one piece of text, `(name, text)`: what a
+    /// refusal of an exact terminal no `terminal` declares suggests.
+    spelled: Vec<(String, String)>,
     ignored: Vec<bool>,
     lr: Lr<char, String, String, String>,
     /// Of each nonterminal what it begins with and its rank, as an
@@ -263,15 +266,20 @@ struct Parts<'a> {
     grammar: &'a Grammar,
     lowered: &'a crate::grammar::Lowered,
     names: Vec<String>,
+    spelled: Vec<(String, String)>,
     lexer: Lexer,
     lr: Lr<char, String, String, String>,
 }
 
-/// The tokens' names, a kind's at its number, and the lexer: of text by
-/// `ir` where that is given, else by its IR built here.
-/// The lexer built, its checks and its automata within
+/// The tokens' names, a kind's at its number; the tokens that are one
+/// piece of text, `(name, text)` — what a `terminal` says of a
+/// character the lexer spells ([`crate::grammar::names_no_token`]); and the
+/// lexer: of text by `ir` where that is given, else by its IR built
+/// here. The lexer built, its checks and its automata within
 /// [`bounded`](crate::lexer::bounded).
-fn lexer_of(tokens: &Tokens, ir: Option<&LexIr>) -> Result<(Vec<String>, Lexer), Error> {
+type Lexed = (Vec<String>, Vec<(String, String)>, Lexer);
+
+fn lexer_of(tokens: &Tokens, ir: Option<&LexIr>) -> Result<Lexed, Error> {
     let pos = match tokens {
         Tokens::Text(lexer) => lexer.pos,
         Tokens::Bytes(lexer) => lexer.pos,
@@ -279,12 +287,13 @@ fn lexer_of(tokens: &Tokens, ir: Option<&LexIr>) -> Result<(Vec<String>, Lexer),
     crate::lexer::bounded(pos, || lexer_within(tokens, ir))
 }
 
-fn lexer_within(tokens: &Tokens, ir: Option<&LexIr>) -> Result<(Vec<String>, Lexer), Error> {
+fn lexer_within(tokens: &Tokens, ir: Option<&LexIr>) -> Result<Lexed, Error> {
     let over_cap = |pos| Error::new(pos, "the lexer's automata are over their cap of states");
     match tokens {
         Tokens::Text(lexer) => {
             let lowered = lexer.lower()?;
             let names = lowered.modes.iter().flat_map(|mode| &mode.tokens).map(|token| token.name.clone()).collect();
+            let spelled = lowered.spelled();
             let ir = match ir {
                 Some(ir) => ir.clone(),
                 None => match lowered.ir()? {
@@ -292,14 +301,14 @@ fn lexer_within(tokens: &Tokens, ir: Option<&LexIr>) -> Result<(Vec<String>, Lex
                     Err(NoIr::States) => return Err(over_cap(lexer.pos)),
                 },
             };
-            Ok((names, Lexer::Text(Arc::new(ir))))
+            Ok((names, spelled, Lexer::Text(Arc::new(ir))))
         }
         Tokens::Bytes(lexer) => {
             let lowered = lexer.lower()?;
             let mut names: Vec<String> = lowered.tokens.iter().map(|token| token.name.clone()).collect();
             names.extend(lowered.end.iter().map(|(name, _)| name.clone()));
             let engine = lowered.checked()?.compile().ok_or_else(|| over_cap(lexer.pos))?;
-            Ok((names, Lexer::Counted(Arc::new(engine))))
+            Ok((names, Vec::new(), Lexer::Counted(Arc::new(engine))))
         }
     }
 }
@@ -414,8 +423,8 @@ impl Handle {
         before: Option<&Handle>,
         backend: Arc<dyn Backend>,
     ) -> Result<Handle, Error> {
-        let (names, lexer) = match before {
-            Some(before) if before.built.tokens == *tokens => (before.built.names.clone(), before.lexing.lexer()),
+        let (names, spelled, lexer) = match before {
+            Some(before) if before.built.tokens == *tokens => (before.built.names.clone(), before.built.spelled.clone(), before.lexing.lexer()),
             _ => lexer_of(tokens, None)?,
         };
         // The grammar is held to what the macro holds it to: its names
@@ -425,6 +434,17 @@ impl Handle {
         let lowered = grammar.lower()?;
         if let Some(unknown) = grammar.unknown(&names) {
             return Err(unknown);
+        }
+        // An exact terminal is tied to a token of the lexer by a
+        // `terminal` alone: one no `terminal` declares no kind reads,
+        // and the handle would refuse every input. Refused as the macro
+        // refuses it where its bridge is strict, in the same words at
+        // the character; a parser's own text declares each of its
+        // terminals ([`split`]), so this is a grammar's written apart
+        // from its lexer.
+        if let Some((c, at)) = grammar.undeclared() {
+            let token = spelled.iter().find(|(_, text)| text.len() == c.len_utf8() && text.starts_with(c)).map(|(token, _)| token.as_str());
+            return Err(Error::new(at, crate::grammar::names_no_token(c, token)));
         }
         let proved = parso_core::re::bounded_by(GRAMMAR_WORK, || {
             lowered.prove(grammar, spelling, By::Tables("a handle parses by LR(1) tables only"))
@@ -445,7 +465,7 @@ impl Handle {
             .ok_or_else(|| Error::new(lowered.pos, "a handle parses by LR(1) tables only"))?
             .map_names(|p: &&str| p.to_string(), |p: &&str| p.to_string(), |n: &&str| n.to_string());
         let lr = lr.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
-        Handle::assemble(Parts { parser, tokens, grammar, lowered: &lowered, names, lexer, lr }, backend)
+        Handle::assemble(Parts { parser, tokens, grammar, lowered: &lowered, names, spelled, lexer, lr }, backend)
     }
 
     /// A parser's handle of what `parser!` baked: its description as
@@ -458,10 +478,10 @@ impl Handle {
     pub fn from_baked(dsl: &str, ir: Option<&LexIr>, tables: &str) -> Handle {
         let parser = text::parser(dsl).expect("a parser's own text reads back");
         let Split { tokens, grammar, .. } = split(&parser).expect("a parser's own text splits");
-        let (names, lexer) = lexer_of(&tokens, ir).expect("a parser's own lexer builds");
+        let (names, spelled, lexer) = lexer_of(&tokens, ir).expect("a parser's own lexer builds");
         let lowered = grammar.lower().expect("a parser's own grammar lowers");
         let lr = Lr::from_parts(crate::baked::decode(tables));
-        let parts = Parts { parser: Some(parser.clone()), tokens: &tokens, grammar: &grammar, lowered: &lowered, names, lexer, lr };
+        let parts = Parts { parser: Some(parser.clone()), tokens: &tokens, grammar: &grammar, lowered: &lowered, names, spelled, lexer, lr };
         Handle::assemble(parts, Arc::new(Interp)).expect("a parser's own tables walk")
     }
 
@@ -474,7 +494,7 @@ impl Handle {
 
     /// The handle of a grammar held to its checks, and its tables.
     fn assemble(parts: Parts<'_>, backend: Arc<dyn Backend>) -> Result<Handle, Error> {
-        let Parts { parser, tokens, grammar, lowered, names, lexer, lr } = parts;
+        let Parts { parser, tokens, grammar, lowered, names, spelled, lexer, lr } = parts;
         let mut ignored = vec![false; names.len()];
         for name in &grammar.ignores {
             if let Some(kind) = names.iter().position(|token| *token == name.name) {
@@ -525,7 +545,7 @@ impl Handle {
         let (lexing, no_scan) = lexing_of(lexer, &ignored, &*backend);
         let facts = lr.rule_facts(|name| parso_core::lr::said_rule(name));
         let words = grammar.token_labels.clone();
-        let built = Built { parser, tokens: tokens.clone(), names, ignored, lr, facts, cols, said, words, rules, shapes, nesting: grammar.nesting };
+        let built = Built { parser, tokens: tokens.clone(), names, spelled, ignored, lr, facts, cols, said, words, rules, shapes, nesting: grammar.nesting };
         Ok(Handle { built: Arc::new(built), lexing, walk, backend, declined: declined(no_walk, no_scan) })
     }
 

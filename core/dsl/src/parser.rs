@@ -303,7 +303,8 @@ impl Included<'_> {
                     Item::Named(Named { name: field.name.clone(), pos: self.place(field.pos) }, Box::new(inner.pop().expect("one item is one")))
                 }
                 Item::Sep { item, sep, plus, trailing } => Item::Sep { item: self.items(item), sep: self.items(sep), plus: *plus, trailing: *trailing },
-                Item::Char(_) | Item::Tier(_) => item.clone(),
+                Item::Char(c, at) => Item::Char(*c, self.place(*at)),
+                Item::Tier(_) => item.clone(),
             })
             .collect()
     }
@@ -326,7 +327,7 @@ fn said<'a>(items: &'a [Item], names: &mut Vec<&'a str>, texts: &mut Vec<&'a str
                 said(item, names, texts);
                 said(sep, names, texts);
             }
-            Item::Char(_) | Item::Tier(_) => {}
+            Item::Char(..) | Item::Tier(_) => {}
         }
     }
 }
@@ -621,7 +622,7 @@ impl<'a> Rewrite<'a> {
                     let item = self.items(item);
                     Item::Sep { item, sep: self.items(sep), plus: *plus, trailing: *trailing }
                 }
-                Item::Text(..) | Item::Char(_) | Item::Tier(_) => item.clone(),
+                Item::Text(..) | Item::Char(..) | Item::Tier(_) => item.clone(),
             });
         }
         out
@@ -669,7 +670,7 @@ impl<'a> Rewrite<'a> {
             }
         };
         self.lits[at].written |= named.is_none();
-        Item::Char(self.lits[at].ch)
+        Item::Char(self.lits[at].ch, pos)
     }
 
     /// The token a rule's text resolves to, `pos` saying whose text it

@@ -32,7 +32,7 @@ pub(crate) fn refusal(
     lowered: &Lowered,
     grammar: &crate::grammar::Grammar,
     built: &Checked<'_, char, &str, &str, &str, &str>,
-    certificate: &Certificate<char, &str, &str>,
+    certificate: &Certificate<char, &str, &str, &str>,
     spelling: &[(char, String)],
     tables: Option<&str>,
     conflict: Option<&Refusal<char, &str, &str>>,
@@ -61,6 +61,22 @@ pub(crate) fn refusal(
                 "a production one token does not decide",
                 "another production the same token does not decide",
             ))
+        }
+        Certificate::Cyclic(cycle) => {
+            // The productions of the cycle, each its nonterminal's; the
+            // rule it is in as it is written, a sugar's as its item.
+            let involved: Vec<Prod> = cycle.iter().map(|(nt, prod)| (nt.to_string(), prod.unwrap_or("").to_string())).collect();
+            let rule = said.nt(&cycle[0].0);
+            let through: Vec<String> = involved.iter().map(|prod| said.prod(prod)).collect();
+            let message = format!(
+                "the grammar has a cycle: `{rule}` derives `{rule}` again through {}, so a sentence of `{rule}` has trees without number",
+                through.join(", ")
+            );
+            let help = Some(format!(
+                "a production of `{rule}` that is `{rule}` alone, or made of what derives the empty text, brings `{rule}` back to \
+                 itself: give it a token, or drop it"
+            ));
+            Some(said.error(message, &involved, vec![permissive.to_string()], help, "a production of the cycle", "another production of the cycle"))
         }
         Certificate::EmptyLanguage => {
             Some(Error::new(lowered.pos, "the grammar derives no terminal string (empty language)"))
@@ -209,11 +225,11 @@ impl Said<'_> {
     /// An item as a rule writes it.
     fn item(&self, item: &Item) -> String {
         let inner = |items: &[Item], post: &str| match items {
-            [one @ (Item::Char(_) | Item::Ref(..) | Item::Text(..) | Item::Tier(_))] => format!("{}{post}", self.item(one)),
+            [one @ (Item::Char(..) | Item::Ref(..) | Item::Text(..) | Item::Tier(_))] => format!("{}{post}", self.item(one)),
             _ => format!("( {} ){post}", self.items(items)),
         };
         match item {
-            Item::Char(c) => self.written(*c),
+            Item::Char(c, _) => self.written(*c),
             Item::Ref(name, _) => name.clone(),
             Item::Text(text, _) => format!("{text:?}"),
             Item::Tier(nt) => self.rule_of(nt).to_string(),

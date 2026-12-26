@@ -136,6 +136,15 @@ postfix), one of two productions written the same twice, and otherwise
 which productions to rewrite. A grammar no proof clears and no sentence
 of two trees refutes, a dangling `else`, says the conflict the same way,
 on both productions (`tools/refusals/examples/refuse_parser_dangling_else.rs`).
+A rule derived of itself again — `a` by `a = "again"`, by `s s` beside an
+empty `s`, by `( Id? )*` — is refused as a cycle, on the productions that
+come back: "the grammar has a cycle: `a` derives `a` again through `a → a`
+("again")". An exact terminal no `terminal` declares is refused at the
+character, "'+' names no token: say `terminal '+' = Plus;`" — `Plus` the
+token the lexer spells, where a handle is built of a lexer and a grammar
+written apart, `…` where a `grammar!` does not see the lexer — and `skip`
+or `choose` of no rule, or twice, and a lexer with no tokens are refused
+of a handle as of a macro, in the same words.
 
 A name a rule says that is no rule and no token is an error under the
 name. A `parser!` knows its lexer's tokens: "`tail` is no rule and no

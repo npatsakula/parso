@@ -1012,8 +1012,8 @@ fn seq_one(input: &mut Cursor<'_>, text: bool, items: &mut Vec<Item>) -> Result<
             let item = postfix(input, Item::Text(said, at));
             items.push(item);
         } else if input.peek_char() {
-            let (c, _) = input.char()?;
-            let item = postfix(input, Item::Char(c));
+            let (c, at) = input.char()?;
+            let item = postfix(input, Item::Char(c, at));
             items.push(item);
         } else if let Some((plus, trailing)) = peek_sep(input) {
             input.skip(1);

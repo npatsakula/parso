@@ -46,7 +46,7 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::cfg::{Ambiguity, Checked, Grammar, Sym, Tok};
+use crate::cfg::{Ambiguity, Checked, Grammar, NodeNts, Prods, Sym, Tok};
 use crate::lr::{Lowered, LrSym, Term, lower};
 use crate::re::spend;
 
@@ -108,7 +108,14 @@ pub enum NuVerdict<Ex, Pn, Nt> {
 
 /// What [`Checked::certify`](crate::cfg::Checked) established about a grammar.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Certificate<Ex, Pn, Nt> {
+pub enum Certificate<Ex, Pn, Nt, Pr> {
+    /// A nonterminal derives itself again, `a ⇒+ a`, through these
+    /// productions, each with its nonterminal: a step is a production
+    /// with the next nonterminal where all around it derives the empty
+    /// text. A sentence of it has trees without number, and no table
+    /// serves it; said first, as what no proof could clear and no
+    /// search would find.
+    Cyclic(Vec<(Nt, Option<Pr>)>),
     /// `start` derives no terminal string.
     EmptyLanguage,
     /// Proven unambiguous: canonical LR(1) tables build, and the O(n)
@@ -152,8 +159,9 @@ where
     }
 
     /// Tries to settle the grammar's ambiguity, strongest answers first:
-    /// emptiness, the LR(1) tables, the noncanonical test without and
-    /// then with lookahead, and finally a search for a counterexample.
+    /// a cycle ([`Grammar::cycle`]), emptiness, the LR(1) tables, the
+    /// noncanonical test without and then with lookahead, and finally a
+    /// search for a counterexample.
     ///
     /// Only [`Certificate::Lr1`] and [`Certificate::Noncanonical`] are
     /// proofs. A clean search is not one, which is exactly the point:
@@ -165,11 +173,98 @@ where
     /// found to
     /// [`Checked::certify`](crate::cfg::Checked::certify).
     #[cfg(test)]
-    pub fn certify(checked: &Checked<'_, Ex, Pn, Nt, Pr, Nd>) -> Certificate<Ex, Pn, Nt>
+    pub fn certify(checked: &Checked<'_, Ex, Pn, Nt, Pr, Nd>) -> Certificate<Ex, Pn, Nt, Pr>
     where
         Pn: PartialEq,
     {
         checked.certify(crate::lr::Lr::diagnose(checked).is_none())
+    }
+}
+
+/// Every nonterminal of the grammar with its productions, over the
+/// nodes in their order.
+fn prods_of<Nd: Ord, Nt: Ord, Ex, Pn, Pr>(nodes: &BTreeMap<Nd, NodeNts<Ex, Pn, Nt, Pr>>) -> impl Iterator<Item = (&Nt, &Prods<Ex, Pn, Nt, Pr>)> {
+    nodes.values().flat_map(|nts| nts.iter())
+}
+
+impl<Ex, Pn, Nt, Pr, Nd> Grammar<Ex, Pn, Nt, Pr, Nd>
+where
+    Ex: Ord + Clone,
+    Pn: Ord + Clone,
+    Nt: Ord + Clone,
+    Pr: Ord + Clone,
+    Nd: Ord + Clone,
+{
+    /// A cycle of the grammar: a nonterminal derived of itself again,
+    /// `a ⇒+ a`, as the productions it goes through, each with its
+    /// nonterminal, the first found among the nonterminals in the
+    /// grammar's order. A step is a production with the next
+    /// nonterminal where all around it derives the empty text — `a → a`
+    /// as `a → b, b → a`, and `a → a a | ε` with the other `a` nothing —
+    /// so a cycle is a sentence with trees without number, and no LR
+    /// table serves a grammar with one. `None` where there is none.
+    pub fn cycle(&self) -> Option<Vec<(Nt, Option<Pr>)>> {
+        // What derives the empty text: a production of it whose symbols
+        // all do.
+        let mut nullable: BTreeSet<&Nt> = BTreeSet::new();
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (nt, prods) in prods_of(&self.nodes) {
+                if !nullable.contains(nt)
+                    && prods.values().any(|syms| syms.iter().all(|sym| matches!(sym, Sym::NonTerm(n) if nullable.contains(n))))
+                {
+                    nullable.insert(nt);
+                    grew = true;
+                }
+            }
+        }
+        // A step from a nonterminal to one in its productions with
+        // nothing but what derives the empty text around it.
+        let mut steps: BTreeMap<&Nt, Vec<(&Nt, &Option<Pr>)>> = BTreeMap::new();
+        for (nt, prods) in prods_of(&self.nodes) {
+            for (prod, syms) in prods {
+                for (at, sym) in syms.iter().enumerate() {
+                    let Sym::NonTerm(next) = sym else { continue };
+                    let mut around = syms[..at].iter().chain(&syms[at + 1..]);
+                    if around.all(|sym| matches!(sym, Sym::NonTerm(n) if nullable.contains(n)))
+                        && !steps.get(nt).is_some_and(|took| took.contains(&(next, prod)))
+                    {
+                        steps.entry(nt).or_default().push((next, prod));
+                    }
+                }
+            }
+        }
+        // Depth first from each nonterminal, the edges taken in a path
+        // whose nonterminals are distinct; one walked whole with no
+        // cycle under it is not walked again. The path is the edges by
+        // which `from` was reached, so a step back to `from` itself is
+        // a cycle of one, and one to a nonterminal of the path the
+        // path's from there.
+        fn walk<'g, Nt: Ord, Pr: Clone>(steps: &BTreeMap<&'g Nt, Vec<(&'g Nt, &'g Option<Pr>)>>, from: &'g Nt, path: &mut Vec<(&'g Nt, &'g Option<Pr>)>, done: &mut BTreeSet<&'g Nt>) -> Option<Vec<(&'g Nt, Option<Pr>)>> {
+            let taken = |edges: &[(&'g Nt, &'g Option<Pr>)]| edges.iter().map(|(nt, prod)| (*nt, (**prod).clone())).collect::<Vec<(&'g Nt, Option<Pr>)>>();
+            for (next, prod) in steps.get(from).into_iter().flatten() {
+                if next == &from {
+                    return Some(taken(&[(from, *prod)]));
+                }
+                if let Some(at) = path.iter().position(|(nt, _)| *nt == *next) {
+                    path.push((from, *prod));
+                    return Some(taken(&path[at..]));
+                }
+                if done.contains(*next) {
+                    continue;
+                }
+                path.push((from, *prod));
+                if let Some(cycle) = walk(steps, next, path, done) {
+                    return Some(cycle);
+                }
+                path.pop();
+            }
+            done.insert(from);
+            None
+        }
+        let (mut path, mut done) = (Vec::new(), BTreeSet::new());
+        self.all_nts().into_iter().find_map(|nt| walk(&steps, nt, &mut path, &mut done)).map(|cycle| cycle.into_iter().map(|(nt, prod)| (nt.clone(), prod)).collect())
     }
 }
 
@@ -184,12 +279,15 @@ where
     /// The certificate of a grammar whose LR(1) construction was
     /// run already, by the caller that keeps the tables: `lr1` is
     /// whether it gave them.
-    pub fn certify(&self, lr1: bool) -> Certificate<Ex, Pn, Nt>
+    pub fn certify(&self, lr1: bool) -> Certificate<Ex, Pn, Nt, Pr>
     where
         Pn: PartialEq,
     {
         let grammar = self.grammar();
         let start = self.start();
+        if let Some(cycle) = grammar.cycle() {
+            return Certificate::Cyclic(cycle);
+        }
         if grammar.language_is_empty(start) {
             return Certificate::EmptyLanguage;
         }
@@ -814,6 +912,34 @@ mod tests {
         let cycle = g(&[("S", &[]), ("S", &["S", "S"])]);
         assert!(!proven(&cycle, 0));
         assert!(!proven(&cycle, 1));
+    }
+
+    /// A cycle is certified as one, before the rest of the ladder: a
+    /// rule that is itself through an empty production, `S → S S | ε`,
+    /// and through another rule — the productions it goes through; a
+    /// rule that only recurses after a token is none, nor is a node's
+    /// round of links with text between.
+    #[test]
+    fn a_cycle_is_certified_as_one() {
+        let again = g(&[("S", &[]), ("S", &["S", "S"])]);
+        let through = vec![("S", Some("p2".to_string()))];
+        assert_eq!(again.cycle(), Some(through.clone()));
+        assert_eq!(Grammar::certify(&again.checked(&"S").unwrap()), Certificate::Cyclic(through));
+        let round = g(&[("S", &["A"]), ("A", &["S"]), ("A", &["a"])]);
+        // From the first nonterminal of the grammar's order, `A` before `S`.
+        assert_eq!(round.cycle(), Some(vec![("A", Some("p1".to_string())), ("S", Some("p1".to_string()))]));
+        assert_eq!(g(&[("S", &["a"]), ("S", &["S", "a"])]).cycle(), None);
+        assert_eq!(g(&[("S", &["A"]), ("A", &[]), ("A", &["a", "A"])]).cycle(), None);
+        let linked = G::from_prods([
+            ("X", "X", Some("x".to_string()), vec![Sym::Exact("x")]),
+            ("A", "A1", Some("0".to_string()), vec![Sym::NonTerm("X")]),
+            ("A", "A1", None, vec![Sym::Exact("("), Sym::NonTerm("A0"), Sym::Exact(")")]),
+            ("A", "A0", None, vec![Sym::NonTerm("A1")]),
+            ("A", "A0", Some("1".to_string()), vec![Sym::NonTerm("A1"), Sym::Exact("->"), Sym::NonTerm("A0")]),
+        ])
+        .unwrap();
+        assert_eq!(linked.cycle(), None);
+        assert_eq!(Grammar::certify(&linked.checked(&"A0").unwrap()), Certificate::Lr1);
     }
 
     // ---- the certificate ladder ----

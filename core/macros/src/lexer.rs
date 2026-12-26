@@ -144,9 +144,9 @@ impl LexerSource {
     /// What the expansion reads, of the lexer lowered.
     pub(crate) fn input(self) -> syn::Result<LexerInput> {
         let LexerSource { overrides, vis, name, model, spans } = self;
-        if model.tokens.is_empty() {
-            return Err(syn::Error::new(name.span(), "the lexer has no tokens"));
-        }
+        // Lowered, and so refused for what any lexer is: no tokens, a
+        // name nothing gave, a mode twice — in `parso-dsl`'s words, as a
+        // lexer built while a program runs is.
         let lowered = model.lower().map_err(|e| spans.error(&e))?;
         Ok(LexerInput {
             overrides,

@@ -9,7 +9,9 @@ use std::collections::BTreeSet;
 /// One element of a production, sugar and all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
-    Char(char),
+    /// A character of a rule, which a `terminal` declares a token of:
+    /// where it stands, which is where a refusal of it stands.
+    Char(char, At),
     /// A rule or a token, by its name.
     Ref(String, At),
     /// Text a rule of a parser says as itself, `"+"`, `"true"`: only a
@@ -261,7 +263,7 @@ fn name_tiers(items: &mut [Item], named: &[(String, String)]) {
                     *item = Item::Tier(nt.clone());
                 }
             }
-            Item::Char(_) | Item::Tier(_) | Item::Text(..) => {}
+            Item::Char(..) | Item::Tier(_) | Item::Text(..) => {}
             Item::Opt(inner) | Item::Rep { items: inner, .. } => name_tiers(inner, named),
             Item::Group(alts) => alts.iter_mut().for_each(|alt| name_tiers(&mut alt.items, named)),
             Item::Sep { item, sep, .. } => {
@@ -323,7 +325,7 @@ fn check_names(items: &[Item], own: bool) -> Result<(), Error> {
                 }
                 check_names(std::slice::from_ref(&**inner), false)?;
             }
-            Item::Char(_) | Item::Ref(..) | Item::Text(..) | Item::Tier(_) => {}
+            Item::Char(..) | Item::Ref(..) | Item::Text(..) | Item::Tier(_) => {}
             Item::Opt(inner) | Item::Rep { items: inner, .. } => check_names(inner, false)?,
             Item::Sep { item, sep, .. } => {
                 check_names(item, false)?;
@@ -387,7 +389,7 @@ impl Lowering<'_> {
                 Item::Named(_, inner) => {
                     syms.extend(self.seq(std::slice::from_ref(&**inner), rule, owner));
                 }
-                Item::Char(c) => syms.push(Sym::Exact(*c)),
+                Item::Char(c, _) => syms.push(Sym::Exact(*c)),
                 Item::Tier(nt) => syms.push(Sym::NonTerm(nt.clone())),
                 Item::Text(text, _) => unreachable!("{text:?} in a grammar: `lower` refuses it"),
                 Item::Ref(name, _) => {
@@ -527,7 +529,7 @@ impl Grammar {
         fn first<'i>(items: &'i [Item], bad: &dyn Fn(&str) -> bool) -> Option<(&'i str, At)> {
             items.iter().find_map(|item| match item {
                 Item::Ref(name, pos) if bad(name) => Some((name.as_str(), *pos)),
-                Item::Ref(..) | Item::Char(_) | Item::Text(..) | Item::Tier(_) => None,
+                Item::Ref(..) | Item::Char(..) | Item::Text(..) | Item::Tier(_) => None,
                 Item::Opt(inner) | Item::Rep { items: inner, .. } => first(inner, bad),
                 Item::Group(alts) => alts.iter().find_map(|alt| first(&alt.items, bad)),
                 Item::Sep { item, sep, .. } => first(item, bad).or_else(|| first(sep, bad)),
@@ -544,6 +546,28 @@ impl Grammar {
         }
         let named = self.terminals.iter().map(|terminal| &terminal.token).chain(&self.ignores);
         named.into_iter().find(|n| !tokens.contains(&n.name)).map(|n| Error::new(n.pos, format!("`{}` is no token of the lexer", n.name)))
+    }
+
+    /// The first exact terminal of the rules no `terminal` declares,
+    /// and where it is written: what the bridge is held to where it is
+    /// strict ([`lower`](Self::lower)), and a grammar written apart
+    /// from its lexer always, an exact character being tied to a token
+    /// of the lexer by a `terminal` alone. What is said of it is
+    /// [`names_no_token`].
+    pub fn undeclared(&self) -> Option<(char, At)> {
+        fn first(items: &[Item], declared: &BTreeSet<char>) -> Option<(char, At)> {
+            items.iter().find_map(|item| match item {
+                Item::Char(c, at) if !declared.contains(c) => Some((*c, *at)),
+                Item::Char(..) | Item::Ref(..) | Item::Text(..) | Item::Tier(_) => None,
+                Item::Opt(inner) | Item::Rep { items: inner, .. } => first(inner, declared),
+                Item::Group(alts) => alts.iter().find_map(|alt| first(&alt.items, declared)),
+                Item::Sep { item, sep, .. } => first(item, declared).or_else(|| first(sep, declared)),
+                Item::Named(_, inner) => first(std::slice::from_ref(&**inner), declared),
+            })
+        }
+        let declared: BTreeSet<char> = self.terminals.iter().map(|t| t.exact).collect();
+        let mut alts = self.rules.iter().flat_map(|rule| rule.tiers.iter().flat_map(|tier| &tier.alts).chain(&rule.alts));
+        alts.find_map(|alt| first(&alt.items, &declared))
     }
 
     /// The rules with their tiers made nonterminals. Tiers stand
@@ -634,7 +658,7 @@ impl Grammar {
         fn text(items: &[Item]) -> Option<At> {
             items.iter().find_map(|item| match item {
                 Item::Text(_, pos) => Some(*pos),
-                Item::Char(_) | Item::Ref(..) | Item::Tier(_) => None,
+                Item::Char(..) | Item::Ref(..) | Item::Tier(_) => None,
                 Item::Opt(inner) | Item::Rep { items: inner, .. } => text(inner),
                 Item::Group(alts) => alts.iter().find_map(|alt| text(&alt.items)),
                 Item::Sep { item, sep, .. } => text(item).or_else(|| text(sep)),
@@ -674,6 +698,18 @@ impl Grammar {
         }
         if !rule_names.contains(&start.name) {
             return Err(Error::new(start.pos, "start names no rule"));
+        }
+        // What the macros are asked of rules, here for a handle too:
+        // `skip` and `choose` name a rule, each once under its word.
+        let mut declared: Vec<(&str, &str)> = Vec::new();
+        for (what, named) in self.skips.iter().map(|named| ("skip", named)).chain(self.chooses.iter().map(|named| ("choose", named))) {
+            if !rule_names.contains(&named.name) {
+                return Err(Error::new(named.pos, format!("`{what} {name}`: no such rule", name = named.name)));
+            }
+            if declared.contains(&(what, named.name.as_str())) {
+                return Err(Error::new(named.pos, format!("`{what} {name}` is declared twice", name = named.name)));
+            }
+            declared.push((what, &named.name));
         }
 
         // ---- the scanner↔parser bridge (C1's syntactic half) --------
@@ -775,11 +811,10 @@ impl Grammar {
         }
 
         // The bridge's vocabulary checks (still presence-gated): every
-        // exact char the rules use is declared, every declaration is
-        // used, and a variant cannot be both an exact terminal and a
-        // payload.
+        // exact char the rules use is declared, at the char, every
+        // declaration is used, and a variant cannot be both an exact
+        // terminal and a payload.
         if strict_bridge {
-            let declared: BTreeSet<char> = self.terminals.iter().map(|t| t.exact).collect();
             let used: BTreeSet<char> = rows
                 .iter()
                 .flat_map(|(_, _, _, syms)| syms.iter())
@@ -788,16 +823,8 @@ impl Grammar {
                     _ => None,
                 })
                 .collect();
-            for c in &used {
-                if !declared.contains(c) {
-                    return Err(Error::new(
-                        self.pos,
-                        format!(
-                            "the grammar uses '{c}' but no `terminal '{c}' = …;` declares it — closure \
-                             discipline is on: declare every exact terminal",
-                        ),
-                    ));
-                }
+            if let Some((c, at)) = self.undeclared() {
+                return Err(Error::new(at, names_no_token(c, None)));
             }
             for Terminal { exact: c, token } in &self.terminals {
                 let id = &token.name;
@@ -828,6 +855,16 @@ impl Grammar {
             sugar,
             fields,
         })
+    }
+}
+
+/// What is said of an exact terminal no `terminal` declares: the
+/// character, and the token to say — the lexer's that spells it where
+/// one is known to the one refusing, `…` where none is.
+pub fn names_no_token(c: char, token: Option<&str>) -> String {
+    match token {
+        Some(token) => format!("'{c}' names no token: say `terminal '{c}' = {token};`"),
+        None => format!("'{c}' names no token: say `terminal '{c}' = …;`"),
     }
 }
 
@@ -880,7 +917,7 @@ pub struct Proven<'a> {
     /// proof and table here is of.
     grammar: parso_core::cfg::Grammar<char, &'a str, &'a str, &'a str, &'a str>,
     start: &'a str,
-    pub certificate: Certificate<char, &'a str, &'a str>,
+    pub certificate: Certificate<char, &'a str, &'a str, &'a str>,
     construction: Construction<'a>,
 }
 
@@ -892,7 +929,7 @@ pub struct Unproven<'a> {
     /// The refusal.
     pub error: Error,
     /// What was established: `None` where the grammar did not build.
-    pub certificate: Option<Certificate<char, &'a str, &'a str>>,
+    pub certificate: Option<Certificate<char, &'a str, &'a str, &'a str>>,
     construction: Construction<'a>,
 }
 

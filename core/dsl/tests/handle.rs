@@ -340,6 +340,64 @@ fn an_extension_is_refused() {
     assert_eq!(refused.to_string(), "the parser extended is refused: a handle of a lexer and a grammar written apart is not extended");
 }
 
+/// A grammar written apart from its lexer is refused as `grammar!`
+/// refuses it, in the same words and at the same places: an exact
+/// terminal no `terminal` declares, at the character, naming the token
+/// the lexer spells as it; a rule derived of itself again, as a cycle,
+/// at the productions that come back; `skip` of no rule, and twice; and
+/// a lexer with no tokens.
+#[test]
+fn a_grammar_apart_is_refused_as_the_macro_refuses_it() {
+    let lexer = "T { ws = [' ']; Plus = \"+\"; A = \"a\"; }";
+    let apart = |grammar: &str| {
+        Handle::from_parts(&parso_dsl::parser::Tokens::Text(text::lexer(lexer).unwrap()), &text::grammar(grammar).unwrap())
+    };
+    // The refusal, and the text it stands at.
+    let said = |grammar: &str| match apart(grammar) {
+        Ok(_) => panic!("taken: {grammar}"),
+        Err(error) => {
+            let at = grammar[error.at.at as usize..][..5].to_string();
+            (error, at)
+        }
+    };
+    let (refused, at) = said("g { start s; tokens T; rule s { A '+' A = \"add\" } }");
+    assert_eq!(refused.message, "'+' names no token: say `terminal '+' = Plus;`");
+    assert_eq!(at, "'+' A");
+    assert!(apart("g { start s; tokens T; terminal '+' = Plus; rule s { A '+' A = \"add\" } }").is_ok());
+    // The macro's words too, where the lexer spells no token as it.
+    let (refused, at) = said("g { start s; tokens T; terminal '+' = Plus; rule s { A '-' A = \"sub\" } }");
+    assert_eq!(refused.message, "'-' names no token: say `terminal '-' = …;`");
+    assert_eq!(at, "'-' A");
+
+    // A rule that is itself through nothing: a cycle, not a grammar no
+    // proof clears.
+    let (refused, at) = said("g { start s; tokens T; rule s { s = \"again\", A = \"a\" } }");
+    assert_eq!(
+        refused.message,
+        "the grammar has a cycle: `s` derives `s` again through `s → s` (\"again\"), so a sentence of `s` has trees without number"
+    );
+    assert_eq!(at, "\"agai");
+    assert_eq!(refused.label, "a production of the cycle: `s → s` (\"again\")");
+    assert_eq!(refused.labels, []);
+    assert_eq!(refused.help.as_deref(), Some("a production of `s` that is `s` alone, or made of what derives the empty text, brings `s` back to itself: give it a token, or drop it"));
+    // Through an empty production, `s → s s | ε`; through the sugar, `s?`,
+    // as the item it is written as.
+    let (refused, _) = said("g { start s; tokens T; rule s { s s = \"two\", = \"none\" } }");
+    assert!(refused.message.contains("cycle") && refused.message.contains("`s → s s` (\"two\")"), "{refused}");
+    let (refused, _) = said("g { start s; tokens T; rule s { s? = \"opt\", A = \"a\" } }");
+    assert!(refused.message.contains("`s → s?` (\"opt\"), `s? → s`"), "{refused}");
+
+    let (refused, at) = said("g { start s; tokens T; skip f; rule s { A = \"a\" } }");
+    assert_eq!((refused.message.as_str(), at.as_str()), ("`skip f`: no such rule", "f; ru"));
+    let (refused, _) = said("g { start s; tokens T; skip s; skip s; rule s { A = \"a\" } }");
+    assert_eq!(refused.message, "`skip s` is declared twice");
+    let (refused, _) = said("g { start s; tokens T; choose s, s; rule s { A = \"a\" } }");
+    assert_eq!(refused.message, "`choose s` is declared twice");
+    // A lexer with no tokens, at its name.
+    let Err(refused) = text::lexer("T { ws = [' ']; }").unwrap().lower() else { panic!("taken") };
+    assert_eq!((refused.at.at, refused.message.as_str()), (0, "the lexer has no tokens"));
+}
+
 /// Tokens printed back to the text that lexes to them: a mode's
 /// separator between them, a keyword spelled as a name refused (`None`),
 /// a text of another kind and a kind past the last too.

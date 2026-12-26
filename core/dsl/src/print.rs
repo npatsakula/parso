@@ -296,7 +296,7 @@ fn items(items: &[Item], out: &mut String) {
             out.push(' ');
         }
         match item {
-            Item::Char(c) => write!(out, "{c:?}").unwrap(),
+            Item::Char(c, _) => write!(out, "{c:?}").unwrap(),
             Item::Text(text, _) => write!(out, "{text:?}").unwrap(),
             Item::Ref(name, _) => out.push_str(name),
             // No rule can say a tier but by its name, which a model has.

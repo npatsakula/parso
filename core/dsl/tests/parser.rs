@@ -51,7 +51,7 @@ fn text_is_a_token_a_terminal_and_a_label() {
     assert_eq!(grammar.labels, words(&[('+', "'+'"), ('-', "a minus"), ('\u{e002}', "'true'"), ('1', "'1'")]));
     assert_eq!(grammar.token_labels, [("Num".to_string(), "a number".to_string())]);
     assert_eq!(halves.spelling, words(&[('+', "'+'"), ('-', "'-'"), ('\u{e002}', "'true'"), ('1', "'1'")]));
-    let (c, r) = (Item::Char, |name: &str| Item::Ref(name.to_string(), At { at: 0, source: 0 }));
+    let (c, r) = (|c: char| Item::Char(c, At { at: 0, source: 0 }), |name: &str| Item::Ref(name.to_string(), At { at: 0, source: 0 }));
     let rows: Vec<&Vec<Item>> = grammar.rules[0].alts.iter().map(|alt| &alt.items).collect();
     assert_eq!(rows, [&vec![r("e"), c('+'), r("e")], &vec![c('-'), r("e")], &vec![c('\u{e002}'), c('+'), c('-'), c('1')], &vec![r("Num")]]);
 

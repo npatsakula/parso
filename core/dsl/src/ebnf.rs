@@ -91,7 +91,7 @@ fn items(items: &[Item], own: Option<(&str, &str, &str)>, out: &mut String) {
         }
         // One thing under a postfix stands bare; more are in parentheses.
         let group = |inner: &[Item], out: &mut String| match inner {
-            [Item::Char(_) | Item::Text(..) | Item::Ref(..) | Item::Tier(_) | Item::Group(_) | Item::Named(..)] => self::items(inner, None, out),
+            [Item::Char(..) | Item::Text(..) | Item::Ref(..) | Item::Tier(_) | Item::Group(_) | Item::Named(..)] => self::items(inner, None, out),
             _ => {
                 out.push('(');
                 self::items(inner, None, out);
@@ -100,7 +100,7 @@ fn items(items: &[Item], own: Option<(&str, &str, &str)>, out: &mut String) {
         };
         // A name is the tree's, not the language's.
         match item.unnamed() {
-            Item::Char(c) => quoted(&c.to_string(), out),
+            Item::Char(c, _) => quoted(&c.to_string(), out),
             Item::Text(text, _) => quoted(text, out),
             Item::Ref(name, _) => match own {
                 Some((rule, first, _)) if name == rule && i == 0 && items.len() > 1 => out.push_str(first),

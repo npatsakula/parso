@@ -3,6 +3,12 @@
 
 use parso_dsl::lexer::{Built, Lexer};
 use parso_dsl::text;
+use parso_dsl::At;
+
+/// Where `needle` first stands in `src`.
+fn place(src: &str, needle: &str) -> u32 {
+    src.find(needle).unwrap() as u32
+}
 
 fn read(src: &str) -> Lexer {
     text::lexer(src).unwrap()
@@ -63,10 +69,16 @@ fn keywords_are_taken_out_of_the_tokens_that_match_them() {
 }
 
 /// A refusal is under the later of the two tokens it is about, by their
-/// names.
+/// names, and marks the earlier too, where it is declared.
 #[test]
 fn a_refusal_names_its_tokens_and_stands_at_the_later() {
-    let (at, message) = said(r#"T { ws = [' ']; Let = "let"; Id = ['a'..='z']+; }"#);
+    let src = r#"T { ws = [' ']; Let = "let"; Id = ['a'..='z']+; }"#;
+    let e = read(src).lower().unwrap().build().map(|_| ()).unwrap_err();
+    assert!(src[e.at.at as usize..].starts_with("Id = "), "{}", e.at.at);
+    assert_eq!(e.labels.len(), 1, "{e}");
+    assert!(src[e.labels[0].0.at as usize..].starts_with("Let = "), "{e}");
+    assert_eq!(e.labels[0].1, "`Let` matches `let` too");
+    let (at, message) = said(src);
     assert!(at.starts_with("Id = "), "{at}");
     assert!(message.starts_with("the lexer fails construction: tokens `Let` and `Id` both match `let`"), "{message}");
     // In a mode, by the mode's name and the tokens' — before, by numbers
@@ -78,9 +90,17 @@ fn a_refusal_names_its_tokens_and_stands_at_the_later() {
     let (at, message) = said(r#"T { ws = [' ']; Id = ['a'..='z']+; Pad = '-'*; }"#);
     assert!(at.starts_with("Pad = "), "{at}");
     assert!(message.contains("token `Pad` matches the empty text"), "{message}");
-    // The text a token printed and whitespace become, read as another.
-    let (_, message) = said(r#"T { ws = [' ']; A = "a"; Ab = "a b"; }"#);
-    assert!(message.ends_with(": `a b` is read as one `Ab`"), "{message}");
+    // The text a token printed and whitespace become, read as another;
+    // the earlier token marked too.
+    let e = read(r#"T { ws = [' ']; A = "a"; Ab = "a b"; }"#).lower().unwrap().build().map(|_| ()).unwrap_err();
+    assert!(e.message.ends_with(": `a b` is read as one `Ab`"), "{e}");
+    assert_eq!(e.labels, [((At { at: place(r#"T { ws = [' ']; A = "a""#, "A ="), source: 0 }).into(), "`A` with whitespace after it begins `Ab`".to_string())]);
+    // Across a transition: the separator is the mode entered after the
+    // shorter token's, not the longer token's own, and the text both
+    // would read as is shown of it.
+    let (at, message) = said(r#"T { ws = ['\t']; A = "a" => push n; B = "a c"; mode n { ws = [' ']; C = "c"; } }"#);
+    assert!(at.starts_with("B = "), "{at}");
+    assert_eq!(message, "the lexer fails construction: token `A` with whitespace after it can be read as the start of token `B`: `a c` is read as one `B`");
     let (at, message) = said(r#"T { ws = "  "; Id = ['a'..='z']+; }"#);
     assert!(at.starts_with(r#""  ";"#), "{at}");
     assert_eq!(message, "`ws` must be a plain character set (literals, classes, `|`)");
