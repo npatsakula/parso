@@ -458,23 +458,9 @@ fn to_tokens(expr: &Expr, runtime: &TokenStream2) -> TokenStream2 {
     }
 }
 
-/// The whitespace-skip emission: the plain table loop. Two guarded
-/// kernel shapes were MEASURED OUT on real documents (the receipts in
-/// BENCHMARKS.md): a per-gap call for the 2–6 byte indents loses to
-/// the loop it replaces, and even one hoisted guard branch per gap —
-/// the minimal possible guard — costs ~5% of lex, because the kernels
-/// never engage on real gap shapes (json 0–1 bytes, xml 2–6: both
-/// under every vector width). This is the survey's regime boundary
-/// verbatim: the ws skip's win is architectural (classify-once, where
-/// the skip stops existing), not a guarded kernel. `first_not_in_set`
-/// stays in the scan stratum for that rung. Re-screened over shuffled layouts
-/// with a head of 2 and 8 bytes before the kernel: `structural` loses on most real
-/// documents, up to 60%.
-fn ws_skip_code(
-    _runtime: &TokenStream2,
-    _ws_all_ascii: bool,
-    pos: TokenStream2,
-) -> TokenStream2 {
+/// The loop past whitespace, by the table `WS`. Guarded kernels lost to
+/// it on real gaps, which are a few bytes (the receipts in BENCHMARKS.md).
+fn ws_skip_code(pos: TokenStream2) -> TokenStream2 {
     quote! {
         while #pos < bytes.len() && WS[bytes[#pos] as usize] {
             #pos += 1;
@@ -737,9 +723,9 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     };
     let ws_set_len = ws_set.len();
     let pull_ws_skip =
-        ws_skip_code(&runtime, ws_all_ascii, quote! { *pos });
+        ws_skip_code(quote! { *pos });
     let structural_ws_skip =
-        ws_skip_code(&runtime, ws_all_ascii, quote! { i });
+        ws_skip_code(quote! { i });
 
     // -----------------------------------------------------------------
     // The scanner: the mode's automaton printed as code, a token where
@@ -1211,7 +1197,7 @@ fn moded_structural_code(
         let site = ModeSite { runtime, mode: m, first_kind: mode.first_kind() as u8, leaves };
         let token = ir_arms::token(a, &site, budget)?;
         let ws_table = mode.whitespace();
-        let ws_skip = ws_table.iter().any(|ws| *ws).then(|| ws_skip_code(runtime, true, quote! { i }));
+        let ws_skip = ws_table.iter().any(|ws| *ws).then(|| ws_skip_code(quote! { i }));
         let leave_table: Vec<bool> =
             (0..256usize).map(|k| leaves.get(k).copied().unwrap_or(false)).collect();
         let f = format_ident!("__mode_{}", m);
@@ -2040,9 +2026,8 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
 
     // Emission.
     let module = Ident::new(&parsed.name.to_string().to_lowercase(), parsed.name.span());
-    let row_code = rows.iter().map(|(node, nt, prod, syms)| {
-        // node == nt by construction (see the vocabulary note)
-        let _ = node;
+    // A row's node is its nonterminal, by construction (see the vocabulary note).
+    let row_code = rows.iter().map(|(_, nt, prod, syms)| {
         let nv = node_of(nt);
         let sym_code = syms.iter().map(|s| match s {
             Sym::Exact(c) => quote! { #runtime::cfg::Sym::Exact(#c) },
@@ -2120,10 +2105,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     // kinds are the same named ABI); the whole mapping is proved
     // closed at RUNTIME construction (parso_core::compat::Bridge)
     // — the macro links names, the runtime proves values.
-    let (bridge_tables, bridge_markers): (
-        Vec<TokenStream2>,
-        Vec<TokenStream2>,
-    ) = if strict_bridge {
+    let bridge_tables: Vec<TokenStream2> = if strict_bridge {
         // payload terminals in first-use order, then the declared
         // exacts — order is not semantic (the runtime bridge is
         // kind-indexed), only determinism is
@@ -2165,8 +2147,6 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                 [#(#kind_exprs),*]
             };
         }];
-        // The terminals are asked of the lexer with the rest.
-        let markers = Vec::new();
         if dump {
             eprintln!(
                 "grammar {}: {} terminals linked ({} payload, {} \
@@ -2178,9 +2158,9 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                 parsed.terminals.len(),
             );
         }
-        (tables, markers)
+        tables
     } else {
-        (Vec::new(), Vec::new())
+        Vec::new()
     };
 
     // ---- the direct-coded tier: the LR(1) tables as code, over the
@@ -2533,7 +2513,6 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
 
             #(#bridge_tables)*
 
-            #(#bridge_markers)*
 
             #direct_tier
             #descent_tier

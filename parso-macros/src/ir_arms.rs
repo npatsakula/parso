@@ -39,7 +39,7 @@ pub(crate) enum Kind {
     /// Known as the code is written.
     Is(usize),
     /// An expression of it, a `u8`, one of the kinds of a class.
-    In(TokenStream2, #[allow(dead_code)] usize),
+    In(TokenStream2, usize),
     /// An expression of it, any of the mode's.
     Any(TokenStream2),
 }
@@ -517,7 +517,7 @@ impl Printer<'_> {
     /// A table of the code's, one for all that are the same.
     fn table(&self, table: Vec<u8>, flags: bool) -> proc_macro2::Ident {
         let mut tables = self.tables.borrow_mut();
-        let at = tables.iter().position(|have| *have == (table.clone(), flags)).unwrap_or_else(|| {
+        let at = tables.iter().position(|have| have.0 == table && have.1 == flags).unwrap_or_else(|| {
             tables.push((table, flags));
             tables.len() - 1
         });

@@ -200,31 +200,30 @@ pub(super) fn direct_lr(
     // by the row of actions it stopped in. So a step is two loads one
     // after the other, the action and the goto, where a state's
     // number would be looked up for its rows each time.
-    fn rows(states: usize, width: usize, cell: &dyn Fn(usize, usize) -> u32) -> (Vec<u32>, Vec<u32>, Vec<usize>) {
+    fn rows(states: usize, width: usize, cell: &dyn Fn(usize, usize) -> u32) -> (Vec<u32>, Vec<usize>) {
         let mut seen: std::collections::BTreeMap<Vec<u32>, u32> = std::collections::BTreeMap::new();
-        let (mut of_state, mut cells, mut first) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut of_state, mut first) = (Vec::new(), Vec::new());
         for s in 0..states {
             let row: Vec<u32> = (0..width).map(|c| cell(s, c)).collect();
             let next = seen.len() as u32;
-            let at = *seen.entry(row.clone()).or_insert_with(|| {
-                cells.extend(row);
+            let at = *seen.entry(row).or_insert_with(|| {
                 first.push(s);
                 next
             });
             of_state.push(at);
         }
-        (of_state, cells, first)
+        (of_state, first)
     }
     let (cols, nts) = (plan.cols(), plan.nonterminals());
     // The rows by what a cell is of: its kind and where it leads, the
     // rows it leads to filled in once both are numbered.
-    let (action_row, _, action_first) = rows(states, cols, &|s, c| match plan.action(s, c) {
+    let (action_row, action_first) = rows(states, cols, &|s, c| match plan.action(s, c) {
         Action::Error => 0,
         Action::Shift(next) => 1 | (next << 2),
         Action::Reduce(r) => 2 | (r << 2),
         Action::Accept => 3,
     });
-    let (goto_row, _, goto_first) = rows(states, nts, &|s, nt| plan.goto(s, nt).map_or(u32::MAX, |next| next));
+    let (goto_row, goto_first) = rows(states, nts, &|s, nt| plan.goto(s, nt).map_or(u32::MAX, |next| next));
     let longest = (0..plan.rules()).map(|r| plan.rule_len(r)).max().unwrap_or(0);
     if action_first.len() >= 1 << 14 || goto_first.len() >= 1 << 14 || longest >= 1 << 6 || nts >= 1 << 10 || plan.rules() >= 1 << 14 {
         return None;
