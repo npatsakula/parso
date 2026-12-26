@@ -99,3 +99,22 @@ struct ValidateWith {
     #[parso(with = m, validate = m::check)]
     a: i64,
 }
+
+// A `Vec` in scope that is not std's, spelt as std's one segment: a
+// derive cannot tell it from std's by its spelling, so it inlines
+// std's read and write for it, and the compiler says the mismatch at
+// the field — the read's built `::std::vec::Vec`, the write's pinned
+// `&::std::vec::Vec<_>`.
+mod imported {
+    use parso::json::{ReadJson, WriteJson};
+
+    mod namesake {
+        pub struct Vec<T>(::std::vec::Vec<T>);
+    }
+    use namesake::Vec;
+
+    #[derive(ReadJson, WriteJson)]
+    struct ImportedVec {
+        a: Vec<u8>,
+    }
+}

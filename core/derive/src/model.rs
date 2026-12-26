@@ -1020,8 +1020,18 @@ fn default_expr() -> syn::Expr {
 
 // ---- the model -------------------------------------------------------
 
-/// `Wrapper<Inner>` for the named wrapper, as the type spells it.
+/// `Wrapper<Inner>` for the named wrapper, as the type spells it. A
+/// type held through a `$t:ty`, or written parenthesized, is a
+/// `Group` or a `Paren` around what it spells, and is peeled to it.
 pub fn inside<'t>(ty: &'t syn::Type, wrapper: &str) -> Option<&'t syn::Type> {
+    let mut ty = ty;
+    loop {
+        ty = match ty {
+            syn::Type::Group(g) => &g.elem,
+            syn::Type::Paren(p) => &p.elem,
+            _ => break,
+        };
+    }
     if let syn::Type::Path(p) = ty
         && let Some(seg) = p.path.segments.last()
         && seg.ident == wrapper

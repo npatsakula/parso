@@ -6,7 +6,7 @@
 use parso_json::read;
 // the trait methods ride the core protocol now — the defining trait
 // must be in scope for calls on the concrete sources
-use parso_json::{Json, ReadJson};
+use parso_json::{Json, ReadJson, WriteJson};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, PartialEq, ReadJson, Deserialize)]
@@ -2096,4 +2096,103 @@ fn a_tag_found_last_charges_its_reread() {
     assert_eq!(read::<Node>(&nest(126)).unwrap(), want);
     let e = deep(2000).unwrap_err();
     assert!(matches!(e.kind(), parso_json::ErrorKind::Limit { .. }), "{e}");
+}
+
+
+/// A namesake of a std type goes by its own impls: the derive inlines
+/// a read and a write only for what is spelt as std's — one segment
+/// or a path under `std`/`core`/`alloc`, with std's arguments — so
+/// `my::String` (a namesake's path), `my::Vec<u8, 4>` (a namesake's
+/// arguments) and `Cow<'a, [u32]>` (not the `Cow<'_, str>` a string
+/// is read and written as) are read and written by their own impls,
+/// and a type held through a `$t:ty`, which arrives a `Group`, is
+/// looked through: the `Option<u8>` so held is the `Option` written
+/// out is, absent `None` and a `None` left out. The parent took the
+/// namesakes through std's inline code — `my::String` read as
+/// std's, an E0308 at the field; `my::Vec<u8, 4>` panicked on its
+/// arguments; `Cow<'a, [u32]>` written as a string, an E0308 at
+/// `write_json_string` — and held the `Option` required (a missing
+/// field) and its `None` written as `null`.
+#[test]
+fn a_namesake_of_a_std_type_goes_by_its_own_impls() {
+    mod my {
+        use parso_json::{Error, Json, Read, Write};
+
+        #[derive(Debug, PartialEq)]
+        pub struct String(pub ::std::string::String);
+
+        impl<'i> Read<'i, Json> for String {
+            fn read(cur: &mut parso_json::Reader<'i>) -> Result<Self, Error> {
+                <::std::string::String as Read<'i, Json>>::read(cur).map(Self)
+            }
+        }
+
+        impl Write<Json> for String {
+            fn write(&self, out: &mut ::std::string::String) -> Result<(), Error> {
+                <::std::string::String as Write<Json>>::write(&self.0, out)
+            }
+        }
+
+        #[derive(Debug, PartialEq)]
+        pub struct Vec<T, const N: usize>(pub [T; N]);
+
+        impl<'i, T: Read<'i, Json>, const N: usize> Read<'i, Json> for Vec<T, N> {
+            fn read(cur: &mut parso_json::Reader<'i>) -> Result<Self, Error> {
+                <[T; N] as Read<'i, Json>>::read(cur).map(Self)
+            }
+        }
+
+        impl<T: Write<Json>, const N: usize> Write<Json> for Vec<T, N> {
+            fn write(&self, out: &mut ::std::string::String) -> Result<(), Error> {
+                <[T; N] as Write<Json>>::write(&self.0, out)
+            }
+        }
+    }
+
+    // `my::String` and `my::Vec<u8, 4>`: their own impls, not std's
+    // inline paths.
+    #[derive(Debug, PartialEq, ReadJson, WriteJson)]
+    struct Namesake {
+        a: my::String,
+    }
+    let doc = r#"{"a": "hi"}"#;
+    let n = read::<Namesake>(doc).unwrap();
+    assert_eq!(n, Namesake { a: my::String("hi".into()) });
+    assert_eq!(parso_json::write(&n).unwrap(), r#"{"a":"hi"}"#);
+
+    #[derive(Debug, PartialEq, ReadJson, WriteJson)]
+    struct Namesakes {
+        b: my::Vec<u8, 4>,
+    }
+    let doc = r#"{"b": [1, 2, 3, 4]}"#;
+    let m = read::<Namesakes>(doc).unwrap();
+    assert_eq!(m, Namesakes { b: my::Vec([1, 2, 3, 4]) });
+    assert_eq!(parso_json::write(&m).unwrap(), r#"{"b":[1,2,3,4]}"#);
+    // the namesake's own refusal, its arity, not std's
+    assert!(read::<Namesakes>(r#"{"b": [1, 2, 3]}"#).unwrap_err().to_string().contains("expected 4 items, found 3"));
+
+    // `Cow<'a, [u32]>` is written by its own impl: the array it holds.
+    #[derive(Debug, PartialEq, WriteJson)]
+    struct CowArray<'a> {
+        c: ::std::borrow::Cow<'a, [u32]>,
+    }
+    let w = CowArray { c: ::std::borrow::Cow::Borrowed(&[1u32, 2, 3]) };
+    assert_eq!(parso_json::write(&w).unwrap(), r#"{"c":[1,2,3]}"#);
+
+    // A type held through a `$t:ty`: an absent `Option` is `None`,
+    // and a `None` is written by being left out.
+    macro_rules! held {
+        ($t:ty) => {
+            #[derive(Debug, PartialEq, ReadJson, WriteJson)]
+            struct Held {
+                a: $t,
+            }
+        };
+    }
+    held!(Option<u8>);
+    assert_eq!(read::<Held>(r#"{}"#).unwrap(), Held { a: None });
+    assert_eq!(read::<Held>(r#"{"a":7}"#).unwrap(), Held { a: Some(7) });
+    assert_eq!(read::<Held>(r#"{"a":null}"#).unwrap(), Held { a: None });
+    assert_eq!(parso_json::write(&Held { a: None }).unwrap(), r#"{}"#);
+    assert_eq!(parso_json::write(&Held { a: Some(7) }).unwrap(), r#"{"a":7}"#);
 }

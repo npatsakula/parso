@@ -1229,46 +1229,32 @@ impl Shape {
             syn::Type::Reference(r) => &r.elem,
             t => t,
         };
-        let path = match ty {
-            syn::Type::Path(p) => p,
-            _ => return Shape::Unknown,
-        };
-        let seg = match path.path.segments.last() {
-            Some(s) => s,
-            None => return Shape::Unknown,
-        };
-        match seg.ident.to_string().as_str() {
-            "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16"
-            | "i32" | "i64" | "isize" => Shape::Num {
+        // A shape only of what is spelt as std's: a namesake is an
+        // opaque payload (`Unknown`), whatever its last segment says.
+        let (id, arg) = std_spelling(ty);
+        match (id.as_str(), arg) {
+            ("u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16"
+            | "i32" | "i64" | "isize", None) => Shape::Num {
                 int: true,
                 float: false,
             },
             // reads accept any number text; writes emit floats only
             // (the `.0` rule guarantees the carry)
-            "f32" | "f64" => Shape::Num {
+            ("f32" | "f64", None) => Shape::Num {
                 int: !writing,
                 float: true,
             },
-            "bool" => Shape::Bool,
-            "String" | "Cow" => Shape::Str,
-            "Box" => match model::inside(ty, "Box") {
-                Some(inner) => Self::walk(inner, writing),
-                None => Shape::Unknown,
-            },
-            "Option" => match model::inside(ty, "Option") {
-                Some(inner) => Shape::Opt(Box::new(Self::walk(
-                    inner,
-                    writing,
-                ))),
-                None => Shape::Unknown,
-            },
-            "Vec" => match model::inside(ty, "Vec") {
-                Some(inner) => Shape::Arr {
-                    elem: Box::new(Self::walk(inner, writing)),
-                    min: 0,
-                    max: SHAPE_INF,
-                },
-                None => Shape::Unknown,
+            ("bool", None) => Shape::Bool,
+            ("String" | "Cow", None) => Shape::Str,
+            ("Box", Some(inner)) => Self::walk(inner, writing),
+            ("Option", Some(inner)) => Shape::Opt(Box::new(Self::walk(
+                inner,
+                writing,
+            ))),
+            ("Vec", Some(inner)) => Shape::Arr {
+                elem: Box::new(Self::walk(inner, writing)),
+                min: 0,
+                max: SHAPE_INF,
             },
             _ => Shape::Unknown,
         }
@@ -2135,6 +2121,81 @@ fn tagged_body(
 
 // ---- the value expression: pulls a token, converts -----------
 
+/// A type's std spelling and its one argument, where the type is the
+/// standard library's own as the derive spells it: one segment
+/// (`String`, `Option<u8>`), or a path under `std`/`core`/`alloc`
+/// (`::std::vec::Vec<u8>`), with the arguments the inline paths know
+/// — `Vec`, `Option` and `Box` one type argument, `String` and the
+/// numbers none, `Cow` a lifetime and `str`. Anything else is not
+/// std's: a namesake on its own path (`my::String`), or std's name
+/// with other arguments (`Vec<u8, 4>`), or a `Cow` that holds
+/// something but `str` — and no inline path matches it, so the type
+/// goes by its own impls. A type held through a `$t:ty` arrives a
+/// `Group` and is looked through, as a parenthesized one is.
+pub(crate) fn std_spelling(ty: &syn::Type) -> (String, Option<&syn::Type>) {
+    let mut ty = ty;
+    loop {
+        ty = match ty {
+            syn::Type::Group(g) => &g.elem,
+            syn::Type::Paren(p) => &p.elem,
+            _ => break,
+        };
+    }
+    let syn::Type::Path(p) = ty else {
+        return (String::new(), None);
+    };
+    // One segment, or the first under `std`/`core`/`alloc`: a name on
+    // any other path is a namesake's, whatever its last segment says.
+    let segs = &p.path.segments;
+    let theirs = segs.len() == 1
+        || segs
+            .first()
+            .is_some_and(|s| matches!(s.ident.to_string().as_str(), "std" | "core" | "alloc"));
+    if p.qself.is_some() || !theirs {
+        return (String::new(), None);
+    }
+    let Some(seg) = segs.last() else {
+        return (String::new(), None);
+    };
+    let name = seg.ident.to_string();
+    let args = match &seg.arguments {
+        // A path segment's own argument list is none: `String`, `u8`.
+        syn::PathArguments::None => return (name, None),
+        // A function type's parentheses are no std type's arguments.
+        syn::PathArguments::Parenthesized(_) => return (String::new(), None),
+        syn::PathArguments::AngleBracketed(a) => &a.args,
+    };
+    if name == "Cow" {
+        // The `Cow` a string is read and written as holds `str`: a
+        // lifetime, then it. A `Cow<'a, [u32]>` is another type by
+        // the same name, and goes by its own impls.
+        let held = matches!(args.last(), Some(syn::GenericArgument::Type(t))
+            if matches!(t, syn::Type::Path(q) if q.qself.is_none() && q.path.is_ident("str")));
+        let life = args.len() == 1
+            || (args.len() == 2
+                && matches!(args.first(), Some(syn::GenericArgument::Lifetime(_))));
+        return if held && life { (name, None) } else { (String::new(), None) };
+    }
+    // One type argument and nothing else: `Vec<u8>`, `Option<T>`. A
+    // second argument, or a lifetime or a constant beside, is a
+    // namesake's (`Vec<u8, 4>`), and no inline path matches it.
+    let mut one = None;
+    let mut types = 0;
+    for a in args {
+        if let syn::GenericArgument::Type(t) = a {
+            one = Some(t);
+            types += 1;
+        } else {
+            return (String::new(), None);
+        }
+    }
+    if types == 1 {
+        (name, one)
+    } else {
+        (name, None)
+    }
+}
+
 fn val_expr(krate: &TokenStream2, life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
     if let syn::Type::Reference(r) = ty
         && matches!(&*r.elem, syn::Type::Path(pp)
@@ -2180,20 +2241,12 @@ fn val_expr(krate: &TokenStream2, life: &syn::Lifetime, ty: &syn::Type) -> Token
         let read = fixed_array(krate, &binds, &elems, &short, quote! { ( #( #binds, )* ) });
         return quote! {{ #read }};
     }
-    let path = match ty {
-        syn::Type::Path(p) => p.clone(),
-        _ => {
-            return quote! {{
-                <#ty as #krate::Read<#life, #krate::Json>>::read(cur)?
-            }};
-        }
-    };
-    let seg = path.path.segments.last().expect("non-empty path").clone();
-    let id = seg.ident.to_string();
-    match id.as_str() {
-        "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32"
-        | "i64" | "isize" | "f32" | "f64" => {
-            let t = &seg.ident;
+    // What is spelt as std's is read inline; a namesake goes by its
+    // own impls (the fallback).
+    let (id, arg) = std_spelling(ty);
+    match (id.as_str(), arg) {
+        ("u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32"
+        | "i64" | "isize" | "f32" | "f64", None) => {
             // An `f64` is read by the crate's own conversion, one pass over
             // the digits where that is exact; every other number by `str`'s.
             let parsed = if id == "f64" {
@@ -2202,7 +2255,7 @@ fn val_expr(krate: &TokenStream2, life: &syn::Lifetime, ty: &syn::Type) -> Token
                 // Past `f32::MAX` is no number an `f32` is written as.
                 quote! { cur.text_i(v).parse::<f32>().ok().filter(|x| x.is_finite()).ok_or(()) }
             } else {
-                quote! { cur.text_i(v).parse::<#t>() }
+                quote! { cur.text_i(v).parse::<#ty>() }
             };
             let target = id.to_string();
             quote! {{
@@ -2223,7 +2276,7 @@ fn val_expr(krate: &TokenStream2, life: &syn::Lifetime, ty: &syn::Type) -> Token
                 }
             }}
         }
-        "bool" => quote! {{
+        ("bool", None) => quote! {{
             let v = cur.pull_raw();
             match #krate::__private::json_grammar::choose_value(v.kind) {
                 ::core::option::Option::Some(#krate::__private::json_grammar::Prod::r#true) => true,
@@ -2235,7 +2288,7 @@ fn val_expr(krate: &TokenStream2, life: &syn::Lifetime, ty: &syn::Type) -> Token
                 }
             }
         }},
-        "String" => quote! {{
+        ("String", None) => quote! {{
             let v = cur.pull_raw();
             if !::core::matches!(#krate::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(#krate::__private::json_grammar::Prod::string))  {
                 return ::core::result::Result::Err(
@@ -2253,7 +2306,7 @@ fn val_expr(krate: &TokenStream2, life: &syn::Lifetime, ty: &syn::Type) -> Token
                 }
             }
         }},
-        "Cow" => quote! {{
+        ("Cow", None) => quote! {{
             let v = cur.pull_raw();
             if !::core::matches!(#krate::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(#krate::__private::json_grammar::Prod::string))  {
                 return ::core::result::Result::Err(
@@ -2275,8 +2328,7 @@ fn val_expr(krate: &TokenStream2, life: &syn::Lifetime, ty: &syn::Type) -> Token
                 }
             }
         }},
-        "Option" => {
-            let inner = model::inside(ty, "Option").expect("one argument");
+        ("Option", Some(inner)) => {
             let inner_expr = val_expr(krate, life, inner);
             quote! {{
                 if ::core::matches!(#krate::__private::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(#krate::__private::json_grammar::Prod::null))  {
@@ -2287,8 +2339,7 @@ fn val_expr(krate: &TokenStream2, life: &syn::Lifetime, ty: &syn::Type) -> Token
                 }
             }}
         }
-        "Vec" => {
-            let inner = model::inside(ty, "Vec").expect("one argument");
+        ("Vec", Some(inner)) => {
             let elem = val_expr(krate, life, inner);
             let st = steps(krate);
             let open = accept(quote! { open }, quote! { v });
@@ -2864,5 +2915,3 @@ mod keys_tests {
         assert!(said.contains("own:&[\"t\",\"k\",\"a\"]"), "{keys}");
     }
 }
-
-

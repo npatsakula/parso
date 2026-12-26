@@ -149,40 +149,32 @@ fn tuple_body(
 /// expression — field places borrowed, or pattern bindings from
 /// `match`/`&Option`/`&Vec` destructuring).
 fn write_expr(krate: &TokenStream2, val: TokenStream2, ty: &syn::Type) -> TokenStream2 {
-    let path = match ty {
-        syn::Type::Path(p) => p.clone(),
-        _ => {
-            return quote! {
-                #krate::Write::<#krate::Json>::write(&(#val), out)?;
-            };
-        }
-    };
-    let seg = path.path.segments.last().expect("non-empty path").clone();
-    let id = seg.ident.to_string();
+    // What is spelt as std's is written inline; a namesake goes by
+    // its own impls (the fallback).
+    let (id, arg) = crate::read::std_spelling(ty);
     // `val` is always a REFERENCE expression (a field place
     // borrowed, or a pattern binding from `&Option`/`&Vec`
     // iteration) — the arms deref what they need.
-    match id.as_str() {
-        "u8" | "u16" | "u32" | "u64" | "usize" => quote! {{
+    match (id.as_str(), arg) {
+        ("u8" | "u16" | "u32" | "u64" | "usize", None) => quote! {{
             #krate::__private::write_u64(out, *#val as u64);
         }},
-        "i8" | "i16" | "i32" | "i64" | "isize" => quote! {{
+        ("i8" | "i16" | "i32" | "i64" | "isize", None) => quote! {{
             #krate::__private::write_i64(out, *#val as i64);
         }},
-        "f32" => quote! {{
+        ("f32", None) => quote! {{
             #krate::__private::write_f32(out, *#val)?;
         }},
-        "f64" => quote! {{
+        ("f64", None) => quote! {{
             #krate::__private::write_f64(out, *#val)?;
         }},
-        "bool" => quote! {{
+        ("bool", None) => quote! {{
             out.push_str(if *#val { "true" } else { "false" });
         }},
-        "String" | "Cow" => quote! {{
+        ("String" | "Cow", None) => quote! {{
             #krate::__private::write_json_string(#val, out);
         }},
-        "Option" => {
-            let inner = model::inside(ty, "Option").expect("one argument");
+        ("Option", Some(inner)) => {
             let some = write_expr(krate, quote! { v }, inner);
             quote! {{
                 match #val {
@@ -193,14 +185,18 @@ fn write_expr(krate: &TokenStream2, val: TokenStream2, ty: &syn::Type) -> TokenS
                 }
             }}
         }
-        "Vec" => {
-            let inner = model::inside(ty, "Vec").expect("one argument");
+        ("Vec", Some(inner)) => {
             let elem = write_expr(krate, quote! { v }, inner);
             quote! {{
-                out.reserve(#krate::__private::room(&(#val)[..]));
+                // The `Vec` written inline is std's own, pinned as the
+                // read side's `::std::vec::Vec::new()` pins it: a
+                // namesake spelt as std's one segment meets the
+                // compiler here, and not a trait it happens to have.
+                let __vec: &::std::vec::Vec<_> = #val;
+                out.reserve(#krate::__private::room(&__vec[..]));
                 #krate::spell!(out, #krate::__private::json_grammar::spelling::LBracket);
                 let mut first = true;
-                for v in #val {
+                for v in __vec {
                     if !first {
                         #krate::spell!(out, #krate::__private::json_grammar::spelling::Comma);
                     }
