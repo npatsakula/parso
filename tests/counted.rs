@@ -5,8 +5,10 @@
 //! values in every width a count can be written in, and on damage.
 
 use parso::cfg::{Ast, Grammar, Sym, Tok};
-use parso::counted::{Count, CountedCtorError, CountedError, CountedLexer, Form, Then};
-use parso::lex::Spanned;
+use parso::counted::{
+    Count, CountedCtorError, CountedEngine, CountedError, CountedLexer, Form, Then,
+};
+use parso::lex::{LexError, Spanned};
 use parso::nu::Certificate;
 use parso::re::Re;
 use proptest::prelude::*;
@@ -40,6 +42,12 @@ fn msgpack() -> &'static CountedLexer {
 fn msgpack_as_rmpv_reads() -> &'static CountedLexer {
     static LEXER: LazyLock<CountedLexer> = LazyLock::new(|| lexer_of(true));
     &LEXER
+}
+
+fn engine() -> &'static CountedEngine {
+    static ENGINE: LazyLock<CountedEngine> =
+        LazyLock::new(|| msgpack().compile().expect("the headers fit the tables"));
+    &ENGINE
 }
 
 fn lexer_of(reserved_is_nil: bool) -> CountedLexer {
@@ -304,6 +312,82 @@ proptest! {
     }
 }
 
+/// The tables against the derivatives: the same tokens, or the same
+/// error at the same place, the tables saying more only about which
+/// bytes a header could have gone on with.
+fn engines_agree(bytes: &[u8]) -> Result<(), TestCaseError> {
+    match (engine().lex(bytes), msgpack().lex(bytes)) {
+        (Err(CountedError::Stuck(by_table)), Err(CountedError::Stuck(by_derivative))) => {
+            prop_assert_eq!(by_table.offset, by_derivative.offset)
+        }
+        (by_table, by_derivative) => prop_assert_eq!(by_table, by_derivative),
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases()))]
+
+    #[test]
+    fn the_tables_lex_as_the_derivatives_do(
+        v in value(),
+        wider in 0u8..3,
+        hits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>(), 0u8..3), 0..4),
+    ) {
+        let mut bytes = Vec::new();
+        encode(&v, wider, &mut bytes);
+        engines_agree(&bytes)?;
+        for (at, byte, how) in hits {
+            if bytes.is_empty() {
+                break;
+            }
+            let at = at.index(bytes.len());
+            match how {
+                0 => bytes[at] = byte,
+                1 => bytes.insert(at, byte),
+                _ => bytes.truncate(at),
+            }
+            engines_agree(&bytes)?;
+        }
+    }
+
+    #[test]
+    fn the_tables_lex_any_bytes_as_the_derivatives_do(
+        bytes in proptest::collection::vec(any::<u8>(), 0..64),
+    ) {
+        engines_agree(&bytes)?;
+    }
+}
+
+#[test]
+fn the_tables_say_what_a_cut_header_was_owed() {
+    // uint16 with one of its two bytes.
+    let error = engine().lex(&[0xc0, 0xcd, 0x01]).unwrap_err();
+    assert_eq!(error.offset(), 1);
+    assert_eq!(error.to_string(), "syntax error at byte 1: expected any byte, found end of input");
+    let error = engine().lex(&[0xc1]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "syntax error at byte 0: expected '\\x00'..='\\xc0' or '\\xc2'..='\\xff', found `\\xc1`"
+    );
+}
+
+#[test]
+fn the_cursor_keeps_only_the_open_containers() {
+    // [[1, 2], 3]
+    let bytes = [0x92, 0x92, 0x01, 0x02, 0x03];
+    let mut cursor = engine().cursor(&bytes);
+    let mut seen = Vec::new();
+    while let Some(token) = cursor.next_token().unwrap() {
+        seen.push((token.kind, cursor.depth()));
+    }
+    assert_eq!(
+        seen,
+        [(ARRAY, 1), (ARRAY, 2), (INT, 2), (INT, 1), (END, 1), (INT, 0), (END, 0)]
+    );
+    assert_eq!(cursor.pos(), 5);
+}
+
 #[test]
 fn an_end_closes_each_container_where_its_last_item_stops() {
     let lexer = msgpack();
@@ -346,7 +430,7 @@ fn a_count_the_input_cannot_hold_is_refused_at_its_token() {
         Err(CountedError::TruncatedItems { offset: 1, missing: 1 })
     );
     // The reserved byte, which `rmpv` reads as nil.
-    assert_eq!(lexer.lex(&[0x01, 0xc1]), Err(CountedError::Stuck { offset: 1 }));
+    assert_eq!(lexer.lex(&[0x01, 0xc1]), Err(CountedError::Stuck(LexError::at(1))));
     assert_eq!(oracle(&[0xc1]), Some(Value::Nil));
     let deep = vec![0x91; 600];
     assert_eq!(lexer.lex(&deep), Err(CountedError::TooDeep { offset: 512 }));

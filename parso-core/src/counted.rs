@@ -27,7 +27,7 @@
 
 use std::fmt;
 
-use crate::lex::{Lexed, Spanned, lang_empty};
+use crate::lex::{ByteLexer, LexError, Lexed, Lexer, Spanned, lang_empty};
 use crate::re::Re;
 
 /// Where in a header a count is written.
@@ -142,8 +142,9 @@ impl std::error::Error for CountedCtorError {}
 /// Why lexing stopped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CountedError {
-    /// No header matches at `offset`.
-    Stuck { offset: usize },
+    /// No header matches here. The byte engine says which bytes could
+    /// have gone on; the reference engine says only where.
+    Stuck(LexError),
     /// The token at `offset` says more bytes follow than the input has.
     TruncatedBytes { offset: usize, missing: u64 },
     /// The container opened at `offset` says more items follow than
@@ -156,7 +157,7 @@ pub enum CountedError {
 impl CountedError {
     pub fn offset(&self) -> usize {
         match *self {
-            Self::Stuck { offset }
+            Self::Stuck(LexError { offset, .. })
             | Self::TruncatedBytes { offset, .. }
             | Self::TruncatedItems { offset, .. }
             | Self::TooDeep { offset } => offset,
@@ -168,7 +169,7 @@ impl fmt::Display for CountedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "syntax error at byte {}: ", self.offset())?;
         match self {
-            Self::Stuck { .. } => write!(f, "invalid token"),
+            Self::Stuck(error) => write!(f, "{}", error.detail()),
             Self::TruncatedBytes { missing, .. } => {
                 write!(f, "the input ends {missing} bytes short of this token's length")
             }
@@ -256,66 +257,20 @@ impl CountedLexer {
         input: &[u8],
         max_depth: usize,
     ) -> Result<Vec<Spanned>, CountedError> {
-        let mut out = Vec::new();
-        // Items still owed, and where the container opened.
-        let mut frames: Vec<(u64, usize)> = Vec::new();
-        let mut pos = 0;
-        while pos < input.len() {
-            let rest = &input[pos..];
-            let matched = self
-                .forms
-                .iter()
-                .find_map(|form| Some((form, form.header.longest_prefix(rest)?)));
-            let Some((form, header)) = matched else {
-                return Err(CountedError::Stuck { offset: pos });
-            };
-            let left = (rest.len() - header) as u64;
-            let mut len = header;
-            let mut opened = None;
-            match form.then {
-                Then::Plain => {}
-                Then::Bytes(count) => {
-                    let n = count.read(&rest[..header]);
-                    if n > left {
-                        return Err(CountedError::TruncatedBytes { offset: pos, missing: n - left });
-                    }
-                    len += n as usize;
-                }
-                Then::Items(count) => {
-                    let n = count.read(&rest[..header]);
-                    if n > left {
-                        return Err(CountedError::TruncatedItems { offset: pos, missing: n - left });
-                    }
-                    opened = Some(n);
-                }
-            }
-            out.push(Spanned { kind: form.kind, start: pos, len });
-            pos += len;
-            match opened {
-                Some(n) if n > 0 => {
-                    if frames.len() == max_depth {
-                        return Err(CountedError::TooDeep { offset: pos - len });
-                    }
-                    frames.push((n, pos - len));
-                    continue;
-                }
-                Some(_) => out.push(Spanned { kind: self.kinds, start: pos, len: 0 }),
-                None => {}
-            }
-            // One item is complete; so is every container it was last in.
-            while let Some((owed, _)) = frames.last_mut() {
-                *owed -= 1;
-                if *owed > 0 {
-                    break;
-                }
-                frames.pop();
-                out.push(Spanned { kind: self.kinds, start: pos, len: 0 });
-            }
-        }
-        match frames.last() {
-            Some(&(missing, offset)) => Err(CountedError::TruncatedItems { offset, missing }),
-            None => Ok(out),
-        }
+        Cursor::new(self, input, max_depth).collect()
+    }
+
+    /// Compiles the headers to byte tables, for [`CountedEngine`].
+    /// `None` if an automaton exceeds the state limit.
+    pub fn compile(&self) -> Option<CountedEngine> {
+        let headers = self.forms.iter().map(|form| form.header.clone()).collect();
+        // No whitespace: the engine is asked for one token at a place.
+        let headers = Lexer::new_unchecked(0, Re::Empty, headers).compile_bytes()?;
+        Some(CountedEngine {
+            headers,
+            forms: self.forms.iter().map(|form| (form.kind, form.then)).collect(),
+            end: self.kinds,
+        })
     }
 
     /// Prints tokens one after another, end tokens being no bytes.
@@ -330,5 +285,173 @@ impl CountedLexer {
                 span.kind == *kind && out[span.start..span.start + span.len] == text[..]
             });
         same.then_some(out)
+    }
+}
+
+/// A [`CountedLexer`] with its headers found by table: the execution
+/// tier, giving the reference's tokens and errors.
+pub struct CountedEngine {
+    headers: ByteLexer,
+    /// Kind and what follows, by form.
+    forms: Vec<(usize, Then)>,
+    end: usize,
+}
+
+impl CountedEngine {
+    /// The kind of the end token.
+    pub fn end_kind(&self) -> usize {
+        self.end
+    }
+
+    /// Lexes the whole input, as [`CountedLexer::lex`] does.
+    pub fn lex(&self, input: &[u8]) -> Result<Vec<Spanned>, CountedError> {
+        self.cursor(input).collect()
+    }
+
+    /// The tokens one at a time, nothing kept but the open containers.
+    pub fn cursor<'a>(&'a self, input: &'a [u8]) -> Cursor<'a, CountedEngine> {
+        Cursor::new(self, input, CountedLexer::DEFAULT_MAX_DEPTH)
+    }
+}
+
+/// Finds the header at a place: the one thing the two engines do
+/// differently.
+pub trait Headers {
+    /// The kind of the end token.
+    fn end(&self) -> usize;
+
+    /// Kind, what follows and the header's length, for the form whose
+    /// header starts `input[at..]`, which is not empty.
+    fn header(&self, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError>;
+}
+
+impl Headers for CountedLexer {
+    fn end(&self) -> usize {
+        self.kinds
+    }
+
+    fn header(&self, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError> {
+        self.forms
+            .iter()
+            .find_map(|form| {
+                Some((form.kind, form.then, form.header.longest_prefix(&input[at..])?))
+            })
+            .ok_or(LexError::at(at))
+    }
+}
+
+impl Headers for CountedEngine {
+    fn end(&self) -> usize {
+        self.end
+    }
+
+    #[inline]
+    fn header(&self, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError> {
+        let (form, len) = self.headers.next_span_at(input, at)?.expect("not at the end");
+        let (kind, then) = self.forms[form];
+        Ok((kind, then, len))
+    }
+}
+
+/// The tokens of an input, pulled. Holds the frames: for each open
+/// container the items it is still owed and where it opened.
+pub struct Cursor<'a, H> {
+    headers: &'a H,
+    input: &'a [u8],
+    pos: usize,
+    frames: Vec<(u64, usize)>,
+    /// Containers that have filled and whose end is yet to be handed out.
+    ends: usize,
+    max_depth: usize,
+    failed: bool,
+}
+
+impl<'a, H: Headers> Cursor<'a, H> {
+    pub fn new(headers: &'a H, input: &'a [u8], max_depth: usize) -> Self {
+        Cursor { headers, input, pos: 0, frames: Vec::new(), ends: 0, max_depth, failed: false }
+    }
+
+    /// Where the next token starts.
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// How many containers are open.
+    pub fn depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// The next token, an end among them, or `None` after the last.
+    /// Input that stops inside a container is an error at the
+    /// innermost one open.
+    pub fn next_token(&mut self) -> Result<Option<Spanned>, CountedError> {
+        if self.ends > 0 {
+            self.ends -= 1;
+            return Ok(Some(Spanned { kind: self.headers.end(), start: self.pos, len: 0 }));
+        }
+        let start = self.pos;
+        if start == self.input.len() {
+            return match self.frames.last() {
+                Some(&(missing, offset)) => Err(CountedError::TruncatedItems { offset, missing }),
+                None => Ok(None),
+            };
+        }
+        let (kind, then, header) =
+            self.headers.header(self.input, start).map_err(CountedError::Stuck)?;
+        let left = (self.input.len() - start - header) as u64;
+        let mut len = header;
+        match then {
+            Then::Plain => self.item_done(),
+            Then::Bytes(count) => {
+                let n = count.read(&self.input[start..start + header]);
+                if n > left {
+                    return Err(CountedError::TruncatedBytes { offset: start, missing: n - left });
+                }
+                len += n as usize;
+                self.item_done();
+            }
+            Then::Items(count) => {
+                let n = count.read(&self.input[start..start + header]);
+                if n > left {
+                    return Err(CountedError::TruncatedItems { offset: start, missing: n - left });
+                }
+                if n == 0 {
+                    self.ends += 1;
+                    self.item_done();
+                } else if self.frames.len() == self.max_depth {
+                    return Err(CountedError::TooDeep { offset: start });
+                } else {
+                    self.frames.push((n, start));
+                }
+            }
+        }
+        self.pos = start + len;
+        Ok(Some(Spanned { kind, start, len }))
+    }
+
+    /// One item is complete; so is every container it was the last of.
+    #[inline]
+    fn item_done(&mut self) {
+        while let Some((owed, _)) = self.frames.last_mut() {
+            *owed -= 1;
+            if *owed > 0 {
+                break;
+            }
+            self.frames.pop();
+            self.ends += 1;
+        }
+    }
+}
+
+impl<H: Headers> Iterator for Cursor<'_, H> {
+    type Item = Result<Spanned, CountedError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        let token = self.next_token().transpose();
+        self.failed = matches!(token, Some(Err(_)));
+        token
     }
 }
