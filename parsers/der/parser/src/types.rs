@@ -395,7 +395,11 @@ impl<'i, T: Read<'i, Der>> Read<'i, Der> for SetOf<T> {
         let (mut from, mut to) = (0, 0);
         while cur.more() {
             let at = cur.pos();
-            out.push(T::read(cur)?);
+            let item = T::read(cur)?;
+            if cur.pos() == at {
+                return Err(crate::read::read_nothing(at, out.len()));
+            }
+            out.push(item);
             if to != 0 && in_order(cur.input(), from..to, at..cur.pos()).is_err() {
                 return Err(out_of_order(at));
             }

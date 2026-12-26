@@ -445,6 +445,15 @@ fn nesting_is_read_to_the_limit_and_refused_past_it() {
     assert_eq!(Reader::new(&deep).skip_value().unwrap_err().to_string(), said);
 }
 
+/// A `SEQUENCE OF`/`SET OF` item that reads no bytes is refused at it,
+/// not read again forever (an `Option` whose value is not ahead).
+#[test]
+fn an_item_that_reads_nothing_is_refused() {
+    let said = "at `[0]`: 2: expected an item of the sequence, found a value that is none of them";
+    assert_eq!(placed::<Vec<Option<u8>>>(&[0x30, 0x02, 0x05, 0x00]), said);
+    assert_eq!(placed::<SetOf<Option<u8>>>(&[0x31, 0x02, 0x05, 0x00]), said);
+}
+
 /// The reference lexer, built once: `token::lexer()` builds and checks it
 /// on each call.
 fn reference_lexer() -> &'static parso_core::counted::CountedLexer {

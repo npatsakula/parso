@@ -182,12 +182,23 @@ impl<'i, T: Read<'i, Der>> Read<'i, Der> for Vec<T> {
         cur.begin(Tag::SEQUENCE)?;
         let mut out = Vec::new();
         while cur.more() {
+            let at = cur.pos();
             let item = T::read(cur).map_err(|e| e.in_index(out.len()))?;
+            if cur.pos() == at {
+                return Err(read_nothing(at, out.len()));
+            }
             out.push(item);
         }
         cur.end()?;
         Ok(out)
     }
+}
+
+/// An item of a `SEQUENCE OF` or `SET OF` that read no bytes, as an
+/// `Option` whose value is not ahead: read again, it would never end.
+#[cold]
+pub(crate) fn read_nothing(at: usize, index: usize) -> Error {
+    Error::syntax(at, "an item of the sequence", "a value that is none of them").in_index(index)
 }
 
 impl<'i, T: Read<'i, Der>> At<'i> for Vec<T> {
