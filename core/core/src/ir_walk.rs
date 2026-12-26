@@ -36,17 +36,830 @@ use crate::lr::{Action, Col, Lr, Nt, ParseError, RuleId};
 use crate::tape::Reduction;
 use std::borrow::Cow;
 use std::sync::Arc;
+use vstd::prelude::*;
 
-const KIND: u64 = 3;
-const SHIFT: u64 = 1;
-const REDUCE: u64 = 2;
-const ACCEPT: u64 = 3;
+verus! {
+
+#[allow(dead_code)]
+#[verifier::external_type_specification]
+pub struct ExRuleId(crate::lr::RuleId);
+
+#[allow(dead_code)]
+#[verifier::external_type_specification]
+pub struct ExReduction(crate::tape::Reduction);
+
+pub(crate) const KIND: u64 = 3;
+pub(crate) const SHIFT: u64 = 1;
+pub(crate) const REDUCE: u64 = 2;
+pub(crate) const ACCEPT: u64 = 3;
 
 /// The states, the rules after a step and a rule's length that a cell
 /// has bits for.
-const STATES: usize = 1 << 21;
+pub(crate) const STATES: usize = 0x20_0000;
+pub(crate) const STATES_MASK: usize = 0x1F_FFFF;
 const AFTER: usize = 255;
-const LEN: usize = 1 << 13;
+pub(crate) const LEN: usize = 0x2000;
+pub(crate) const LEN_MASK: u64 = 0x1FFF;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerifyError {
+    BadShiftWidth,
+    BadShape,
+    BadBounds,
+    BadInitialDepth,
+    BadDepth,
+    CellPastColumns { state: usize },
+    BadCellLanding { state: usize, col: usize },
+    BadReduce { state: usize, col: usize },
+    ReduceUnderflow { state: usize, col: usize },
+    BadEmptyGoto { state: usize, nt: usize },
+    BadGotoLanding { state: usize, nt: usize },
+    BadGotoCell { state: usize, nt: usize },
+}
+
+pub(crate) open spec fn landing_ok(
+    cell: u64,
+    source: int,
+    states: int,
+    rules_count: int,
+    after: Seq<u16>,
+    depths: Seq<u32>,
+) -> bool {
+    let start: int = (cell >> 32u64) as usize as int;
+    let count: int = ((cell >> 24u64) & 0xFFu64) as usize as int;
+    let target: int = ((cell >> 2u64) as usize & STATES_MASK) as int;
+    start + count <= after.len()
+        && target < states
+        && depths[target] as int <= depths[source] as int + 1
+        && (forall|k: int| start <= k < start + count ==> (after[k] as int) < rules_count)
+}
+
+pub(crate) open spec fn cell_ok(
+    cell: u64,
+    state: int,
+    col: int,
+    states: int,
+    eof: int,
+    nts: int,
+    rules_count: int,
+    after: Seq<u16>,
+    depths: Seq<u32>,
+) -> bool {
+    if col > eof {
+        cell == 0
+    } else if (cell & KIND) == SHIFT {
+        col < eof && landing_ok(cell, state, states, rules_count, after, depths)
+    } else if (cell & KIND) == REDUCE {
+        let rule: int = ((cell >> 2u64) & 0xFFFFu64) as usize as int;
+        let pop: int = ((cell >> 19u64) & LEN_MASK) as usize as int;
+        let nt: int = (cell >> 32u64) as usize as int;
+        rule < rules_count && nt < nts && pop < depths[state] as int
+    } else {
+        true
+    }
+}
+
+pub(crate) open spec fn goto_ok(
+    cell: u64,
+    state: int,
+    nt: int,
+    states: int,
+    nts: int,
+    rules_count: int,
+    after: Seq<u16>,
+    depths: Seq<u32>,
+) -> bool {
+    if cell == 0 {
+        depths[0] <= 2
+    } else if (cell & KIND) == SHIFT && nt < nts {
+        landing_ok(cell, state, states, rules_count, after, depths)
+    } else {
+        false
+    }
+}
+
+pub(crate) open spec fn wf_tables(
+    cells: Seq<u64>,
+    gotos: Seq<u64>,
+    after: Seq<u16>,
+    depths: Seq<u32>,
+    col_bits: u32,
+    nt_bits: u32,
+    eof: usize,
+    nts: usize,
+    rules_count: usize,
+    initial: u32,
+) -> bool {
+    col_bits < usize::BITS
+        && nt_bits < usize::BITS
+        && {
+            let col_stride: int = (1usize << col_bits) as int;
+            let nt_stride: int = (1usize << nt_bits) as int;
+            let states: int = depths.len() as int;
+            1 <= states
+                && states <= STATES as int
+                && cells.len() == states * col_stride
+                && gotos.len() == states * nt_stride
+                && (eof as int) < col_stride
+                && (nts as int) <= nt_stride
+                && (initial as int) < states
+                && (rules_count as int) <= 0x10000
+                && depths[initial as int] == 1
+                && (forall|s: int| 0 <= s < states ==> 1 <= depths[s] && depths[s] < u32::MAX)
+                && (forall|s: int, c: int|
+                    0 <= s < states && 0 <= c < col_stride ==> cell_ok(
+                        #[trigger] cells[s * col_stride + c],
+                        s,
+                        c,
+                        states,
+                        eof as int,
+                        nts as int,
+                        rules_count as int,
+                        after,
+                        depths,
+                    ))
+                && (forall|s: int, n: int|
+                    0 <= s < states && 0 <= n < nt_stride ==> goto_ok(
+                        #[trigger] gotos[s * nt_stride + n],
+                        s,
+                        n,
+                        states,
+                        nts as int,
+                        rules_count as int,
+                        after,
+                        depths,
+                    ))
+        }
+}
+
+fn verify_landing(
+    cell: u64,
+    source: usize,
+    states: usize,
+    rules_count: usize,
+    after: &[u16],
+    depths: &[u32],
+) -> (ok: bool)
+    requires
+        depths@.len() == states,
+        source < states,
+        forall|s: int| 0 <= s < states ==> 1 <= depths@[s] && depths@[s] < u32::MAX,
+    ensures
+        ok ==> landing_ok(cell, source as int, states as int, rules_count as int, after@, depths@),
+    no_unwind
+{
+    let start = (cell >> 32u64) as usize;
+    let count = ((cell >> 24u64) & 0xFFu64) as usize;
+    let target = (cell >> 2u64) as usize & STATES_MASK;
+    let end = match start.checked_add(count) {
+        Some(end) => end,
+        None => return false,
+    };
+    if end > after.len() || target >= states {
+        return false;
+    }
+    if depths[target] > depths[source] + 1 {
+        return false;
+    }
+    let mut k = start;
+    while k < end
+        invariant
+            start <= k <= end <= after@.len(),
+            forall|j: int| start <= j < k ==> (after@[j] as int) < rules_count as int,
+        decreases end - k,
+    {
+        if (after[k] as usize) >= rules_count {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+pub(crate) fn verify_tables(
+    cells: &[u64],
+    gotos: &[u64],
+    after: &[u16],
+    depths: &[u32],
+    col_bits: u32,
+    nt_bits: u32,
+    eof: usize,
+    nts: usize,
+    rules_count: usize,
+    initial: u32,
+) -> (res: Result<(), VerifyError>)
+    ensures
+        res is Ok ==> wf_tables(
+            cells@,
+            gotos@,
+            after@,
+            depths@,
+            col_bits,
+            nt_bits,
+            eof,
+            nts,
+            rules_count,
+            initial,
+        ),
+    no_unwind
+{
+    if col_bits >= usize::BITS || nt_bits >= usize::BITS {
+        return Err(VerifyError::BadShiftWidth);
+    }
+    let col_stride = 1usize << col_bits;
+    let nt_stride = 1usize << nt_bits;
+    let states = cells.len() >> col_bits;
+    if states == 0
+        || states > STATES
+        || depths.len() != states
+    {
+        return Err(VerifyError::BadShape);
+    }
+    match states.checked_mul(col_stride) {
+        Some(len) if len == cells.len() => {}
+        _ => return Err(VerifyError::BadShape),
+    }
+    match states.checked_mul(nt_stride) {
+        Some(len) if len == gotos.len() => {}
+        _ => return Err(VerifyError::BadShape),
+    }
+    if eof >= col_stride || nts > nt_stride || (initial as usize) >= states || rules_count > 0x10000 {
+        return Err(VerifyError::BadBounds);
+    }
+    if depths[initial as usize] != 1 {
+        return Err(VerifyError::BadInitialDepth);
+    }
+    let mut s: usize = 0;
+    while s < states
+        invariant
+            0 <= s <= states == depths@.len(),
+            forall|i: int| 0 <= i < s ==> 1 <= depths@[i] && depths@[i] < u32::MAX,
+        decreases states - s,
+    {
+        if depths[s] == 0 || depths[s] == u32::MAX {
+            return Err(VerifyError::BadDepth);
+        }
+        s += 1;
+    }
+
+    let mut state: usize = 0;
+    while state < states
+        invariant
+            0 <= state <= states == depths@.len(),
+            cells@.len() == states * col_stride,
+            cells@.len() <= usize::MAX,
+            col_stride == (1usize << col_bits),
+            forall|i: int| 0 <= i < states ==> 1 <= depths@[i] && depths@[i] < u32::MAX,
+            forall|st: int, c: int|
+                0 <= st < state && 0 <= c < col_stride ==> cell_ok(
+                    #[trigger] cells@[st * col_stride + c],
+                    st,
+                    c,
+                    states as int,
+                    eof as int,
+                    nts as int,
+                    rules_count as int,
+                    after@,
+                    depths@,
+                ),
+        decreases states - state,
+    {
+        proof {
+            assert((state as int) * (col_stride as int) + (col_stride as int) <= (states as int) * (col_stride as int)) by (nonlinear_arith)
+                requires state < states, col_stride >= 0;
+            assert((state as int) * (col_stride as int) <= usize::MAX as int);
+        }
+        let row = state * col_stride;
+        let mut col: usize = 0;
+        while col < col_stride
+            invariant
+                0 <= state < states == depths@.len(),
+                0 <= col <= col_stride,
+                row == state * col_stride,
+                row + col_stride <= cells@.len(),
+                cells@.len() <= usize::MAX,
+                cells@.len() == states * col_stride,
+                forall|i: int| 0 <= i < states ==> 1 <= depths@[i] && depths@[i] < u32::MAX,
+                forall|c: int|
+                    0 <= c < col ==> cell_ok(
+                        #[trigger] cells@[row + c],
+                        state as int,
+                        c,
+                        states as int,
+                        eof as int,
+                        nts as int,
+                        rules_count as int,
+                        after@,
+                        depths@,
+                    ),
+            decreases col_stride - col,
+        {
+            let cell = cells[row + col];
+            if col > eof {
+                if cell != 0 {
+                    return Err(VerifyError::CellPastColumns { state });
+                }
+            } else if (cell & KIND) == SHIFT {
+                if col == eof || !verify_landing(cell, state, states, rules_count, after, depths) {
+                    return Err(VerifyError::BadCellLanding { state, col });
+                }
+            } else if (cell & KIND) == REDUCE {
+                let rule = ((cell >> 2u64) & 0xFFFFu64) as usize;
+                let pop = ((cell >> 19u64) & LEN_MASK) as usize;
+                let nt = (cell >> 32u64) as usize;
+                if rule >= rules_count || nt >= nts {
+                    return Err(VerifyError::BadReduce { state, col });
+                }
+                if pop >= depths[state] as usize {
+                    return Err(VerifyError::ReduceUnderflow { state, col });
+                }
+            }
+            col += 1;
+        }
+        state += 1;
+    }
+
+    let mut state: usize = 0;
+    while state < states
+        invariant
+            0 <= state <= states == depths@.len(),
+            gotos@.len() == states * nt_stride,
+            gotos@.len() <= usize::MAX,
+            nt_stride == (1usize << nt_bits),
+            forall|i: int| 0 <= i < states ==> 1 <= depths@[i] && depths@[i] < u32::MAX,
+            forall|st: int, n: int|
+                0 <= st < state && 0 <= n < nt_stride ==> goto_ok(
+                    #[trigger] gotos@[st * nt_stride + n],
+                    st,
+                    n,
+                    states as int,
+                    nts as int,
+                    rules_count as int,
+                    after@,
+                    depths@,
+                ),
+        decreases states - state,
+    {
+        proof {
+            assert((state as int) * (nt_stride as int) + (nt_stride as int) <= (states as int) * (nt_stride as int)) by (nonlinear_arith)
+                requires state < states, nt_stride >= 0;
+            assert((state as int) * (nt_stride as int) <= usize::MAX as int);
+        }
+        let row = state * nt_stride;
+        let mut nt: usize = 0;
+        while nt < nt_stride
+            invariant
+                0 <= state < states == depths@.len(),
+                0 <= nt <= nt_stride,
+                row == state * nt_stride,
+                row + nt_stride <= gotos@.len(),
+                gotos@.len() <= usize::MAX,
+                gotos@.len() == states * nt_stride,
+                forall|i: int| 0 <= i < states ==> 1 <= depths@[i] && depths@[i] < u32::MAX,
+                forall|n: int|
+                    0 <= n < nt ==> goto_ok(
+                        #[trigger] gotos@[row + n],
+                        state as int,
+                        n,
+                        states as int,
+                        nts as int,
+                        rules_count as int,
+                        after@,
+                        depths@,
+                    ),
+            decreases nt_stride - nt,
+        {
+            let cell = gotos[row + nt];
+            if cell == 0 {
+                if depths[0] > 2 {
+                    return Err(VerifyError::BadEmptyGoto { state, nt });
+                }
+            } else if (cell & KIND) == SHIFT && nt < nts {
+                if !verify_landing(cell, state, states, rules_count, after, depths) {
+                    return Err(VerifyError::BadGotoLanding { state, nt });
+                }
+            } else {
+                return Err(VerifyError::BadGotoCell { state, nt });
+            }
+            nt += 1;
+        }
+        state += 1;
+    }
+
+    Ok(())
+}
+
+proof fn lemma_shift_or_index(state: usize, offset: usize, bits: u32, states: usize, total: usize)
+    requires
+        bits < usize::BITS,
+        offset < (1usize << bits),
+        state < states,
+        total == states * (1usize << bits),
+        total <= usize::MAX,
+    ensures
+        ((state << bits) | offset) as int == (state as int) * ((1usize << bits) as int) + (offset as int),
+        ((state << bits) | offset) < total,
+{
+    let stride = 1usize << bits;
+    assert((state as int) * (stride as int) + (stride as int) <= (states as int) * (stride as int)) by (nonlinear_arith)
+        requires
+            state < states,
+            stride >= 0;
+    assert((state as int) * (stride as int) + (offset as int) < total);
+    let max_u: usize = usize::MAX;
+    let shifted: usize = state << bits;
+    assert(shifted as int == (state as int) * (stride as int)) by (bit_vector)
+        requires
+            bits < usize::BITS,
+            stride == (1usize << bits),
+            shifted == (state << bits),
+            (state as int) * (stride as int) <= max_u as int;
+    assert(((state << bits) | offset) == shifted + offset) by (bit_vector)
+        requires
+            bits < usize::BITS,
+            stride == (1usize << bits),
+            offset < stride,
+            shifted == (state << bits);
+}
+
+#[inline(always)]
+#[verifier::external_body]
+fn vec_with_capacity_64() -> (v: Vec<u32>)
+    ensures
+        v@.len() == 0,
+    no_unwind
+{
+    Vec::with_capacity(64)
+}
+
+#[inline(always)]
+#[verifier::external_body]
+fn vec_push_u32(v: &mut Vec<u32>, x: u32)
+    ensures
+        final(v)@ == old(v)@.push(x),
+    no_unwind
+{
+    v.push(x);
+}
+
+#[inline(always)]
+#[verifier::external_body]
+fn vec_push_reduction(v: &mut Vec<Reduction>, x: Reduction)
+    ensures
+        final(v)@ == old(v)@.push(x),
+    no_unwind
+{
+    v.push(x);
+}
+
+#[inline(always)]
+#[verifier::external_body]
+fn vec_truncate_u32(v: &mut Vec<u32>, len: usize)
+    requires
+        len <= old(v)@.len(),
+    ensures
+        final(v)@ == old(v)@.subrange(0, len as int),
+    no_unwind
+{
+    v.truncate(len);
+}
+
+#[inline(always)]
+fn land_u32(
+    after: &[u16],
+    landing: u64,
+    pos: usize,
+    tape: &mut Vec<Reduction>,
+    Ghost(source): Ghost<int>,
+    Ghost(states): Ghost<int>,
+    Ghost(rules_count): Ghost<int>,
+    Ghost(depths): Ghost<Seq<u32>>,
+) -> (target: usize)
+    requires
+        states >= 1,
+        depths.len() == states,
+        0 <= source < states,
+        pos <= u32::MAX as usize,
+        landing == 0 || landing_ok(landing, source, states, rules_count, after@, depths),
+    ensures
+        target < states,
+        landing == 0 ==> target == 0,
+        landing != 0 ==> depths[target as int] as int <= depths[source] as int + 1,
+    no_unwind
+{
+    let rules = ((landing >> 24u64) & 0xFFu64) as usize;
+    if rules != 0 {
+        proof {
+            if landing == 0 {
+                assert(((0u64 >> 24u64) & 0xFFu64) == 0u64) by (bit_vector);
+            }
+        }
+        let start = (landing >> 32u64) as usize;
+        let _after_len = after.len();
+        let mut i: usize = 0;
+        while i < rules
+            invariant
+                0 <= i <= rules,
+                start + rules <= after@.len(),
+                after@.len() <= usize::MAX,
+                pos <= u32::MAX as usize,
+            decreases rules - i,
+        {
+            vec_push_reduction(tape, Reduction { rule: RuleId(after[start + i]), end: pos as u32 });
+            i += 1;
+        }
+    }
+    proof {
+        if landing == 0 {
+            assert(((0u64 >> 2u64) as usize & STATES_MASK) == 0usize) by (bit_vector);
+        }
+    }
+    (landing >> 2u64) as usize & STATES_MASK
+}
+
+#[allow(unused_variables)]
+#[verifier::exec_allows_no_decreases_clause]
+pub(crate) fn run_u32(
+    cells: &[u64],
+    gotos: &[u64],
+    after: &[u16],
+    Ghost(depths): Ghost<Seq<u32>>,
+    col_bits: u32,
+    nt_bits: u32,
+    eof: usize,
+    nts: usize,
+    rules_count: usize,
+    initial: u32,
+    kinds: &[u32],
+    col_of: &[u32],
+    tape: &mut Vec<Reduction>,
+    end: bool,
+) -> Result<Vec<u32>, usize>
+    requires
+        wf_tables(cells@, gotos@, after@, depths, col_bits, nt_bits, eof, nts, rules_count, initial),
+    no_unwind
+{
+    if kinds.len() > u32::MAX as usize {
+        return Err(u32::MAX as usize);
+    }
+    let _cells_len = cells.len();
+    let _gotos_len = gotos.len();
+    let ghost states: usize = depths.len() as usize;
+    let ghost col_stride: usize = 1usize << col_bits;
+    let ghost nt_stride: usize = 1usize << nt_bits;
+
+    let mut stack: Vec<u32> = vec_with_capacity_64();
+    vec_push_u32(&mut stack, initial);
+    let mut state: usize = initial as usize;
+    let mut pos: usize = 0;
+    loop
+        invariant
+            wf_tables(cells@, gotos@, after@, depths, col_bits, nt_bits, eof, nts, rules_count, initial),
+            states == depths.len(),
+            col_stride == (1usize << col_bits),
+            nt_stride == (1usize << nt_bits),
+            cells@.len() <= usize::MAX,
+            gotos@.len() <= usize::MAX,
+            kinds@.len() <= u32::MAX as usize,
+            pos <= kinds@.len(),
+            stack@.len() >= 1,
+            state == stack@[stack@.len() - 1] as usize,
+            forall|i: int| 0 <= i < stack@.len() ==> (#[trigger] stack@[i] as usize) < states && (depths[stack@[i] as int] as int) <= i + 1,
+    {
+        let col: usize = if pos < kinds.len() {
+            let kind = kinds[pos] as usize;
+            if kind < col_of.len() {
+                let c = col_of[kind] as usize;
+                if c < eof {
+                    c
+                } else {
+                    return Err(pos);
+                }
+            } else {
+                return Err(pos);
+            }
+        } else if end {
+            eof
+        } else {
+            return Ok(stack);
+        };
+        proof {
+            lemma_shift_or_index(state, col, col_bits, states, cells.len());
+        }
+        let mut cell = cells[(state << col_bits) | col];
+        while (cell & KIND) == REDUCE
+            invariant
+                wf_tables(cells@, gotos@, after@, depths, col_bits, nt_bits, eof, nts, rules_count, initial),
+                states == depths.len(),
+                col_stride == (1usize << col_bits),
+                nt_stride == (1usize << nt_bits),
+                cells@.len() <= usize::MAX,
+                gotos@.len() <= usize::MAX,
+                kinds@.len() <= u32::MAX as usize,
+                pos <= kinds@.len(),
+                col <= eof,
+                col < eof ==> pos < kinds@.len(),
+                stack@.len() >= 1,
+                state == stack@[stack@.len() - 1] as usize,
+                forall|i: int| 0 <= i < stack@.len() ==> (#[trigger] stack@[i] as usize) < states && (depths[stack@[i] as int] as int) <= i + 1,
+                cell == cells@[(state as int) * (col_stride as int) + (col as int)],
+        {
+            vec_push_reduction(tape, Reduction { rule: RuleId((cell >> 2u64) as u16), end: pos as u32 });
+            let pop = ((cell >> 19u64) & LEN_MASK) as usize;
+            let new_len = stack.len() - pop;
+            vec_truncate_u32(&mut stack, new_len);
+            let under = stack[stack.len() - 1] as usize;
+            let nt = (cell >> 32u64) as usize;
+            proof {
+                lemma_shift_or_index(under, nt, nt_bits, states, gotos.len());
+            }
+            let goto_cell = gotos[(under << nt_bits) | nt];
+            state = land_u32(after, goto_cell, pos, tape, Ghost(under as int), Ghost(states as int), Ghost(rules_count as int), Ghost(depths));
+            vec_push_u32(&mut stack, state as u32);
+            proof {
+                lemma_shift_or_index(state, col, col_bits, states, cells.len());
+            }
+            cell = cells[(state << col_bits) | col];
+        }
+        if (cell & KIND) == SHIFT {
+            let ghost old_state = state;
+            let ghost old_len = stack@.len();
+            proof {
+                assert(cell != 0u64) by (bit_vector) requires (cell & KIND) == SHIFT;
+            }
+            pos += 1;
+            state = land_u32(after, cell, pos, tape, Ghost(state as int), Ghost(states as int), Ghost(rules_count as int), Ghost(depths));
+            proof {
+                assert((stack@[old_len - 1] as usize) == old_state);
+                assert(depths[old_state as int] as int <= old_len);
+                assert(depths[state as int] as int <= old_len + 1);
+            }
+            vec_push_u32(&mut stack, state as u32);
+        } else if (cell & KIND) == ACCEPT {
+            return Ok(stack);
+        } else {
+            return Err(pos);
+        }
+    }
+}
+
+/// Validates a packed unit-reduction landing chain `(start_state, rules) -> end_state`
+/// against the LR table's `alone` (unique 1-symbol reduce rule per state),
+/// `rule_lhs`, and `goto_row` (the `under` state's goto row).
+pub(crate) open spec fn unit_landing_chain_ok(
+    alone: Seq<Option<u32>>,
+    rule_lhs: Seq<u32>,
+    goto_row: Seq<Option<u32>>,
+    start_state: u32,
+    rules: Seq<u16>,
+    end_state: u32,
+) -> bool
+    decreases rules.len(),
+{
+    if rules.len() == 0 {
+        start_state == end_state
+    } else {
+        let r = rules[0] as int;
+        (start_state as int) < alone.len()
+            && alone[start_state as int] == Some(rules[0] as u32)
+            && 0 <= r < rule_lhs.len()
+            && (rule_lhs[r] as int) < goto_row.len()
+            && match goto_row[rule_lhs[r] as int] {
+                Some(next) => unit_landing_chain_ok(
+                    alone,
+                    rule_lhs,
+                    goto_row,
+                    next,
+                    rules.subrange(1, rules.len() as int),
+                    end_state,
+                ),
+                None => false,
+            }
+    }
+}
+
+pub(crate) fn verify_unit_landing_chain(
+    alone: &[Option<u32>],
+    rule_lhs: &[u32],
+    goto_row: &[Option<u32>],
+    start_state: u32,
+    rules: &[u16],
+    end_state: u32,
+) -> (ok: bool)
+    ensures
+        ok ==> unit_landing_chain_ok(alone@, rule_lhs@, goto_row@, start_state, rules@, end_state),
+    no_unwind
+{
+    let mut cur = start_state;
+    let mut i: usize = 0;
+    proof {
+        assert(rules@.subrange(0, rules@.len() as int) =~= rules@);
+    }
+    while i < rules.len()
+        invariant
+            0 <= i <= rules@.len(),
+            unit_landing_chain_ok(
+                alone@,
+                rule_lhs@,
+                goto_row@,
+                cur,
+                rules@.subrange(i as int, rules@.len() as int),
+                end_state,
+            ) ==> unit_landing_chain_ok(alone@, rule_lhs@, goto_row@, start_state, rules@, end_state),
+        decreases rules@.len() - i,
+    {
+        let r = rules[i] as usize;
+        let rule_u32 = rules[i] as u32;
+        if (cur as usize) >= alone.len() {
+            return false;
+        }
+        match alone[cur as usize] {
+            Some(expected) => {
+                if expected != rule_u32 {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+        if r >= rule_lhs.len() {
+            return false;
+        }
+        let nt = rule_lhs[r] as usize;
+        if nt >= goto_row.len() {
+            return false;
+        }
+        let next = match goto_row[nt] {
+            Some(n) => n,
+            None => return false,
+        };
+        proof {
+            let tail = rules@.subrange(i as int, rules@.len() as int);
+            assert(tail.len() > 0);
+            assert(tail[0] == rules@[i as int]);
+            assert(tail.subrange(1, tail.len() as int) =~= rules@.subrange(i as int + 1, rules@.len() as int));
+        }
+        cur = next;
+        i += 1;
+    }
+    proof {
+        assert(rules@.subrange(rules@.len() as int, rules@.len() as int) =~= Seq::<u16>::empty());
+    }
+    cur == end_state
+}
+
+/// Menhir-style LR(1) reduction soundness step: if the stack symbols `stack_syms`
+/// end with `rhs` (for production `lhs -> rhs`), popping `|rhs|` symbols and
+/// pushing `lhs` preserves a valid rightmost derivation of the consumed terminals.
+pub(crate) open spec fn rightmost_step<Sym>(
+    lhs: Sym,
+    rhs: Seq<Sym>,
+    before: Seq<Sym>,
+    after: Seq<Sym>,
+) -> bool {
+    exists|prefix: Seq<Sym>, suffix: Seq<Sym>|
+        before == prefix + seq![lhs] + suffix && after == prefix + rhs + suffix
+}
+
+pub(crate) proof fn lemma_lr_reduce_preserves_derivation<Sym>(
+    lhs: Sym,
+    rhs: Seq<Sym>,
+    stack_syms: Seq<Sym>,
+    remaining_input: Seq<Sym>,
+)
+    requires
+        rhs.len() <= stack_syms.len(),
+        stack_syms.subrange(stack_syms.len() - rhs.len(), stack_syms.len() as int) =~= rhs,
+    ensures
+        ({
+            let prefix = stack_syms.subrange(0, stack_syms.len() - rhs.len());
+            rightmost_step(lhs, rhs, prefix + seq![lhs] + remaining_input, stack_syms + remaining_input)
+        }),
+{
+    let prefix = stack_syms.subrange(0, stack_syms.len() - rhs.len());
+    assert(stack_syms =~= prefix + rhs);
+    assert(stack_syms + remaining_input =~= prefix + rhs + remaining_input);
+}
+
+} // verus!
+
+impl VerifyError {
+    fn into_message(self) -> String {
+        match self {
+            VerifyError::BadShiftWidth => "the table shift widths are past a word".to_string(),
+            VerifyError::BadShape => "the tables are not a row a state".to_string(),
+            VerifyError::BadBounds => "a row is narrower than its columns, or the start is no state".to_string(),
+            VerifyError::BadInitialDepth => "the start state is not at depth one".to_string(),
+            VerifyError::BadDepth => "a state has no valid stack depth".to_string(),
+            VerifyError::CellPastColumns { state } => format!("state {state} has a cell past its columns"),
+            VerifyError::BadCellLanding { state, col } => format!("state {state} at column {col} lands at no state or by no rule"),
+            VerifyError::BadReduce { state, col } => format!("state {state} at column {col} reduces by no rule or to no nonterminal"),
+            VerifyError::ReduceUnderflow { state, col } => format!("state {state} at column {col} pops past its certified stack depth"),
+            VerifyError::BadEmptyGoto { state, nt } => format!("state {state} by nonterminal {nt} is empty with state 0 above depth two"),
+            VerifyError::BadGotoLanding { state, nt } => format!("state {state} by nonterminal {nt} lands at no state or by no rule"),
+            VerifyError::BadGotoCell { state, nt } => format!("state {state} by nonterminal {nt} is no landing"),
+        }
+    }
+}
 
 /// LR tables packed for a walk: one 64-bit cell per state and column.
 /// Built from [`Lr`] tables by [`ParseIr::of`]; run by
@@ -68,6 +881,9 @@ pub struct ParseIr {
     nts: usize,
     rules: usize,
     initial: u32,
+    /// Certified lower bound on stack length (including `initial`) upon
+    /// entering each state.
+    depths: Cow<'static, [u32]>,
 }
 
 /// Where a shift or a goto ends: the state, and the rules of one symbol
@@ -140,7 +956,23 @@ struct Interpreted {
 
 impl CompiledWalk for Interpreted {
     fn walk(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), usize> {
-        self.ir.walk(kinds, &self.col_of, tape)
+        run_u32(
+            &self.ir.cells,
+            &self.ir.gotos,
+            &self.ir.after,
+            Ghost::assume_new(),
+            self.ir.col_bits,
+            self.ir.nt_bits,
+            self.ir.eof,
+            self.ir.nts,
+            self.ir.rules,
+            self.ir.initial,
+            kinds,
+            &self.col_of,
+            tape,
+            true,
+        )
+        .map(drop)
     }
 
     fn stack(&self, kinds: &[u32]) -> Option<Vec<u32>> {
@@ -176,6 +1008,7 @@ pub fn refused<Ex: Ord + Clone, Pn: Ord + Clone, Pr: Ord + Clone, Nd: Ord + Clon
 
 impl Backend for Interp {
     fn walk(&self, ir: &ParseIr, col_of: &[u32]) -> Result<Arc<dyn CompiledWalk>, Declined> {
+        ir.verify().map_err(|why| Declined(format!("the IR does not hold: {why}")))?;
         Ok(Arc::new(Interpreted { ir: ir.clone(), col_of: col_of.into() }))
     }
 }
@@ -209,8 +1042,11 @@ impl ParseIr {
             })
             .collect();
         let mut after = Vec::new();
+        let rule_lhs: Vec<u32> = (0..plan.rules()).map(|r| plan.rule_lhs(RuleId(r as u16)).0).collect();
+        let mut goto_row: Vec<Option<u32>> = vec![None; nts];
         // From `under`, gone on to `next`: the rules that follow of themselves.
-        let mut land = |under: usize, mut next: u32| {
+        let mut land = |under: usize, start_next: u32, goto_row: &[Option<u32>]| -> Option<u64> {
+            let mut next = start_next;
             let mut rules = Vec::new();
             while let Some(rule) = alone[next as usize] {
                 // The augmented start is no nonterminal of the gotos.
@@ -222,16 +1058,24 @@ impl ParseIr {
                 rules.push(rule as u16);
                 next = on;
             }
-            landing(next, &rules, &mut after)
+            if !rules.is_empty()
+                && !verify_unit_landing_chain(&alone, &rule_lhs, goto_row, start_next, &rules, next)
+            {
+                return None;
+            }
+            Some(landing(next, &rules, &mut after))
         };
         let (col_bits, nt_bits) = (cols.next_power_of_two().trailing_zeros(), nts.max(1).next_power_of_two().trailing_zeros());
         let mut cells = vec![0; states << col_bits];
         let mut gotos = vec![0; states << nt_bits];
         for state in 0..states {
+            for nt in 0..nts {
+                goto_row[nt] = plan.goto(state, Nt(nt as u32));
+            }
             for col in 0..cols {
                 cells[state << col_bits | col] = match plan.action(state, Col(col as u32)) {
                     Action::Error => 0,
-                    Action::Shift(next) => land(state, next) | SHIFT,
+                    Action::Shift(next) => land(state, next, &goto_row)? | SHIFT,
                     Action::Reduce(rule) => {
                         let rule = rule as usize;
                         (rule as u64) << 2 | (plan.rule_len(RuleId(rule as u16)) as u64) << 19 | (plan.rule_lhs(RuleId(rule as u16)).0 as u64) << 32 | REDUCE
@@ -240,16 +1084,55 @@ impl ParseIr {
                 };
             }
             for nt in 0..nts {
-                if let Some(next) = plan.goto(state, Nt(nt as u32)) {
-                    gotos[state << nt_bits | nt] = land(state, next) | SHIFT;
+                if let Some(next) = goto_row[nt] {
+                    gotos[state << nt_bits | nt] = land(state, next, &goto_row)? | SHIFT;
                 }
             }
         }
-        Some(ParseIr { cells: cells.into(), gotos: gotos.into(), after: after.into(), col_bits, nt_bits, eof: cols - 1, nts, rules: plan.rules(), initial: plan.initial() })
+        let mut depths = vec![0u32; states];
+        let initial = plan.initial() as usize;
+        if initial < states {
+            let mut queue = std::collections::VecDeque::new();
+            depths[initial] = 1;
+            queue.push_back(initial);
+            while let Some(state) = queue.pop_front() {
+                let next_depth = depths[state] + 1;
+                for col in 0..cols {
+                    if let Action::Shift(next) = plan.action(state, Col(col as u32)) {
+                        let next = next as usize;
+                        if next < states && depths[next] == 0 {
+                            depths[next] = next_depth;
+                            queue.push_back(next);
+                        }
+                    }
+                }
+                for nt in 0..nts {
+                    if let Some(next) = plan.goto(state, Nt(nt as u32)) {
+                        let next = next as usize;
+                        if next < states && depths[next] == 0 {
+                            depths[next] = next_depth;
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
+        }
+        Some(ParseIr {
+            cells: cells.into(),
+            gotos: gotos.into(),
+            after: after.into(),
+            col_bits,
+            nt_bits,
+            eof: cols - 1,
+            nts,
+            rules: plan.rules(),
+            initial: plan.initial(),
+            depths: depths.into(),
+        })
     }
 
     pub fn states(&self) -> usize {
-        self.cells.len() >> self.col_bits
+        self.cells.len().checked_shr(self.col_bits).unwrap_or(0)
     }
 
     /// The columns, the last the end of input.
@@ -298,45 +1181,25 @@ impl ParseIr {
         (cell & KIND == SHIFT).then(|| self.landed(cell))
     }
 
-    /// That every state, rule and nonterminal a cell names is one the IR
-    /// has, and the rules of a landing are in their table: what a back
-    /// end reads without asking again. An IR [`ParseIr::of`] gave
-    /// passes.
+    /// That the table dimensions, shift widths, and every state, rule,
+    /// nonterminal, and landing are in bounds, `eof` never shifts, and
+    /// the per-state stack-depth certificate guarantees no reduction can
+    /// underflow the stack: what a back end checks once at construction
+    /// time. An IR [`ParseIr::of`] gave passes.
     pub fn verify(&self) -> Result<(), String> {
-        let states = self.states();
-        if states == 0 || states > STATES || self.cells.len() != states << self.col_bits || self.gotos.len() != states << self.nt_bits {
-            return Err("the tables are not a row a state".to_string());
-        }
-        if self.eof >= 1 << self.col_bits || self.nts > 1 << self.nt_bits || self.initial as usize >= states || self.rules > 1 << 16 {
-            return Err("a row is narrower than its columns, or the start is no state".to_string());
-        }
-        let landing = |cell: u64, what: &str| {
-            let (start, rules) = ((cell >> 32) as usize, (cell >> 24 & 0xFF) as usize);
-            match self.after.get(start..start + rules) {
-                Some(after) if (cell >> 2) as usize & (STATES - 1) < states && after.iter().all(|rule| (*rule as usize) < self.rules) => Ok(()),
-                _ => Err(format!("{what} lands at no state or by no rule")),
-            }
-        };
-        for (at, cell) in self.cells.iter().enumerate() {
-            let (state, col) = (at >> self.col_bits, at & ((1 << self.col_bits) - 1));
-            match cell & KIND {
-                _ if col > self.eof && *cell != 0 => return Err(format!("state {state} has a cell past its columns")),
-                SHIFT => landing(*cell, &format!("state {state} at column {col}"))?,
-                REDUCE if ((cell >> 2) & 0xFFFF) as usize >= self.rules || (cell >> 32) as usize >= self.nts => {
-                    return Err(format!("state {state} at column {col} reduces by no rule or to no nonterminal"));
-                }
-                _ => {}
-            }
-        }
-        for (at, cell) in self.gotos.iter().enumerate() {
-            let (state, nt) = (at >> self.nt_bits, at & ((1 << self.nt_bits) - 1));
-            match cell & KIND {
-                0 if *cell == 0 => {}
-                SHIFT if nt < self.nts => landing(*cell, &format!("state {state} by nonterminal {nt}"))?,
-                _ => return Err(format!("state {state} by nonterminal {nt} is no landing")),
-            }
-        }
-        Ok(())
+        verify_tables(
+            &self.cells,
+            &self.gotos,
+            &self.after,
+            &self.depths,
+            self.col_bits,
+            self.nt_bits,
+            self.eof,
+            self.nts,
+            self.rules,
+            self.initial,
+        )
+        .map_err(VerifyError::into_message)
     }
 
     /// How many shifts and gotos there are, and how many of them go on
@@ -350,6 +1213,11 @@ impl ParseIr {
     /// with none being a token no rule takes; or the token the tables
     /// refuse, `kinds.len()` where it is the end they refuse. What is
     /// written to a tape that is refused is not the tables' own.
+    ///
+    /// Does not re-verify the IR per parse: callers constructing a
+    /// [`ParseIr`] outside [`ParseIr::of`] must hold it to
+    /// [`ParseIr::verify`] first (as [`Interp::walk`] and JIT backends
+    /// do at construction time).
     pub fn walk<K: Copy + Into<u32>, C: Copy + Into<u32>>(&self, kinds: &[K], col_of: &[C], tape: &mut Vec<Reduction>) -> Result<(), usize> {
         self.run(kinds, col_of, tape, true).map(drop)
     }
@@ -359,7 +1227,23 @@ impl ParseIr {
     /// — a refusal's stack, asked only where one is said.
     #[cold]
     pub(crate) fn stack(&self, kinds: &[u32], col_of: &[u32]) -> Option<Vec<u32>> {
-        self.run(kinds, col_of, &mut Vec::new(), false).ok()
+        run_u32(
+            &self.cells,
+            &self.gotos,
+            &self.after,
+            Ghost::assume_new(),
+            self.col_bits,
+            self.nt_bits,
+            self.eof,
+            self.nts,
+            self.rules,
+            self.initial,
+            kinds,
+            col_of,
+            &mut Vec::new(),
+            false,
+        )
+        .ok()
     }
 
     /// One walk of `kinds`, each kind's column by `col_of`:
@@ -368,6 +1252,9 @@ impl ParseIr {
     /// stops with the stack once every kind is taken. What it writes to
     /// `tape` is the walk's; `stack`'s is nothing it says.
     fn run<K: Copy + Into<u32>, C: Copy + Into<u32>>(&self, kinds: &[K], col_of: &[C], tape: &mut Vec<Reduction>, end: bool) -> Result<Vec<u32>, usize> {
+        if kinds.len() > u32::MAX as usize {
+            return Err(u32::MAX as usize);
+        }
         let mut stack: Vec<u32> = Vec::with_capacity(64);
         stack.push(self.initial);
         let mut state = self.initial as usize;
@@ -419,10 +1306,11 @@ impl ParseIr {
     pub fn bake(&self, core: &str) -> String {
         let list = |items: &mut dyn Iterator<Item = String>| items.collect::<Vec<_>>().join(",");
         format!(
-            "{core}::ir_walk::baked::parse_ir(&[{}], &[{}], &[{}], {}, {}, {}, {}, {}, {})",
+            "{core}::ir_walk::baked::parse_ir(&[{}], &[{}], &[{}], &[{}], {}, {}, {}, {}, {}, {})",
             list(&mut self.cells.iter().map(u64::to_string)),
             list(&mut self.gotos.iter().map(u64::to_string)),
             list(&mut self.after.iter().map(u16::to_string)),
+            list(&mut self.depths.iter().map(u32::to_string)),
             self.col_bits,
             self.nt_bits,
             self.eof,
@@ -441,10 +1329,35 @@ pub mod baked {
     use super::*;
 
     #[allow(clippy::too_many_arguments)]
-    pub const fn parse_ir(cells: &'static [u64], gotos: &'static [u64], after: &'static [u16], col_bits: u32, nt_bits: u32, eof: usize, nts: usize, rules: usize, initial: u32) -> ParseIr {
-        ParseIr { cells: Cow::Borrowed(cells), gotos: Cow::Borrowed(gotos), after: Cow::Borrowed(after), col_bits, nt_bits, eof, nts, rules, initial }
+    pub const fn parse_ir(
+        cells: &'static [u64],
+        gotos: &'static [u64],
+        after: &'static [u16],
+        depths: &'static [u32],
+        col_bits: u32,
+        nt_bits: u32,
+        eof: usize,
+        nts: usize,
+        rules: usize,
+        initial: u32,
+    ) -> ParseIr {
+        ParseIr {
+            cells: Cow::Borrowed(cells),
+            gotos: Cow::Borrowed(gotos),
+            after: Cow::Borrowed(after),
+            col_bits,
+            nt_bits,
+            eof,
+            nts,
+            rules,
+            initial,
+            depths: Cow::Borrowed(depths),
+        }
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -572,5 +1485,112 @@ mod tests {
         assert_eq!(ir.cell(ir.states(), Col(past)), Cell::Refuse);
         assert_eq!(ir.goto(0, Nt(ir.nonterminals() as u32)), None);
         assert_eq!(ir.goto(ir.states(), Nt(u32::MAX)), None);
+    }
+
+    #[test]
+    fn malformed_immediate_reduces_and_bad_shifts_are_refused_without_panic() {
+        // One-state IR with immediate REDUCE pop_len=1 (would empty stack)
+        let pop1 = baked::parse_ir(
+            &[(1u64 << 19) | REDUCE],
+            &[SHIFT],
+            &[],
+            &[1],
+            0,
+            0,
+            0,
+            1,
+            1,
+            0,
+        );
+        assert!(pop1.verify().is_err());
+        assert!(Interp.walk(&pop1, &[]).is_err());
+
+        // One-state IR with immediate REDUCE pop_len=2 (would underflow stack.len() - pop)
+        let pop2 = baked::parse_ir(
+            &[(2u64 << 19) | REDUCE],
+            &[SHIFT],
+            &[],
+            &[1],
+            0,
+            0,
+            0,
+            1,
+            1,
+            0,
+        );
+        assert!(pop2.verify().is_err());
+
+        // Invalid bit widths that would panic on shift
+        let bad_col_bits = baked::parse_ir(&[ACCEPT], &[0], &[], &[1], usize::BITS, 0, 0, 1, 1, 0);
+        assert_eq!(bad_col_bits.states(), 0);
+        assert!(bad_col_bits.verify().is_err());
+
+        let bad_nt_bits = baked::parse_ir(&[ACCEPT], &[0], &[], &[1], 0, u32::MAX, 0, 1, 1, 0);
+        assert!(bad_nt_bits.verify().is_err());
+
+        // Overflowing / out-of-bounds landing slice
+        let bad_landing = baked::parse_ir(
+            &[(u32::MAX as u64) << 32 | (0xFF << 24) | SHIFT],
+            &[0],
+            &[],
+            &[1],
+            0,
+            0,
+            0,
+            1,
+            1,
+            0,
+        );
+        assert!(bad_landing.verify().is_err());
+
+        // Forged depth certificate: initial != 1, or shift jumping more than +1
+        let forged_init = baked::parse_ir(&[(1u64 << 19) | REDUCE], &[SHIFT], &[], &[2], 0, 0, 0, 1, 1, 0);
+        assert!(forged_init.verify().is_err());
+
+        let forged_jump = baked::parse_ir(
+            &[(1u64 << 2) | SHIFT, (2u64 << 19) | REDUCE],
+            &[0, 0],
+            &[],
+            &[1, 3],
+            0,
+            0,
+            0,
+            1,
+            1,
+            0,
+        );
+        assert!(forged_jump.verify().is_err());
+
+        // Empty goto when state 0 has depth > 2 (initial = 1)
+        let bad_empty_goto = baked::parse_ir(
+            &[ACCEPT, (0u64 << 2) | SHIFT],
+            &[0, 0],
+            &[],
+            &[3, 1],
+            0,
+            0,
+            0,
+            1,
+            1,
+            1,
+        );
+        assert!(bad_empty_goto.verify().is_err());
+    }
+
+    #[test]
+    fn empty_productions_and_multi_depth_nonterminals_pass_verify() {
+        use Sym::{Exact as E, NonTerm as N};
+        // Grammar with an empty production (zero-pop reduce) and a shared
+        // nonterminal `a` reduced at different stack depths.
+        let g: Grammar<char, &'static str, &'static str, u8, &'static str> = Grammar::from_prods([
+            ("s", "s", Some(0u8), vec![N("a")]),
+            ("s", "s", Some(1), vec![E('x'), E('y'), E('z'), N("a")]),
+            ("a", "a", Some(2), vec![E('a')]),
+            ("a", "a", Some(3), vec![]),
+        ])
+        .expect("a grammar");
+        let lr = Lr::try_compile(&g.checked(&"s").unwrap()).expect("LR(1)");
+        let ir = ParseIr::of(&lr).expect("cells hold it");
+        ir.verify().expect("valid LR(1) grammar must pass verify");
     }
 }
