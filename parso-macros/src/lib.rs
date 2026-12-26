@@ -345,6 +345,28 @@ fn byte_matches(bytes: &[u8], x: TokenStream2) -> TokenStream2 {
     quote! { matches!(#x, #(#pats)|*) }
 }
 
+/// `bytes[at..].starts_with(lit)` as an inline compare chain —
+/// `starts_with` becomes a libc call, which measured 5% of the scan.
+fn inline_starts(
+    bytes: TokenStream2,
+    at: TokenStream2,
+    lit: &[char],
+) -> TokenStream2 {
+    let n = lit.len();
+    let mut cond = quote! { #bytes.len() - #at >= #n };
+    for (k, &c) in lit.iter().enumerate() {
+        let b = c as u32 as u8;
+        let idx = if k == 0 {
+            at.clone()
+        } else {
+            let kk = k;
+            quote! { #at + #kk }
+        };
+        cond = quote! { #cond && #bytes[#idx] == #b };
+    }
+    cond
+}
+
 fn lit_bytes(chars: &[char]) -> syn::LitByteStr {
     let v: Vec<u8> = chars.iter().map(|c| *c as u32 as u8).collect();
     syn::LitByteStr::new(&v, proc_macro2::Span::call_site())
@@ -397,11 +419,15 @@ fn structural_arm_code(
                     }
                 }
             } else {
-                let b = lit_bytes(lit);
                 let n = lit.len();
+                let cond = inline_starts(
+                    quote! { bytes },
+                    quote! { i },
+                    lit,
+                );
                 quote! {
                     #pat => {
-                        if bytes[i..].starts_with(#b) {
+                        if #cond {
                             out.push((start as u32, (start + #n) as u32));
                             i += #n;
                         } else {
@@ -455,6 +481,12 @@ fn structural_arm_code(
             let close = lit_bytes(&d.close);
             let close_n = d.close.len();
             let needle = byte_matches(&d.needles, quote! { bytes[j] });
+            let close_cond = inline_starts(
+                quote! { bytes },
+                quote! { j },
+                &d.close,
+            );
+            let nd = d.needles.clone();
             let esc_block = match &d.escapes {
                 Some((esc0, kinds)) => {
                     let e0 = *esc0 as u32 as u8;
@@ -500,7 +532,7 @@ fn structural_arm_code(
                             // A locally-failed escape is not fatal when
                             // esc₀ == close₀ (SQL `''`): the close
                             // verify decides.
-                            if bytes[j..].starts_with(#close) {
+                            if #close_cond {
                                 j += #close_n;
                                 out.push((start as u32, j as u32));
                                 i = j;
@@ -512,13 +544,35 @@ fn structural_arm_code(
                 }
                 None => quote! {},
             };
+            let open_cond = inline_starts(
+                quote! { bytes },
+                quote! { i },
+                &d.open,
+            );
             quote! {
                 #pat => {
-                    if !bytes[i..].starts_with(#open) {
+                    if !(#open_cond) {
                         #err
                     }
                     let mut j = i + #open_n;
                     'scan: loop {
+                        // SWAR body skip: whole 8-byte chunks containing
+                        // no needle byte (the runs here are long — string
+                        // bodies), then the per-byte tail.
+                        'chunks: while j + 8 <= bytes.len() {
+                            let mut buf = [0u8; 8];
+                            buf.copy_from_slice(&bytes[j..j + 8]);
+                            let v = u64::from_le_bytes(buf);
+                            #(
+                                if __PARSO_HAS_ZERO(
+                                    v ^ (#nd as u64)
+                                        * 0x0101_0101_0101_0101u64,
+                                ) {
+                                    break 'chunks;
+                                }
+                            )*
+                            j += 8;
+                        }
                         while j < bytes.len() && !(#needle) {
                             j += 1;
                         }
@@ -526,7 +580,7 @@ fn structural_arm_code(
                             #err
                         }
                         #esc_block
-                        if bytes[j..].starts_with(#close) {
+                        if #close_cond {
                             j += #close_n;
                             out.push((start as u32, j as u32));
                             i = j;
@@ -879,7 +933,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                     > {
                         let bytes = input.as_bytes();
                         let mut out = ::std::vec::Vec::with_capacity(
-                            bytes.len() / 4 + 1,
+                            bytes.len() / 3 + 1,
                         );
                         let mut i = 0usize;
                         'outer: while i < bytes.len() {

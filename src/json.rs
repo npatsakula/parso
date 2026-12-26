@@ -73,6 +73,16 @@ fn structural_index(input: &str) -> Result<Vec<(u32, u32)>, LexError> {
     jsontok::structural(input)
 }
 
+/// The macro-emitted structural pass (simdjson-style stage 1) for this
+/// grammar: one validating pass, one `(start, end)` pair per token.
+/// The streaming path's scanner, published for benchmarking and
+/// direct use.
+pub fn scan_structural(
+    input: &str,
+) -> Result<Vec<(u32, u32)>, LexError> {
+    jsontok::structural(input)
+}
+
 /// Kind of the token at `start`. The `K_*` constants are the lexer's
 /// regex order, which is the DSL order, which is what the macro's
 /// `STRUCTURAL_KIND` table indexes — one table load.
