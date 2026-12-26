@@ -417,6 +417,14 @@ What the walks still hold by hand:
   `validate`: matching names, repeated attributes, a PI's target, the
   nesting limit; references in range are `events::expand_entity`.
 
+- That there are two walks. One written once over a trait for what
+  differs, the token, what a fetch halts with, what is kept of an open
+  element, was right and was 3% to 10% slower on seven or eight of the
+  eight documents in each of four forms, the last with the same
+  functions out of line as the two it replaced; it was also 33 lines
+  longer. Not kept (`BENCHMARKS.md`, "One XML walk for both: tried, not
+  kept").
+
 Measured in `BENCHMARKS.md`, "XML walks on the grammar's choices".
 
 ## What it refuses

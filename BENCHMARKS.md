@@ -2309,3 +2309,59 @@ Where the writers stand, the macro's side of that run:
 that is `write_f64`, core's shortest round trip through a `String` of its own; the DOM
 keeps a number's text and doesn't format. It was so before this change and is a rung
 of its own, as docs/writejson.md already has it.
+
+## One XML walk for both: tried, not kept (2026-11-12, M4 Max, parso-plan-lab)
+
+`events.rs`, the walk over a lexed document, and `stream.rs`, the one over windows of
+a stream, each read a start tag, an end tag and the dispatch on a token's kind in code
+of their own, the same steps in the same order. The rule set before trying: one walk
+written once is kept only if `events` stays within the base's layout spread on all
+eight documents and the streaming differential is unchanged.
+
+What was tried: a trait `Walk<'b>` for what differs, a token and how it is fetched,
+what a fetch can halt with (an error, or over a window the want of more input), a
+token's text, what is kept of an open element and what gives the place its end tag is
+read from (the batch walk pops the position its `>` left, the stream says `resumed()`),
+the text run and what follows a DOCTYPE; and generic `event`, `start_tag` and
+`end_tag` over it, 174 lines, with `EventCursor` and a `StreamEvents` with its window
+as the two implementations. It was right: parso-xml's 52 tests green in each form and
+xmlagree clean on the eight documents and 1,600 damages. It was 33 lines more than the
+two walks it replaced, 373 in for 340 out.
+
+`events` against 0b46b33 by `ab.py 0b46b33 . --stages events,typed,any`, four layouts
+a side, 3 rounds of 15 passes, median layout, the base's spread of that run in
+brackets. Four forms, each found by reading what the last one compiled to:
+
+1. as first written, the walk making an `Event` and each caller wrapping it,
+   `.map(Some)` and `.map(EventStep::Event)`;
+2. the event made in the caller's own type, an associated `Out`, so it is built where
+   it is returned;
+3. `start_tag` and `end_tag` `#[inline(always)]`: the base's `next_event` is one
+   function of 4,556 bytes with the tag inside, and form 2 had `walk::start_tag` as a
+   call of 1,848;
+4. form 3 with `EventCursor::text` inlined and the repeated-attribute check a loop:
+   form 3 had left `text` a function of 112 bytes called a token and `Iterator::any` one
+   of 204 called an attribute, both inside `next_event` in the base.
+
+| document | base MB/s | 1 | 2 | 3 | 4 |
+|---|---:|---:|---:|---:|---:|
+| `rpm_primary` | 568 | −5.7% (1.2%) | −3.8% (0.2%) | −9.4% (1.4%) | −4.5% (1.1%) |
+| `rpm_other` | 808 | −3.5% (1.5%) | −3.7% (1.5%) | −8.1% (2.0%) | −4.2% (1.5%) |
+| `sample_rss` | 1468 | −7.2% (1.6%) | −4.3% (1.6%) | −5.8% (1.5%) | −4.6% (2.6%) |
+| `large.plist` | 592 | −8.8% (1.7%) | −4.1% (2.1%) | −3.1% (1.4%) | −3.8% (2.7%) |
+| `gigantic.svg` | 4856 | −0.8% (0.1%) | −0.4% (0.3%) | −3.2% (0.3%) | −1.1% (0.2%) |
+| `huge` | 886 | −7.3% (2.2%) | −5.1% (2.9%) | −4.5% (0.7%) | −3.0% (3.6%) |
+| `medium.svg` | 1175 | −1.5% (1.6%) | −1.3% (1.8%) | −10.2% (1.5%) | −4.0% (0.9%) |
+| `libreoffice` | 755 | −4.6% (1.3%) | −3.0% (0.7%) | −7.3% (1.6%) | −3.4% (1.2%) |
+
+Seven of eight past the spread in forms 1, 2 and 4, all eight in form 3, and no form
+within it on more than one. Form 4 has the same functions out of line as the base,
+`next_token`, `peek`, `attr_value`, `expand_entity` and the cold `refused`, in a
+`next_event` of 4,292 bytes to the base's 4,556, and is still 1.1% to 4.6% slower on
+the seven past their spread; what is left inside that one function wasn't found. Form 4's other rows:
+derived structs `rpm_primary` −4.1% (1.1%), `rpm_other` −3.4% (2.2%), `sample_rss` −3.5% (1.7%), `large.plist` −1.4% (1.3%), `gigantic.svg` −0.6% (0.7%); `Any` `sample_rss` −0.9% (1.6%), `large.plist` −0.2% (1.6%), `gigantic.svg` −1.1% (0.4%), `huge` −0.9% (2.2%), `medium.svg` −2.3% (2.8%), `libreoffice` −2.1% (1.4%).
+
+So the two walks stay two. What already holds them together is unchanged: one
+`syntax.rs` for what a token begins and for the DOCTYPE, the steps' types for the
+order inside a tag, `checks.rs` for what no grammar says, and the differential, which
+is what would catch them parting.
