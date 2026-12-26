@@ -19,6 +19,7 @@ refuse_derive_keys.rs:133:13-133:22 a field read by its place is skipped both wa
 refuse_derive_keys.rs:139:33-139:43 a field read by its place is skipped both ways or not at all: `skip`
 refuse_derive_keys.rs:13:19-13:20 `name` takes a string: `name = "…"`
 refuse_derive_keys.rs:145:7-145:18 TOML has no null to write this variant's `None` as
+refuse_derive_keys.rs:151:15-151:34 this type holds only itself: reading it would never end
 refuse_derive_keys.rs:20:13-20:19 `prefix` is said of a `flatten` field, the names of whose fields it begins
 refuse_derive_keys.rs:27:5-27:6 TOML keeps no fields as their bytes: `rest` is for JSON, MessagePack, CBOR and BSON
 refuse_derive_keys.rs:36:5-36:6 `SameName` has two fields named `x`

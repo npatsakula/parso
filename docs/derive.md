@@ -271,7 +271,7 @@ whole type as another type that implements the trait; `into` needs the
 type to be `Clone`. A `try_from` error becomes a read error at the
 value. `transparent` reads and writes a struct of one field (others
 `skip`ped) as that field; a tuple struct of one field is already
-transparent.
+transparent. One whose field is itself (through `Option`, `Box`, `Rc`, `Arc`) is refused.
 
 ```rust
 use parso::json::{ReadJson, WriteJson};

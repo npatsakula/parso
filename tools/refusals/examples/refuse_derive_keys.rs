@@ -144,3 +144,8 @@ struct OneWayTuple(u32, #[parso(skip_write)] u32, u32);
 enum NoNull {
     V(Option<i64>),
 }
+
+// A newtype read as what it holds, which is itself: a read of any value
+// but null would call itself, reading nothing, until the stack ran out.
+#[derive(ReadMsgpack)]
+struct Itself(Option<Box<Itself>>);

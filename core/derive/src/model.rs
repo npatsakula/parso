@@ -1442,6 +1442,11 @@ fn check(c: &Container) -> syn::Result<()> {
     match &c.body {
         Body::Struct(shape) => {
             distinct_fields(&c.ident, shape.fields())?;
+            if let Some(f) = c.newtype()
+                && holds_only(&f.ty, &c.ident)
+            {
+                return Err(syn::Error::new_spanned(&f.ty, "this type holds only itself: reading it would never end"));
+            }
             if let Some(span) = c.transparent
                 && c.only_field().is_none()
             {
@@ -1584,6 +1589,20 @@ fn written_as(shape: &Shape) -> String {
         Shape::Unit => "()".into(),
         Shape::Tuple(_) => format!("({fields})"),
         Shape::Named(_) => format!("{{{fields}}}"),
+    }
+}
+
+/// Whether `ty`, its `Option`, `Box`, `Rc` and `Arc` peeled, is the type
+/// `of` itself: a newtype of it reads itself before reading any byte.
+fn holds_only(ty: &syn::Type, of: &Ident) -> bool {
+    let syn::Type::Path(p) = ty else { return false };
+    let Some(last) = p.path.segments.last().filter(|_| p.qself.is_none()) else { return false };
+    match &last.arguments {
+        _ if last.ident == "Self" || last.ident == *of => true,
+        syn::PathArguments::AngleBracketed(a) if ["Option", "Box", "Rc", "Arc"].iter().any(|w| last.ident == w) => {
+            matches!(&a.args.first(), Some(syn::GenericArgument::Type(t)) if a.args.len() == 1 && holds_only(t, of))
+        }
+        _ => false,
     }
 }
 
@@ -1848,6 +1867,8 @@ mod tests {
             ("struct S(u8, #[parso(skip_write)] u8);", "a field read by its place is skipped both ways or not at all"),
             ("enum E { V(u8, #[parso(skip_read)] u8) }", "a field read by its place is skipped both ways or not at all"),
             ("enum E { V(Option<u8>) }", "TOML has no null to write this variant's `None` as"),
+            ("struct S(Box<S>);", "this type holds only itself: reading it would never end"),
+            ("#[parso(transparent)] struct S { a: Option<std::rc::Rc<Self>>, #[parso(skip)] b: u8 }", "this type holds only itself"),
             ("#[parso(untagged)] enum E { V(Option<u8>, #[parso(skip)] u8), W(String) }", "TOML has no null to write this variant's `None` as"),
             ("#[parso] struct S { a: u8 }", "write it as `#[parso(...)]`"),
             ("#[parso(rename_all = \"Title\")] struct S { a: u8 }", "unknown rename_all convention"),
@@ -1864,6 +1885,14 @@ mod tests {
     fn a_variant_of_an_option_is_written_where_there_is_null() {
         parsed("enum E { V(Option<u8>) }", Fmt::Msgpack);
         parsed("#[parso(tag = \"t\")] enum E { V(Option<I>) }", Fmt::Toml);
+    }
+
+    /// A type that holds itself beside another field ends where that
+    /// field's value is read; a newtype of itself never would.
+    #[test]
+    fn a_type_holds_itself_beside_another_field() {
+        parsed("struct N { next: Option<Box<N>>, v: u8 }", Fmt::Toml);
+        parsed("struct S(Vec<S>);", Fmt::Toml);
     }
 
     /// `ext` is MessagePack's: passed over in `#[parso(...)]` by every
