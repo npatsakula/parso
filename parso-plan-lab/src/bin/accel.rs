@@ -1,0 +1,285 @@
+//! Rung J1 of the IR plan: the merged automaton of a lexer built while a
+//! program runs, walked with each state's way past it (`accel.rs`),
+//! beside the engine a handle has today and the scanner the macros emit.
+//!
+//! `accel [PASSES]`: for JSON, TOML, XML and Nix, the states of each
+//! sort; every variant held to the engine's tokens on every document;
+//! then instructions a byte, the least of PASSES (default 5), lower
+//! being better: the engine to its vector of spans, the handle's `lex`,
+//! the probe with nothing on, then with needles, loops, final states,
+//! needles over UTF-8, the search kernel, a byte looked at before it,
+//! loops by a range and paths added one after another, and the emitted
+//! scanner.
+//! `LAB_MBS=1` prints MB/s by the least time instead, `LAB_CYC=1` cycles
+//! a byte on a performance core.
+
+use std::hint::black_box;
+use std::path::Path;
+use std::time::Instant;
+
+use parso_core::lex::Spanned;
+use parso_core::modes::mode_automaton;
+use parso_dsl::handle::Handle;
+use parso_dsl::lexer::Lexer;
+use parso_dsl::parser::{Tokens, split};
+use parso_dsl::text;
+use parso_plan_lab::accel::{Accel, Moded, Opts};
+use parso_plan_lab::counters::{prefer_p_core, retired};
+
+enum Probe {
+    Plain(Accel),
+    Moded(Moded),
+}
+
+impl Probe {
+    fn new(lexer: &Lexer, opts: Opts) -> Probe {
+        let lowered = lexer.lower().unwrap();
+        let ascii = |chars: Vec<char>| chars.into_iter().map(|c| u8::try_from(c).expect("whitespace is ASCII")).collect::<Vec<u8>>();
+        if !lowered.is_moded() {
+            let plain = lowered.plain().unwrap();
+            let data = plain.checked.compile_bytes().unwrap().merged_automaton_data().unwrap();
+            return Probe::Plain(Accel::new(&data, &ascii(plain.ws_chars), opts));
+        }
+        let then = lowered.moded().unwrap().transitions;
+        let (mut modes, mut first) = (Vec::new(), 0);
+        for mode in &lowered.modes {
+            let ws = mode.ws.as_ref().map(|ws| ws.ws_chars().unwrap());
+            let regexes: Vec<_> = mode.tokens.iter().map(|token| token.expr.re()).collect();
+            let data = mode_automaton(ws.as_deref(), &regexes).unwrap();
+            modes.push((Accel::new(&data, &ascii(ws.unwrap_or_default()), opts), first));
+            first += mode.tokens.len();
+        }
+        Probe::Moded(Moded { modes, then })
+    }
+
+    fn census(&self) -> [usize; 5] {
+        match self {
+            Probe::Plain(accel) => accel.census,
+            Probe::Moded(moded) => moded.modes.iter().fold([0; 5], |sum, (accel, _)| std::array::from_fn(|i| sum[i] + accel.census[i])),
+        }
+    }
+
+    #[inline(always)]
+    fn lex(&self, bytes: &[u8], sink: impl FnMut(usize, usize, usize)) -> Option<usize> {
+        match self {
+            Probe::Plain(accel) => accel.lex(bytes, sink).ok().map(|()| 0),
+            Probe::Moded(moded) => moded.lex(bytes, sink).ok(),
+        }
+    }
+
+    /// The kinds and the spans, as a handle keeps them.
+    fn scan(&self, doc: &str) -> usize {
+        let mut kinds: Vec<u32> = Vec::with_capacity(doc.len() / 8 + 1);
+        let mut spans: Vec<(u32, u32)> = Vec::with_capacity(doc.len() / 8 + 1);
+        self.lex(doc.as_bytes(), |kind, from, to| {
+            kinds.push(kind as u32);
+            spans.push((from as u32, to as u32));
+        });
+        black_box(&spans);
+        kinds.len()
+    }
+
+    fn tokens(&self, doc: &str) -> Option<(Vec<Spanned>, usize)> {
+        let mut out = Vec::new();
+        let open = self.lex(doc.as_bytes(), |kind, start, end| out.push(Spanned { kind, start, len: end - start }))?;
+        Some((out, open))
+    }
+}
+
+/// The engine a handle has today, to its vector of spans.
+fn engine(lexer: &Lexer) -> Box<dyn Fn(&str) -> Option<(Vec<Spanned>, usize)>> {
+    let lowered = lexer.lower().unwrap();
+    match lowered.is_moded() {
+        false => {
+            let bytes = lowered.plain().unwrap().checked.compile_bytes().unwrap();
+            Box::new(move |doc| Some((bytes.lex_str(doc).ok()?, 0)))
+        }
+        true => {
+            let bytes = lowered.moded().unwrap().checked.compile_bytes().unwrap();
+            Box::new(move |doc| bytes.lex_str_open(doc).ok())
+        }
+    }
+}
+
+fn files(dir: &str, ext: &[&str]) -> Vec<(String, String)> {
+    fn walk(dir: &Path, ext: &[&str], out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match path.is_dir() {
+                true => walk(&path, ext, out),
+                false if ext.iter().any(|ext| path.to_string_lossy().ends_with(ext)) => out.push(path),
+                false => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("corpora").join(dir), ext, &mut found);
+    found.sort();
+    found.into_iter().filter_map(|path| Some((path.file_name()?.to_string_lossy().into_owned(), std::fs::read_to_string(&path).ok()?))).collect()
+}
+
+/// Instructions a byte of `run` over `docs`, the least of `passes`; or
+/// MB/s by the least time (`mode` 1); or cycles a byte, the least of the
+/// passes a performance core did all of, 0 where none was (`mode` 2).
+fn cost(passes: usize, mode: u8, docs: &[&str], run: &dyn Fn(&str) -> usize) -> f64 {
+    let bytes: usize = docs.iter().map(|doc| doc.len()).sum();
+    let once = || {
+        for doc in docs {
+            black_box(run(doc));
+        }
+    };
+    once();
+    match mode {
+        2 => {
+            let runs: Vec<[u64; 4]> = (0..passes)
+                .map(|_| {
+                    let before = retired();
+                    once();
+                    let after = retired();
+                    std::array::from_fn(|i| after[i] - before[i])
+                })
+                .collect();
+            runs.iter().filter(|r| r[2] as f64 >= 0.999 * r[0] as f64).map(|r| r[1]).min().map_or(0.0, |cycles| cycles as f64 / bytes as f64)
+        }
+        1 => {
+            let least = (0..passes)
+                .map(|_| {
+                    let start = Instant::now();
+                    once();
+                    start.elapsed().as_secs_f64()
+                })
+                .fold(f64::INFINITY, f64::min);
+            bytes as f64 / 1e6 / least
+        }
+        _ => {
+            let least = (0..passes)
+                .map(|_| {
+                    let before = retired()[0];
+                    once();
+                    retired()[0] - before
+                })
+                .min()
+                .expect("a pass");
+            least as f64 / bytes as f64
+        }
+    }
+}
+
+const NONE: Opts = Opts { trim: false, needles: false, loops: false, paths: false, finals: false, utf8: false, kernel: false, lead: false, range: false };
+const STEPS: [(&str, Opts); 9] = [
+    ("bare", NONE),
+    ("+needles", Opts { trim: true, needles: true, ..NONE }),
+    ("+loops", Opts { trim: true, needles: true, loops: true, ..NONE }),
+    ("+finals", Opts { trim: true, needles: true, loops: true, finals: true, ..NONE }),
+    ("+utf8", Opts { trim: true, needles: true, loops: true, finals: true, utf8: true, ..NONE }),
+    ("+kernel", Opts { paths: false, lead: false, range: false, ..Opts::ALL }),
+    ("+lead", Opts { paths: false, range: false, ..Opts::ALL }),
+    ("+range", Opts { paths: false, ..Opts::ALL }),
+    ("+paths", Opts::ALL),
+];
+
+fn rows(name: &str, lexer: &Lexer, handle: &Handle, emitted: &dyn Fn(&str) -> usize, docs: &[(String, Vec<&str>)], passes: usize, mode: u8) {
+    let probes: Vec<Probe> = STEPS.iter().map(|(_, opts)| Probe::new(lexer, *opts)).collect();
+    let [plain, needles, loops, paths, finals] = probes.last().expect("a step").census();
+    println!("\n{name}: states plain {plain}, needles {needles}, loops {loops}, paths {paths}, final {finals}");
+    let engine = engine(lexer);
+    let (mut held, mut taken) = (0, 0);
+    for (_, docs) in docs {
+        for doc in docs {
+            let want = engine(doc);
+            taken += usize::from(want.is_some());
+            for (probe, (step, _)) in probes.iter().zip(STEPS) {
+                assert!(probe.tokens(doc) == want, "{name} {step}: the probe's tokens are not the engine's");
+                held += 1;
+            }
+        }
+    }
+    println!("{held} runs of the probe held to the engine's tokens, {taken} documents lexed of {}", held / STEPS.len());
+    print!("{:24} {:>8} {:>8}", "", "engine", "handle");
+    for (step, _) in STEPS {
+        print!(" {step:>8}");
+    }
+    println!(" {:>8}", "emitted");
+    for (doc, docs) in docs {
+        let figure = |run: &dyn Fn(&str) -> usize| cost(passes, mode, docs, run);
+        print!("{doc:24} {:8.2} {:8.2}", figure(&|doc| engine(doc).map_or(0, |(tokens, _)| tokens.len())), figure(&|doc| handle.lex(doc).map_or(0, |scan| scan.kinds.len())));
+        for probe in &probes {
+            print!(" {:8.2}", figure(&|doc| probe.scan(doc)));
+        }
+        println!(" {:8.2}", figure(emitted));
+    }
+}
+
+/// A handle's `parse` by its parts: the tokens, the walk of the tables
+/// over them, and the rest, which is the fold to the tree; beside the
+/// emitted scanner and the emitted walk.
+fn parts(name: &str, handle: &Handle, emitted: [&dyn Fn(&str) -> usize; 2], docs: &[(String, Vec<&str>)], passes: usize, mode: u8) {
+    println!("\n{name}: a handle's parse by its parts\n{:24} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}", "", "lex", "walk", "fold", "parse", "emit lex", "emit all");
+    for (doc, docs) in docs {
+        let figure = |run: &dyn Fn(&str) -> usize| cost(passes, mode, docs, run);
+        // The documents come in their order, pass after pass.
+        let scans: Vec<parso_dsl::handle::Scan> = docs.iter().map(|doc| handle.lex(doc).unwrap()).collect();
+        let next = std::cell::Cell::new(0);
+        let lex = figure(&|doc| handle.lex(doc).map_or(0, |scan| scan.kinds.len()));
+        let walk = figure(&|doc| {
+            let scan = &scans[next.get() % scans.len()];
+            next.set(next.get() + 1);
+            assert!(std::ptr::eq(docs[(next.get() - 1) % docs.len()], doc), "the documents in their order");
+            let mut tape = Vec::new();
+            handle.parse_kinds(&scan.kinds, &mut tape).map_or(0, |()| tape.len())
+        });
+        let parse = figure(&|doc| handle.parse(doc).map_or(0, |tree| tree.tape().len()));
+        println!("{doc:24} {lex:8.2} {walk:8.2} {:8.2} {parse:8.2} {:8.2} {:8.2}", if mode == 1 { 0.0 } else { parse - lex - walk }, figure(emitted[0]), figure(emitted[1]));
+    }
+}
+
+fn main() {
+    prefer_p_core();
+    let passes = std::env::args().nth(1).and_then(|passes| passes.parse().ok()).unwrap_or(5);
+    let mode = if std::env::var_os("LAB_MBS").is_some() { 1 } else if std::env::var_os("LAB_CYC").is_some() { 2 } else { 0 };
+    println!("{}", ["instructions a byte, less is better", "MB/s, more is better", "cycles a byte on a performance core, less is better"][mode as usize]);
+    fn each(docs: &[(String, String)]) -> Vec<(String, Vec<&str>)> {
+        docs.iter().map(|(name, doc)| (name.clone(), vec![doc.as_str()])).collect()
+    }
+    {
+        use parso_json::grammar::{json_grammar, jsontoken};
+        let lexer = text::lexer(jsontoken::DSL).unwrap();
+        let handle = Handle::from_parts(&Tokens::Text(lexer.clone()), &text::grammar(json_grammar::DSL).unwrap()).unwrap();
+        let docs = files("json", &[".json"]);
+        rows("json", &lexer, &handle, &|doc| jsontoken::structural(doc).map_or(0, |scan| scan.kinds.len()), &each(&docs), passes, mode);
+        let whole = |doc: &str| {
+            let scan = jsontoken::structural(doc).unwrap();
+            let mut tape = Vec::new();
+            json_grammar::parse_kinds(&scan.kinds, &mut tape).map_or(0, |()| tape.len())
+        };
+        parts("json", &handle, [&|doc| jsontoken::structural(doc).map_or(0, |scan| scan.kinds.len()), &whole], &each(&docs), passes, mode);
+    }
+    {
+        use parso_toml::grammar::{toml_grammar, tomllex};
+        let lexer = text::lexer(tomllex::DSL).unwrap();
+        let handle = Handle::from_parts(&Tokens::Text(lexer.clone()), &text::grammar(toml_grammar::DSL).unwrap()).unwrap();
+        let lock = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock")).unwrap();
+        let docs = [("Cargo.lock".to_string(), lock)];
+        rows("toml", &lexer, &handle, &|doc| tomllex::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &each(&docs), passes, mode);
+    }
+    {
+        use parso_xml::grammar::{xml_grammar, xmllex};
+        let lexer = text::lexer(xmllex::DSL).unwrap();
+        let handle = Handle::from_parts(&Tokens::Text(lexer.clone()), &text::grammar(xml_grammar::DSL).unwrap()).unwrap();
+        let docs = files("xml", &[".xml", ".svg", ".plist", ".fodt"]);
+        rows("xml", &lexer, &handle, &|doc| xmllex::structural(doc).map_or(0, |scan| scan.kinds.len()), &each(&docs), passes, mode);
+    }
+    {
+        use parso_nix::grammar::nix::{self, token};
+        let parser = text::parser(nix::DSL).unwrap();
+        let Tokens::Text(lexer) = split(&parser).unwrap().tokens else { unreachable!("Nix is text") };
+        let handle = Handle::build(&parser).unwrap();
+        let docs = files("nix", &[".nix"]);
+        if !docs.is_empty() {
+            let all = [(format!("nix, {} files", docs.len()), docs.iter().map(|(_, doc)| doc.as_str()).collect::<Vec<_>>())];
+            rows("nix", &lexer, &handle, &|doc| token::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &all, passes, mode);
+            parts("nix", &handle, [&|doc| token::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &|doc| usize::from(nix::grammar::ast::parse(doc).is_ok())], &all, passes, mode);
+        }
+    }
+}

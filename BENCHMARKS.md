@@ -3364,3 +3364,92 @@ words. Its parse is the lexing, a column for each kind, the walk of the tables a
 fold to nodes with their spans, each a pass with a vector of its own. A handle that
 ran the shapes the planner already decides is arc A of the plan, and these are the
 numbers it is entered on.
+
+## A lexer built while a program runs, each state saying how it is passed: a probe (2026-11-16, M4 Max, parso-plan-lab)
+
+Rung J1 of the IR plan, before any IR: what the merged automaton of a description reads
+at when a state carries the way past it, found in its own row, and nothing else is
+known of the tokens. `parso-plan-lab/src/accel.rs`, bin `accel`; a probe in the lab and
+no code a reader runs. The states are numbered dead, plain, passed, final, so one
+compare tells a plain state from the rest. Every variant is held to the engine's tokens
+on every document, 34,255 of them.
+
+Cycles a byte on a performance core, the least of 5 passes (`LAB_CYC=1`), less being
+better; `lex` is `Handle::lex` as it is, the probe has everything on, emitted is the
+macro's scanner of the same description:
+
+| document | `lex` | probe | emitted | probe over `lex` | probe of emitted |
+|---|---:|---:|---:|---:|---:|
+| `canada.json` | 10.21 | 2.92 | 1.44 | 3.5 times | 0.49 |
+| `citm_catalog.json` | 7.20 | 1.91 | 1.39 | 3.8 times | 0.73 |
+| `twitter.json` | 6.27 | 1.95 | 1.22 | 3.2 times | 0.63 |
+| `github_events.json` | 4.07 | 1.66 | 1.12 | 2.5 times | 0.67 |
+| `gsoc-2018.json` | 1.76 | 0.83 | 0.57 | 2.1 times | 0.69 |
+| `mesh.json` | 11.33 | 3.25 | 1.97 | 3.5 times | 0.61 |
+| `random.json` | 7.95 | 2.75 | 1.71 | 2.9 times | 0.62 |
+| `twitterescaped.json` | 6.20 | 3.38 | 1.40 | 1.8 times | 0.41 |
+| `Cargo.lock` (TOML) | 9.54 | 4.01 | 4.20 | 2.4 times | 1.05 |
+| `huge.xml` | 7.52 | 3.32 | 2.31 | 2.3 times | 0.70 |
+| `rpm_primary.xml` | 8.83 | 4.20 | 2.94 | 2.1 times | 0.70 |
+| `gigantic.svg` | 2.28 | 1.08 | 0.42 | 2.1 times | 0.39 |
+| nixpkgs, 34,232 files | 11.05 | 5.27 | 5.28 | 2.1 times | 1.00 |
+
+By instructions a byte the order is the same: nixpkgs 52.1, 20.6 and 20.8, `Cargo.lock`
+46.0, 21.5 and 20.9, `twitter.json` 29.8, 11.4 and 7.0, `canada.json` 39.0, 19.3 and
+10.4.
+
+What each way is worth, added one after another, cycles a byte:
+
+| | bare | needles | loops | final | UTF-8 | kernel | lead | range | paths |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `canada.json` | 4.50 | 4.50 | 3.13 | 2.85 | 2.85 | 2.85 | 2.85 | 2.89 | 2.92 |
+| `twitter.json` | 4.90 | 3.22 | 3.25 | 3.02 | 2.08 | 1.84 | 1.87 | 1.88 | 1.95 |
+| `twitterescaped.json` | 6.19 | 4.12 | 4.15 | 3.97 | 3.97 | 4.06 | 3.85 | 3.85 | 3.38 |
+| `gsoc-2018.json` | 5.67 | 1.18 | 1.18 | 1.12 | 1.11 | 0.82 | 0.83 | 0.82 | 0.83 |
+| `Cargo.lock` | 7.85 | 7.84 | 4.28 | 4.02 | 4.01 | 4.00 | 4.02 | 4.02 | 4.01 |
+| `huge.xml` | 6.73 | 5.46 | 3.27 | 3.19 | 3.17 | 3.29 | 3.32 | 3.32 | 3.32 |
+| nixpkgs | 8.69 | 6.78 | 5.80 | 5.68 | 5.68 | 5.29 | 5.26 | 5.30 | 5.27 |
+
+- bare: the table walk, 16-bit states, whitespace by a table, the tokens written
+  straight to kinds and spans. Already past the engine on most documents, which writes
+  a vector of spans and filters it after.
+- needles: a state every byte but three stays in, by words. A string's body.
+- loops: a state some bytes stay in, by a table of its row. Digits, a name's body.
+  The largest single step on TOML, XML and numbers.
+- final: a state that accepts and leads nowhere ends the token with no byte read after.
+- UTF-8: a needle state's high bytes stay where every character read from it comes
+  back to it, which holds of a `str`. A third off `twitter.json` and `random.json`.
+- kernel: needles by `parso_core::scan::find_any_of`.
+- lead, range, paths: a byte looked at before the kernel, a loop that is one range as a
+  compare, a chain of states with one way on as its sets. Inside the spread everywhere
+  but `twitterescaped.json`, where paths take an escape's hex digits.
+
+So the IR's ways are needles, loops and final states, with the UTF-8 closure and the
+kernel; paths are kept out until a document asks for them. What is left on JSON, 1.4 to
+2.4 times, is a token's fixed cost where tokens are short, which is what emitted code
+or a JIT has to take; on TOML and Nix, which the macro also scans by the automaton,
+nothing is left.
+
+A handle's `parse` by its parts, cycles a byte: the tokens, the walk of the LR tables,
+and the fold to the tree; beside the emitted scanner and the emitted scanner with its
+walk (Nix's emitted figure is `ast::parse`, to typed nodes):
+
+| document | lex | walk | fold | parse | emitted lex | emitted all |
+|---|---:|---:|---:|---:|---:|---:|
+| `canada.json` | 10.20 | 9.73 | 2.62 | 22.55 | 1.41 | 3.19 |
+| `citm_catalog.json` | 7.19 | 4.09 | 1.20 | 12.47 | 1.40 | 2.23 |
+| `twitter.json` | 6.19 | 4.27 | 1.34 | 11.80 | 1.20 | 2.12 |
+| `mesh.json` | 11.43 | 8.84 | 4.22 | 24.48 | 1.95 | 4.43 |
+| nixpkgs | 11.03 | 10.99 | 4.95 | 26.97 | 5.33 | 17.58 |
+
+The walk is as much as the lexing, 4 to 10 cycles a byte where the emitted walk is 1 to
+2, at 9 to 28 instructions a byte: it waits on its loads and its branches, an `Action`
+matched a token. With the probe's lexer the walk is the larger half of a parse, so the
+parser's IR is not second in what it is worth. The passes between them, the ignored
+tokens taken out and a column found for each kind, are inside `lex` and `walk` and are
+not what costs; they are fused when the handle scans through the interpreter (J4), not
+before.
+
+Not done: a counted byte lexer (MessagePack) has its own engine and is not probed; the
+edge of a buffer is not answered, the probe reading whole inputs; an error is where no
+token starts and not its words.

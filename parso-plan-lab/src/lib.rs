@@ -1,5 +1,6 @@
 //! The measuring ground for scan decisions. See `Cargo.toml`.
 
+pub mod accel;
 pub mod counters;
 pub mod docs;
 pub mod logs;
