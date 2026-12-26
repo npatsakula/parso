@@ -21,6 +21,7 @@
 //! before any guard), and the frame keeps the maintained path
 //! agreeing with the batch's reconstructed one (`.shape.Rect.w`).
 
+use crate::names::{convert_case, parse_rename_all};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
@@ -30,6 +31,11 @@ use syn::{Data, DeriveInput, Fields, Ident, Variant};
 struct Field {
     ident: Ident,
     json_name: String,
+    /// Read-accepted alternative spellings (write stays canonical).
+    aliases: Vec<String>,
+    /// `#[default]` / `#[default = "path"]` — absent fields route
+    /// here instead of erroring.
+    default: Option<syn::Path>,
     ty: syn::Type,
     optional: bool,
     inner_ty: Option<syn::Type>,
@@ -76,6 +82,7 @@ fn object_walk(
     life: &syn::Lifetime,
     ctor: TokenStream2,
     fs: &[Field],
+    deny_unknown: bool,
 ) -> TokenStream2 {
     // Optional fields accumulate their INNER type (the Option the
     // user wrote is the accumulator's own — `Option<T>` fields read
@@ -126,9 +133,16 @@ fn object_walk(
                 #null_check
                 #acc = ::core::option::Option::Some(#expr);
             };
-            (n.clone(), body)
+            let mut es = vec![(n.clone(), body.clone())];
+            // aliases: same body, their own spellings (read-only —
+            // write stays canonical, so the section law holds)
+            for a in &f.aliases {
+                es.push((a.clone(), body.clone()));
+            }
+            es
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .concat();
     let (arms, decoded_arms) = sig_arms(entries);
     let assemble: Vec<_> = fs
         .iter()
@@ -137,6 +151,8 @@ fn object_walk(
             let n = &f.json_name;
             if f.optional {
                 quote! { #i: #i, }
+            } else if let Some(p) = &f.default {
+                quote! { #i: #i.unwrap_or_else(|| #p::default()), }
             } else {
                 quote! { #i: #i.ok_or_else(|| cur.error_here(
                     concat!("missing field `", #n, "`"),
@@ -175,7 +191,8 @@ fn object_walk(
                     _ => {
                         // escaped known spellings dispatch cold
                         // (pull mode cannot restart an object);
-                        // anything else skips at the token level
+                        // anything else skips at the token level —
+                        // or errors, in strict-schema mode
                         let raw = cur.borrow_range(ks, ke);
                         if raw.as_bytes().contains(&b'\\') {
                             let key =
@@ -183,8 +200,27 @@ fn object_walk(
                                     .into_owned();
                             match key.as_str() {
                                 #( #decoded_arms )*
-                                _ => cur.skip_value()?,
+                                _ => {
+                                    if #deny_unknown {
+                                        return ::core::result::Result::Err(
+                                            cur.error_here(
+                                                ::std::format!(
+                                                    "unknown field `{}`",
+                                                    key,
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                    cur.skip_value()?
+                                }
                             }
+                        } else if #deny_unknown {
+                            return ::core::result::Result::Err(
+                                cur.error_here(::std::format!(
+                                    "unknown field `{}`",
+                                    raw,
+                                )),
+                            );
                         } else {
                             cur.skip_value()?;
                         }
@@ -263,16 +299,25 @@ pub fn expand(input: TokenStream) -> TokenStream {
     let (read_body, slow_body) = match &input.data {
         Data::Struct(s) => match &s.fields {
             Fields::Named(f) => {
+                let case = match parse_rename_all(&input.attrs) {
+                    Ok(c) => c,
+                    Err(e) => return e.to_compile_error().into(),
+                };
                 let fs: Vec<Field> = f
                     .named
                     .iter()
-                    .map(parse_field)
+                    .map(|fld| parse_field(fld, case))
                     .collect::<Result<_, _>>()
                     .unwrap_or_else(|e| {
                         panic!("field parse: {e}")
                     });
                 (
-                    struct_bodies(&trait_life, name, &fs),
+                    struct_bodies(
+                        &trait_life,
+                        name,
+                        &fs,
+                        has_deny_unknown(&input.attrs),
+                    ),
                     Option::<TokenStream2>::None,
                 )
             }
@@ -290,7 +335,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
             let built = if untagged {
                 untagged_body(&trait_life, name, e, &input.attrs)
             } else {
-                enum_body(&trait_life, name, e)
+                enum_body(&trait_life, name, e, &input.attrs)
             };
             match built {
                 Ok(b) => (b, None),
@@ -348,11 +393,15 @@ fn struct_bodies(
     life: &syn::Lifetime,
     name: &Ident,
     fs: &[Field],
+    deny_unknown: bool,
 ) -> TokenStream2 {
-    object_walk(life, quote! { #name }, fs)
+    object_walk(life, quote! { #name }, fs, deny_unknown)
 }
 
-fn parse_field(f: &syn::Field) -> Result<Field, syn::Error> {
+fn parse_field(
+    f: &syn::Field,
+    case: Option<crate::names::Case>,
+) -> Result<Field, syn::Error> {
     let mut rename: Option<String> = None;
     for a in &f.attrs {
         if a.path().is_ident("field") {
@@ -375,7 +424,66 @@ fn parse_field(f: &syn::Field) -> Result<Field, syn::Error> {
         }
     }
     let ident = f.ident.clone().expect("named fields have idents");
-    let json_name = rename.unwrap_or_else(|| ident.to_string());
+    let json_name = rename
+        .or_else(|| {
+            case.and_then(|c| {
+                convert_case(&ident.to_string(), c).or_else(|| {
+                    let _ = ident;
+                    None
+                })
+            })
+        })
+        .unwrap_or_else(|| ident.to_string());
+    if let Some(c) = case
+        && json_name.is_empty()
+    {
+        return Err(syn::Error::new(
+            ident.span(),
+            "the field name converts to nothing under \
+             #[rename_all] (name it explicitly with #[field])",
+        ));
+    }
+    let mut aliases = Vec::new();
+    let mut default = None;
+    for a in &f.attrs {
+        if a.path().is_ident("alias") {
+            match &a.meta {
+                syn::Meta::NameValue(syn::MetaNameValue {
+                    value:
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(s),
+                            ..
+                        }),
+                    ..
+                }) => aliases.push(s.value()),
+                _ => {
+                    return Err(syn::Error::new(
+                        proc_macro2::Span::call_site(),
+                        "expected #[alias = \"...\"]",
+                    ))
+                }
+            }
+        } else if a.path().is_ident("default") {
+            default = Some(match &a.meta {
+                syn::Meta::NameValue(syn::MetaNameValue {
+                    value:
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(s),
+                            ..
+                        }),
+                    ..
+                }) => syn::parse_str::<syn::Path>(&s.value())?,
+                _ => {
+                    let mut p: syn::Path =
+                        syn::parse_str("Default").unwrap();
+                    let seg = p.segments.last_mut().unwrap();
+                    let _ = seg;
+                    syn::parse_str("::core::default::Default")
+                        .unwrap()
+                }
+            });
+        }
+    }
     let mut optional = false;
     let mut inner_ty = None;
     if let syn::Type::Path(p) = &f.ty
@@ -393,6 +501,8 @@ fn parse_field(f: &syn::Field) -> Result<Field, syn::Error> {
     Ok(Field {
         ident,
         json_name,
+        aliases,
+        default,
         ty: f.ty.clone(),
         optional,
         inner_ty,
@@ -603,6 +713,7 @@ fn untagged_body(
     e: &syn::DataEnum,
     enum_attrs: &[syn::Attribute],
 ) -> Result<TokenStream2, syn::Error> {
+    let case = parse_rename_all(enum_attrs)?;
     let variants: Vec<&Variant> = e.variants.iter().collect();
     if variants.is_empty() {
         return Err(syn::Error::new(
@@ -750,6 +861,11 @@ fn untagged_body(
     Ok(quote! { #out })
 }
 
+/// `#[deny_unknown]` — strict-schema mode.
+fn has_deny_unknown(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| a.path().is_ident("deny_unknown"))
+}
+
 // ---- the enum lowering ----------------------------------------------
 
 enum VarKind {
@@ -765,7 +881,10 @@ struct Var {
     kind: VarKind,
 }
 
-fn parse_variant(v: &Variant) -> Result<Var, syn::Error> {
+fn parse_variant(
+    v: &Variant,
+    case: Option<crate::names::Case>,
+) -> Result<Var, syn::Error> {
     let mut rename: Option<String> = None;
     for a in &v.attrs {
         if a.path().is_ident("field") {
@@ -787,7 +906,21 @@ fn parse_variant(v: &Variant) -> Result<Var, syn::Error> {
             }
         }
     }
-    let json_name = rename.unwrap_or_else(|| v.ident.to_string());
+    let json_name = rename
+        .or_else(|| {
+            case.and_then(|c| convert_case(&v.ident.to_string(), c))
+        })
+        .unwrap_or_else(|| v.ident.to_string());
+    if let Some(c) = case
+        && json_name.is_empty()
+    {
+        let _ = c;
+        return Err(syn::Error::new(
+            v.ident.span(),
+            "the variant name converts to nothing under \
+             #[rename_all] (name it explicitly with #[field])",
+        ));
+    }
     let kind = match &v.fields {
         Fields::Unit => VarKind::Unit,
         Fields::Unnamed(u) => {
@@ -804,7 +937,7 @@ fn parse_variant(v: &Variant) -> Result<Var, syn::Error> {
         Fields::Named(n) => {
             let mut fields = Vec::new();
             for f in &n.named {
-                fields.push(parse_field(f)?);
+                fields.push(parse_field(f, case)?);
             }
             VarKind::Struct(fields)
         }
@@ -824,6 +957,7 @@ fn enum_body(
     life: &syn::Lifetime,
     name: &Ident,
     e: &syn::DataEnum,
+    enum_attrs: &[syn::Attribute],
 ) -> Result<TokenStream2, syn::Error> {
     if e.variants.is_empty() {
         return Err(syn::Error::new(
@@ -831,10 +965,11 @@ fn enum_body(
             "ReadJson derives on enums with at least one variant",
         ));
     }
+    let case = parse_rename_all(enum_attrs)?;
     let vars: Vec<Var> = e
         .variants
         .iter()
-        .map(parse_variant)
+        .map(|v| parse_variant(v, case))
         .collect::<Result<_, _>>()?;
     let mut seen = std::collections::BTreeSet::new();
     for v in &vars {
@@ -1007,7 +1142,12 @@ fn enum_body(
                 VarKind::Struct(fields) => {
                     // object_walk ends in Ok(ctor); the variant arm
                     // yields the bare value — unwrap here.
-                    let walk = object_walk(life, path, fields);
+                    let walk = object_walk(
+                        life,
+                        path,
+                        fields,
+                        has_deny_unknown(enum_attrs),
+                    );
                     quote! {{
                         cur.f_key(#vname);
                         #walk?
@@ -1531,5 +1671,57 @@ mod untagged_gate_tests {
         assert_eq!(Shape::read(&t).elem_kind(), Some(Shape::Bool));
         let t: syn::Type = parse_quote!(Weird);
         assert_eq!(Shape::read(&t), Shape::Unknown);
+    }
+}
+
+
+#[cfg(test)]
+mod rename_gate_tests {
+    use crate::names::{convert_case, parse_rename_all, Case};
+    use quote::quote;
+
+    /// The conventions are deterministic segment arithmetic; the
+    /// duplicate-name gates run on computed names, so collisions are
+    /// caught downstream — these pins hold the arithmetic itself.
+    #[test]
+    fn conventions_are_segment_arithmetic() {
+        let c = |s: &str, case| convert_case(s, case).unwrap();
+        assert_eq!(
+            c("image_url", Case::Camel),
+            "imageUrl"
+        );
+        assert_eq!(
+            c("image_url", Case::Pascal),
+            "ImageUrl"
+        );
+        assert_eq!(
+            c("http_response", Case::ScreamingSnake),
+            "HTTP_RESPONSE"
+        );
+        assert_eq!(
+            c("content_type", Case::Kebab),
+            "content-type"
+        );
+        assert_eq!(c("content_type", Case::Lower), "content_type");
+        // empty segments skip; underscore-only (no acronym magic) —
+        // serde's documented rule, deterministic by design
+        assert_eq!(c("a__b", Case::Camel), "aB");
+        assert_eq!(c("XMLResponse", Case::Camel), "xmlresponse");
+        // converts to nothing → None (a derive-time error upstream)
+        assert_eq!(convert_case("_", Case::Camel), None);
+    }
+
+    #[test]
+    fn unknown_conventions_error_with_the_list() {
+        let attr: syn::DeriveInput = syn::parse2(quote! {
+            #[rename_all = "Title_Case"]
+            struct S;
+        })
+        .unwrap();
+        let err = parse_rename_all(&attr.attrs)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown rename_all"), "{err}");
+        assert!(err.contains("camelCase"), "{err}");
     }
 }

@@ -184,3 +184,18 @@ the JSON derive because JSON's values are self-delimiting and its
 grammar re-scans exactly; binary formats may lack both (and the
 write side can be outright ambiguous). A future binary-format
 derive simply does not offer the arm.
+
+
+## Attributes
+
+| attribute | on | semantics | check |
+|---|---|---|---|
+| `#[field = "…"]` | field/variant | explicit name — beats every convention | duplicates error |
+| `#[rename_all = "…"]` | container | casing for fields and variants (`lowercase`, `UPPERCASE`, `PascalCase`, `camelCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `kebab-case`, `SCREAMING-KEBAB-CASE`) | underscore-only segmentation — deterministic arithmetic, no acronym magic (serde's rule; `ContentType` → `contenttype`, `content_type` → `content-type`); post-conversion collisions hit the duplicate-name gate; a name converting to nothing errors |
+| `#[alias = "…"]` | field | an extra accepted spelling on read; write stays canonical | aliases join the signature groups (collision-guarded) |
+| `#[default]` / `#[default = "path"]` | field | absent field routes to `Default::default()` or the path's fn | law-safe: write always emits, so `read(write(v))` unaffected |
+| `#[deny_unknown]` | container | unknown keys are errors, not token-level skips | the cold path errors with `unknown field \`x\`` |
+| `#[untagged]`, `#[allow_undecided]` | enum | see the untagged sections | the ambiguity gate |
+
+Explicit `#[field]` always wins over `rename_all`; both derives
+compute names identically, so the section law holds by construction.

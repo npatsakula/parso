@@ -22,6 +22,7 @@
 //! name through the shared escaper. The field/object emitters are
 //! factored (D1): structs and struct variants share them verbatim.
 
+use crate::names::{convert_case, parse_rename_all};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
@@ -271,15 +272,21 @@ pub fn expand(input: TokenStream) -> TokenStream {
     let body: TokenStream2 = match &input.data {
         Data::Struct(s) => match &s.fields {
             Fields::Named(f) => {
+                let case = match parse_rename_all(&input.attrs) {
+                    Ok(c) => c,
+                    Err(e) => return e.to_compile_error().into(),
+                };
                 let mut entries = Vec::new();
                 for fld in &f.named {
+                    let ident =
+                        fld.ident.as_ref().expect("named fields");
                     let json_name = field_rename(&fld.attrs)
-                        .unwrap_or_else(|| {
-                            fld.ident
-                                .as_ref()
-                                .expect("named fields have idents")
-                                .to_string()
-                        });
+                        .or_else(|| {
+                            case.and_then(|c| {
+                                convert_case(&ident.to_string(), c)
+                            })
+                        })
+                        .unwrap_or_else(|| ident.to_string());
                     let ident = fld.ident.as_ref().expect("named");
                     let (optional, inner) = option_inner(&fld.ty);
                     entries.push(field_block(
@@ -307,7 +314,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
             let built = if untagged {
                 untagged_body(name, e)
             } else {
-                enum_body(name, e)
+                enum_body(name, e, &input.attrs)
             };
             match built {
                 Ok(b) => b,
@@ -399,6 +406,7 @@ fn untagged_body(
 fn enum_body(
     name: &Ident,
     e: &syn::DataEnum,
+    enum_attrs: &[syn::Attribute],
 ) -> Result<TokenStream2, syn::Error> {
     if e.variants.is_empty() {
         return Err(syn::Error::new(
@@ -406,10 +414,11 @@ fn enum_body(
             "WriteJson derives on enums with at least one variant",
         ));
     }
+    let case = parse_rename_all(enum_attrs)?;
     let vars: Vec<Var> = e
         .variants
         .iter()
-        .map(parse_variant)
+        .map(|v| parse_variant(v, case))
         .collect::<Result<_, _>>()?;
     let mut seen = std::collections::BTreeSet::new();
     for v in &vars {
@@ -509,8 +518,14 @@ fn enum_body(
     })
 }
 
-fn parse_variant(v: &Variant) -> Result<Var, syn::Error> {
+fn parse_variant(
+    v: &Variant,
+    case: Option<crate::names::Case>,
+) -> Result<Var, syn::Error> {
     let json_name = field_rename(&v.attrs)
+        .or_else(|| {
+            case.and_then(|c| convert_case(&v.ident.to_string(), c))
+        })
         .unwrap_or_else(|| v.ident.to_string());
     let kind = match &v.fields {
         Fields::Unit => VarKind::Unit,
@@ -528,14 +543,16 @@ fn parse_variant(v: &Variant) -> Result<Var, syn::Error> {
         Fields::Named(n) => {
             let mut fields = Vec::new();
             for f in &n.named {
-                let fname = field_rename(&f.attrs).unwrap_or_else(
-                    || {
-                        f.ident
-                            .as_ref()
-                            .expect("named fields have idents")
-                            .to_string()
-                    },
-                );
+                let ident =
+                    f.ident.as_ref().expect("named fields have idents");
+                let fname = match field_rename(&f.attrs) {
+                    Some(n) => n,
+                    None => case
+                        .and_then(|c| {
+                            convert_case(&ident.to_string(), c)
+                        })
+                        .unwrap_or_else(|| ident.to_string()),
+                };
                 let (optional, inner) = option_inner(&f.ty);
                 let ident =
                     f.ident.clone().expect("named fields have idents");

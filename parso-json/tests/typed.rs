@@ -902,3 +902,97 @@ fn untagged_enums_read_write_and_rewind() {
         r#""x""#
     );
 }
+
+// ---------------------------------------------------------------------
+// The attribute quartet + casing: rename_all (both derives, fields
+// and variants), alias (read-only spellings, canonical write),
+// default (absent-tolerant non-Option), deny_unknown (strict
+// schema). Section law holds throughout by construction.
+#[test]
+fn rename_all_aliases_defaults_and_strict_mode() {
+    #[derive(
+        parso_json::ReadJson,
+        parso_json::WriteJson,
+        Clone,
+        Debug,
+        PartialEq,
+    )]
+    #[rename_all = "camelCase"]
+    struct Image {
+        image_url: String,
+        created_at: u64,
+        #[default]
+        cache_tag: String,
+        #[alias = "legacyName"]
+        name: String,
+    }
+    // casing round-trips through the camelCase spellings
+    let v = Image {
+        image_url: "u".into(),
+        created_at: 7,
+        cache_tag: "t".into(),
+        name: "n".into(),
+    };
+    let doc = parso_json::write(&v).unwrap();
+    assert_eq!(
+        doc,
+        r#"{"imageUrl":"u","createdAt":7,"cacheTag":"t","name":"n"}"#
+    );
+    assert_eq!(parso_json::read::<Image>(&doc).unwrap(), v);
+    // the alias reads, the write stays canonical
+    let legacy = r#"{"imageUrl":"u","createdAt":7,"cacheTag":"t","legacyName":"n"}"#;
+    assert_eq!(parso_json::read::<Image>(legacy).unwrap(), v);
+    // default: absent field routes to Default, no error
+    let short = r#"{"imageUrl":"u","createdAt":7,"name":"n"}"#;
+    assert_eq!(
+        parso_json::read::<Image>(short).unwrap(),
+        Image { cache_tag: String::new(), ..v.clone() }
+    );
+    // variants casing too
+    #[derive(
+        parso_json::ReadJson,
+        parso_json::WriteJson,
+        Clone,
+        Debug,
+        PartialEq,
+    )]
+    // (underscore-only segmentation: `content_type` → content-type;
+    // `ContentType` would lowercase to `contenttype` — serde's
+    // documented rule, ours for determinism)
+    #[rename_all = "kebab-case"]
+    enum Header {
+        Content_type(String),
+        #[field = "empty"]
+        Nothing {},
+    }
+    let h = Header::Content_type("json".into());
+    assert_eq!(
+        parso_json::write(&h).unwrap(),
+        r#"{"content-type":"json"}"#
+    );
+    assert_eq!(
+        parso_json::read::<Header>(r#"{"content-type":"json"}"#)
+            .unwrap(),
+        h
+    );
+    // strict mode: unknown fields are errors, not skips
+    #[derive(parso_json::ReadJson, Debug, PartialEq)]
+    #[deny_unknown]
+    struct Strict {
+        a: u8,
+    }
+    assert_eq!(parso_json::read::<Strict>(r#"{"a":1}"#).unwrap(), Strict { a: 1 });
+    let err = parso_json::read::<Strict>(r#"{"a":1,"b":2}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown field `b`"), "{err}");
+    // the non-strict default still skips
+    #[derive(parso_json::ReadJson, Debug, PartialEq)]
+    struct Lenient {
+        a: u8,
+    }
+    assert_eq!(
+        parso_json::read::<Lenient>(r#"{"a":1,"b":2}"#).unwrap(),
+        Lenient { a: 1 }
+    );
+}

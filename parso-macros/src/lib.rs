@@ -56,7 +56,7 @@ pub fn derive_read_xml(input: TokenStream) -> TokenStream {
 /// `#[derive(ReadJson)]` — docs/readjson.md: key-dispatch, token-level
 /// skips, duplicates rejected, absent ≠ null (attribute syntax in
 /// `derive_read_json.rs`).
-#[proc_macro_derive(ReadJson, attributes(field, untagged, allow_undecided))]
+#[proc_macro_derive(ReadJson, attributes(field, untagged, allow_undecided, rename_all, deny_unknown, default, alias))]
 pub fn derive_read_json(input: TokenStream) -> TokenStream {
     derive_read_json::expand(input)
 }
@@ -65,7 +65,7 @@ pub fn derive_read_json(input: TokenStream) -> TokenStream {
 /// ReadJson lowering — direct text emission over the shared helpers,
 /// no serde dispatch, no tree (attribute syntax in
 /// `derive_write_json.rs`; shares `#[field]` renames with ReadJson).
-#[proc_macro_derive(WriteJson, attributes(field, untagged, allow_undecided))]
+#[proc_macro_derive(WriteJson, attributes(field, untagged, allow_undecided, rename_all))]
 pub fn derive_write_json(input: TokenStream) -> TokenStream {
     derive_write_json::expand(input)
 }
@@ -742,6 +742,130 @@ fn fallback_code(
                 }
             },
         },
+    }
+}
+
+
+// ---------------------------------------------------------------------
+// Naming: the `#[rename_all]` conventions, shared by both derives.
+// Segment on underscores ONLY — deterministic, reviewable, no
+// acronym magic — so "two fields map to one spelling" is arithmetic,
+// and the duplicate-name gates (which run on computed names) catch
+// it. Explicit `#[field = "…"]` always wins.
+
+mod names {
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Case {
+        Lower,
+        Upper,
+        Pascal,
+        Camel,
+        Snake,
+        ScreamingSnake,
+        Kebab,
+        ScreamingKebab,
+    }
+
+    pub(super) fn parse_rename_all(
+        attrs: &[syn::Attribute],
+    ) -> Result<Option<Case>, syn::Error> {
+        for a in attrs {
+            if !a.path().is_ident("rename_all") {
+                continue;
+            }
+            let s = match &a.meta {
+                syn::Meta::NameValue(syn::MetaNameValue {
+                    value:
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(s),
+                            ..
+                        }),
+                    ..
+                }) => s.value(),
+                _ => {
+                    return Err(syn::Error::new(
+                        proc_macro2::Span::call_site(),
+                        "expected #[rename_all = \"camelCase\"]",
+                    ))
+                }
+            };
+            let case = match s.as_str() {
+                "lowercase" => Case::Lower,
+                "UPPERCASE" => Case::Upper,
+                "PascalCase" => Case::Pascal,
+                "camelCase" => Case::Camel,
+                "snake_case" => Case::Snake,
+                "SCREAMING_SNAKE_CASE" => Case::ScreamingSnake,
+                "kebab-case" => Case::Kebab,
+                "SCREAMING-KEBAB-CASE" => Case::ScreamingKebab,
+                _ => {
+                    return Err(syn::Error::new(
+                        proc_macro2::Span::call_site(),
+                        "unknown rename_all convention (expected \
+                         lowercase, UPPERCASE, PascalCase, camelCase, \
+                         snake_case, SCREAMING_SNAKE_CASE, kebab-case, \
+                         SCREAMING-KEBAB-CASE)",
+                    ))
+                }
+            };
+            return Ok(Some(case));
+        }
+        Ok(None)
+    }
+
+    /// Converts an identifier by the convention. `None` when the
+    /// result would be empty (a field of just `_` separators).
+    pub(super) fn convert_case(
+        ident: &str,
+        case: Case,
+    ) -> Option<String> {
+        let segments: Vec<&str> = ident
+            .split('_')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segments.is_empty() {
+            return None;
+        }
+        let cap = |s: &str| -> String {
+            let mut c = s.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>()
+                    + &c.as_str().to_lowercase(),
+                None => String::new(),
+            }
+        };
+        Some(match case {
+            Case::Lower => segments.join("_").to_lowercase(),
+            Case::Upper => segments.join("_").to_uppercase(),
+            Case::Snake => segments
+                .iter()
+                .map(|s| s.to_lowercase())
+                .collect::<Vec<_>>()
+                .join("_"),
+            Case::ScreamingSnake => segments
+                .iter()
+                .map(|s| s.to_uppercase())
+                .collect::<Vec<_>>()
+                .join("_"),
+            Case::Kebab => segments.join("-").to_lowercase(),
+            Case::ScreamingKebab => segments.join("-").to_uppercase(),
+            Case::Pascal => segments
+                .iter()
+                .map(|s| cap(s))
+                .collect::<Vec<_>>()
+                .join(""),
+            Case::Camel => {
+                let mut out = String::new();
+                for (k, s) in segments.iter().enumerate() {
+                    if k == 0 {
+                        out.push_str(&s.to_lowercase());
+                    } else {
+                        out.push_str(&cap(s));
+                    }
+                }
+                out
+            }
+        })
     }
 }
 
