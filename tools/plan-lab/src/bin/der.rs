@@ -17,71 +17,10 @@
 //!
 //! usage: `der [PEM_FILE] [PASSES]`
 use der::{Decode, Encode, Tagged};
-use parso_der::{BitString, Der, GeneralizedTime, Integer, OctetString, Oid, Raw, Read, ReadDer, Reader, SetOf, UtcTime, Value, WriteDer};
+use parso_der::x509::Certificate;
+use parso_der::{Der, Raw, Read, Reader, Value};
 use parso_plan_lab::row;
 use std::hint::black_box;
-
-#[derive(Debug, PartialEq, ReadDer, WriteDer)]
-struct Certificate<'a> {
-    tbs: Tbs<'a>,
-    algorithm: Algorithm<'a>,
-    signature: BitString<'a>,
-}
-
-#[derive(Debug, PartialEq, ReadDer, WriteDer)]
-struct Tbs<'a> {
-    #[der(explicit = 0)]
-    version: Option<u8>,
-    serial: Integer<'a>,
-    signature: Algorithm<'a>,
-    issuer: Vec<SetOf<Attribute<'a>>>,
-    validity: Validity<'a>,
-    subject: Vec<SetOf<Attribute<'a>>>,
-    key: PublicKey<'a>,
-    #[der(implicit = 1)]
-    issuer_id: Option<BitString<'a>>,
-    #[der(implicit = 2)]
-    subject_id: Option<BitString<'a>>,
-    #[der(explicit = 3)]
-    extensions: Option<Vec<Extension<'a>>>,
-}
-
-#[derive(Debug, PartialEq, ReadDer, WriteDer)]
-struct Algorithm<'a> {
-    id: Oid<'a>,
-    parameters: Option<Raw<'a>>,
-}
-
-#[derive(Debug, PartialEq, ReadDer, WriteDer)]
-struct Attribute<'a> {
-    kind: Oid<'a>,
-    value: Raw<'a>,
-}
-
-#[derive(Debug, PartialEq, ReadDer, WriteDer)]
-struct Validity<'a> {
-    not_before: Time<'a>,
-    not_after: Time<'a>,
-}
-
-#[derive(Debug, PartialEq, ReadDer, WriteDer)]
-enum Time<'a> {
-    Utc(UtcTime<'a>),
-    General(GeneralizedTime<'a>),
-}
-
-#[derive(Debug, PartialEq, ReadDer, WriteDer)]
-struct PublicKey<'a> {
-    algorithm: Algorithm<'a>,
-    key: BitString<'a>,
-}
-
-#[derive(Debug, PartialEq, ReadDer, WriteDer)]
-struct Extension<'a> {
-    id: Oid<'a>,
-    critical: Option<bool>,
-    value: OctetString<'a>,
-}
 
 /// The certificates of a PEM file, each as its bytes.
 fn certificates(pem: &str) -> Vec<Vec<u8>> {

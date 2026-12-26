@@ -18,7 +18,7 @@ serde = { version = "1", optional = true }
 serde = ["dep:serde", "parso-format/serde"]
 
 [dev-dependencies]
-# The crate's own tests, benches and examples exercise `Json::parse`
+# The crate's own tests and benches exercise `Json::parse`
 # and `Json::to_string`; this turns the feature on for them alone — a
 # normal build (`cargo tree -e normal`) keeps serde out.
 parso-json = { path = ".", features = ["serde"] }
