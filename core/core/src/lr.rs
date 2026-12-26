@@ -11628,13 +11628,6 @@ where
     }
 
     /// Builds a minimal verified [`ParseIr`] rooted at `entry_nt` with
-    /// initial lookahead set `accept_cols`, preserving the grammar's original
-    /// 1-based rule numbering, terminal columns, and nonterminal indices.
-    pub(crate) fn subwalk_ir(&self, entry_nt: u32, accept_cols: &BTreeSet<u32>) -> Option<crate::ir_walk::ParseIr> {
-        self.subwalk_ir_without_units(entry_nt, accept_cols, |_| false)
-    }
-
-    /// Builds a minimal verified [`ParseIr`] rooted at `entry_nt` with
     /// initial lookahead set `accept_cols`, optionally stripping unit rules
     /// matching `unit` (via [`Lr::without_units`]) before lowering to `ParseIr`.
     pub(crate) fn subwalk_ir_without_units(

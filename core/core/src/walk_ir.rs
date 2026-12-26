@@ -1100,8 +1100,6 @@ pub enum WalkError {
     Nesting { offset: usize, limit: u32 },
     /// Input exceeded `u32::MAX` tokens or was malformed.
     TooLong,
-    /// Grammar contains an `LrSubwalk` SCC not yet interpreted directly.
-    UnsupportedLrSubwalk,
     /// Caller passed an unverified IR.
     InvalidIr,
 }

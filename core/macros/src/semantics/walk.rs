@@ -1861,9 +1861,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                     }
                                 }
                             }
-                            BatchMode::TailLoopSilent | BatchMode::TailLoopList { .. } | BatchMode::CollectBase { .. } | BatchMode::CollectTail { .. } => {
-                                unreachable!("handled in dedicated emitter");
-                            }
                         },
                     }
                 }
@@ -4864,13 +4861,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         })
     }
 
-    #[allow(dead_code)]
-    fn frame_has_lazy_leaf(&self, fid: u32) -> bool {
-        let fp = &self.ir.frames[fid as usize];
-        let r_ops = &self.ir.resume_ops[fp.resume_ops_start as usize..(fp.resume_ops_start + fp.resume_ops_len) as usize];
-        self.ops_have_lazy_leaf(r_ops)
-    }
-
     fn sess_rule_fields(&self, r: u32, ops: &[Op], _has_td: bool) -> Vec<(Ident, TokenStream2)> {
         let mut fields = vec![(format_ident!("pc"), quote! { u16 })];
         let lhs = self.model.lhs(r);
@@ -6173,12 +6163,4 @@ enum BatchMode {
     Acyclic,
     DirectVal,
     Cyclic { scc: u32 },
-    #[allow(dead_code)]
-    TailLoopSilent,
-    #[allow(dead_code)]
-    TailLoopList,
-    #[allow(dead_code)]
-    CollectBase,
-    #[allow(dead_code)]
-    CollectTail,
 }

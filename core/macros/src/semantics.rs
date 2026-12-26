@@ -593,74 +593,12 @@ impl<'a, 'g> Model<'a, 'g> {
             }
     }
 
-    /// A carrier's value as its production's method takes it: a finished
-    /// list turned right way round.
-    #[allow(dead_code)]
-    fn finished(&self, r: u32, d: usize, v: TokenStream2) -> TokenStream2 {
-        match self.syms(r)[d] {
-            PlanSym::Nt(b) if matches!(self.class[b as usize], Class::Rep | Class::Sep | Class::Trail) => quote! { { let mut l = #v; l.reverse(); l } },
-            _ => v,
-        }
-    }
-
-    fn tuple(parts: Vec<TokenStream2>) -> TokenStream2 {
+    pub(super) fn tuple(parts: Vec<TokenStream2>) -> TokenStream2 {
         match parts.len() {
             0 => quote! { () },
             1 => parts.into_iter().next().expect("one"),
             _ => quote! { (#(#parts),*) },
         }
-    }
-
-    /// What a production makes of its carriers' values, by the carriers'
-    /// order: its method's, or the sugar's constructor.
-    #[allow(dead_code)]
-    fn value(&self, r: u32, taken: &[TokenStream2]) -> syn::Result<TokenStream2> {
-        let a = self.lhs(r);
-        let (syms, class, carriers) = (&self.syms(r), self.class[a as usize], &self.carriers_of(r));
-        let n = syms.len();
-        assert_eq!(carriers.len(), taken.len(), "a value a carrier");
-        // The carriers by their place, as they are taken.
-        let by_place: Vec<(usize, TokenStream2)> = carriers.iter().zip(taken).map(|((d, _, _), v)| (*d, self.finished(r, *d, v.clone()))).collect();
-        let range = |range: std::ops::Range<usize>| -> Vec<TokenStream2> {
-            by_place.iter().filter(|(d, _)| range.contains(d) && !self.is_silent(&syms[*d])).map(|(_, v)| v.clone()).collect()
-        };
-        Ok(match class {
-            Class::Silent => quote! { ::core::result::Result::Ok(()) },
-            Class::Rule | Class::Group | Class::Action => {
-                let args = range(0..n);
-                let (name, _, at) = self.method(r);
-                let m = ident(&name, at)?;
-                quote! { <S as Semantics<'i>>::#m(&mut *state, span, #(#args),*) }
-            }
-            Class::Opt => {
-                let some = self.syms(self.rule_named(a, "some"));
-                match (self.any_carrier(&some), n == 0) {
-                    (_, true) => quote! { ::core::result::Result::Ok(::core::option::Option::None) },
-                    (false, false) => quote! { ::core::result::Result::Ok(::core::option::Option::Some(())) },
-                    (true, false) => {
-                        let body = Self::tuple(range(0..n));
-                        quote! { ::core::result::Result::Ok(::core::option::Option::Some(#body)) }
-                    }
-                }
-            }
-            Class::Rep | Class::Sep | Class::Tail | Class::Trail => {
-                let on = self.continues(a, syms);
-                let end = if on { n - 1 } else { n };
-                let rest = on.then(|| range(n - 1..n).into_iter().next().expect("the list continues in its last symbol"));
-                match (n == 0, rest) {
-                    (true, _) => quote! { ::core::result::Result::Ok(::std::vec::Vec::new()) },
-                    (false, None) => {
-                        let body = Self::tuple(range(0..end));
-                        quote! { ::core::result::Result::Ok(::std::vec![#body]) }
-                    }
-                    (false, Some(rest)) => {
-                        let body = Self::tuple(range(0..end));
-                        quote! { ::core::result::Result::Ok({ let mut l = #rest; l.push(#body); l }) }
-                    }
-                }
-            }
-            Class::Tier => unreachable!("a tier's productions are not descended"),
-        })
     }
 
     fn sym_ty(&self, sym: &PlanSym, via: Via) -> Option<TokenStream2> {
@@ -933,7 +871,7 @@ impl<'a, 'g> Model<'a, 'g> {
     /// `parse_tokens`, `parse_tokens_by_tape` and `fold`, and the
     /// `Build` the fold runs, which is the storage of `Parser`, the same
     /// parse as a session — or, where one token decides every
-    /// production, the descent through frames.
+    /// production, the structured `WalkIr` descent.
     fn entry_points(
         &self,
         runtime: &TokenStream2,
@@ -2116,9 +2054,9 @@ mod tests {
         }
     }
 
-    /// A grammar one token decides: the session is a descent through the
-    /// productions' frames, and the batch entry points beside it are the LR
-    /// walk's, as the tape fold is.
+    /// A grammar one token decides: the structured `WalkIr` descent serves
+    /// both the batch entry points and the session, while the tape fold stays
+    /// on the LR walk.
     fn descent(src: proc_macro2::TokenStream) -> String {
         let out = parser(src);
         assert!(!out.contains("compile_error"), "{out}");

@@ -13,11 +13,11 @@
 //! order, the same syntax error, and a method's error at once where the
 //! batch walks on to let a syntax error take priority.
 //!
-//! Where one token decides every production, the session is a descent
-//! through the productions' frames, each method run where the LR walk would
-//! make its reduction; the batch entry points and the tape fold stay the LR
-//! walk's. A grammar with a tier keeps the LR session. Both are held to
-//! the tape.
+//! Where one token decides every production, both the batch entry points and
+//! the session run on the structured `WalkIr` descent, each method called where
+//! the LR walk would make its reduction; the tape fold stays on the LR walk.
+//! A grammar whose start rule is tiered or non-predictive keeps the LR walk.
+//! Both are held to the tape.
 
 #![cfg(feature = "macros")]
 

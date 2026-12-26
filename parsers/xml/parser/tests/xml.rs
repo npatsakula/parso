@@ -20,7 +20,7 @@ use parso_xml::Expected;
 use parso_xml::Found;
 use parso_xml::Limits;
 use parso_xml::Xml;
-use parso_xml::grammar::events::{Built, build};
+use parso_xml::grammar::events::build;
 
 fn xml() -> Xml {
     Xml::new()
@@ -1769,7 +1769,7 @@ fn a_token_after_the_root_loses_no_end_tag() {
 // `skip_blank` and `source_from` at every step, the refusal at the end.
 
 use parso_xml::EventSource;
-use parso_xml::__private::{COMMIT_BUDGET, SemanticEvents, semantic_events_budgeted, semantic_events_with};
+use parso_xml::__private::{SemanticEvents, semantic_events_budgeted, semantic_events_with};
 
 /// Every budget the reader is held to the walk under: a stop an event, the
 /// default, and the powers of two around it.

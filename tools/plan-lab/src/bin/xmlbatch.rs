@@ -1,8 +1,7 @@
 //! The ceiling of the semantic batch on XML: the specialized event walk, the
 //! semantic pull reader (a session stopping after `COMMIT_BUDGET` commits), and
-//! the two batches over the session's own `Builder` — the LR walk's public
-//! `parse_tokens` and the descent's hidden `__parso_parse_tokens_frames`, the
-//! regions run with no pause. Each is timed with the whole input lexed in the
+//! the two batches over the session's own `Builder` — the structured `WalkIr`
+//! batch (`parse_tokens`) and the reference LR walk (`__parso_parse_tokens_lr`). Each is timed with the whole input lexed in the
 //! number, as the readers read; the batches also over tokens lexed once, and
 //! the two walks' setup (their lexing) on its own. A `Semantics` that does
 //! nothing shows what each walk costs with none of the builder's work in it.
