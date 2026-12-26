@@ -282,21 +282,21 @@ impl<T: Write<Bson>> Write<Bson> for Vec<T> {
     }
 }
 
-impl<K: Write<Bson>, V: Write<Bson>> Write<Bson> for BTreeMap<K, V> {
+impl<K: parso_core::format::TextKey, V: Write<Bson>> Write<Bson> for BTreeMap<K, V> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         put::map(out, self.len())?;
         self.iter().try_for_each(|(key, value)| {
-            key.write(out)?;
+            Write::<Bson>::write(&*key.to_text(), out)?;
             value.write(out)
         })
     }
 }
 
-impl<K: Write<Bson>, V: Write<Bson>, S> Write<Bson> for HashMap<K, V, S> {
+impl<K: parso_core::format::TextKey, V: Write<Bson>, S> Write<Bson> for HashMap<K, V, S> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         put::map(out, self.len())?;
         self.iter().try_for_each(|(key, value)| {
-            key.write(out)?;
+            Write::<Bson>::write(&*key.to_text(), out)?;
             value.write(out)
         })
     }

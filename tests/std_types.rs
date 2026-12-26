@@ -96,3 +96,29 @@ fn a_value_that_is_not_one_is_refused_at_its_span() {
     let e = refused(r#""took":[13,14]|"took":[13,1000000000]"#);
     assert!(e.to_string().contains("nanoseconds"), "{e}");
 }
+
+/// A map's key in JSON, TOML and BSON is text: an integer, a `bool` or a
+/// `char` key is its text, parsed back — before, JSON read only `String`
+/// keys and TOML and BSON only what `From<&str>` makes.
+#[test]
+fn a_map_of_integer_keys_is_read_where_keys_are_text() {
+    use std::collections::{BTreeMap, HashMap};
+    #[derive(Debug, PartialEq, json::ReadJson, json::WriteJson, toml::ReadToml, toml::WriteToml, bson::ReadBson, bson::WriteBson)]
+    struct Keyed {
+        ports: BTreeMap<u16, String>,
+        flags: HashMap<bool, i32>,
+        letters: BTreeMap<char, i32>,
+    }
+    let v = Keyed {
+        ports: [(80, "http".to_string()), (443, "https".to_string())].into(),
+        flags: [(true, 1)].into(),
+        letters: [('a', 1)].into(),
+    };
+    let text = json::write(&v).unwrap();
+    assert_eq!(text, r#"{"ports":{"80":"http","443":"https"},"flags":{"true":1},"letters":{"a":1}}"#);
+    assert_eq!(json::read::<Keyed>(&text).unwrap(), v);
+    assert_eq!(toml::read::<Keyed>(&toml::write(&v).unwrap()).unwrap(), v);
+    assert_eq!(bson::read::<Keyed>(&bson::write(&v).unwrap()).unwrap(), v);
+    let e = json::read::<Keyed>(r#"{"ports":{"http":"x"},"flags":{},"letters":{}}"#).unwrap_err();
+    assert!(e.to_string().contains(r#"expected an integer as a key, found "http""#), "{e}");
+}

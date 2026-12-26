@@ -9,6 +9,7 @@ use crate::reader::{accept, Reader};
 use crate::string::unescape;
 use crate::{Error, ErrorKind, Json};
 use parso_core::format::{kind, Read};
+use parso_core::format::FromTextKey;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
@@ -175,12 +176,13 @@ impl<'i, T: Read<'i, Json>> Read<'i, Json> for Vec<T> {
     }
 }
 
-/// One object into a map. A repeated key is an error, the same as a repeated field in
-/// a derived struct, where `serde_json` keeps the last one. `insert` hands a repeated
-/// key back.
-fn read_map<'i, V: Read<'i, Json>>(
+/// One object into a map, each key made by [`FromTextKey`]: `"7"` is the
+/// key `7` of a `HashMap<u32, V>`. A repeated key is an error, the same
+/// as a repeated field in a derived struct, where `serde_json` keeps the
+/// last one. `insert` hands a repeated key back.
+fn read_map<'i, K: FromTextKey<'i> + parso_core::format::TextKey, V: Read<'i, Json>>(
     cur: &mut Reader<'i>,
-    mut insert: impl FnMut(String, V) -> Option<String>,
+    mut insert: impl FnMut(K, V) -> Option<K>,
 ) -> Result<(), Error> {
     if !cur.begin_object()? {
         return Ok(());
@@ -191,22 +193,22 @@ fn read_map<'i, V: Read<'i, Json>>(
         };
         // The key's own index: it and its `:` are what was just taken.
         let at = cur.pos() - 2;
-        let key = cur.decode_key(t)?;
+        let key = K::from_text(Cow::Owned(cur.decode_key(t)?)).map_err(|message| cur.err_at(at, ErrorKind::Custom { message }))?;
         let value = cur.value::<V>()?;
         if let Some(key) = insert(key, value) {
-            let first = None;
-            return Err(cur.err_at(at, ErrorKind::Duplicate { what: "key", name: key, first }));
+            let (first, name) = (None, key.to_text().into_owned());
+            return Err(cur.err_at(at, ErrorKind::Duplicate { what: "key", name, first }));
         }
     }
 }
 
-impl<'i, V: Read<'i, Json>> Read<'i, Json> for BTreeMap<String, V> {
+impl<'i, K: FromTextKey<'i> + parso_core::format::TextKey + Ord, V: Read<'i, Json>> Read<'i, Json> for BTreeMap<K, V> {
     const KINDS: u16 = kind::MAP;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         use std::collections::btree_map::Entry;
         let mut out = BTreeMap::new();
         read_map(cur, |k, v| match out.entry(k) {
-            Entry::Occupied(e) => Some(e.key().clone()),
+            Entry::Occupied(e) => Some(e.remove_entry().0),
             Entry::Vacant(e) => {
                 e.insert(v);
                 None
@@ -216,13 +218,13 @@ impl<'i, V: Read<'i, Json>> Read<'i, Json> for BTreeMap<String, V> {
     }
 }
 
-impl<'i, V: Read<'i, Json>, H: BuildHasher + Default> Read<'i, Json> for HashMap<String, V, H> {
+impl<'i, K: FromTextKey<'i> + parso_core::format::TextKey + Eq + std::hash::Hash, V: Read<'i, Json>, H: BuildHasher + Default> Read<'i, Json> for HashMap<K, V, H> {
     const KINDS: u16 = kind::MAP;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         use std::collections::hash_map::Entry;
         let mut out = HashMap::default();
         read_map(cur, |k, v| match out.entry(k) {
-            Entry::Occupied(e) => Some(e.key().clone()),
+            Entry::Occupied(e) => Some(e.remove_entry().0),
             Entry::Vacant(e) => {
                 e.insert(v);
                 None

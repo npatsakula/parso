@@ -301,7 +301,8 @@ fn the_traps() {
         unwritten(write(&BTreeMap::from([("a", u64::MAX)]))),
         "18446744073709551615 does not fit a 64-bit integer with a sign, the format's widest"
     );
-    assert_eq!(unwritten(write(&BTreeMap::from([(1u8, 1u8)]))), "a document's names are strings, and this is an integer");
+    // An integer key is its text, the name `"1"`.
+    assert_eq!(read::<BTreeMap<u8, u8>>(&write(&BTreeMap::from([(1u8, 1u8)])).unwrap()).unwrap(), BTreeMap::from([(1, 1)]));
     assert_eq!(unwritten(write(&BTreeMap::from([("a\0b", 1u8)]))), "the name \"a\\0b\" holds a zero byte, where a name ends");
 }
 

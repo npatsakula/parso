@@ -33,7 +33,7 @@ pub mod error;
 pub mod escape;
 pub mod facts;
 pub mod format;
-mod via;
+pub(crate) mod via;
 pub mod gplan;
 pub mod ir;
 pub mod ir_walk;

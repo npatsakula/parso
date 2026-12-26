@@ -926,3 +926,6 @@ mod tests {
         assert_eq!(out, "1\n3\n5\n");
     }
 }
+
+/// A map key written and read as text, where a format's keys are.
+pub use crate::via::{FromTextKey, TextKey};

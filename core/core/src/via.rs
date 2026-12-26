@@ -239,3 +239,86 @@ where
         }
     }
 }
+
+/// A map's key in a format whose keys are text, JSON's, TOML's and
+/// BSON's, as it is written: a string as itself; an integer, a `bool`
+/// or a `char` as its text, `"7"`, so that `HashMap<u32, V>` is read and
+/// written there. [`FromTextKey`] reads it back.
+pub trait TextKey {
+    /// The text it is written as.
+    fn to_text(&self) -> Cow<'_, str>;
+}
+
+/// A map's key made of its text, where [`TextKey`] wrote it.
+pub trait FromTextKey<'i>: Sized {
+    /// The key made of its text, or why it cannot be.
+    fn from_text(text: Cow<'i, str>) -> Result<Self, String>;
+}
+
+macro_rules! text_key {
+    ($($t:ty => |$text:ident| $from:expr;)*) => {$(
+        impl TextKey for $t {
+            fn to_text(&self) -> Cow<'_, str> {
+                Cow::Borrowed(self)
+            }
+        }
+
+        impl<'i> FromTextKey<'i> for $t {
+            fn from_text($text: Cow<'i, str>) -> Result<Self, String> {
+                $from
+            }
+        }
+    )*};
+}
+text_key! {
+    String => |text| Ok(text.into_owned());
+    Box<str> => |text| Ok(Box::from(&*text));
+    Rc<str> => |text| Ok(Rc::from(&*text));
+    Arc<str> => |text| Ok(Arc::from(&*text));
+}
+
+impl TextKey for Cow<'_, str> {
+    fn to_text(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl<'i> FromTextKey<'i> for Cow<'i, str> {
+    fn from_text(text: Cow<'i, str>) -> Result<Self, String> {
+        Ok(text)
+    }
+}
+
+impl TextKey for &str {
+    fn to_text(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl<'i> FromTextKey<'i> for &'i str {
+    fn from_text(text: Cow<'i, str>) -> Result<Self, String> {
+        match text {
+            Cow::Borrowed(text) => Ok(text),
+            Cow::Owned(_) => Err("a key that is not borrowed from the input, as a `&str` is: read a `String` or a `Cow<str>`".to_string()),
+        }
+    }
+}
+
+macro_rules! parsed_key {
+    ($($t:ty: $what:literal),*) => {$(
+        impl TextKey for $t {
+            fn to_text(&self) -> Cow<'_, str> {
+                Cow::Owned(self.to_string())
+            }
+        }
+
+        impl<'i> FromTextKey<'i> for $t {
+            fn from_text(text: Cow<'i, str>) -> Result<Self, String> {
+                text.parse().map_err(|_| format!("expected {} as a key, found {text:?}", $what))
+            }
+        }
+    )*};
+}
+parsed_key!(u8: "an integer", u16: "an integer", u32: "an integer", u64: "an integer", u128: "an integer", usize: "an integer",
+    i8: "an integer", i16: "an integer", i32: "an integer", i64: "an integer", i128: "an integer", isize: "an integer",
+    bool: "`true` or `false`", char: "one character");

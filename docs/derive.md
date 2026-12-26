@@ -75,6 +75,12 @@ other `NonZero` integers as their integer; `PhantomData` as `()`;
 other `std::net` addresses, and `PathBuf`, as text. A value that is not
 one, an array of the wrong length or a `0`, is an error at its span.
 
+A map's key in JSON, TOML and BSON is text: `String`, `Cow<str>`,
+`&str`, `Box<str>`, `Rc<str>` and `Arc<str>` as themselves, and an
+integer, a `bool` or a `char` as its text, so `BTreeMap<u16, String>`
+is `{"80": "http"}`. The traits are `parso::format::TextKey` and
+`FromTextKey`, for a key type of one's own.
+
 **A key that does not apply to a format.** `ext` only affects
 MessagePack's encoding, so the other derives ignore it in
 `#[parso(...)]` and refuse it in their own namespace (`#[json(ext = 7)]`

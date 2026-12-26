@@ -398,21 +398,21 @@ impl<T: Write<Toml>> Write<Toml> for Vec<T> {
     }
 }
 
-impl<K: AsRef<str>, V: Write<Toml>> Write<Toml> for BTreeMap<K, V> {
+impl<K: parso_core::format::TextKey, V: Write<Toml>> Write<Toml> for BTreeMap<K, V> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.table(self.len())?;
         self.iter().try_for_each(|(key, value)| {
-            out.string(key.as_ref())?;
+            out.string(&key.to_text())?;
             value.write(out)
         })
     }
 }
 
-impl<K: AsRef<str>, V: Write<Toml>, S> Write<Toml> for HashMap<K, V, S> {
+impl<K: parso_core::format::TextKey, V: Write<Toml>, S> Write<Toml> for HashMap<K, V, S> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.table(self.len())?;
         self.iter().try_for_each(|(key, value)| {
-            out.string(key.as_ref())?;
+            out.string(&key.to_text())?;
             value.write(out)
         })
     }

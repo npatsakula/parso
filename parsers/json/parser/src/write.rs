@@ -12,6 +12,7 @@ use crate::number::{write_f64, write_i64, write_u64};
 use crate::string::write_json_string;
 use crate::{Error, Json};
 use parso_core::format::Write;
+use parso_core::format::TextKey;
 use std::collections::{BTreeMap, HashMap};
 
 /// Writes a token as the lexer spells it, one of `json_grammar::spelling`. A
@@ -229,8 +230,8 @@ impl<T: Write<Json>> Write<Json> for Option<T> {
     }
 }
 
-fn write_map<'a, V: Write<Json> + 'a>(
-    entries: impl Iterator<Item = (&'a String, &'a V)>,
+fn write_map<'a, K: TextKey + 'a, V: Write<Json> + 'a>(
+    entries: impl Iterator<Item = (&'a K, &'a V)>,
     out: &mut String,
 ) -> Result<(), Error> {
     crate::spell!(out, sp::LBrace);
@@ -238,7 +239,7 @@ fn write_map<'a, V: Write<Json> + 'a>(
         if i > 0 {
             crate::spell!(out, sp::Comma);
         }
-        k.write(out)?;
+        (*k.to_text()).write(out)?;
         crate::spell!(out, sp::Colon);
         v.write(out)?;
     }
@@ -246,14 +247,14 @@ fn write_map<'a, V: Write<Json> + 'a>(
     Ok(())
 }
 
-impl<V: Write<Json>> Write<Json> for BTreeMap<String, V> {
+impl<K: TextKey, V: Write<Json>> Write<Json> for BTreeMap<K, V> {
     fn write(&self, out: &mut String) -> Result<(), Error> {
         write_map(self.iter(), out)
     }
 }
 
 /// In the map's own iteration order, so not stable across runs.
-impl<V: Write<Json>, H> Write<Json> for HashMap<String, V, H> {
+impl<K: TextKey, V: Write<Json>, H> Write<Json> for HashMap<K, V, H> {
     fn write(&self, out: &mut String) -> Result<(), Error> {
         write_map(self.iter(), out)
     }

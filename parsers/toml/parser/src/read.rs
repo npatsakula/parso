@@ -187,15 +187,16 @@ impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for Vec<T> {
 }
 
 /// A table of any keys, each made of its text.
-impl<'t, K: From<&'t str> + Ord, V: Read<'t, Toml>> Read<'t, Toml> for BTreeMap<K, V> {
+impl<'t, K: parso_core::format::FromTextKey<'t> + Ord, V: Read<'t, Toml>> Read<'t, Toml> for BTreeMap<K, V> {
     const KINDS: u16 = kind::MAP;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let mut left = cur.begin_table()?;
         let mut map = BTreeMap::new();
         while cur.more(&mut left)? {
+            let at = cur.pos();
             let name = cur.key_str()?;
             let value = V::read(cur).map_err(|e| e.in_field(name.to_owned()))?;
-            map.insert(K::from(name), value);
+            map.insert(K::from_text(std::borrow::Cow::Borrowed(name)).map_err(|e| Error::custom(e).with_span(at..at))?, value);
         }
         Ok(map)
     }
@@ -203,7 +204,7 @@ impl<'t, K: From<&'t str> + Ord, V: Read<'t, Toml>> Read<'t, Toml> for BTreeMap<
 
 impl<'t, K, V, S> Read<'t, Toml> for HashMap<K, V, S>
 where
-    K: From<&'t str> + Eq + Hash,
+    K: parso_core::format::FromTextKey<'t> + Eq + Hash,
     V: Read<'t, Toml>,
     S: BuildHasher + Default,
 {
@@ -212,9 +213,10 @@ where
         let mut left = cur.begin_table()?;
         let mut map = HashMap::with_capacity_and_hasher(left, S::default());
         while cur.more(&mut left)? {
+            let at = cur.pos();
             let name = cur.key_str()?;
             let value = V::read(cur).map_err(|e| e.in_field(name.to_owned()))?;
-            map.insert(K::from(name), value);
+            map.insert(K::from_text(std::borrow::Cow::Borrowed(name)).map_err(|e| Error::custom(e).with_span(at..at))?, value);
         }
         Ok(map)
     }

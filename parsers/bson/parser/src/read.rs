@@ -153,29 +153,31 @@ impl<'i, T: Read<'i, Bson>> Read<'i, Bson> for Vec<T> {
 }
 
 /// A document, its names the keys.
-impl<'i, K: From<&'i str> + Ord, V: Read<'i, Bson>> Read<'i, Bson> for BTreeMap<K, V> {
+impl<'i, K: parso_core::format::FromTextKey<'i> + Ord, V: Read<'i, Bson>> Read<'i, Bson> for BTreeMap<K, V> {
     const KINDS: u16 = kind::MAP;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut items = cur.begin_document()?;
         let mut out = BTreeMap::new();
         while cur.more(&mut items)? {
+            let at = cur.pos();
             let name = cur.key_str()?;
             let value = V::read(cur).map_err(|e| e.in_field(name.to_owned()))?;
-            out.insert(K::from(name), value);
+            out.insert(K::from_text(std::borrow::Cow::Borrowed(name)).map_err(|e| Error::custom(e).with_span(at..at))?, value);
         }
         Ok(out)
     }
 }
 
-impl<'i, K: From<&'i str> + Eq + Hash, V: Read<'i, Bson>, S: BuildHasher + Default> Read<'i, Bson> for HashMap<K, V, S> {
+impl<'i, K: parso_core::format::FromTextKey<'i> + Eq + Hash, V: Read<'i, Bson>, S: BuildHasher + Default> Read<'i, Bson> for HashMap<K, V, S> {
     const KINDS: u16 = kind::MAP;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut items = cur.begin_document()?;
         let mut out = HashMap::default();
         while cur.more(&mut items)? {
+            let at = cur.pos();
             let name = cur.key_str()?;
             let value = V::read(cur).map_err(|e| e.in_field(name.to_owned()))?;
-            out.insert(K::from(name), value);
+            out.insert(K::from_text(std::borrow::Cow::Borrowed(name)).map_err(|e| Error::custom(e).with_span(at..at))?, value);
         }
         Ok(out)
     }
