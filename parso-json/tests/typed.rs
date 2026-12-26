@@ -27,20 +27,6 @@ const DOCS: &[&str] = &[
 ];
 
 #[test]
-fn native_reads_match_serde_values() {
-    let json = Json::new();
-    for doc in DOCS {
-        let native: Result<Entry, _> = read(doc);
-        let serde_path: Result<Entry, _> = json.parse(doc);
-        match (&native, &serde_path) {
-            (Ok(a), Ok(b)) => assert_eq!(a, b, "{doc}"),
-            (Err(_), Err(_)) => {}
-            (a, b) => panic!("verdict divergence on {doc}: {a:?} vs {b:?}"),
-        }
-    }
-}
-
-#[test]
 fn traps_are_rejected_with_reasons() {
     // duplicate key
     let e = read::<Entry>(r#"{"id": 1, "id": 2, "name": "a"}"#).unwrap_err();

@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6b15892487ef4685b85d7c32e84427c01844739e9eea5e4434dc55a8b0cc1a1c # shrinks to doc = Array [Array [Object {"": Number(-1.3109452728212215e+200)}]], pretty = false
+cc 7c74208481e5f4e998c38447c36e7f73f35b7883f9e11b8c3078d50e0d64e33b # shrinks to doc = Array [Object {"\u{8}\"😀": Null, "𐖗𑜰0": Number(2.3147124439881143e+182), "\u{1da9b}𐠈": Number(-100000000000000000), "😀": Number(1000000000000000000)}, Object {"\u{e}\u{e}\\a": Number(-100000000000000000), "aఎ¡ ": Number(10000000000000000), "a𐺀 ": Number(-1000000000000000000), "𑃐A ": Number(-5.326929935138376e+85), "𝋀ଵ0": Null}, Object {}], hits = [(Index(11194779800457323309), 123, 0)]
+cc 850ced97dc6ad0fe8c49bc0fae458b63735f56ba997801713087d6b8a092f189 # shrinks to doc = Number(-1588306), hits = [(Index(4611686018427387904), 101, 0)]
+cc 0251910c79748b4299a699109b140d61172fd832445897a5a3227a05db3bccf4 # shrinks to doc = Object {"": Number(100000), "a\u{e}\"": Null, "￼0": Object {}}, hits = [(Index(14077778372041499918), 0, 1)]
+cc 6d4e4aac8f64e2bb86895c0018d8acdb8727b77b81f7ab49d4693cce3da99e2a # shrinks to doc = Object {"": Number(-1.6338527325647674e-148), "\u{8}a": Number(16151188137619346293), "\\": Null}, hits = [(Index(15931278972749158214), 0, 1), (Index(9911683382888714302), 101, 0)]

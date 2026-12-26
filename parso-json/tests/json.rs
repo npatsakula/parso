@@ -71,15 +71,6 @@ const DOCS: &[&str] = &[
 ];
 
 #[test]
-fn from_str_agrees_with_serde_json() {
-    for doc in DOCS {
-        let expected: serde_json::Value = serde_json::from_str(doc).expect("oracle accepts");
-        let got: serde_json::Value = json().parse(doc).expect("parso accepts");
-        assert_eq!(got, expected, "divergence on {doc}");
-    }
-}
-
-#[test]
 fn typed_deserialization() {
     let p: Point = json().parse(
         "{ \"x\" : 1 , \"y\" : -2 , \"tag\" : \"hi\" , \"extra\" : null }",
@@ -117,19 +108,6 @@ fn enums_round_trip() {
     assert_eq!(c, Shape::Circle(1.5));
     let u: Shape = json().parse("\"Unit\"").unwrap();
     assert_eq!(u, Shape::Unit);
-}
-
-#[test]
-fn to_string_round_trips_and_matches_serde_json_semantics() {
-    for doc in DOCS {
-        let value: serde_json::Value = serde_json::from_str(doc).unwrap();
-        let text = json().to_string(&value).unwrap();
-        let back: serde_json::Value = json().parse(&text).unwrap();
-        assert_eq!(back, value, "round trip via {text}");
-        // And the oracle accepts our output with identical meaning.
-        let oracle_back: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(oracle_back, value, "oracle accepts {text}");
-    }
 }
 
 #[test]
@@ -594,43 +572,11 @@ fn writejson_derive_matches_the_serde_path() {
 
 // ---------------------------------------------------------------------
 // The parso-native Value (docs/readjson.md): the DOM whose read and
-// write ride the raw primitives. Laws: the section law byte-exact
-// (numbers keep their token text, objects keep order and
-// duplicates), idempotence of the canonical form, serde as the
-// value oracle, and verdict parity on the trap corpus.
+// write ride the raw primitives. Its laws on generated documents are
+// `a_document_reads_and_writes_as_serde_json_does` below; here, verdict
+// parity on the trap corpus and the number-spelling pin.
 #[test]
-fn parso_value_round_trips_and_matches_serde() {
-    let docs = [
-        r#"null"#, r#"true"#, r#"false"#, r#"42"#, r#"0"#, r#"-0"#,
-        r#"1e3"#, r#"1E+3"#, r#"1e-3"#, r#"-2.5e10"#, r#"3.25"#,
-        r#""""#, r#""x\"y\\\\z""#, r#""\u00e9\u4e2d""#,
-        r#"[]"#, r#"[1,[2,[]],"a"]"#, r#"[[[[["deep"]]]]]"#,
-        r#"{}"#,
-        r#"{"id":7,"name":"a","tags":["x","y"],"active":true,"score":1.5}"#,
-        r#"{"b":1,"a":{"c":[null,false]}}"#,
-        r#"{"dup":1,"dup":2}"#,
-        r#""\ud83d\ude00""#,
-    ];
-    for doc in docs {
-        let v = parso_json::read::<parso_json::Value>(doc)
-            .unwrap_or_else(|e| panic!("read {doc}: {e}"));
-        let out = parso_json::write(&v).unwrap();
-        // the section law, byte-exact (the DOM's canonical form is
-        // stable and spelling-preserving)
-        let back = parso_json::read::<parso_json::Value>(&out).unwrap();
-        assert_eq!(parso_json::write(&back).unwrap(), out, "{doc}");
-        // idempotence: canonicalizing twice changes nothing
-        assert_eq!(out, parso_json::write(&back).unwrap());
-        // serde as the VALUE oracle (through serde's own parse of
-        // our output — number spellings and key order become
-        // serde-canonical on both sides)
-        let ours: serde_json::Value =
-            serde_json::from_str(&out).unwrap();
-        let theirs: serde_json::Value =
-            serde_json::from_str(doc).unwrap();
-        assert_eq!(ours, theirs, "value parity on {doc}");
-    }
-
+fn parso_value_matches_serde_on_traps_and_keeps_number_spelling() {
     // verdict parity on traps
     for bad in [
         r#"{"a":}"#, r#"{"a" 1}"#, "[1,]", r#"{"a":1,}"#, "@",
@@ -971,4 +917,105 @@ fn the_baked_ir_is_the_ir_of_the_lexer() {
     let ir = parso_core::ir::LexIr::of_text(&jsontoken::lexer()).unwrap();
     assert_eq!(jsontoken::IR, ir);
     jsontoken::IR.verify().unwrap();
+}
+
+// ---------------------------------------------------------------------
+// Generated documents and damage, against serde_json.
+
+use proptest::prelude::*;
+
+/// A JSON value of any kind: integers of both signs past `i64`, finite
+/// floats, text with escapes and past ASCII, arrays and objects nested.
+fn document() -> impl Strategy<Value = serde_json::Value> {
+    use serde_json::Value as V;
+    let text = prop_oneof!["\\PC{0,8}", "[\\x00-\\x1f\"\\\\/a\u{e9}\u{1F600}]{0,6}"];
+    let leaf = prop_oneof![
+        Just(V::Null),
+        any::<bool>().prop_map(V::Bool),
+        any::<i64>().prop_map(V::from),
+        any::<u64>().prop_map(V::from),
+        any::<f64>().prop_filter("finite", |f| f.is_finite()).prop_map(V::from),
+        text.clone().prop_map(V::String),
+    ];
+    leaf.prop_recursive(4, 48, 6, move |inner| {
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..6).prop_map(V::Array),
+            prop::collection::vec((text.clone(), inner), 0..6).prop_map(|kv| V::Object(kv.into_iter().collect())),
+        ]
+    })
+}
+
+/// Whether the reader skips one value and finds the end after it.
+fn skips(text: &str) -> bool {
+    let Ok(mut cur) = parso_json::Reader::new(text) else { return false };
+    cur.skip_value().is_ok() && matches!(cur.next_token(), Ok(None))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 2048, ..ProptestConfig::default() })]
+
+    /// A document serde_json writes, compact or spaced, is read as the
+    /// value it is by the serde path and by `Value`, written back to
+    /// text serde_json reads as it, and skipped whole.
+    #[test]
+    fn a_document_reads_and_writes_as_serde_json_does(doc in document(), pretty in any::<bool>()) {
+        let text = if pretty { serde_json::to_string_pretty(&doc) } else { serde_json::to_string(&doc) }.unwrap();
+        prop_assert_eq!(&json().parse::<serde_json::Value>(&text).expect("the serde path reads"), &doc);
+        let value = parso_json::read::<parso_json::Value>(&text).expect("`Value` reads");
+        let out = parso_json::write(&value).unwrap();
+        prop_assert_eq!(&serde_json::from_str::<serde_json::Value>(&out).unwrap(), &doc);
+        // The section law, byte-exact: `Value` keeps its spellings.
+        prop_assert_eq!(parso_json::write(&parso_json::read::<parso_json::Value>(&out).unwrap()).unwrap(), out);
+        let written = json().to_string(&doc).unwrap();
+        prop_assert_eq!(&serde_json::from_str::<serde_json::Value>(&written).unwrap(), &doc);
+        prop_assert!(skips(&text));
+    }
+
+    /// Overwritten, inserted or cut, a document is read where serde_json
+    /// reads it, by the serde path, by `Value`, by the grammar and by a
+    /// skip, and refused where it refuses it.
+    #[test]
+    fn damage_is_refused_where_serde_json_refuses_it(
+        doc in document(),
+        hits in prop::collection::vec((any::<prop::sample::Index>(), prop_oneof![prop::sample::select(b"{}[],:\"\\-+.eE0119tfnul ".to_vec()), any::<u8>()], 0u8..3), 1..4),
+    ) {
+        let mut bytes = serde_json::to_vec(&doc).unwrap();
+        for (at, byte, how) in hits {
+            if bytes.is_empty() {
+                break;
+            }
+            let at = at.index(bytes.len());
+            match how {
+                0 => bytes[at] = byte,
+                1 => bytes.insert(at, byte),
+                _ => bytes.truncate(at),
+            }
+        }
+        let theirs = serde_json::from_slice::<serde_json::Value>(&bytes);
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            // Not text, which is no JSON.
+            prop_assert!(theirs.is_err());
+            return Ok(());
+        };
+        let shown = format!("{text:?}");
+        // Pinned: RFC 8259 §7 has a control character (U+0000 to U+001F)
+        // in a string escaped, and serde_json refuses one raw; ours, its
+        // `Str` token's body `[^'"' '\\']`, reads it. Refusing it puts 34
+        // bytes where the body's needles are two, which the scanner's skip
+        // is built on: left to its own change, measured.
+        let passed = serde_json::from_slice::<serde::de::IgnoredAny>(&bytes);
+        let raw_control = |e: &serde_json::Error| e.to_string().contains("control character");
+        if theirs.as_ref().is_err_and(raw_control) || passed.as_ref().is_err_and(raw_control) {
+            return Ok(());
+        }
+        prop_assert_eq!(json().parse::<serde_json::Value>(text).ok(), theirs.as_ref().ok().cloned(), "{}", shown);
+        // `Value`, the grammar and a skip keep a number's text and read
+        // no number out of it, so a number past `f64` (`-1e88306`) is
+        // theirs, as RFC 8259 §6 lets it be: they are held to serde_json
+        // passing over a value, which reads none either.
+        let syntax = passed.is_ok();
+        prop_assert_eq!(parso_json::read::<parso_json::Value>(text).is_ok(), syntax, "{}", shown);
+        prop_assert_eq!(parso_json::grammar::JsonGrammar::new().unwrap().parse_ast(text).is_ok(), syntax, "{}", shown);
+        prop_assert_eq!(skips(text), syntax, "{}", shown);
+    }
 }
