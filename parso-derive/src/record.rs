@@ -1220,30 +1220,13 @@ pub fn write_of(c: &Container, format: &Format) -> TokenStream2 {
 /// What a refused `Read` derive still implements, by a body never
 /// reached: for [`crate::with_stand_in`].
 pub fn read_stand_in(input: &DeriveInput, format: &Format) -> TokenStream2 {
-    let (krate, read) = (&format.krate, format.read(&quote! { '__parso_i }));
-    let (name, params) = (&input.ident, &input.generics.params);
-    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
-    quote! {
-        impl<'__parso_i, #params> #read for #name #ty_generics #where_clause {
-            fn read(_: &mut #krate::Reader<'__parso_i>) -> ::core::result::Result<Self, #krate::Error> {
-                ::core::unimplemented!()
-            }
-        }
-    }
+    crate::read_stand_in(input, &format.krate, format.name)
 }
 
 /// [`read_stand_in`] for the `Write` derive.
 pub fn write_stand_in(input: &DeriveInput, format: &Format) -> TokenStream2 {
-    let (krate, write, out) = (&format.krate, format.write(), format.out());
-    let name = &input.ident;
-    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    quote! {
-        impl #impl_generics #write for #name #ty_generics #where_clause {
-            fn write(&self, _: &mut #out) -> ::core::result::Result<(), #krate::Error> {
-                ::core::unimplemented!()
-            }
-        }
-    }
+    let krate = &format.krate;
+    crate::write_stand_in(input, krate, format.name, format.out(), quote! { #krate::Error })
 }
 
 #[cfg(test)]
@@ -1256,19 +1239,6 @@ mod tests {
 
     fn msgpack() -> Format {
         Format { krate: quote! { ::parso_msgpack }, name: "Msgpack", fmt: Fmt::Msgpack }
-    }
-
-    #[test]
-    fn a_refused_derive_still_implements_its_trait() {
-        let format = msgpack();
-        let ty: DeriveInput = syn::parse2(quote! { struct P<'a, T: Clone> where T: Copy { x: &'a T } }).unwrap();
-        let r = flat(read_stand_in(&ty, &format));
-        assert!(
-            r.contains("impl < '__parso_i , 'a , T : Clone > :: parso_msgpack :: Read < '__parso_i , :: parso_msgpack :: Msgpack > for P < 'a , T > where T : Copy"),
-            "{r}"
-        );
-        let w = flat(write_stand_in(&ty, &format));
-        assert!(w.contains("impl < 'a , T : Clone > :: parso_msgpack :: Write < :: parso_msgpack :: Msgpack > for P < 'a , T > where T : Copy"), "{w}");
     }
 
     #[test]

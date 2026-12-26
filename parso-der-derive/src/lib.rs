@@ -587,46 +587,24 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
 fn read_stand_in(input: &DeriveInput) -> TokenStream2 {
     let (name, params) = (&input.ident, &input.generics.params);
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
-    quote! {
-        impl<'__parso_i, #params> #KRATE::Read<'__parso_i, #KRATE::Der> for #name #ty_generics #where_clause {
-            fn read(_: &mut #KRATE::Reader<'__parso_i>) -> ::core::result::Result<Self, #KRATE::Error> {
-                ::core::unimplemented!()
-            }
-        }
-
+    let mut out = parso_derive::read_stand_in(input, &KRATE, "Der");
+    out.extend(quote! {
         impl<'__parso_i, #params> #KRATE::At<'__parso_i> for #name #ty_generics #where_clause {
             fn at(_: &#KRATE::Reader<'__parso_i>) -> bool {
                 ::core::unimplemented!()
             }
         }
-    }
+    });
+    out
 }
 
 fn write_stand_in(input: &DeriveInput) -> TokenStream2 {
-    let name = &input.ident;
-    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    quote! {
-        impl #impl_generics #KRATE::Write<#KRATE::Der> for #name #ty_generics #where_clause {
-            fn write(&self, _: &mut #KRATE::Writer) -> ::core::result::Result<(), #KRATE::Error> {
-                ::core::unimplemented!()
-            }
-        }
-    }
+    parso_derive::write_stand_in(input, &KRATE, "Der", quote! { #KRATE::Writer }, quote! { #KRATE::Error })
 }
 
 /// Where emitted code finds `parso_der`: by its name where the user
 /// depends on it, as `parso::der` through the facade otherwise.
-#[derive(Clone, Copy)]
-struct Krate;
-
-impl quote::ToTokens for Krate {
-    fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
-        tokens.extend(parso_derive::runtime("parso-der", "der"));
-    }
-}
-
-const KRATE: Krate = Krate;
-
+const KRATE: parso_derive::Runtime = parso_derive::Runtime { package: "parso-der", module: "der" };
 
 /// `#[derive(ReadDer)]`: a struct from a `SEQUENCE` of its fields in
 /// order, an enum from the one of its variants that stands there.

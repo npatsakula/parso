@@ -102,19 +102,78 @@ pub fn with_stand_in(
 /// renamed or not; through the facade, `::parso::bson` for `module`
 /// `bson`, where the user depends on `parso` alone; and otherwise by
 /// its own name, `::parso_bson`, as the crate's own tests see it.
+///
+/// Finding it reads the manifests, so the answer is kept for the crate
+/// being compiled and every later expansion in it takes it from there.
 pub fn runtime(package: &str, module: &str) -> TokenStream {
     use proc_macro_crate::{crate_name, FoundCrate};
-    let ident = |name: &str| proc_macro2::Ident::new(name, proc_macro2::Span::call_site());
-    if let Ok(FoundCrate::Name(name)) = crate_name(package) {
-        let name = ident(&name);
-        return quote::quote! { ::#name };
+    use std::cell::RefCell;
+    thread_local! {
+        /// The path of each `package` found, by the manifest it was found for.
+        static FOUND: RefCell<Vec<(String, String, Vec<String>)>> = const { RefCell::new(Vec::new()) };
     }
-    if let Ok(FoundCrate::Name(name)) = crate_name("parso") {
-        let (name, module) = (ident(&name), ident(module));
-        return quote::quote! { ::#name::#module };
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let kept = FOUND.with_borrow(|f| f.iter().find(|(m, p, _)| *m == manifest && p == package).map(|(.., path)| path.clone()));
+    let path = kept.unwrap_or_else(|| {
+        let path = if let Ok(FoundCrate::Name(name)) = crate_name(package) {
+            vec![name]
+        } else if let Ok(FoundCrate::Name(name)) = crate_name("parso") {
+            vec![name, module.to_owned()]
+        } else {
+            vec![package.replace('-', "_")]
+        };
+        FOUND.with_borrow_mut(|f| f.push((manifest, package.to_owned(), path.clone())));
+        path
+    });
+    let path = path.iter().map(|name| proc_macro2::Ident::new(name, proc_macro2::Span::call_site()));
+    quote::quote! { #(::#path)* }
+}
+
+/// A format's crate as emitted code names it, [`runtime`]'s path: a
+/// constant a derive interpolates where it needs the crate.
+#[derive(Clone, Copy)]
+pub struct Runtime {
+    /// Its name in Cargo, `parso-json`.
+    pub package: &'static str,
+    /// Its module in the facade, `json`.
+    pub module: &'static str,
+}
+
+impl quote::ToTokens for Runtime {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        tokens.extend(runtime(self.package, self.module));
     }
-    let name = ident(&package.replace('-', "_"));
-    quote::quote! { ::#name }
+}
+
+/// What a refused `Read` derive still implements, by a body never
+/// reached, for [`with_stand_in`]: `#krate::Read<'_, #krate::#marker>`
+/// over the format's `Reader`.
+pub fn read_stand_in(input: &syn::DeriveInput, krate: &dyn quote::ToTokens, marker: &str) -> TokenStream {
+    let marker = proc_macro2::Ident::new(marker, proc_macro2::Span::call_site());
+    let (name, params) = (&input.ident, &input.generics.params);
+    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
+    quote::quote! {
+        impl<'__parso_i, #params> #krate::Read<'__parso_i, #krate::#marker> for #name #ty_generics #where_clause {
+            fn read(_: &mut #krate::Reader<'__parso_i>) -> ::core::result::Result<Self, #krate::Error> {
+                ::core::unimplemented!()
+            }
+        }
+    }
+}
+
+/// [`read_stand_in`] for the `Write` derive: `#krate::Write<#krate::#marker>`
+/// into `out`, refused with `error`.
+pub fn write_stand_in(input: &syn::DeriveInput, krate: &dyn quote::ToTokens, marker: &str, out: TokenStream, error: TokenStream) -> TokenStream {
+    let marker = proc_macro2::Ident::new(marker, proc_macro2::Span::call_site());
+    let name = &input.ident;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    quote::quote! {
+        impl #impl_generics #krate::Write<#krate::#marker> for #name #ty_generics #where_clause {
+            fn write(&self, _: &mut #out) -> ::core::result::Result<(), #error> {
+                ::core::unimplemented!()
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -144,5 +203,16 @@ mod tests {
         assert!(!out.contains("impl"), "{out}");
         let out = with_stand_in(quote! { struct P; }, |_| quote! { impl T for P { fn f() {} } }, stand_in).to_string();
         assert_eq!(out.matches("impl").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn a_stand_in_keeps_the_type_s_generics() {
+        let flat = |ts: TokenStream| ts.to_string().split_whitespace().collect::<Vec<_>>().join(" ");
+        let ty: syn::DeriveInput = syn::parse2(quote! { struct P<'a, T: Clone> where T: Copy { x: &'a T } }).unwrap();
+        let krate = quote! { ::parso_json };
+        let r = flat(read_stand_in(&ty, &krate, "Json"));
+        assert!(r.contains("impl < '__parso_i , 'a , T : Clone > :: parso_json :: Read < '__parso_i , :: parso_json :: Json > for P < 'a , T > where T : Copy"), "{r}");
+        let w = flat(write_stand_in(&ty, &krate, "Json", quote! { String }, quote! { E }));
+        assert!(w.contains("impl < 'a , T : Clone > :: parso_json :: Write < :: parso_json :: Json > for P < 'a , T > where T : Copy { fn write (& self , _ : & mut String) -> :: core :: result :: Result < () , E >"), "{w}");
     }
 }

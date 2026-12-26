@@ -12,17 +12,7 @@ mod write;
 
 /// Where emitted code finds `parso_json`: by its name where the user
 /// depends on it, as `parso::json` through the facade otherwise.
-#[derive(Clone, Copy)]
-struct Krate;
-
-impl quote::ToTokens for Krate {
-    fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
-        tokens.extend(parso_derive::runtime("parso-json", "json"));
-    }
-}
-
-const KRATE: Krate = Krate;
-
+const KRATE: parso_derive::Runtime = parso_derive::Runtime { package: "parso-json", module: "json" };
 
 /// `#[derive(ReadJson)]` — docs/readjson.md: key-dispatch, token-level
 /// skips, duplicates rejected, absent ≠ null (attribute syntax in
@@ -43,43 +33,9 @@ pub fn derive_write_json(input: TokenStream) -> TokenStream {
 
 /// What a refused `ReadJson` still implements, by a body never reached.
 fn read_stand_in(input: &syn::DeriveInput) -> proc_macro2::TokenStream {
-    let (name, params) = (&input.ident, &input.generics.params);
-    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
-    quote! {
-        impl<'__parso_i, #params> #KRATE::Read<'__parso_i, #KRATE::Json> for #name #ty_generics #where_clause {
-            fn read(_: &mut #KRATE::Reader<'__parso_i>) -> ::core::result::Result<Self, #KRATE::Error> {
-                ::core::unimplemented!()
-            }
-        }
-    }
+    parso_derive::read_stand_in(input, &KRATE, "Json")
 }
 
 fn write_stand_in(input: &syn::DeriveInput) -> proc_macro2::TokenStream {
-    let name = &input.ident;
-    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    quote! {
-        impl #impl_generics #KRATE::Write<#KRATE::Json> for #name #ty_generics #where_clause {
-            fn write(&self, _: &mut ::std::string::String) -> ::core::result::Result<(), #KRATE::Error> {
-                ::core::unimplemented!()
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn flat(ts: proc_macro2::TokenStream) -> String {
-        ts.to_string().split_whitespace().collect::<Vec<_>>().join(" ")
-    }
-
-    #[test]
-    fn a_refused_derive_still_implements_its_trait() {
-        let ty: syn::DeriveInput = syn::parse2(quote! { struct P<'a, T: Clone> where T: Copy { x: &'a T } }).unwrap();
-        let r = flat(read_stand_in(&ty));
-        assert!(r.contains("impl < '__parso_i , 'a , T : Clone > :: parso_json :: Read < '__parso_i , :: parso_json :: Json > for P < 'a , T > where T : Copy"), "{r}");
-        let w = flat(write_stand_in(&ty));
-        assert!(w.contains("impl < 'a , T : Clone > :: parso_json :: Write < :: parso_json :: Json > for P < 'a , T > where T : Copy"), "{w}");
-    }
+    parso_derive::write_stand_in(input, &KRATE, "Json", quote! { ::std::string::String }, quote! { #KRATE::Error })
 }

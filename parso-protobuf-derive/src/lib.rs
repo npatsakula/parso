@@ -516,42 +516,18 @@ fn parse(input: TokenStream2) -> syn::Result<Container> {
 fn read_stand_in(input: &DeriveInput) -> TokenStream2 {
     let (name, params) = (&input.ident, &input.generics.params);
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
-    quote! {
-        impl<'__parso_i, #params> #KRATE::Read<'__parso_i, #KRATE::Proto> for #name #ty_generics #where_clause {
-            fn read(_: &mut #KRATE::Reader<'__parso_i>) -> ::core::result::Result<Self, #KRATE::Error> {
-                ::core::unimplemented!()
-            }
-        }
-
-        impl<'__parso_i, #params> #KRATE::Merge<'__parso_i> for #name #ty_generics #where_clause {}
-    }
+    let mut out = parso_derive::read_stand_in(input, &KRATE, "Proto");
+    out.extend(quote! { impl<'__parso_i, #params> #KRATE::Merge<'__parso_i> for #name #ty_generics #where_clause {} });
+    out
 }
 
 fn write_stand_in(input: &DeriveInput) -> TokenStream2 {
-    let name = &input.ident;
-    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    quote! {
-        impl #impl_generics #KRATE::Write<#KRATE::Proto> for #name #ty_generics #where_clause {
-            fn write(&self, _: &mut ::std::vec::Vec<u8>) -> ::core::result::Result<(), ::core::convert::Infallible> {
-                ::core::unimplemented!()
-            }
-        }
-    }
+    parso_derive::write_stand_in(input, &KRATE, "Proto", quote! { ::std::vec::Vec<u8> }, quote! { ::core::convert::Infallible })
 }
 
 /// Where emitted code finds `parso_protobuf`: by its name where the user
 /// depends on it, as `parso::protobuf` through the facade otherwise.
-#[derive(Clone, Copy)]
-struct Krate;
-
-impl quote::ToTokens for Krate {
-    fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
-        tokens.extend(parso_derive::runtime("parso-protobuf", "protobuf"));
-    }
-}
-
-const KRATE: Krate = Krate;
-
+const KRATE: parso_derive::Runtime = parso_derive::Runtime { package: "parso-protobuf", module: "protobuf" };
 
 /// `#[derive(ReadProto)]`: a struct from a message's fields by their
 /// numbers, an enum from a number or as the fields of a `oneof`.
@@ -578,7 +554,7 @@ pub fn derive_write_proto(input: TokenStream) -> TokenStream {
 /// `parso_protobuf::wkt`'s. Read by parso: no `protoc`, no build script.
 #[proc_macro]
 pub fn include_proto(input: TokenStream) -> TokenStream {
-    parso_protobuf_schema::include_proto(input.into(), KRATE.into_tokens()).into()
+    parso_protobuf_schema::include_proto(input.into(), quote! { #KRATE }).into()
 }
 
 /// The well-known types' Rust, as `parso_protobuf::wkt` has it; with
@@ -586,13 +562,7 @@ pub fn include_proto(input: TokenStream) -> TokenStream {
 #[doc(hidden)]
 #[proc_macro]
 pub fn __well_known(input: TokenStream) -> TokenStream {
-    parso_protobuf_schema::well_known(input.into(), KRATE.into_tokens()).into()
-}
-
-impl Krate {
-    fn into_tokens(self) -> TokenStream2 {
-        quote! { #self }
-    }
+    parso_protobuf_schema::well_known(input.into(), quote! { #KRATE }).into()
 }
 
 #[cfg(test)]

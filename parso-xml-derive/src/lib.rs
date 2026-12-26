@@ -9,16 +9,7 @@ mod write;
 
 /// Where emitted code finds `parso_xml`: by its name where the user
 /// depends on it, as `parso::xml` through the facade otherwise.
-#[derive(Clone, Copy)]
-struct Krate;
-
-impl quote::ToTokens for Krate {
-    fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
-        tokens.extend(parso_derive::runtime("parso-xml", "xml"));
-    }
-}
-
-const KRATE: Krate = Krate;
+const KRATE: parso_derive::Runtime = parso_derive::Runtime { package: "parso-xml", module: "xml" };
 
 /// `#[derive(ReadXml)]` — docs/typed.md rung 4: the ceremony-hider,
 /// generating straight-line monomorphized reads on the `Typed`
