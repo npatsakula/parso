@@ -1,5 +1,11 @@
 # The fused walk — design note
 
+> **As the code stands (November 2026).** This note records the ladder of
+> token sources that was climbed and measured. Only its winner is in the
+> tree: the fused cursor, the mask source and the batch source over `lex`
+> were deleted in dffc9a0, and the reader (`parso_json::Reader`) runs over
+> the structural scan alone. The numbers are in BENCHMARKS.md.
+
 Rung (2) of the runtime-cost inventory: the resident typed read pays
 a two-pass tax — the structural scanner materializes a spans+kinds
 batch, the walk reads it back. The merge fuses scan and walk into

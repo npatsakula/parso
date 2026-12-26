@@ -1,5 +1,12 @@
 # ReadJson — the native typed json reader — design note
 
+> **As the code stands (November 2026).** This note is the plan the reader
+> was built from and is kept as written. Since then the sources it weighs
+> were reduced to one, the structural scan, and the names moved: `JsonTyped<S>`
+> is `parso_json::Reader`, with no source parameter, `ReadJson::read` takes
+> `&mut Reader<'i>`, and there is no `JsonSource`. The crate's front page
+> (`parso-json/src/lib.rs`) is the current description.
+
 The long arc the typed round opened (docs/typed.md): json's typed
 path today is a serde `Deserializer` over our span stream — 1.45×
 serde_json *despite* serde, paying the visitor tax the xml typed tier
