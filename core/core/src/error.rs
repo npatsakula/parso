@@ -652,10 +652,17 @@ fn listed(names: &[&str]) -> String {
 
 /// The name of `among` nearest to `name` by edits, if it is near enough
 /// to be what was meant: a third of its letters at most, and one at least.
+/// A name past 64 bytes was meant as none, and a name whose length is
+/// already too far is not compared, so the search costs a bounded amount.
 pub fn nearest<'a>(name: &str, among: &[&'a str]) -> Option<&'a str> {
-    let most = (name.chars().count() / 3).max(1);
+    if name.len() > 64 {
+        return None;
+    }
+    let count = name.chars().count();
+    let most = (count / 3).max(1);
     among
         .iter()
+        .filter(|near| near.chars().count().abs_diff(count) <= most)
         .map(|&near| (edits(name, near), near))
         .filter(|&(d, _)| d <= most)
         .min_by_key(|&(d, _)| d)
@@ -854,6 +861,15 @@ mod tests {
         assert_eq!(std::mem::size_of::<Result<()>>(), 8);
         assert_eq!(std::mem::size_of::<Result<u8>>(), 16);
         assert_eq!(std::mem::size_of::<Result<u64>>(), 16);
+    }
+
+    #[test]
+    fn the_nearest_name_is_searched_only_near_its_length() {
+        assert_eq!(nearest("Circl", &["Circle", "Square"]), Some("Circle"));
+        assert_eq!(nearest("Cle", &["Circle"]), None);
+        let (long, longer) = ("a".repeat(64), "a".repeat(65));
+        assert_eq!(nearest(&long, &[&longer]), Some(&*longer));
+        assert_eq!(nearest(&longer, &[&long]), None);
     }
 
     #[test]

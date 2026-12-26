@@ -285,3 +285,22 @@ fn an_ambiguous_description_is_refused_for_two_trees() {
         assert!(Handle::build(&text::parser(&src).unwrap()).is_err(), "k = {k}");
     });
 }
+
+#[test]
+fn json_unknown_variant_name() {
+    #[derive(parso_json::ReadJson, Debug)]
+    enum Shape {
+        Circle,
+        Square,
+    }
+    linear("json unknown variant name", 100_000, |n| {
+        let doc = format!("\"{}\"", "x".repeat(n));
+        assert!(parso_json::read::<Shape>(&doc).is_err());
+    });
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let doc = format!("\"{}\"", "x".repeat(1_600_000));
+    let (_, _, peak) = cost(&mut || assert!(parso_json::read::<Shape>(&doc).is_err()));
+    // The reader's token buffers are reserved by the input's length, and
+    // the name is held twice; the edit table once took ~90x.
+    assert!(peak as u64 <= 8 * doc.len() as u64, "peak {peak} for a {}-byte name", doc.len());
+}
