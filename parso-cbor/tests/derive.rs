@@ -323,3 +323,22 @@ fn a_generic_type_derives() {
     let bytes = write(&page).unwrap();
     assert_eq!(read::<Page<'_, Point>>(&bytes).unwrap(), page);
 }
+
+/// A type that derives `WriteCbor` alone may carry the attributes its
+/// read twin takes; they were not registered and it did not compile.
+#[test]
+fn write_alone_takes_the_read_attributes() {
+    #[derive(WriteCbor)]
+    #[deny_unknown]
+    struct OnlyWritten {
+        #[default]
+        #[alias = "n"]
+        name: String,
+    }
+    #[derive(Debug, PartialEq, ReadCbor)]
+    struct Back {
+        name: String,
+    }
+    let bytes = write(&OnlyWritten { name: "a".into() }).unwrap();
+    assert_eq!(read::<Back>(&bytes).unwrap(), Back { name: "a".into() });
+}

@@ -21,7 +21,7 @@ pub fn derive_read_toml(input: TokenStream) -> TokenStream {
 }
 
 /// `#[derive(WriteToml)]`: a struct as a table of its fields by name.
-#[proc_macro_derive(WriteToml, attributes(field, rename_all, array))]
+#[proc_macro_derive(WriteToml, attributes(field, rename_all, deny_unknown, default, alias, array))]
 pub fn derive_write_toml(input: TokenStream) -> TokenStream {
     record::derive_write(input.into(), &format()).into()
 }

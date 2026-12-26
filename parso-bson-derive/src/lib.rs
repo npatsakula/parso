@@ -24,7 +24,7 @@ pub fn derive_read_bson(input: TokenStream) -> TokenStream {
 
 /// `#[derive(WriteBson)]`: a struct as a map of its fields by name,
 /// or under `#[array]` an array of them.
-#[proc_macro_derive(WriteBson, attributes(field, rename_all, array))]
+#[proc_macro_derive(WriteBson, attributes(field, rename_all, deny_unknown, default, alias, array))]
 pub fn derive_write_bson(input: TokenStream) -> TokenStream {
     record::derive_write(input.into(), &format()).into()
 }

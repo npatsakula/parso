@@ -23,7 +23,7 @@ pub fn derive_read_cbor(input: TokenStream) -> TokenStream {
 
 /// `#[derive(WriteCbor)]`: a struct as a map of its fields by name,
 /// or under `#[array]` an array of them.
-#[proc_macro_derive(WriteCbor, attributes(field, rename_all, array))]
+#[proc_macro_derive(WriteCbor, attributes(field, rename_all, deny_unknown, default, alias, array))]
 pub fn derive_write_cbor(input: TokenStream) -> TokenStream {
     record::derive_write(input.into(), &format()).into()
 }

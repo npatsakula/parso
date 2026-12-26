@@ -22,7 +22,7 @@ pub fn derive_read_json(input: TokenStream) -> TokenStream {
 /// ReadJson lowering — direct text emission over the shared helpers,
 /// no serde dispatch, no tree (attribute syntax in `write.rs`; shares
 /// `#[field]` renames with ReadJson).
-#[proc_macro_derive(WriteJson, attributes(field, untagged, allow_undecided, rename_all, tag))]
+#[proc_macro_derive(WriteJson, attributes(field, untagged, allow_undecided, rename_all, deny_unknown, default, alias, tag))]
 pub fn derive_write_json(input: TokenStream) -> TokenStream {
     parso_derive::with_stand_in(input.into(), |input| write::expand(input.into()).into(), write_stand_in).into()
 }

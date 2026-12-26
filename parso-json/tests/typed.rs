@@ -1369,3 +1369,17 @@ fn readers_one_after_another_and_at_once_read_alike() {
     let other = std::thread::spawn(move || parso_json::read::<Vec<u32>>("[1, 2, 3]").unwrap()).join().unwrap();
     assert_eq!(other, [1, 2, 3]);
 }
+
+/// A type that derives `WriteJson` alone may carry the attributes its
+/// read twin takes; they were not registered and it did not compile.
+#[test]
+fn write_alone_takes_the_read_attributes() {
+    #[derive(parso_json::WriteJson)]
+    #[deny_unknown]
+    struct OnlyWritten {
+        #[default]
+        #[alias = "n"]
+        name: String,
+    }
+    assert_eq!(parso_json::write(&OnlyWritten { name: "a".into() }).unwrap(), r#"{"name":"a"}"#);
+}

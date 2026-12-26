@@ -377,3 +377,17 @@ fn nesting_has_a_limit_and_no_stack() {
     assert_eq!(doc.get::<Vec<u8>>("a").unwrap().len(), 200_000);
     assert_eq!(doc.get::<u32>("k199999").unwrap(), 199_999);
 }
+
+/// A type that derives `WriteToml` alone may carry the attributes its
+/// read twin takes; they were not registered and it did not compile.
+#[test]
+fn write_alone_takes_the_read_attributes() {
+    #[derive(WriteToml)]
+    #[deny_unknown]
+    struct OnlyWritten {
+        #[default]
+        #[alias = "n"]
+        name: String,
+    }
+    assert_eq!(write(&OnlyWritten { name: "a".into() }).unwrap(), "name = \"a\"\n");
+}
