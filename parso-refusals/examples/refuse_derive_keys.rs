@@ -77,4 +77,25 @@ struct Numbered {
     b: u32,
 }
 
+// JSON has no byte string.
+#[derive(ReadJson)]
+struct JsonBytes {
+    #[parso(bytes)]
+    a: Vec<u8>,
+}
+
+// A variant named by an integer, in a format whose names are text.
+#[derive(WriteJson)]
+enum JsonIndex {
+    #[parso(index = 1)]
+    A,
+}
+
+// `allow_undecided` is JSON's.
+#[derive(ReadToml)]
+#[parso(untagged, allow_undecided)]
+enum TomlUndecided {
+    A(i64),
+}
+
 fn main() {}

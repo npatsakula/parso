@@ -21,6 +21,9 @@ refuse_derive_keys.rs:50:5-50:6 an enum with `tag` writes its variants' fields b
 refuse_derive_keys.rs:56:7-56:12 cannot find attribute `field` in this scope
 refuse_derive_keys.rs:64:5-64:6 a struct written as an array has no keys to `flatten` or keep in `rest`
 refuse_derive_keys.rs:77:5-77:11 this field has no number where another field says its own: say every field's, `key = n`, or none
+refuse_derive_keys.rs:83:13-83:18 `bytes` is not read from JSON, which has no byte string: `bytes` is for MessagePack, CBOR and BSON
+refuse_derive_keys.rs:90:13-90:18 `index` is not read from JSON: a variant is named by an integer in MessagePack and CBOR alone, said in `#[msgpack(...)]` or `#[cbor(...)]`
+refuse_derive_keys.rs:96:19-96:34 `allow_undecided` is not read from TOML: it is JSON's, whose derive alone refuses an untagged enum whose variants it cannot tell apart
 refuse_derive_shared.rs:11:13-11:17 `nmae` is no attribute of a field here (did you mean `name`?); it may be one of: default, name, alias, skip, skip_if, keep_none, with, flatten, prefix, key, rest, bytes
 refuse_derive_shared.rs:18:13-18:22 TOML has no null to write a `None` as
 refuse_derive_shared.rs:24:8-24:11 `ext` is MessagePack's alone; `#[json(...)]` has no such key: say it in `#[msgpack(...)]`, or in `#[parso(...)]`, which the other formats' derives pass over

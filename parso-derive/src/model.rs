@@ -135,7 +135,18 @@ impl Fmt {
                 ": a field is under its own tag, `explicit = n` or `implicit = n`, and may have a `default`; a variant may be chosen by its `oid`",
             ),
             Fmt::Proto => (place == Place::Field && key == "key", ": a field is numbered, `key = n`, a `oneof`, or `unpacked`"),
-            _ => (true, ""),
+            _ => match key {
+                "allow_undecided" => (
+                    self == Fmt::Json,
+                    ": it is JSON's, whose derive alone refuses an untagged enum whose variants it cannot tell apart",
+                ),
+                "index" => (
+                    self.int_keys(),
+                    ": a variant is named by an integer in MessagePack and CBOR alone, said in `#[msgpack(...)]` or `#[cbor(...)]`",
+                ),
+                "bytes" => (self.has_bytes(), ", which has no byte string: `bytes` is for MessagePack, CBOR and BSON"),
+                _ => (true, ""),
+            },
         };
         if read { Ok(()) } else { Err(instead) }
     }
@@ -1349,6 +1360,12 @@ mod tests {
             ("#[parso(tag = \"t\")] enum E { A }", Fmt::Xml, "`tag` is not read from XML; `deny_unknown`, `rename_all` and `ns` are"),
             ("struct S { #[parso(alias = \"b\")] a: u8 }", Fmt::Xml, "`alias` is not read from XML: a field is named"),
             ("struct S { #[parso(name = \"b\")] a: u8 }", Fmt::Der, "`name` is not read from DER"),
+            ("#[parso(untagged, allow_undecided)] enum E { A(u8) }", Fmt::Cbor, "`allow_undecided` is not read from CBOR: it is JSON's"),
+            ("#[parso(untagged, allow_undecided)] enum E { A(u8) }", Fmt::Toml, "`allow_undecided` is not read from TOML: it is JSON's"),
+            ("enum E { #[parso(index = 1)] A }", Fmt::Json, "`index` is not read from JSON: a variant is named by an integer"),
+            ("enum E { #[bson(index = 1)] A }", Fmt::Bson, "`index` is not read from BSON: a variant is named by an integer"),
+            ("struct S { #[parso(bytes)] a: Vec<u8> }", Fmt::Json, "`bytes` is not read from JSON, which has no byte string"),
+            ("struct S { #[toml(bytes)] a: Vec<u8> }", Fmt::Toml, "`bytes` is not read from TOML, which has no byte string"),
         ] {
             let got = refused(src, fmt);
             assert!(got.starts_with(want), "{src}: {got}");

@@ -46,7 +46,7 @@ the key, with the nearest valid key suggested.
 | `rest` | field | keeps the pairs no field took, and writes them back |
 | `with = module` | field | read by `module::read(cur)`, written by `module::write(&v, out)` |
 | `key = n` | field | an integer key; in protobuf, the field number |
-| `bytes` | field | written as a byte string, not an array of numbers |
+| `bytes` | field | written as a byte string, not an array of numbers (MessagePack, CBOR, BSON) |
 | `deny_unknown` | struct | an unknown key is an error naming the nearest field |
 | `transparent` | struct | a struct of one field is read and written as that field |
 | `from = T`, `try_from = T`, `into = T` | struct, enum | read as `T` and converted; converted and written as `T` |
@@ -66,7 +66,10 @@ MessagePack's encoding, so the other derives ignore it in
 `#[parso(...)]` and refuse it in their own namespace (`#[json(ext = 7)]`
 is an error). Keys that change what data is read or written are refused
 where a format cannot honour them: `keep_none` in TOML (no null), `rest`
-in TOML, XML, DER and protobuf. XML reads only `name`, `rename_all`,
+in TOML, XML, DER and protobuf, `bytes` in JSON and TOML (no byte
+string), `index` outside MessagePack and CBOR, and `allow_undecided`
+outside JSON; say such a key in the namespace of the format that reads
+it (`#[cbor(index = 1)]`) when other formats derive the type too. XML reads only `name`, `rename_all`,
 `deny_unknown` and its own keys; DER only `default` on a field;
 protobuf only `key` on a field. Any other shared key is refused by those
 three. In JSON, TOML and BSON, `key = n` is the key spelled as the
