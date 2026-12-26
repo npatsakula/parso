@@ -3236,3 +3236,52 @@ Against 7fab3c4 by `ab.py`, bin `tree`, the JSON grammar's rows, whose states we
 50 to 28: `tape` between -1.6% and +3.4% in MB/s, `fold` -2.6% to +1.9%, where `serde`,
 which nothing here touches, moved -1.5% to +1.4%. TOML `Cargo.lock` `typed` 23.78
 cycles a byte against 23.79.
+
+
+## A state that leads to itself is passed in a loop of its own (2026-11-15, M4 Max, parso-plan-lab)
+
+Where a Nix parse went after the tables, sampled: the tokens 35%, the tree's allocation
+and its drop 19%, the fold 18%, the tables 17%. The tokens are a mode's merged automaton
+walked from its tables, a load a byte, each waiting on the one before: by the program
+counter (`dtrace`, the scanner's 9,113 samples), half of them in that loop, on the load
+and on the branch that leaves it, and a tenth in the whitespace before a token. Of
+nixpkgs' bytes 31% are names, 3,789,402 of them, 8 bytes each, 36% the text of strings,
+which run states pass eight bytes at a time, and 19% whitespace.
+
+A step that leads a state to itself, the body of a name, now goes on in a loop of its
+own: each byte looked up in that state's one row, nothing waiting on the load before.
+5 passes (Nix) and 9 (TOML), performance cores, the less of two runs, cycles a byte:
+
+| document | stage | before | after |
+|---|---|---:|---:|
+| nixpkgs | `scan` | 6.70 | 5.47 |
+| nixpkgs | `tree` | 19.12 | 17.89 |
+| `Cargo.lock` | `scan` | 7.94 | 4.07 |
+| `Cargo.lock` | `typed` | 23.78 | 19.94 |
+
+Nix is 226 MB/s where it was 211. TOML `typed` against the `toml` crate's, which had
+been 13% to 41% behind:
+
+| document | `typed` | `toml-typed` | |
+|---|---:|---:|---:|
+| `Cargo.lock` | 19.94 | 17.84 | 12% behind |
+| `twitter` | 17.23 | 17.94 | 4% ahead |
+| `citm_catalog` | 30.05 | 24.62 | 22% behind |
+| `canada` | 25.30 | 24.71 | 2% behind |
+| `mesh` | 26.57 | 26.37 | 1% behind |
+| `random` | 29.36 | 23.66 | 24% behind |
+
+What was tried first and is not kept, each on the theory that the table, 439 KB for
+Nix's 429 states, was missed in the cache: bytes in classes with the accept in the
+transition's word, `scan` 6.70 to 7.00; classes and a state in sixteen bits with the
+accept beside it as before, 55 KB, 7.19; a first byte that is a whole token read off a
+table of its own, 6.76. The rows walked are few and the big table holds; a class is a
+load more a byte.
+
+It costs a compare a step. Against a743ef8 by `ab.py`, bin `typed`, 338 rows, four
+layouts a side, with the loop in every walk: BSON's rows 2% to 5% slower, `scan`,
+`walk`, `typed` and `dom` alike, its headers being a few steps each with no state that
+leads to itself; no other format's rows past what rows of other crates moved. So the
+loop is emitted only for an automaton that has such a state, and BSON's 55 rows are then
+level, median +0.2% where the `bson` crate's own moved +0.5%. Bin `tree`, 49 rows, none
+past spread either way.

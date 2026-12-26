@@ -857,6 +857,26 @@ pub(crate) fn fallback_code(
                 .collect();
             let start = m.start;
             let first_run = m.first_run;
+            // A state that leads to itself and is no run state, the body
+            // of a name or a number: the bytes that keep it there are
+            // passed in a loop of their own, each looked up in the one
+            // row and none waiting on the load before it, where the walk
+            // is a load a byte, each after the last. An automaton with no
+            // such state, a binary format's headers, is walked as it was.
+            // State 0 is the one nothing leads on from, and no state to be in.
+            let loops = (1..n_states)
+                .any(|st| m.runs[st].is_none() && (0..256).any(|b| trans[st * 256 + b] == st as u32));
+            let self_loop = loops.then(|| {
+                quote! {
+                    if entry == state {
+                        while i < bytes.len()
+                            && __PARSO_M_T[state as usize * 256 + bytes[i] as usize] == state
+                        {
+                            i += 1;
+                        }
+                    }
+                }
+            });
             let run_state_code = if m.any_runs {
                 quote! {
                     if state >= __PARSO_M_FIRST_RUN {
@@ -995,8 +1015,9 @@ pub(crate) fn fallback_code(
                     if entry == 0 {
                         break 'scan;
                     }
-                    state = entry;
                     i += 1;
+                    #self_loop
+                    state = entry;
                     let acc = __PARSO_M_ACC[state as usize];
                     if acc != 0 {
                         best = ::core::option::Option::Some((

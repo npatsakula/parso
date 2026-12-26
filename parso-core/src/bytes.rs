@@ -352,6 +352,15 @@ pub(crate) struct MergedByteDfa {
 /// real documents are full of, and no compile-time signal separates
 /// short-run from long-run grammars. Number extents belong to the
 /// structural-index design, not to automaton run skipping.
+///
+/// What that measured was a run state's machinery engaged for a class. The
+/// emitted walk (`fallback_code` in parso-macros) does the plain thing
+/// for such a state and it is a gain: a step that leads a state to
+/// itself goes on in a loop that looks each byte up in that one row,
+/// no load waiting on the one before, a name's body at about a cycle a
+/// byte where the walk is four. It costs a compare a step, so it is
+/// emitted only for an automaton that has such a state. This engine's
+/// own walk is as it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunSkip {
     pub needles: [u8; 3],
