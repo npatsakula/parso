@@ -16,7 +16,7 @@
 //! to give.
 
 use parso_core::counted::CountedEngine;
-use parso_core::ir::{LexIr, NoIr};
+use parso_core::ir::{CompiledScan, LexIr, NoIr};
 use parso_core::ir_walk::{Backend, CompiledWalk, Interp, ParseIr};
 use parso_core::lex::Spanned;
 use parso_core::lr::{ExpectedTerm, Lr};
@@ -57,6 +57,9 @@ pub struct Handle {
     /// with or the interpreter where that declined; none where the
     /// tables are past what the walk's cells hold.
     walk: Option<Arc<dyn CompiledWalk>>,
+    /// The scan of a lexer of text, by the back end or the interpreter
+    /// where that declined.
+    scan: Option<Arc<dyn CompiledScan>>,
     backend: Arc<dyn Backend>,
     declined: Option<String>,
     /// A kind's column of the tables, `u32::MAX` for a token no rule names.
@@ -122,6 +125,16 @@ fn walk_of(lr: &Lr<char, String, String, String>, cols: &[u32], backend: &dyn Ba
     }
 }
 
+/// The back end's scan of a lexer of text, or the interpreter's and why
+/// where it declines; none of a lexer over bytes that counts.
+fn scan_of(scanner: &Scanner, ignored: &[bool], backend: &dyn Backend) -> (Option<Arc<dyn CompiledScan>>, Option<String>) {
+    let Scanner::Ir(ir) = scanner else { return (None, None) };
+    match backend.scan(ir, ignored) {
+        Ok(scan) => (Some(scan), None),
+        Err(why) => (Interp.scan(ir, ignored).ok(), Some(why.0)),
+    }
+}
+
 impl Handle {
     /// A parser's handle. Refused for what `parser!` refuses the
     /// description for, in the same words.
@@ -181,7 +194,8 @@ impl Handle {
     /// nothing is built again but the walk.
     pub fn with_backend(&self, backend: Arc<dyn Backend>) -> Handle {
         let (walk, declined) = walk_of(&self.lr, &self.cols, &*backend);
-        Handle { walk, declined, backend, ..self.clone() }
+        let (scan, no_scan) = scan_of(&self.scanner, &self.ignored, &*backend);
+        Handle { walk, scan, declined: declined.or(no_scan), backend, ..self.clone() }
     }
 
     /// Why the back end the handle was built with made no walk of its
@@ -275,7 +289,9 @@ impl Handle {
             })
             .collect();
         let (walk, declined) = walk_of(&lr, &cols, &*backend);
-        Ok(Handle { parser: None, tokens: tokens.clone(), names, scanner, ignored, lr: Arc::new(lr), walk, backend, declined, cols, said, rules: Arc::new(rules), nesting: grammar.nesting })
+        let (scan, no_scan) = scan_of(&scanner, &ignored, &*backend);
+        let declined = declined.or(no_scan);
+        Ok(Handle { parser: None, tokens: tokens.clone(), names, scanner, ignored, lr: Arc::new(lr), walk, scan, backend, declined, cols, said, rules: Arc::new(rules), nesting: grammar.nesting })
     }
 
     /// The tokens' names, a kind's at its number.
@@ -288,19 +304,17 @@ impl Handle {
         let end = input.len();
         let (tokens, open) = match &*self.scanner {
             Scanner::Ir(ir) => {
-                // The kinds and the spans straight from the scanner, what
+                // The kinds and the spans straight from the scan, what
                 // `ignore` names left out as it is read.
                 let mut scan = Scan { kinds: Vec::with_capacity(end / 8 + 1), spans: Vec::with_capacity(end / 8 + 1) };
-                let mut last_ignored = false;
-                let open = ir
-                    .lex_str(input, |kind, from, to| {
-                        last_ignored = self.ignored[kind];
-                        if !last_ignored {
-                            scan.kinds.push(kind as u32);
-                            scan.spans.push((from as u32, to as u32));
-                        }
-                    })
-                    .map_err(|e| e.into_syntax(end))?;
+                let seen = self.scan.as_ref().expect("a lexer of text has a scan").scan(input, &mut scan.kinds, &mut scan.spans);
+                let Some((open, last_ignored)) = seen else {
+                    // Refused: how is the IR's to say, cold.
+                    return match ir.lex_str(input, |_, _, _| {}) {
+                        Err(e) => Err(e.into_syntax(end)),
+                        Ok(_) => unreachable!("a scan refuses what its IR lexes"),
+                    };
+                };
                 // A comment may be the last thing there is, with nothing to end it.
                 if open > 1 || (open == 1 && !last_ignored) {
                     return Err(ModedLexError::Unclosed { depth: open }.into_syntax(end));

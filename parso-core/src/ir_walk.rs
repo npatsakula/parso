@@ -29,6 +29,7 @@
 //! [`ParseIr::verify`] first: that every state, rule and nonterminal a
 //! cell names is one the IR has.
 
+use crate::ir::{CompiledScan, LexIr};
 use crate::lr::{Action, Lr};
 use crate::tape::Reduction;
 use std::sync::Arc;
@@ -109,6 +110,12 @@ pub trait Backend: Send + Sync {
     /// The walk of `ir`, a kind's column by `col_of`, a kind with none
     /// or past the table being a token no rule takes.
     fn walk(&self, ir: &ParseIr, col_of: &[u32]) -> Result<Arc<dyn CompiledWalk>, Declined>;
+
+    /// The scan of `ir` with the kinds `ignored` says left out. A back
+    /// end that has none of its own gives the interpreter's.
+    fn scan(&self, ir: &LexIr, ignored: &[bool]) -> Result<Arc<dyn CompiledScan>, Declined> {
+        Ok(Arc::new(crate::ir::Interpreted { ir: ir.clone(), ignored: ignored.into() }))
+    }
 }
 
 /// The back end that is always there: [`ParseIr::walk`].

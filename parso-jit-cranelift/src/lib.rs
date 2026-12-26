@@ -1,39 +1,47 @@
-//! A back end of the parser's IR: the walk of a grammar's tables
-//! compiled with Cranelift while a program runs.
+//! A back end of the IR: a lexer's automata and the walk of a grammar's
+//! tables compiled with Cranelift while a program runs.
 //!
-//! A handle built with [`Cranelift`] walks by code where it walked by
-//! cells (`parso_core::ir_walk`): a state is a block that branches on
-//! the token it is shown, a shift is a jump to the state it leads to,
-//! and a reduction reads the state under its rule and jumps by it.
-//! Where the walk of cells waits for a load to know its state, this
-//! code is in its state.
+//! A handle built with [`Cranelift`] lexes and walks by code. Its scan
+//! (`scan.rs`) is one function of all the lexer's modes: a state is a
+//! block, a token's first byte jumps by a table, a string's body and a
+//! number's digits are passed by words. Its walk is of blocks where the
+//! interpreter's is of cells (`parso_core::ir_walk`): a state branches
+//! on the token it is shown, a shift is a jump to the state it leads
+//! to, and a reduction reads the state under its rule and jumps by it.
 //!
 //! ```ignore
 //! let handle = Handle::build_with(&parser, Arc::new(Cranelift::new()))?;
 //! ```
 //!
 //! It compiles for aarch64 macOS and declines elsewhere, the handle
-//! then walking by the interpreter. A process of the hardened runtime,
-//! which maps code another way, is not served.
+//! then lexing and walking by the interpreter. A lexer whose whitespace
+//! is no set of bytes, or with a mode past the cap of merged states, is
+//! declined, and its handle lexes by the interpreter and walks by code.
+//! A process of the hardened runtime, which maps code another way, is
+//! not served. With `PARSO_JIT_DUMP` a file's name, what is compiled is
+//! listed there with its size.
 //!
 //! # What the `unsafe` here rests on
 //!
 //! This is the one crate of parso that does not forbid `unsafe`, and
-//! it has five blocks of it: the pointer to the code is made a
-//! function, the function is called, the tape is made as long as what
-//! was written, the words past the buffers are read back in the checked
-//! mode, and the code is freed. Each says what it rests on.
+//! it has nine blocks of it. For the walk and for the scan each: the
+//! pointer to the code is made a function, the function is called, the
+//! vectors written are made as long as what was written, and the words
+//! past the buffers are read back in the checked mode. And the code is
+//! freed, once for both. Each says what it rests on.
 //!
-//! The code is a leaf: it calls nothing and traps nowhere. It reads the
-//! kinds it is given below their count, and writes a stack of states
-//! and the tape below the room it is told each has; every such access
-//! has its compare in the code ([`compile`]), so no table of the IR is
-//! trusted for where memory is touched, only for what is parsed. At
-//! the end of a buffer it stops and says which was full, and the walk
-//! is run again with more. [`Cranelift::checked`] is the mode that
-//! does not take this on trust: Cranelift's verifier, words past each
-//! buffer held to what they were, and every walk held to the
-//! interpreter's.
+//! The code is a leaf: it calls nothing and traps nowhere. The walk
+//! reads the kinds it is given below their count, and writes a stack of
+//! states and the tape below the room it is told each has. The scan
+//! reads the input below its length, and writes the kinds, the spans
+//! and a stack of modes below the room it is told each has. Every such
+//! access has its compare in the code, so no table of an IR is trusted
+//! for where memory is touched, only for what is lexed and parsed. At
+//! the end of a buffer the code stops and says which was full; the walk
+//! is run again with more, and the scan goes on from the token it
+//! stopped at. [`Cranelift::checked`] is the mode that does not take
+//! this on trust: Cranelift's verifier, words past each buffer held to
+//! what they were, and every scan and walk held to the interpreter's.
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, Block, BlockArg, InstBuilder, JumpTableData, MemFlagsData, Value, types};
@@ -41,10 +49,13 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module, default_libcall_names};
+use parso_core::ir::{CompiledScan, LexIr};
 use parso_core::ir_walk::{Backend, Cell, CompiledWalk, Declined, Interp, Landing, ParseIr};
 use parso_core::tape::Reduction;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+mod scan;
 
 // The code writes a reduction where Rust reads one.
 const _: () = assert!(
@@ -84,9 +95,11 @@ impl Cranelift {
     }
 
     /// The back end checking itself: Cranelift's verifier on as it
-    /// compiles, words past the stack and the tape held to what they
-    /// were after every walk, and every walk's answer and tape held to
-    /// the interpreter's. A difference is a panic.
+    /// compiles, words past each buffer held to what they were after
+    /// every call, and every scan's tokens and every walk's answer and
+    /// tape held to the interpreter's. A scan begins with room for two
+    /// tokens and one mode, so it is stopped and gone on with. A
+    /// difference is a panic.
     pub fn checked() -> Cranelift {
         Cranelift { checked: true }
     }
@@ -103,28 +116,80 @@ impl Backend for Cranelift {
             true => Some(Interp.walk(ir, col_of)?),
             false => None,
         };
-        Ok(Arc::new(Compiled { code, module: Mutex::new(Some(module)), reference }))
+        Ok(Arc::new(Compiled { code, _memory: module, reference }))
     }
+
+    fn scan(&self, ir: &LexIr, ignored: &[bool]) -> Result<Arc<dyn CompiledScan>, Declined> {
+        scan::scan(ir, ignored, self.checked)
+    }
+}
+
+/// The memory code is in, freed with what holds it.
+struct Memory(Mutex<Option<JITModule>>);
+
+impl Memory {
+    fn new(module: JITModule) -> Memory {
+        Memory(Mutex::new(Some(module)))
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if let Some(module) = self.0.get_mut().ok().and_then(Option::take) {
+            // SAFETY: the code is called only by the walk or the scan
+            // that holds this, in a call that borrows it; it is being
+            // dropped, so no call is running and none comes after, and
+            // its pointer to the code is not read again.
+            unsafe { module.free_memory() }
+        }
+    }
+}
+
+/// A module to compile into, for this machine.
+fn module(verify: bool) -> Result<JITModule, String> {
+    let mut flags = settings::builder();
+    for (name, value) in [
+        ("opt_level", "speed"),
+        ("use_colocated_libcalls", "false"),
+        ("is_pic", "false"),
+        ("enable_verifier", if verify { "true" } else { "false" }),
+        // What the code jumps and reads by is a lexer's kinds or an
+        // input's bytes of the same process, into its own tables.
+        ("enable_table_access_spectre_mitigation", "false"),
+        ("enable_heap_access_spectre_mitigation", "false"),
+        ("unwind_info", "false"),
+        ("enable_probestack", "false"),
+    ] {
+        flags.set(name, value).map_err(|e| e.to_string())?;
+    }
+    let isa = cranelift_native::builder().map_err(str::to_string)?.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())?;
+    Ok(JITModule::new(JITBuilder::with_isa(isa, default_libcall_names())))
+}
+
+/// The function compiled into the module and made code: where it is.
+/// With `PARSO_JIT_DUMP` a file's name, its size and Cranelift's
+/// listing of it are added to the file.
+fn define(module: &mut JITModule, id: cranelift_module::FuncId, ctx: &mut cranelift_codegen::Context, what: &str) -> Result<*const u8, String> {
+    let dump = std::env::var_os("PARSO_JIT_DUMP");
+    ctx.set_disasm(dump.is_some());
+    module.define_function(id, ctx).map_err(|e| format!("{e:?}"))?;
+    if let (Some(to), Some(code)) = (dump, ctx.compiled_code()) {
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(to) {
+            let _ = writeln!(file, "; {what}: {} bytes\n{}", code.code_info().total_size, code.vcode.as_deref().unwrap_or("no listing"));
+        }
+    }
+    module.clear_context(ctx);
+    module.finalize_definitions().map_err(|e| e.to_string())?;
+    Ok(module.get_finalized_function(id))
 }
 
 /// A walk compiled, and the memory its code is in.
 struct Compiled {
     code: Code,
-    /// Kept to be freed with the walk; nothing is compiled into it again.
-    module: Mutex<Option<JITModule>>,
+    _memory: Memory,
     /// The interpreter, in the checked mode.
     reference: Option<Arc<dyn CompiledWalk>>,
-}
-
-impl Drop for Compiled {
-    fn drop(&mut self) {
-        if let Some(module) = self.module.get_mut().ok().and_then(Option::take) {
-            // SAFETY: the code is called only in `walk`, which borrows
-            // this value; it is being dropped, so no call is running and
-            // none comes after, and `code` is not read again.
-            unsafe { module.free_memory() }
-        }
-    }
 }
 
 impl CompiledWalk for Compiled {
@@ -219,7 +284,7 @@ fn write(b: &mut FunctionBuilder, cx: &Cx, rule: u16) {
 /// The walk of `ir` as code: the module that holds it and the function. Every access to memory is here with its compare:
 /// `push` before a state is stored, `write` before a reduction is, the
 /// count before a kind is read, and `under` before the stack is read.
-fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(JITModule, Code), String> {
+fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory, Code), String> {
     let (states, nts, eof_col) = (ir.states(), ir.nonterminals(), ir.cols() - 1);
     // A kind as the code is shown it, and one more: the end of input.
     let eof = col_of.len();
@@ -234,23 +299,7 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(JITModu
         (matches!(first, Cell::Reduce { .. }) && cells.all(|cell| cell == first)).then_some(first)
     };
 
-    let mut flags = settings::builder();
-    for (name, value) in [
-        ("opt_level", "speed"),
-        ("use_colocated_libcalls", "false"),
-        ("is_pic", "false"),
-        ("enable_verifier", if verify { "true" } else { "false" }),
-        // The kinds walked are a lexer's of the same process, and what
-        // is read by them is this code's own tables of jumps.
-        ("enable_table_access_spectre_mitigation", "false"),
-        ("enable_heap_access_spectre_mitigation", "false"),
-        ("unwind_info", "false"),
-        ("enable_probestack", "false"),
-    ] {
-        flags.set(name, value).map_err(|e| e.to_string())?;
-    }
-    let isa = cranelift_native::builder().map_err(str::to_string)?.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())?;
-    let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
+    let mut module = module(verify)?;
     let mut sig = module.make_signature();
     for _ in 0..6 {
         sig.params.push(AbiParam::new(types::I64));
@@ -459,14 +508,12 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(JITModu
         b.seal_all_blocks();
         b.finalize(module.target_config());
     }
-    module.define_function(id, &mut ctx).map_err(|e| format!("{e:?}"))?;
-    module.clear_context(&mut ctx);
-    module.finalize_definitions().map_err(|e| e.to_string())?;
+    let at = define(&mut module, id, &mut ctx, "walk")?;
     // SAFETY: the function at this address was compiled just above with
     // the signature of `Code`, six words in and one out by the C
     // convention, and its memory was made executable by
     // `finalize_definitions`; it lives until the module is freed, which
-    // `Compiled` does as it is dropped and not before.
-    let code = unsafe { std::mem::transmute::<*const u8, Code>(module.get_finalized_function(id)) };
-    Ok((module, code))
+    // `Memory` does as the walk that holds it is dropped and not before.
+    let code = unsafe { std::mem::transmute::<*const u8, Code>(at) };
+    Ok((Memory::new(module), code))
 }

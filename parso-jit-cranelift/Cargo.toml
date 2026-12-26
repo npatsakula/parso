@@ -2,7 +2,7 @@
 name = "parso-jit-cranelift"
 version = "0.1.0"
 edition = "2024"
-description = "A back end of parso's parser IR that compiles the walk of a grammar's tables with Cranelift"
+description = "A back end of parso's IR that compiles a lexer and the walk of a grammar's tables with Cranelift"
 license = "MIT OR Apache-2.0"
 
 # The one crate of parso where `unsafe` is not forbidden: code made

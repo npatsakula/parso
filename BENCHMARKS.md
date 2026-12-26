@@ -3789,3 +3789,77 @@ spread. One row is slower past it in both of two runs and is not explained:
 the walk, its code moved by the two lines only as the linker lays it out; rows of
 `serde_json`, `rmp` and `ciborium`, which no line here touches, moved past their
 spreads by as much in the same runs.
+
+## A handle's lexer compiled by Cranelift (2026-11-16, M4 Max, parso-plan-lab)
+
+The lexer of the IR plan's back end: `parso-jit-cranelift` compiles a `LexIr` as it
+compiles a `ParseIr`, `Backend::scan`, and a handle built with `Cranelift` lexes by
+the code. One function of all the modes: a state a block; a token's first byte and
+the whitespace before it asked by one jump by a table, and each kind's code ending in
+its own, where the lexer has 48 kinds or fewer; a string's body, a number's digits, a
+set that is ASCII but six bytes or fewer and a run of one byte of whitespace passed by
+words of eight bytes, the lowest mark exact; a row with four runs of bytes or fewer
+off its most common state a chain of compares, the bytes its way has passed asked
+nothing; what a kind does to the stack of modes and whether the grammar ignores it
+known as it is compiled; a compare before every load and store, and where the tokens
+or the stack have no more room the code stops and is gone on with from that token.
+Bin `accel`, a byte of the document, instructions the least of 5 passes and cycles on
+a performance core the least of 7, on a machine with other work: the interpreter
+(`LexIr::lex_str` under `Handle::lex`), the compiled scan, and the emitted scanner.
+
+| document | ins interp | ins jit | ins emitted | jit / emitted | cycles interp | cycles jit | cycles emitted | jit / interp |
+|---|---|---|---|---|---|---|---|---|
+| `apache_builds.json` | 14.81 | 5.87 | 7.29 | 0.81 | 2.46 | 1.44 | 1.36 | 0.59 |
+| `canada.json` | 23.04 | 7.63 | 10.35 | 0.74 | 3.19 | 1.90 | 1.40 | 0.60 |
+| `citm_catalog.json` | 13.24 | 4.41 | 8.46 | 0.52 | 2.27 | 0.94 | 1.49 | 0.41 |
+| `github_events.json` | 11.74 | 4.73 | 5.98 | 0.79 | 2.05 | 1.13 | 1.16 | 0.55 |
+| `gsoc-2018.json` | 5.35 | 2.91 | 2.94 | 0.99 | 0.93 | 0.63 | 0.57 | 0.68 |
+| `instruments.json` | 17.54 | 6.94 | 9.67 | 0.72 | 2.90 | 1.45 | 1.73 | 0.50 |
+| `marine_ik.json` | 27.76 | 9.40 | 14.99 | 0.63 | 4.31 | 2.34 | 2.36 | 0.54 |
+| `mesh.json` | 28.20 | 10.55 | 14.18 | 0.74 | 4.26 | 1.84 | 2.23 | 0.43 |
+| `mesh.pretty.json` | 16.23 | 7.05 | 9.48 | 0.74 | 2.73 | 1.36 | 1.73 | 0.50 |
+| `numbers.json` | 21.99 | 7.27 | 9.87 | 0.74 | 3.12 | 1.44 | 1.72 | 0.46 |
+| `random.json` | 23.11 | 7.53 | 10.14 | 0.74 | 3.54 | 1.63 | 1.77 | 0.46 |
+| `twitter.json` | 13.67 | 5.06 | 6.95 | 0.73 | 2.27 | 1.11 | 1.29 | 0.49 |
+| `twitterescaped.json` | 21.85 | 7.85 | 9.19 | 0.85 | 4.02 | 2.24 | 1.48 | 0.56 |
+| `update-center.json` | 16.52 | 5.05 | 7.16 | 0.71 | 2.54 | 1.34 | 1.50 | 0.53 |
+| `Cargo.lock` | 27.53 | 13.40 | 20.58 | 0.65 | 5.28 | 3.97 | 4.10 | 0.75 |
+| `gigantic.svg` | 9.53 | 3.84 | 3.08 | 1.25 | 2.11 | 0.48 | 0.42 | 0.23 |
+| `huge.xml` | 21.42 | 10.23 | 13.63 | 0.75 | 4.26 | 2.43 | 2.14 | 0.57 |
+| `large.plist` | 31.06 | 10.84 | 18.64 | 0.58 | 6.08 | 2.44 | 3.03 | 0.40 |
+| `libreoffice_document.fodt` | 22.61 | 11.34 | 14.91 | 0.76 | 4.20 | 2.79 | 2.36 | 0.66 |
+| `medium.svg` | 16.68 | 7.90 | 10.40 | 0.76 | 3.37 | 1.85 | 1.58 | 0.55 |
+| `rpm_other.xml` | 19.06 | 8.50 | 12.95 | 0.66 | 3.59 | 1.78 | 1.98 | 0.50 |
+| `rpm_primary.xml` | 29.75 | 12.42 | 18.51 | 0.67 | 5.39 | 3.03 | 2.84 | 0.56 |
+| `sample_rss.xml` | 13.57 | 6.35 | 8.56 | 0.74 | 2.68 | 1.35 | 1.30 | 0.50 |
+| nixpkgs, 34,232 files | 25.27 | 13.10 | 20.75 | 0.63 | 6.33 | 4.85 | 5.30 | 0.77 |
+
+The threshold the spike's lexer missed was 1.15 of the emitted scanner's instructions,
+and no slower than the interpreter by cycles: on the fourteen JSON documents the
+compiled scan is at 0.52 to 0.99 of the emitted scanner's instructions and at
+0.41 to 0.68 of the interpreter's cycles; of the emitted scanner's cycles at 0.63 to
+1.51, over it where numbers or escapes are most of the bytes. `Cargo.lock` is
+TOML's, the eight after it XML's, six modes of 35 kinds, and nixpkgs Nix's, four modes of 74
+kinds, so with a jump for a mode and none for a kind.
+
+A handle's whole parse to its tree by the compiled scan and walk, cycles a byte, the
+interpreter's beside it: `canada.json` 5.42 for 10.87, `twitter.json` 2.73 for
+5.81, `citm_catalog.json` 2.46 for 5.82, nixpkgs 11.40 for 16.49; the fold to
+the tree, which no back end has, is now a third to a half of it.
+
+To compile the scan and the walk of a handle, and the code of each, `PARSO_JIT_DUMP`'s
+count: JSON 12.6 to 15.5 ms, 42,684 bytes of scan and 4,188 of walk; TOML 89 to 101 ms,
+390,068 and 24,932; XML 61 to 73 ms, 274,888 and 17,176; Nix 279 to 326 ms, 234,816 and
+929,288, the walk alone having been 211 to 217.
+
+The first figures had XML's `gigantic.svg` at 13.08 instructions for the interpreter's
+9.53: an attribute's value ends at any of four bytes, which the IR has as a set and
+the code passed a byte at a time by a table. A set that is ASCII but six bytes or
+fewer is now passed as a string's body is, 3.84.
+
+Not done: a lexer whose whitespace is no set of bytes and one with a mode past the cap
+of merged states are declined, the handle lexing by the interpreter; a refused input
+is lexed twice, by the code and then by the IR for its error; a state entered at the
+byte that ends its way reads a word first, which is what `twitterescaped.json` pays;
+a set of more than six bytes off ASCII is passed a byte at a time; no profile was
+taken, the threshold being met by the first build; only aarch64 macOS.

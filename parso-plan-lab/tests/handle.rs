@@ -274,6 +274,10 @@ fn xml_is_lexed_as_emitted() {
     let (cases, taken) = held(&handle, &emitted, &docs, 40);
     println!("{taken} taken of {cases}");
     assert!(cases > 60 && taken >= 2 && taken < cases, "{taken} of {cases}");
+    // And by the compiled scan, checking itself.
+    let by_code = handle.with_backend(compiled());
+    assert_eq!(by_code.declined().is_none(), cfg!(all(target_arch = "aarch64", target_os = "macos")), "{:?}", by_code.declined());
+    assert_eq!(held(&by_code, &emitted, &docs, 40), (cases, taken));
 }
 
 #[test]

@@ -220,14 +220,15 @@ fn parts(name: &str, handle: &Handle, emitted: [&dyn Fn(&str) -> usize; 2], docs
     // The same handle walked by code: the Cranelift back end.
     let started = std::time::Instant::now();
     let by_code = handle.with_backend(std::sync::Arc::new(parso_jit_cranelift::Cranelift::new()));
-    println!("\n{name}: the walk compiled in {:.1} ms{}", started.elapsed().as_secs_f64() * 1e3, by_code.declined().map_or(String::new(), |why| format!(" (declined: {why})")));
-    println!("{name}: a handle's parse by its parts\n{:24} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}", "", "lex", "walk", "jit walk", "fold", "parse", "jit all", "emit lex", "emit all", "tok/byte", "red/tok");
+    println!("\n{name}: {} kinds, the scan and the walk compiled in {:.1} ms{}", handle.kinds().len(), started.elapsed().as_secs_f64() * 1e3, by_code.declined().map_or(String::new(), |why| format!(" (declined: {why})")));
+    println!("{name}: a handle's parse by its parts\n{:24} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}", "", "lex", "jit lex", "walk", "jit walk", "fold", "parse", "jit all", "emit lex", "emit all", "tok/byte", "red/tok");
     for (doc, docs) in docs {
         let figure = |run: &dyn Fn(&str) -> usize| cost(passes, mode, docs, run);
         // The documents come in their order, pass after pass.
         let scans: Vec<parso_dsl::handle::Scan> = docs.iter().map(|doc| handle.lex(doc).unwrap()).collect();
         let next = std::cell::Cell::new(0);
         let lex = figure(&|doc| handle.lex(doc).map_or(0, |scan| scan.kinds.len()));
+        let jit_lex = figure(&|doc| by_code.lex(doc).map_or(0, |scan| scan.kinds.len()));
         let walk = figure(&|doc| {
             let scan = &scans[next.get() % scans.len()];
             next.set(next.get() + 1);
@@ -250,7 +251,20 @@ fn parts(name: &str, handle: &Handle, emitted: [&dyn Fn(&str) -> usize; 2], docs
             let mut tape = Vec::new();
             handle.parse_kinds(&scan.kinds, &mut tape).map_or(0, |()| tape.len())
         }).sum();
-        println!("{doc:24} {lex:8.2} {walk:8.2} {jit_walk:8.2} {:8.2} {parse:8.2} {jit_parse:8.2} {:8.2} {:8.2} {:8.2} {:8.2}", if mode == 1 { 0.0 } else { parse - lex - walk }, figure(emitted[0]), figure(emitted[1]), tokens as f64 / bytes as f64, reductions as f64 / tokens.max(1) as f64);
+        println!("{doc:24} {lex:8.2} {jit_lex:8.2} {walk:8.2} {jit_walk:8.2} {:8.2} {parse:8.2} {jit_parse:8.2} {:8.2} {:8.2} {:8.2} {:8.2}", if mode == 1 { 0.0 } else { parse - lex - walk }, figure(emitted[0]), figure(emitted[1]), tokens as f64 / bytes as f64, reductions as f64 / tokens.max(1) as f64);
+    }
+}
+
+/// A handle's lexer by the interpreter and compiled, beside the emitted
+/// scanner: for a format whose handle is not measured by its parts.
+fn scans(name: &str, handle: &Handle, emitted: &dyn Fn(&str) -> usize, docs: &[(String, Vec<&str>)], passes: usize, mode: u8) {
+    let started = std::time::Instant::now();
+    let by_code = handle.with_backend(std::sync::Arc::new(parso_jit_cranelift::Cranelift::new()));
+    println!("\n{name}: {} kinds, the scan and the walk compiled in {:.1} ms{}", handle.kinds().len(), started.elapsed().as_secs_f64() * 1e3, by_code.declined().map_or(String::new(), |why| format!(" (declined: {why})")));
+    println!("{:24} {:>8} {:>8} {:>8}", "", "lex", "jit lex", "emit lex");
+    for (doc, docs) in docs {
+        let figure = |run: &dyn Fn(&str) -> usize| cost(passes, mode, docs, run);
+        println!("{doc:24} {:8.2} {:8.2} {:8.2}", figure(&|doc| handle.lex(doc).map_or(0, |scan| scan.kinds.len())), figure(&|doc| by_code.lex(doc).map_or(0, |scan| scan.kinds.len())), figure(emitted));
     }
 }
 
@@ -324,6 +338,7 @@ fn main() {
         let lock = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock")).unwrap();
         let docs = [("Cargo.lock".to_string(), lock)];
         rows("toml", &lexer, &handle, &|doc| tomllex::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &each(&docs), passes, mode);
+        scans("toml", &handle, &|doc| tomllex::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &each(&docs), passes, mode);
     }
     {
         use parso_xml::grammar::{xml_grammar, xmllex};
@@ -331,6 +346,7 @@ fn main() {
         let handle = Handle::from_parts(&Tokens::Text(lexer.clone()), &text::grammar(xml_grammar::DSL).unwrap()).unwrap();
         let docs = files("xml", &[".xml", ".svg", ".plist", ".fodt"]);
         rows("xml", &lexer, &handle, &|doc| xmllex::structural(doc).map_or(0, |scan| scan.kinds.len()), &each(&docs), passes, mode);
+        scans("xml", &handle, &|doc| xmllex::structural(doc).map_or(0, |scan| scan.kinds.len()), &each(&docs), passes, mode);
     }
     {
         use parso_nix::grammar::nix::{self, token};

@@ -99,7 +99,8 @@ pub enum Tables {
 }
 
 impl Tables {
-    fn all(&self) -> &[Automaton] {
+    /// The automata: the one of all the tokens, or a token's each.
+    pub fn all(&self) -> &[Automaton] {
         match self {
             Tables::Merged(one) => std::slice::from_ref(one),
             Tables::Apart(all) => all,
@@ -196,11 +197,13 @@ const UTF8: [(u8, u8, u8, u8, u8); 8] = [
 ];
 
 impl Automaton {
-    fn states(&self) -> usize {
+    /// How many states there are, the dead one, 0, among them.
+    pub fn states(&self) -> usize {
         self.accept.len()
     }
 
-    fn row(&self, state: usize) -> &[u16] {
+    /// The state a byte leads `state` to, by byte; 0 is to nowhere.
+    pub fn row(&self, state: usize) -> &[u16] {
         &self.trans[state * 256..state * 256 + 256]
     }
 
@@ -379,6 +382,26 @@ impl Automaton {
             first_final: count(0) + count(1) + 1,
             ways: order.iter().filter_map(|s| way[*s]).collect(),
         })
+    }
+
+    pub fn start(&self) -> usize {
+        self.start as usize
+    }
+
+    /// The kind in the mode a token that ends in `state` is of.
+    pub fn accepts(&self, state: usize) -> Option<usize> {
+        (self.accept[state] as usize).checked_sub(1)
+    }
+
+    /// The first of the states that accept and lead nowhere; they are
+    /// the last.
+    pub fn first_final(&self) -> usize {
+        self.first_final as usize
+    }
+
+    /// The way past `state`, where its row has one.
+    pub fn way(&self, state: usize) -> Option<Way> {
+        (state > self.plain as usize && state < self.first_final as usize).then(|| self.ways[state - self.plain as usize - 1])
     }
 
     /// The longest token at `from`, its kind in the mode and where it
@@ -955,7 +978,69 @@ impl LexIr {
     }
 }
 
+/// The tokens of a text a grammar sees, by an IR and the kinds the
+/// grammar ignores: what a back end makes of them
+/// ([`crate::ir_walk::Backend::scan`]).
+pub trait CompiledScan: Send + Sync {
+    /// The kinds and the spans of `input`'s tokens after what the two
+    /// have, the ignored ones left out; then how many modes the input
+    /// ends inside and whether its last token is one ignored. Or
+    /// nothing: the input is one the IR refuses, [`LexIr::lex_str`]
+    /// says how, and what was written is the caller's to drop.
+    fn scan(&self, input: &str, kinds: &mut Vec<u32>, spans: &mut Vec<(u32, u32)>) -> Option<(usize, bool)>;
+}
+
+/// [`LexIr::lex_str`] as a [`CompiledScan`]: the interpreter.
+pub(crate) struct Interpreted {
+    pub(crate) ir: LexIr,
+    pub(crate) ignored: Box<[bool]>,
+}
+
+impl CompiledScan for Interpreted {
+    fn scan(&self, input: &str, kinds: &mut Vec<u32>, spans: &mut Vec<(u32, u32)>) -> Option<(usize, bool)> {
+        let mut last_ignored = false;
+        let open = self
+            .ir
+            .lex_str(input, |kind, from, to| {
+                last_ignored = self.ignored[kind];
+                if !last_ignored {
+                    kinds.push(kind as u32);
+                    spans.push((from as u32, to as u32));
+                }
+            })
+            .ok()?;
+        Some((open, last_ignored))
+    }
+}
+
+impl LexIr {
+    /// A mode, as a back end reads it.
+    pub fn mode(&self, at: usize) -> &ModeIr {
+        &self.modes[at]
+    }
+}
+
 impl ModeIr {
+    /// The bytes skipped between tokens, where the whitespace is a set.
+    pub fn whitespace(&self) -> &[bool; 256] {
+        &self.skips
+    }
+
+    /// The whitespace as an automaton of one kind, where it is no set.
+    pub fn gap(&self) -> Option<&Automaton> {
+        self.gap.as_ref()
+    }
+
+    /// The flat kind of the mode's first token; a token's is its kind
+    /// in the mode after it.
+    pub fn first_kind(&self) -> usize {
+        self.first_kind as usize
+    }
+
+    pub fn tables(&self) -> &Tables {
+        &self.automaton
+    }
+
     /// Past the whitespace at `pos`.
     #[inline(always)]
     fn skip(&self, bytes: &[u8], mut pos: usize) -> usize {
