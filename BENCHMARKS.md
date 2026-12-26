@@ -32,7 +32,7 @@ in front of the automaton's SWAR run skipping (measured 235 vs 515).
 
 | target | parso | serde_json | gap |
 |---|---|---|---|
-| typed parse | 2.39 ms / **385 MiB/s** | 1.67 ms / ~545 MiB/s | **1.43×** |
+| typed parse | 2.39 ms / **385 MiB/s** | 1.65 ms / ~557 MiB/s | **1.45×** |
 | typed to_string | 1.36 ms / **~700 MiB/s** | 0.79 ms / 1.10 GiB/s | **1.72×** |
 | `Value` parse | 4.35 ms / 210 MiB/s | 3.28 ms / 280 MiB/s | **1.33×** |
 | small doc | 243 ns | ~194 ns | **1.29×** |
@@ -52,7 +52,9 @@ pass −9%. The avx2-gated body skip (`cfg(target_feature = "avx2")`)
 emits a fixed-trip branchless mask accumulation — `mask |= (cond as
 u32) << k` over 32-byte slices with `trailing_zeros` landing on the
 first needle — which beats the portable u64 SWAR by another 3.6% on
-the scan (522 vs 541 µs) and brings typed to 2.39 ms / 1.43×. The
+the scan (522 vs 541 µs) and brings typed to 2.39 ms. Both engines
+moved under native — serde_json −1% to 1.65 ms — so the gap is 1.45×,
+measured against a fresh denominator, not 1.43×. The
 honest ceiling of the approach: LLVM scalarizes find-first loops
 outside its idiom recognizer — zero `vpcmpeqb` in the binary — so
 friendly code plus native flags captures the branchless-scalar win
