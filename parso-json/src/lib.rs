@@ -852,6 +852,36 @@ fn skip_value(
     }
 }
 
+/// The escape mappings, ONE table for both directions: (the char
+/// after `\`, the plain byte it decodes to, whether the writer ever
+/// emits it). `/` decodes but never encodes — the writer's canonical
+/// form emits `/` raw. The read side (`unescape`) and the write side
+/// (`JsonEscapeMap`) both read these rows, so the directions cannot
+/// drift; `unescape_agrees_with_the_str_automaton` pins the table to
+/// the Str token's own automaton transitively.
+pub(crate) const SIMPLE_ESCAPES: [(u8, u8, bool); 8] = [
+    (b'"', b'"', true),
+    (b'\\', b'\\', true),
+    (b'/', b'/', false),
+    (b'b', 0x08, true),
+    (b'f', 0x0c, true),
+    (b'n', b'\n', true),
+    (b'r', b'\r', true),
+    (b't', b'\t', true),
+];
+
+/// escapee → plain byte (read side), built once at compile time.
+const PLAIN: [Option<u8>; 128] = {
+    let mut t = [None; 128];
+    let mut k = 0;
+    while k < SIMPLE_ESCAPES.len() {
+        let (escapee, plain, _) = SIMPLE_ESCAPES[k];
+        t[escapee as usize] = Some(plain);
+        k += 1;
+    }
+    t
+};
+
 pub(crate) fn unescape(raw: &str) -> Result<std::borrow::Cow<'_, str>> {
     if !raw.contains('\\') {
         return Ok(std::borrow::Cow::Borrowed(raw));
@@ -864,34 +894,44 @@ pub(crate) fn unescape(raw: &str) -> Result<std::borrow::Cow<'_, str>> {
             continue;
         }
         match chars.next() {
-            Some('"') => out.push('"'),
-            Some('\\') => out.push('\\'),
-            Some('/') => out.push('/'),
-            Some('b') => out.push('\u{8}'),
-            Some('f') => out.push('\u{c}'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some('u') => {
-                let hi = hex4(&mut chars)?;
-                let code = if (0xD800..0xDC00).contains(&hi) {
-                    // Surrogate pair: expect a low surrogate next.
-                    if !(chars.next() == Some('\\') && chars.next() == Some('u')) {
-                        return Err(Error::custom("lone leading surrogate in \\u escape"));
+            Some(e) if (e as u32) < 128 => match PLAIN[e as usize] {
+                Some(p) => out.push(p as char),
+                None => match e {
+                    'u' => {
+                        let hi = hex4(&mut chars)?;
+                        let code = if (0xD800..0xDC00).contains(&hi) {
+                            // Surrogate pair: expect a low surrogate next.
+                            if !(chars.next() == Some('\\')
+                                && chars.next() == Some('u'))
+                            {
+                                return Err(Error::custom(
+                                    "lone leading surrogate in \\u escape",
+                                ));
+                            }
+                            let lo = hex4(&mut chars)?;
+                            if !(0xDC00..0xE000).contains(&lo) {
+                                return Err(Error::custom(
+                                    "invalid low surrogate in \\u escape",
+                                ));
+                            }
+                            0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                        } else if (0xDC00..0xE000).contains(&hi) {
+                            return Err(Error::custom(
+                                "lone trailing surrogate in \\u escape",
+                            ));
+                        } else {
+                            hi
+                        };
+                        out.push(
+                            char::from_u32(code)
+                                .ok_or_else(|| Error::custom("invalid \\u escape"))?,
+                        );
                     }
-                    let lo = hex4(&mut chars)?;
-                    if !(0xDC00..0xE000).contains(&lo) {
-                        return Err(Error::custom("invalid low surrogate in \\u escape"));
-                    }
-                    0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
-                } else if (0xDC00..0xE000).contains(&hi) {
-                    return Err(Error::custom("lone trailing surrogate in \\u escape"));
-                } else {
-                    hi
-                };
-                out.push(char::from_u32(code).ok_or_else(|| Error::custom("invalid \\u escape"))?);
-            }
-            _ => return Err(Error::custom("invalid escape in string")),
+                    _ => return Err(Error::custom("invalid escape in string")),
+                },
+            },
+            Some(_) => return Err(Error::custom("invalid escape in string")),
+            None => return Err(Error::custom("invalid escape in string")),
         }
     }
     Ok(std::borrow::Cow::Owned(out))
@@ -909,76 +949,77 @@ fn hex4(chars: &mut std::str::Chars<'_>) -> Result<u32> {
     Ok(v)
 }
 
-/// True when any lane's byte is < `n` (the classic SWAR
-/// less-than test — lane-wise `b - n` wraps past 0x80).
-#[inline]
-fn has_less_than(v: u64, n: u8) -> u64 {
-    let n = (n as u64).wrapping_mul(0x0101_0101_0101_0101);
-    (v.wrapping_sub(n)) & !v & 0x8080_8080_8080_8080
-}
+/// The Str token's escape set, as data: the derived body-exit bytes
+/// (baked by `lexer!` from the token's own shape — the same needles
+/// the scanner's SWAR skip watches) joined with json's policy bytes
+/// (control conservatism `< 0x20`, which the body class genuinely
+/// admits). The union is exactly the hand-written set it replaces —
+/// pinned byte-for-byte by `escape_set_is_the_derived_union`.
+use parso_core::escape::{EscapeMap, EscapeSpec};
 
-#[inline]
-fn swar_zero_at(v: u64, needle: u8) -> u64 {
-    let n = (needle as u64).wrapping_mul(0x0101_0101_0101_0101);
-    (v ^ n).wrapping_sub(0x0101_0101_0101_0101)
-        & !(v ^ n)
-        & 0x8080_8080_8080_8080
-}
+const STR_ESCAPE: EscapeSpec<2> = EscapeSpec {
+    ceiling: 0x20,
+    needles: jsontok::ESCAPE_NEEDLES_Str,
+};
 
-#[inline]
-fn needs_escape(b: u8) -> bool {
-    b < 0x20 || b == b'"' || b == b'\\'
+/// The write side of [`SIMPLE_ESCAPES`] — the decode table's inverse,
+/// same rows (cold path: one call per escaped byte).
+struct JsonEscapeMap;
+
+impl EscapeMap for JsonEscapeMap {
+    fn simple(&self, b: u8) -> Option<char> {
+        SIMPLE_ESCAPES
+            .iter()
+            .find(|&&(_, plain, emit)| emit && plain == b)
+            .map(|&(escapee, _, _)| escapee as char)
+    }
+    fn control(&self, b: u8, out: &mut String) {
+        out.push_str("\\u00");
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
 }
 
 fn escape_into(s: &str, out: &mut String) {
-    let b = s.as_bytes();
-    let mut run = 0usize;
-    let mut i = 0usize;
-    while i < b.len() {
-        // Whole 8-byte chunks containing nothing that needs escaping
-        // extend the plain run — strings are most of a JSON document
-        // and almost never need escapes.
-        if i + 8 <= b.len()
-            && {
-                let v = u64::from_le_bytes(
-                    b[i..i + 8].try_into().unwrap(),
-                );
-                has_less_than(v, 0x20) | swar_zero_at(v, b'"')
-                    | swar_zero_at(v, b'\\')
-                    == 0
-            }
-        {
-            i += 8;
-            continue;
+    STR_ESCAPE.escape_into(s, out, &JsonEscapeMap)
+}
+
+#[cfg(test)]
+mod escape_pins {
+    use super::*;
+
+    /// The derived set ≡ the hand set it replaced, byte for byte:
+    /// the body-exit needles (from the token's own shape) joined
+    /// with the control policy.
+    #[test]
+    fn escape_set_is_the_derived_union() {
+        for b in 0..=255u8 {
+            assert_eq!(
+                STR_ESCAPE.needs(b),
+                b < 0x20 || b == b'"' || b == b'\\',
+                "byte {b:#04x}"
+            );
         }
-        if !needs_escape(b[i]) {
-            i += 1;
-            continue;
-        }
-        // Flush the plain run, then the escape.
-        if run < i {
-            out.push_str(&s[run..i]);
-        }
-        run = i + 1;
-        match b[i] {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            0x0a => out.push_str("\\n"),
-            0x0d => out.push_str("\\r"),
-            0x09 => out.push_str("\\t"),
-            0x08 => out.push_str("\\b"),
-            0x0c => out.push_str("\\f"),
-            c => {
-                out.push_str("\\u00");
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                out.push(HEX[(c >> 4) as usize] as char);
-                out.push(HEX[(c & 0xf) as usize] as char);
-            }
-        }
-        i += 1;
+        assert_eq!(jsontok::ESCAPE_NEEDLES_Str, [b'"', b'\\']);
     }
-    if run < b.len() {
-        out.push_str(&s[run..]);
+
+    /// The mapping table, both directions: every `emit` row escapes
+    /// to `\` + escapee; `/` decodes but is NEVER emitted (the
+    /// writer's canonical form keeps it raw).
+    #[test]
+    fn escape_table_rows_round_trip() {
+        for &(escapee, plain, emit) in SIMPLE_ESCAPES.iter() {
+            assert_eq!(PLAIN[escapee as usize], Some(plain));
+            if emit {
+                let mut out = String::new();
+                escape_into(&(plain as char).to_string(), &mut out);
+                assert_eq!(out, format!("\\{}", escapee as char));
+            }
+        }
+        let mut out = String::new();
+        escape_into("/", &mut out);
+        assert_eq!(out, "/");
     }
 }
 

@@ -416,3 +416,55 @@ fn unescape_agrees_with_the_str_automaton() {
     assert!(parso_json::unescape_value("\\ud800").is_err());
     assert!(parso_json::unescape_value("\\ud800\\udc00").is_ok());
 }
+
+// ---------------------------------------------------------------------
+// The write side's escape pins: every escaped string relexes to one
+// Str token and decodes back to the payload (the payload-level
+// print∘lex law), and no raw control byte ever ships (the policy
+// half — the body class admits them, the writer must not emit them).
+#[test]
+fn escaped_strings_relex_and_decode_back() {
+    let json = json();
+    let mut payloads: Vec<String> = vec![
+        String::new(),
+        "clean".into(),
+        "with \"quotes\"".into(),
+        "back\\slash".into(),
+        "slash/kept raw".into(),
+        "é中😀".into(),
+        "mixed \" \\ / é".into(),
+    ];
+    for b in 0..0x20u8 {
+        payloads.push((b as char).to_string());
+    }
+    // a couple of pseudo-random soups
+    let mut v = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..4 {
+        let mut s = String::new();
+        for _ in 0..24 {
+            v = v.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let c = char::from_u32(((v >> 33) % 0x300) as u32)
+                .unwrap_or('x');
+            s.push(c);
+        }
+        payloads.push(s);
+    }
+    for p in &payloads {
+        let doc = json.to_string(p).unwrap();
+        // one Str token
+        let toks = parso_json::scan(&doc).unwrap();
+        assert_eq!(toks.len(), 1, "token count for {p:?} -> {doc}");
+        assert_eq!(toks[0].kind, 0, "the Str kind for {p:?}");
+        // no raw control bytes anywhere in the output
+        for &b in doc.as_bytes() {
+            assert!(
+                b >= 0x20,
+                "raw control {b:#04x} in output for {p:?}: {doc:?}"
+            );
+        }
+        // decode back to the payload
+        let body = &doc[1..doc.len() - 1];
+        let back = parso_json::unescape_value(body).unwrap();
+        assert_eq!(back, p.as_str(), "round trip for {p:?}");
+    }
+}

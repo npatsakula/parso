@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cfg;
+pub mod escape;
 pub mod facts;
 pub mod planner;
 pub mod re;

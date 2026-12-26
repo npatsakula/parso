@@ -989,6 +989,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     // Class-table consts for every run member, escape tables for every
     // delimited member, and the SWAR helper when any delimited exists.
     let mut emitted_tables: Vec<(Ident, Vec<bool>)> = Vec::new();
+    let mut escape_needles: Vec<(Ident, Vec<u8>)> = Vec::new();
     let mut any_delimited = false;
     for group in &plan.groups {
         for m in &group.members {
@@ -1011,6 +1012,17 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                 }
                 parso_core::shape::Member::Delimited { kind, d } => {
                     any_delimited = true;
+                    // The escape tier's structural half: the body-exit
+                    // bytes, baked for the writers (the format joins
+                    // its policy bytes around them — see
+                    // parso-core's escape module).
+                    escape_needles.push((
+                        format_ident!(
+                            "ESCAPE_NEEDLES_{}",
+                            variants[*kind]
+                        ),
+                        d.needles.clone(),
+                    ));
                     if let Some((_, kinds)) = &d.escapes {
                         if let Some(follows) = kinds.iter().find_map(|k| {
                             match k {
@@ -1067,6 +1079,21 @@ pub fn lexer(input: TokenStream) -> TokenStream {
             quote! {
                 #[allow(non_upper_case_globals)]
                 const #table_name: [bool; 256] = [#(#table),*];
+            }
+        })
+        .collect();
+    // The body-exit bytes, baked per delimited token — the escape
+    // tier's STRUCTURAL half (a lower bound for DFA-shaped bodies:
+    // empty here, the format extends). Writers join their policy
+    // bytes around these (parso_core::escape).
+    let escape_needle_decls: Vec<TokenStream2> = escape_needles
+        .iter()
+        .map(|(name, needles)| {
+            let n = needles.len();
+            quote! {
+                #[doc(hidden)]
+                #[allow(non_upper_case_globals)]
+                pub const #name: [u8; #n] = [#(#needles),*];
             }
         })
         .collect();
@@ -1173,6 +1200,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
             #[allow(non_upper_case_globals)]
             const DISPATCH: [u8; 256] = [#(#dispatch),*];
             #(#class_tables)*
+            #(#escape_needle_decls)*
             #(#scanner_decls)*
 
             #once_lock
