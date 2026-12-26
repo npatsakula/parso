@@ -7,6 +7,10 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde::Serialize;
 
+fn json() -> parso::json::Json {
+    parso::json::Json::new().unwrap()
+}
+
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Point {
     x: i64,
@@ -65,14 +69,14 @@ const DOCS: &[&str] = &[
 fn from_str_agrees_with_serde_json() {
     for doc in DOCS {
         let expected: serde_json::Value = serde_json::from_str(doc).expect("oracle accepts");
-        let got: serde_json::Value = parso::json::from_str(doc).expect("parso accepts");
+        let got: serde_json::Value = json().parse(doc).expect("parso accepts");
         assert_eq!(got, expected, "divergence on {doc}");
     }
 }
 
 #[test]
 fn typed_deserialization() {
-    let p: Point = parso::json::from_str(
+    let p: Point = json().parse(
         "{ \"x\" : 1 , \"y\" : -2 , \"tag\" : \"hi\" , \"extra\" : null }",
     )
     .unwrap();
@@ -81,14 +85,14 @@ fn typed_deserialization() {
         Point { x: 1, y: -2, tag: Some("hi".to_string()) }
     );
 
-    let nums: Vec<f64> = parso::json::from_str("[1.5, 2, -3e0]").unwrap();
+    let nums: Vec<f64> = json().parse("[1.5, 2, -3e0]").unwrap();
     assert_eq!(nums, vec![1.5, 2.0, -3.0]);
 
     let mut map: BTreeMap<String, u64> =
-        parso::json::from_str("{\"one\": 1, \"two\": 2}").unwrap();
+        json().parse("{\"one\": 1, \"two\": 2}").unwrap();
     assert_eq!(map.remove("two"), Some(2));
 
-    let s: Option<String> = parso::json::from_str("null").unwrap();
+    let s: Option<String> = json().parse("null").unwrap();
     assert_eq!(s, None);
 }
 
@@ -99,14 +103,14 @@ fn enums_round_trip() {
         Shape::Rect { w: 3, h: 4 },
         Shape::Unit,
     ] {
-        let text = parso::json::to_string(&shape).unwrap();
-        let back: Shape = parso::json::from_str(&text).unwrap();
+        let text = json().to_string(&shape).unwrap();
+        let back: Shape = json().parse(&text).unwrap();
         assert_eq!(back, shape, "via {text}");
     }
     // serde_json-compatible externally tagged forms parse too.
-    let c: Shape = parso::json::from_str("{ \"Circle\" : 1.5 }").unwrap();
+    let c: Shape = json().parse("{ \"Circle\" : 1.5 }").unwrap();
     assert_eq!(c, Shape::Circle(1.5));
-    let u: Shape = parso::json::from_str("\"Unit\"").unwrap();
+    let u: Shape = json().parse("\"Unit\"").unwrap();
     assert_eq!(u, Shape::Unit);
 }
 
@@ -114,8 +118,8 @@ fn enums_round_trip() {
 fn to_string_round_trips_and_matches_serde_json_semantics() {
     for doc in DOCS {
         let value: serde_json::Value = serde_json::from_str(doc).unwrap();
-        let text = parso::json::to_string(&value).unwrap();
-        let back: serde_json::Value = parso::json::from_str(&text).unwrap();
+        let text = json().to_string(&value).unwrap();
+        let back: serde_json::Value = json().parse(&text).unwrap();
         assert_eq!(back, value, "round trip via {text}");
         // And the oracle accepts our output with identical meaning.
         let oracle_back: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -125,8 +129,8 @@ fn to_string_round_trips_and_matches_serde_json_semantics() {
 
 #[test]
 fn floats_keep_floatness() {
-    let text = parso::json::to_string(&serde_json::json!({"a": 1.0, "b": [0.5, 2.0]})).unwrap();
-    let back: serde_json::Value = parso::json::from_str(&text).unwrap();
+    let text = json().to_string(&serde_json::json!({"a": 1.0, "b": [0.5, 2.0]})).unwrap();
+    let back: serde_json::Value = json().parse(&text).unwrap();
     assert!(back["a"].is_f64());
     assert!(back["b"][1].is_f64());
     assert_eq!(back["a"], serde_json::json!(1.0));
@@ -136,27 +140,27 @@ fn floats_keep_floatness() {
 fn syntax_errors_carry_byte_offsets() {
     // Invalid escape: fails at LEX time. The offset is where the failed
     // token *started* (the string opens at 0 and dies at the `q`).
-    let err = parso::json::from_str::<serde_json::Value>("\"a\\q\"").unwrap_err();
+    let err = json().parse::<serde_json::Value>("\"a\\q\"").unwrap_err();
     assert!(err.to_string().contains("byte 0"), "got: {err}");
 
     // Bare minus is not a token: '[' is consumed, then stuck at byte 1.
-    let err = parso::json::from_str::<serde_json::Value>("[-]").unwrap_err();
+    let err = json().parse::<serde_json::Value>("[-]").unwrap_err();
     assert!(err.to_string().contains("byte 1"), "got: {err}");
 
     // Leading zeros lex as two numbers and fail structurally.
-    assert!(parso::json::from_str::<serde_json::Value>("[01]").is_err());
+    assert!(json().parse::<serde_json::Value>("[01]").is_err());
 
     // Structural errors: no parse.
-    assert!(parso::json::from_str::<serde_json::Value>("[1,]").is_err());
-    assert!(parso::json::from_str::<serde_json::Value>("{\"a\":}").is_err());
-    assert!(parso::json::from_str::<serde_json::Value>("[1] 2").is_err());
-    assert!(parso::json::from_str::<serde_json::Value>("").is_err());
+    assert!(json().parse::<serde_json::Value>("[1,]").is_err());
+    assert!(json().parse::<serde_json::Value>("{\"a\":}").is_err());
+    assert!(json().parse::<serde_json::Value>("[1] 2").is_err());
+    assert!(json().parse::<serde_json::Value>("").is_err());
 }
 
 #[test]
 fn serialization_rejects_non_json() {
-    assert!(parso::json::to_string(&f64::NAN).is_err());
-    assert!(parso::json::to_string(&f64::INFINITY).is_err());
+    assert!(json().to_string(&f64::NAN).is_err());
+    assert!(json().to_string(&f64::INFINITY).is_err());
 }
 
 #[test]

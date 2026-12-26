@@ -121,9 +121,6 @@ fn bench_json(c: &mut Criterion) {
     g.bench_function("parso/handle", |b| {
         b.iter(|| json.parse::<Value>(black_box(SMALL)).unwrap())
     });
-    g.bench_function("parso/free-fn", |b| {
-        b.iter(|| parso::json::from_str::<Value>(black_box(SMALL)).unwrap())
-    });
     g.bench_function("serde_json", |b| {
         b.iter(|| serde_json::from_str::<Value>(black_box(SMALL)).unwrap())
     });

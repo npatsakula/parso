@@ -7,6 +7,9 @@
 //! Enable with the `serde` cargo feature. The crate core stays
 //! zero-dependency.
 //!
+//! The [`Json`] handle is the API: construct once (checks, byte
+//! tables, LR tables), parse and serialize many times.
+//!
 //! What the construction-time validation buys: invalid escapes
 //! (`"a\q"`), leading-zero numbers (`01`) and stray `-` fail **at lex
 //! time with byte offsets**, because the token regexes only accept
@@ -310,29 +313,6 @@ impl<T: serde::de::DeserializeOwned> JsonParser<T> {
     pub fn to_json_string<S: ?Sized + Serialize>(&self, value: &S) -> Result<String, Error> {
         self.inner.to_string(value)
     }
-}
-
-/// Parses to the named-AST form, constructing everything first — see
-/// [`Json`] for the reusable form.
-pub fn parse_ast(
-    input: &str,
-) -> Result<Ast<JsonTok<'_>, &'static str, &'static str>, Error> {
-    Json::new()?.parse_ast(input)
-}
-
-/// Deserializes any serde type from JSON, parso underneath — the
-/// convenience form; prefer [`Json`] when parsing more than once.
-pub fn from_str<'de, T: Deserialize<'de>>(input: &'de str) -> Result<T, Error> {
-    Json::new()?.parse(input)
-}
-
-/// Serializes any serde type to canonical JSON through the reversible
-/// printer (one space between tokens) — the convenience form; prefer
-/// [`Json`] when serializing more than once.
-pub fn to_string<T: ?Sized + Serialize>(value: &T) -> Result<String, Error> {
-    let mut out = String::new();
-    value.serialize(Ser { out: &mut out })?;
-    Ok(out)
 }
 
 /// Renders printed tokens as JSON text.
@@ -2001,9 +1981,10 @@ mod serializer_tests {
             serde_json::json!({"a": 1}),
             serde_json::json!({"a": {"b": [true, false, null]}}),
         ];
+        let json = Json::new().unwrap();
         for v in values {
             assert_eq!(
-                to_string(&v).unwrap(),
+                json.to_string(&v).unwrap(),
                 reference::to_string_reference(&v).unwrap(),
                 "divergence on {v}"
             );
@@ -2015,7 +1996,7 @@ mod serializer_tests {
             Shape::Pair(-1, "x".to_string()),
         ] {
             assert_eq!(
-                to_string(&shape).unwrap(),
+                json.to_string(&shape).unwrap(),
                 reference::to_string_reference(&shape).unwrap()
             );
         }
