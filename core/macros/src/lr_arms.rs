@@ -25,6 +25,12 @@ use quote::{format_ident, quote};
 /// a language's grammar is some hundreds and under this.
 const MAX_DIRECT_STATES: usize = 2048;
 
+/// Past this many walked states, direct-coded LR factors state dispatch into
+/// one call-free `#[inline(never)]` function returning a packed step code,
+/// stores gotos/landings in static tables, and routes `__parso_reduce_kinds`
+/// through a single non-generic `#[inline(never)]` dyn-callback entry point.
+const COMPACT_DIRECT_STATES: usize = 128;
+
 type MacroLr<'g> = Lr<char, &'g str, &'g str, &'g str>;
 
 /// The module items of the direct tier, or `None` for tables past what
@@ -53,6 +59,44 @@ pub(super) fn direct_lr(
     // walks and a JIT compiles, a shift and a goto with the rules of one
     // symbol that follow of themselves.
     let ir = ParseIr::of(lr)?;
+    let mut land_map: std::collections::HashMap<&[u16], u16> = std::collections::HashMap::new();
+    let mut lands: Vec<&[u16]> = Vec::new();
+    let mut land_ids_ok = true;
+    for s in 0..states {
+        for c in 0..plan.cols() {
+            if let Cell::Shift(landing) = ir.cell(s, Col(c as u32)) {
+                if !landing.rules.is_empty() && !land_map.contains_key(landing.rules) {
+                    if lands.len() >= 0x7FFF {
+                        land_ids_ok = false;
+                        break;
+                    }
+                    let id = (lands.len() + 1) as u16;
+                    lands.push(landing.rules);
+                    land_map.insert(landing.rules, id);
+                }
+            }
+        }
+        if !land_ids_ok {
+            break;
+        }
+        for nt in 0..plan.nonterminals() {
+            if let Some(landing) = ir.goto(s, Nt(nt as u32)) {
+                if !landing.rules.is_empty() && !land_map.contains_key(landing.rules) {
+                    if lands.len() >= 0x7FFF {
+                        land_ids_ok = false;
+                        break;
+                    }
+                    let id = (lands.len() + 1) as u16;
+                    lands.push(landing.rules);
+                    land_map.insert(landing.rules, id);
+                }
+            }
+        }
+        if !land_ids_ok {
+            break;
+        }
+    }
+    let compact = !tabled && states > COMPACT_DIRECT_STATES && land_ids_ok && plan.rules() < 0x7FFE;
     let goto_fn = |nt: usize| format_ident!("__parso_goto_{}", nt);
     // Where a shift or a goto lands, as the walk takes it: the rules of
     // one symbol on the way, and the state it ends in. The rules are said
@@ -493,6 +537,184 @@ pub(super) fn direct_lr(
                 }
             },
         )
+    } else if compact {
+        let n_lands = lands.len();
+        let land_entries = lands.iter().map(|rules| quote! { &[#(#rules),*] });
+        let rule_lens = (0..rules).map(|r| plan.rule_len(RuleId(r as u16)) as u16);
+        let rule_lhs_ids = (0..rules).map(|r| {
+            if plan.rule_is_start(RuleId(r as u16)) {
+                0u16
+            } else {
+                plan.rule_lhs(RuleId(r as u16)).0 as u16
+            }
+        });
+        let mut goto_table: Vec<u32> = Vec::with_capacity(nts * states);
+        for nt in 0..nts {
+            for s in 0..states {
+                let code = match ir.goto(s, Nt(nt as u32)) {
+                    Some(landing) => {
+                        let lid = if landing.rules.is_empty() { 0u32 } else { land_map[landing.rules] as u32 };
+                        (lid << 16) | (landing.state as u32)
+                    }
+                    None => 0u32,
+                };
+                goto_table.push(code);
+            }
+        }
+        let n_goto_cells = goto_table.len();
+        let dispatch_arms = (0..states).map(|s| {
+            let sid = s as u16;
+            let mut by_code: Vec<(u32, Vec<TokenStream2>)> = Vec::new();
+            for c in 0..plan.cols() {
+                let cell = ir.cell(s, Col(c as u32));
+                let code = match cell {
+                    Cell::Refuse => continue,
+                    Cell::Accept => 1u32,
+                    Cell::Reduce { rule, .. } => 2u32 + rule.0 as u32,
+                    Cell::Shift(landing) => {
+                        let lid = if landing.rules.is_empty() { 0u32 } else { land_map[landing.rules] as u32 };
+                        0x8000_0000u32 | (lid << 16) | (landing.state as u32)
+                    }
+                };
+                let pat = if matches!(plan.term(Col(c as u32)), ExpectedTerm::Eof) {
+                    quote! { __PARSO_EOF }
+                } else {
+                    let k = kind_const(c);
+                    quote! { #k }
+                };
+                match by_code.iter_mut().find(|(a, _)| *a == code) {
+                    Some((_, pats)) => pats.push(pat),
+                    None => by_code.push((code, vec![pat])),
+                }
+            }
+            let arms = by_code.into_iter().map(|(code, pats)| quote! { #(#pats)|* => #code, });
+            quote! {
+                #sid => match kind {
+                    #(#arms)*
+                    _ => 0u32,
+                },
+            }
+        });
+        let lands_lookup = if n_lands == 0 {
+            quote! {
+                let _ = land_idx;
+                if paused {
+                    return Outcome::Output;
+                }
+            }
+        } else {
+            quote! {
+                if land_idx != 0 {
+                    let rules = __PARSO_LANDS[land_idx - 1];
+                    if paused {
+                        cursor.landing = rules;
+                        return Outcome::Output;
+                    }
+                    if let ::core::option::Option::Some(rest) = say(rules, cursor.pos, reduce) {
+                        cursor.landing = rest;
+                        return Outcome::Output;
+                    }
+                } else if paused {
+                    return Outcome::Output;
+                }
+            }
+        };
+        let shift_lands_lookup = if n_lands == 0 {
+            quote! {
+                let _ = land_idx;
+                return Outcome::NeedInput;
+            }
+        } else {
+            quote! {
+                if land_idx != 0 {
+                    if let ::core::option::Option::Some(rest) = say(__PARSO_LANDS[land_idx - 1], cursor.pos, reduce) {
+                        cursor.landing = rest;
+                        return Outcome::Output;
+                    }
+                }
+                return Outcome::NeedInput;
+            }
+        };
+        (
+            quote! { u16 },
+            quote! {
+                state: u16,
+            },
+            quote! {
+                state: #initial,
+            },
+            quote! { ::std::vec::Vec::with_capacity(64) },
+            quote! {},
+            quote! {},
+            quote! {
+                static __PARSO_LANDS: [&[u16]; #n_lands] = [#(#land_entries),*];
+                static __PARSO_RULE_LEN: [u16; #rules] = [#(#rule_lens),*];
+                static __PARSO_RULE_LHS: [u16; #rules] = [#(#rule_lhs_ids),*];
+                static __PARSO_GOTO: [u32; #n_goto_cells] = [#(#goto_table),*];
+
+                #[inline(never)]
+                fn __parso_dispatch(state: u16, kind: u16) -> u32 {
+                    #[allow(unreachable_patterns)]
+                    match state {
+                        #(#dispatch_arms)*
+                        _ => ::core::unreachable!("states are closed under the tables"),
+                    }
+                }
+
+                /// The walk from the state it is in, on the token `kind`
+                /// (`__PARSO_EOF` for the end of input), factored through the
+                /// non-generic `__parso_dispatch` table so large grammars stay
+                /// small and compile fast.
+                #[inline(always)]
+                fn __parso_run<R>(cursor: &mut Cursor, stack: &mut ::std::vec::Vec<u16>, kind: u16, reduce: &mut R) -> Outcome
+                where
+                    R: Reduce,
+                {
+                    'walk: loop {
+                        let step = __parso_dispatch(cursor.state, kind);
+                        if step >= 0x8000_0000u32 {
+                            stack.push(cursor.state);
+                            cursor.pos += 1;
+                            cursor.la = ::core::option::Option::None;
+                            cursor.state = (step & 0xFFFF) as u16;
+                            let land_idx = ((step >> 16) & 0x7FFF) as usize;
+                            #shift_lands_lookup
+                        } else if step >= 2u32 {
+                            let id = (step - 2u32) as u16;
+                            let paused = ::core::matches!(
+                                reduce.reduce(#runtime::lr::RuleId(id), cursor.pos as u32),
+                                Control::Pause
+                            );
+                            let n = __PARSO_RULE_LEN[id as usize] as usize;
+                            let top = match n {
+                                0 => {
+                                    stack.push(cursor.state);
+                                    cursor.state
+                                }
+                                1 => stack[stack.len() - 1],
+                                _ => {
+                                    let at = stack.len() - n;
+                                    let under = stack[at];
+                                    stack.truncate(at + 1);
+                                    under
+                                }
+                            };
+                            let g = __PARSO_GOTO[(__PARSO_RULE_LHS[id as usize] as usize) * #states + top as usize];
+                            cursor.state = (g & 0xFFFF) as u16;
+                            let land_idx = (g >> 16) as usize;
+                            #lands_lookup
+                            continue 'walk;
+                        } else if step == 1u32 {
+                            cursor.status = Status::Finished;
+                            return Outcome::Finished;
+                        } else {
+                            cursor.status = Status::Refused;
+                            return Outcome::Refused;
+                        }
+                    }
+                }
+            },
+        )
     } else {
         (
             quote! { u16 },
@@ -802,7 +1024,7 @@ pub(super) fn direct_lr(
         /// away where the callback is known to go on.
         impl<R> Reduce for &mut R
         where
-            R: ::core::ops::FnMut(#runtime::lr::RuleId, u32),
+            R: ::core::ops::FnMut(#runtime::lr::RuleId, u32) + ?::core::marker::Sized,
         {
             #[inline(always)]
             fn reduce(&mut self, rule: #runtime::lr::RuleId, end: u32) -> Control {
@@ -907,20 +1129,47 @@ pub(super) fn direct_lr(
             /// they are entries in a refused input's tape.
         }
     };
-    let sink = quote! {
-        #stack_tls
+    let sink = if compact {
+        quote! {
+            #stack_tls
 
-        #sink_doc
-        #[doc(hidden)]
-        pub fn __parso_reduce_kinds<R>(
-            kinds: &[u8],
-            reduce: &mut R,
-        ) -> ::core::result::Result<(), #runtime::lr::ParseError<char, &'static str>>
-        where
-            R: ::core::ops::FnMut(#runtime::lr::RuleId, u32),
-        {
-            ::core::assert!(kinds.len() <= u32::MAX as usize);
-            #sink_body
+            #[inline(never)]
+            fn __parso_reduce_kinds_dyn(
+                kinds: &[u8],
+                reduce: &mut dyn ::core::ops::FnMut(#runtime::lr::RuleId, u32),
+            ) -> ::core::result::Result<(), #runtime::lr::ParseError<char, &'static str>> {
+                ::core::assert!(kinds.len() <= u32::MAX as usize);
+                #sink_body
+            }
+
+            #sink_doc
+            #[doc(hidden)]
+            pub fn __parso_reduce_kinds<R>(
+                kinds: &[u8],
+                reduce: &mut R,
+            ) -> ::core::result::Result<(), #runtime::lr::ParseError<char, &'static str>>
+            where
+                R: ::core::ops::FnMut(#runtime::lr::RuleId, u32),
+            {
+                __parso_reduce_kinds_dyn(kinds, reduce)
+            }
+        }
+    } else {
+        quote! {
+            #stack_tls
+
+            #sink_doc
+            #[doc(hidden)]
+            pub fn __parso_reduce_kinds<R>(
+                kinds: &[u8],
+                reduce: &mut R,
+            ) -> ::core::result::Result<(), #runtime::lr::ParseError<char, &'static str>>
+            where
+                R: ::core::ops::FnMut(#runtime::lr::RuleId, u32),
+            {
+                ::core::assert!(kinds.len() <= u32::MAX as usize);
+                #sink_body
+            }
         }
     };
     let parse_kinds_doc = if tabled {
@@ -953,6 +1202,14 @@ pub(super) fn direct_lr(
     };
     let parse_kinds_call = if wir_kinds.is_some() {
         quote! { let walked = __wir_parse_kinds(kinds, tape); }
+    } else if compact {
+        quote! {
+            let mut __parso_cb = |rule, end| {
+                tape.push(#runtime::tape::Reduction { rule, end });
+            };
+            let reduce = &mut __parso_cb;
+            let walked = { #sink_body };
+        }
     } else {
         quote! {
             let walked = __parso_reduce_kinds(kinds, &mut |rule, end| {
