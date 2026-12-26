@@ -304,3 +304,26 @@ fn json_unknown_variant_name() {
     // the name is held twice; the edit table once took ~90x.
     assert!(peak as u64 <= 8 * doc.len() as u64, "peak {peak} for a {}-byte name", doc.len());
 }
+
+/// The compiled scan of a token that must end in `/` after names and
+/// dots, beside names and a dot: in `x.a.a…` each name's walk reads to
+/// the end and backs up, and a backup that far is handed to the
+/// interpreter, which learns from it, so the walks are as long as the
+/// input once.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn jit_scan_backup() {
+    use parso_core::ir_walk::Backend;
+    use parso_core::lex::Lexer;
+    use parso_core::re::Re;
+    let name = Re::set('a'..='z').plus();
+    let path = Re::set(('a'..='z').chain(['.'])).plus().concat(Re::sym('/'));
+    let ir = parso_core::ir::LexIr::of_text(&Lexer::new(' ', Re::sym(' '), vec![name, Re::sym('.'), path]).unwrap()).unwrap();
+    let scan = parso_jit_cranelift::Cranelift::new().scan(&std::sync::Arc::new(ir), &[false; 3]).unwrap();
+    linear("jit scan backup", 4_000, |n| {
+        let text = format!("x{}", ".a".repeat(n));
+        let (mut kinds, mut spans) = (Vec::new(), Vec::new());
+        scan.scan(&text, &mut kinds, &mut spans).unwrap();
+        assert_eq!(kinds.len(), 2 * n + 1);
+    });
+}

@@ -375,3 +375,21 @@ fn scans_run_while_others_are_compiled_and_freed() {
         }
     });
 }
+
+/// A token that must end in `/` after names and dots, beside names and a
+/// dot: in `a.a.a…` the walk from each name reads to the end and backs
+/// up. A backup that far is the interpreter's, which learns from it; the
+/// tokens are the same either way.
+#[test]
+fn a_walk_that_backs_up_far_is_lexed_alike() {
+    use parso_core::lex::Lexer;
+    use parso_core::re::Re;
+    let name = Re::set('a'..='z').plus();
+    let path = Re::set(('a'..='z').chain(['.'])).plus().concat(Re::sym('/'));
+    let ir = parso_core::ir::LexIr::of_text(&Lexer::new(' ', Re::sym(' '), vec![name, Re::sym('.'), path]).unwrap()).unwrap();
+    let scans = scans(ir);
+    let far = format!("x{}", ".a".repeat(40));
+    for input in ["a.a.a", "a.a/a.a", "a.b.c/d", "a. a.b/", &"ab.".repeat(40), &format!("{}/", "a.".repeat(40)), &format!("{}a/ a", "a.".repeat(40)), &far] {
+        assert!(scanned_alike(&scans, input), "{input:?}");
+    }
+}

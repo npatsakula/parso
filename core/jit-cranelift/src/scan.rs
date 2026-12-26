@@ -28,7 +28,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, Block, BlockArg, InstBuilder, JumpTableData, MemFlagsData, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{Linkage, Module};
-use parso_core::ir::{Automaton, CompiledScan, LexIr, Tables, Way};
+use parso_core::ir::{Automaton, CompiledScan, FAR_TAIL, LexIr, Tables, Way};
 use parso_core::ir_walk::{Backend as _, Declined, Interp};
 use parso_core::modes::{ModedLexError, Transition};
 use std::collections::HashMap;
@@ -43,7 +43,8 @@ const _: () = assert!(std::mem::size_of::<(u32, u32)>() == 8 && std::mem::offset
 /// below `stack_room` modes, and leaves where it stopped: `pos`, the
 /// byte the next token is looked for at, `count`, the tokens written,
 /// `sp`, the modes on the stack, the base among them, and `ign_end`,
-/// where the last ignored token ended.
+/// where the last ignored token ended, and `backed`, the bytes read
+/// [`FAR_TAIL`] past a last token or more and backed over.
 #[repr(C)]
 struct Frame {
     bytes: *const u8,
@@ -57,10 +58,11 @@ struct Frame {
     count: usize,
     sp: usize,
     ign_end: usize,
+    backed: usize,
 }
 
 // Each field is a word, read and written by the code at its offset.
-const _: () = assert!(std::mem::size_of::<usize>() == 8 && std::mem::size_of::<Frame>() == 11 * 8);
+const _: () = assert!(std::mem::size_of::<usize>() == 8 && std::mem::size_of::<Frame>() == 12 * 8);
 const BYTES: i32 = offset_of!(Frame, bytes) as i32;
 const LEN: i32 = offset_of!(Frame, len) as i32;
 const KINDS: i32 = offset_of!(Frame, kinds) as i32;
@@ -72,6 +74,7 @@ const POS: i32 = offset_of!(Frame, pos) as i32;
 const COUNT: i32 = offset_of!(Frame, count) as i32;
 const SP: i32 = offset_of!(Frame, sp) as i32;
 const IGN_END: i32 = offset_of!(Frame, ign_end) as i32;
+const BACKED: i32 = offset_of!(Frame, backed) as i32;
 
 /// `(frame, the code's tables)` to how it stopped.
 type Code = unsafe extern "C" fn(*mut Frame, *const u64) -> i64;
@@ -85,6 +88,10 @@ const REFUSED: i64 = 3;
 const BROKEN: i64 = 4;
 /// The token at `pos` leaves a mode at the base.
 const POPPED: i64 = 5;
+/// The walks backed far over more than the input's length:
+/// the rest is the interpreter's, which learns from them what
+/// the code does not, the code's work so far being no more than linear.
+const FAR: i64 = 6;
 
 const LO: u64 = 0x0101_0101_0101_0101;
 const HI: u64 = 0x8080_8080_8080_8080;
@@ -153,7 +160,7 @@ impl CompiledScan for Compiled {
         let mut stack: Vec<u32> = vec![0; if self.checked { 1 } else { 16 }];
         let mut room = if self.checked { 2 } else { (input.len() / 8 + 1).max(kinds.capacity() - kinds_from).min(input.len() + 1) };
         let mut frame =
-            Frame { bytes: input.as_ptr(), len: input.len(), kinds: std::ptr::null_mut(), spans: std::ptr::null_mut(), room: 0, stack: std::ptr::null_mut(), stack_room: 0, pos: 0, count: 0, sp: 1, ign_end: 0 };
+            Frame { bytes: input.as_ptr(), len: input.len(), kinds: std::ptr::null_mut(), spans: std::ptr::null_mut(), room: 0, stack: std::ptr::null_mut(), stack_room: 0, pos: 0, count: 0, sp: 1, ign_end: 0, backed: 0 };
         let stopped = loop {
             let stack_room = guard.open_stack(&mut stack);
             frame.kinds = guard.open(kinds, frame.count, room, CANARY);
@@ -198,7 +205,8 @@ impl CompiledScan for Compiled {
             // base.
             REFUSED => Err(ModedLexError::Stuck(self.ir.refusal(stack[frame.sp - 1] as usize, input.as_bytes(), frame.pos))),
             POPPED => Err(ModedLexError::PopAtBase { offset: frame.pos }),
-            // The interpreter says it in its own way.
+            // The interpreter says it in its own way, or walks what is
+            // far, learning (`FAR`).
             _ => {
                 kinds.truncate(kinds_from);
                 spans.truncate(spans_from);
@@ -320,12 +328,14 @@ struct Gen<'a, 'f> {
     ap_kind: Variable,
     ap_end: Variable,
     ign_end: Variable,
+    frame: Value,
     done: Block,
     full: Block,
     stack_full: Block,
     refused: Block,
     popped: Block,
     broken: Block,
+    far: Block,
     /// The mode on top of the stack gone to.
     resume: Block,
     modes: Vec<ModeBlocks>,
@@ -970,6 +980,20 @@ impl<'a> Gen<'a, '_> {
         self.b.switch_to_block(back);
         match of {
             Of::Tokens => {
+                // A far backup is counted; past the input's length of
+                // them, the interpreter's, which learns from walks of
+                // tokens merged.
+                let (near, count, past) = (self.b.create_block(), self.b.create_block(), self.b.use_var(self.i));
+                let tail = self.b.ins().isub(past, end);
+                let far = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, tail, FAR_TAIL as i64);
+                self.b.ins().brif(far, count, &[], near, &[]);
+                self.b.switch_to_block(count);
+                let backed = self.b.ins().load(types::I64, self.flags, self.frame, BACKED);
+                let backed = self.b.ins().iadd(backed, tail);
+                self.b.ins().store(self.flags, backed, self.frame, BACKED);
+                let over = self.b.ins().icmp(IntCC::UnsignedGreaterThan, backed, self.len);
+                self.b.ins().brif(over, self.far, &[], near, &[]);
+                self.b.switch_to_block(near);
                 self.b.def_var(self.i, end);
                 let kind = self.b.use_var(self.best_kind);
                 let calls: Vec<_> = (0..kinds).map(|kind| self.b.func.dfg.block_call(self.units[u].tok[kind], &[])).collect();
@@ -1133,7 +1157,7 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
         for (var, value) in [(i, pos), (start, pos), (count_var, count), (sp_var, sp), (best_kind, zero), (best_end, zero), (ap_kind, zero), (ap_end, zero), (ign_end_var, ign_end)] {
             b.def_var(var, value);
         }
-        let [done, full, stack_full, refused, popped, broken, resume] = [(); 7].map(|()| b.create_block());
+        let [done, full, stack_full, refused, popped, broken, far, resume] = [(); 8].map(|()| b.create_block());
         let mut units: Vec<Unit> = Vec::new();
         let mut unit = |b: &mut FunctionBuilder, mode: usize, of: Of| {
             let a = automaton_of(ir, mode, of);
@@ -1204,12 +1228,14 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
             ap_kind,
             ap_end,
             ign_end: ign_end_var,
+            frame,
             done,
             full,
             stack_full,
             refused,
             popped,
             broken,
+            far,
             resume,
             modes,
             units,
@@ -1239,7 +1265,7 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
         }
         // Where it stopped: at `i` when the input is done, else at the
         // token it did not finish.
-        for (block, code, at) in [(done, DONE, i), (full, FULL, start), (stack_full, STACK_FULL, start), (refused, REFUSED, start), (popped, POPPED, start), (broken, BROKEN, start)] {
+        for (block, code, at) in [(done, DONE, i), (full, FULL, start), (stack_full, STACK_FULL, start), (refused, REFUSED, start), (popped, POPPED, start), (broken, BROKEN, start), (far, FAR, start)] {
             g.b.switch_to_block(block);
             for (field, var) in [(POS, at), (COUNT, count_var), (SP, sp_var), (IGN_END, ign_end_var)] {
                 let value = g.b.use_var(var);
