@@ -54,7 +54,6 @@ use parso_dsl::grammar::{Alt, Assoc, Item as SeqItem, Named, Rule, Terminal, Tie
 use parso_dsl::lexer::{expand_ranges, Expr, ExprKind, Then};
 use parso_dsl::Pos;
 
-mod arms;
 mod ast;
 mod bytes;
 mod descent;
@@ -65,10 +64,12 @@ mod stub;
 mod lr_arms;
 mod ir_arms;
 
-use arms::{
-    byte_set_expr, emit_group_member, structural_arm_code,
-    structural_single_byte_arm, Tail,
-};
+/// What a token that ended does: pushed, the scan going on, or returned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tail {
+    Batch,
+    Pull,
+}
 
 mod derive_scan;
 
@@ -93,8 +94,8 @@ pub fn derive_print(input: TokenStream) -> TokenStream {
 // The DSL's abstract syntax
 
 struct LexerInput {
-    /// Forced speed choices, from `#[plan(...)]` before the lexer.
-    overrides: parso_core::planner::PlanOverrides,
+    /// How many states are code, forced by `#[plan(...)]` before the lexer.
+    overrides: Option<usize>,
     vis: syn::Visibility,
     name: Ident,
     ws: Expr,
@@ -298,16 +299,14 @@ impl LexerParser {
     }
 }
 
-/// `#[plan(key = shape, key(site) = shape, …)]` before a lexer: forces speed
-/// choices for testing and measurement. Inside the braces any `ident = expr`
-/// is a token, so options can't live there.
-fn parse_plan_attr(
-    input: ParseStream,
-) -> syn::Result<parso_core::planner::PlanOverrides> {
-    use parso_core::planner::{BodySkip, ClassTest, DfaSkip, PlanOverrides, RunWalk, SingleByteArms};
-    let mut o = PlanOverrides::default();
+/// `#[plan(states = N)]` before a lexer: how many states of a mode its
+/// scanner has as code, the rest walked by the IR's tables, where the
+/// macro would decide. For testing and measurement: the tokens and the
+/// errors are the same of any. Inside the braces any `ident = expr` is a
+/// token, so options can't live there.
+fn parse_plan_attr(input: ParseStream) -> syn::Result<Option<usize>> {
     if !input.peek(Token![#]) {
-        return Ok(o);
+        return Ok(None);
     }
     input.parse::<Token![#]>()?;
     let attr;
@@ -318,69 +317,21 @@ fn parse_plan_attr(
     }
     let items;
     syn::parenthesized!(items in attr);
-    while !items.is_empty() {
-        let key: Ident = items.parse()?;
-        let site = if items.peek(syn::token::Paren) {
-            let at;
-            syn::parenthesized!(at in items);
-            Some((at.parse::<syn::LitInt>()?.base10_parse::<usize>()?, key.span()))
-        } else {
-            None
-        };
-        items.parse::<Token![=]>()?;
-        let value: Ident = items.parse()?;
-        let shape = value.to_string();
-        let bad = |options: &str| {
-            syn::Error::new(value.span(), format!("`{key}` takes one of: {options}"))
-        };
-        match key.to_string().as_str() {
-            "staged_run" => {
-                let walk = RunWalk::from_name(&shape)
-                    .ok_or_else(|| bad("bytes, head4"))?;
-                match site {
-                    Some((at, _)) => o.staged_run_at.push((at, walk)),
-                    None => o.staged_run = Some(walk),
-                }
-            }
-            "single_byte_arms" | "body_skip" | "run_test" | "dfa_skip" if site.is_some() => {
-                return Err(syn::Error::new(key.span(), format!("`{key}` has no sites")));
-            }
-            "single_byte_arms" => {
-                o.single_byte_arms = Some(
-                    SingleByteArms::from_name(&shape).ok_or_else(|| bad("split, merged"))?,
-                );
-            }
-            "body_skip" => {
-                o.body_skip = Some(
-                    BodySkip::from_name(&shape)
-                        .ok_or_else(|| bad("dispatch, head1, head2, head4"))?,
-                );
-            }
-            "run_test" => {
-                o.run_test =
-                    Some(ClassTest::from_name(&shape).ok_or_else(|| bad("compares, table"))?);
-            }
-            "dfa_skip" => {
-                o.dfa_skip =
-                    Some(DfaSkip::from_name(&shape).ok_or_else(|| bad("walk, needles"))?);
-            }
-            _ => {
-                return Err(syn::Error::new(
-                    key.span(),
-                    "`#[plan]` keys are `staged_run`, `single_byte_arms`, `body_skip`, `run_test`, `dfa_skip`",
-                ));
-            }
-        }
-        if !items.is_empty() {
-            items.parse::<Token![,]>()?;
-        }
+    let key: Ident = items.parse()?;
+    if key != "states" {
+        return Err(syn::Error::new(key.span(), "`#[plan]` has one key, `states`"));
     }
-    Ok(o)
+    items.parse::<Token![=]>()?;
+    let states = items.parse::<syn::LitInt>()?.base10_parse::<usize>()?;
+    if !items.is_empty() {
+        items.parse::<Token![,]>()?;
+    }
+    Ok(Some(states))
 }
 
 /// A lexer as it was read, before anything is made of it.
 struct LexerSource {
-    overrides: parso_core::planner::PlanOverrides,
+    overrides: Option<usize>,
     vis: syn::Visibility,
     name: Ident,
     model: parso_dsl::lexer::Lexer,
@@ -791,69 +742,50 @@ pub(crate) fn resolve_record() -> Result<TokenStream2, syn::Error> {
 }
 
 // ---------------------------------------------------------------------
-// The two thin emissions over the one plan: the batch loop (`lex`,
-// pushes into `out`) and the pull core (`__parso_scan_at`, returns
-// one token). Same trials, same tables, same errors — the [`Tail`]
-// seam is the ONLY difference.
+// The two places a scanner's code is put: the batch loop
+// (`structural`, pushes into `out`) and the pull core
+// (`__parso_scan_at`, returns one token). The same code of the same
+// automaton; the [`Tail`] is the only difference.
 
-/// The `lex` dispatch's group arms — run scans + literal comparisons +
-/// the walk-back, exactly the algorithm of `shape::scan`, unrolled per
-/// group. The tail picks only the completion (the SoA push + `continue
-/// 'outer` vs `return`); the trials and `best`'s index type are shared
-/// verbatim.
-fn group_arms_code(
-    plan: &parso_core::shape::Plan,
-    variants: &[&Ident],
-    runtime: &TokenStream2,
+/// A lexer of one mode as the place its scanner's code is put: a token
+/// pushed and the loop gone round, or returned.
+struct PlainSite<'a> {
+    runtime: &'a TokenStream2,
     tail: Tail,
-    body_skip: parso_core::planner::BodySkip,
-) -> Vec<TokenStream2> {
-    plan.groups
-        .iter()
-        .enumerate()
-        .map(|(g, group)| {
-            let slot = (g + 1) as u8;
-            let member_code: Vec<TokenStream2> = group
-                .members
-                .iter()
-                .map(|m| emit_group_member(m, variants, runtime, tail, body_skip))
-                .collect();
-            match tail {
-                Tail::Batch => quote! {
-                    #slot => {
-                        let mut best: ::core::option::Option<usize> =
-                            ::core::option::Option::None;
-                        let mut best_len = 0usize;
-                        #(#member_code)*
-                        if let Some(kind) = best {
-                            out.push((start as u32, (start + best_len) as u32));
-                            kinds.push(kind as u8);
-                            pos = start + best_len;
-                            continue 'outer;
-                        }
-                        // No member matched: fall through to the tables.
-                    }
-                },
-                Tail::Pull => quote! {
-                    #slot => {
-                        let mut best: ::core::option::Option<usize> =
-                            ::core::option::Option::None;
-                        let mut best_len = 0usize;
-                        #(#member_code)*
-                        if let Some(kind) = best {
-                            return ::core::result::Result::Ok(
-                                ::core::option::Option::Some((
-                                    kind as u8,
-                                    best_len,
-                                )),
-                            );
-                        }
-                        // No member matched: fall through to the tables.
-                    }
-                },
+}
+
+impl ir_arms::Site for PlainSite<'_> {
+    fn accept(&self, kind: ir_arms::Kind) -> TokenStream2 {
+        let kind = match kind {
+            ir_arms::Kind::Is(kind) => {
+                let kind = kind as u8;
+                quote! { #kind }
             }
-        })
-        .collect()
+            ir_arms::Kind::In(kind, _) | ir_arms::Kind::Any(kind) => kind,
+        };
+        match self.tail {
+            Tail::Batch => quote! {
+                kinds.push(#kind);
+                out.push((start as u32, i as u32));
+                continue 'outer;
+            },
+            Tail::Pull => quote! {
+                return ::core::result::Result::Ok(::core::option::Option::Some((#kind, i - start)));
+            },
+        }
+    }
+
+    fn refuse(&self) -> TokenStream2 {
+        quote! { return ::core::result::Result::Err(IR.refusal(0, bytes, start)); }
+    }
+
+    fn resume(&self) -> TokenStream2 {
+        quote! { IR.resume(0, __from, bytes, i) }
+    }
+
+    fn runtime(&self) -> &TokenStream2 {
+        self.runtime
+    }
 }
 
 /// The fallback after the groups miss: inline const tables when the
@@ -1163,13 +1095,6 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     if !parsed.modes.is_empty()
         || parsed.thens.iter().any(|t| !matches!(t, Then::Stay))
     {
-        if !parsed.overrides.is_empty() {
-            return syn::Error::new(
-                parsed.name.span(),
-                "`#[plan]` has nothing to force on a lexer with modes: their scanners are printed from the IR",
-            )
-            .to_compile_error();
-        }
         return expand_moded_lexer(parsed, &runtime);
     }
     // Compile-time checking: the real construction checks, run on the
@@ -1191,10 +1116,6 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     // runtime engine is not built at all; otherwise the runtime
     // fallback stays).
     let facts = parso_core::facts::TokenFacts::analyze(&checked);
-    let merged_tables = facts
-        .as_ref()
-        .and_then(|f| f.merged_automaton_data());
-
     // -----------------------------------------------------------------
     // Planning: the middle-end's single entry, over the lowered
     // regexes — one analysis, two modes, exact firsts from facts.
@@ -1222,9 +1143,6 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             )
         })
         .expect("the lex mode always plans");
-    if dumping() {
-        eprintln!("{}", lex_plan.dump());
-    }
     let parso_core::planner::Planned::Groups(plan) = lex_plan else {
         unreachable!("Mode::Lex plans groups")
     };
@@ -1278,7 +1196,6 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                 && ws_chars.contains(&char::from_u32(b).expect("ascii"))
         })
         .collect();
-    let dispatch: Vec<u8> = plan.dispatch.clone();
 
     // The kernel form of the ws set and the three skip emissions (the
     // batch loop, the pull wrapper, the structural pass) — see
@@ -1289,337 +1206,84 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
         Vec::new()
     };
     let ws_set_len = ws_set.len();
-    let lex_ws_skip =
-        ws_skip_code(&runtime, ws_all_ascii, quote! { pos });
     let pull_ws_skip =
         ws_skip_code(&runtime, ws_all_ascii, quote! { *pos });
     let structural_ws_skip =
         ws_skip_code(&runtime, ws_all_ascii, quote! { i });
 
     // -----------------------------------------------------------------
-    // The structural template: when the whole grammar is strictly
-    // first-byte dispatchable — every token a literal, delimited,
-    // staged or run shape, no first-byte collisions, ASCII shapes —
-    // the module also emits the simdjson-style stage-1 scan: one
-    // validating pass, one (start, end) pair per token.
-    let structural_planned = facts
-        .as_ref()
-        .and_then(|f| {
-            parso_core::planner::plan_over(
-                f,
-                &lowered,
-                &ws_bytes,
-                parso_core::planner::Mode::Structural,
-            )
-        })
-        .or_else(|| {
-            parso_core::planner::plan(
-                &lowered,
-                &ws_bytes,
-                parso_core::planner::Mode::Structural,
-            )
-        });
-    // Every speed choice for this lexer, made once. Tiers below render it.
-    let decisions = match parso_core::planner::decide(
-        &plan,
-        structural_planned.as_ref(),
-        &parsed.overrides,
-    ) {
-        Ok(d) => d,
-        Err(e) => {
-            return syn::Error::new(parsed.name.span(), e).to_compile_error();
+    // The scanner: the mode's automaton printed as code, a token where
+    // it ends pushed or returned. A lexer with no automaton of all its
+    // tokens, past the cap of states, or with whitespace that is no set
+    // of bytes, is lexed by its `IR`.
+    let ir = parsed.lowered.ir().ok().and_then(::core::result::Result::ok);
+    let budget = parsed.overrides.unwrap_or(ir_arms::CODED_STATES);
+    let printed = ir.as_ref().and_then(|ir| {
+        let mode = ir.mode(0);
+        let parso_core::ir::Tables::Merged(a) = mode.tables() else { return None };
+        if mode.gap().is_some() {
+            return None;
         }
-    };
-    if dumping() {
-        eprintln!("{}", decisions.dump());
+        if dumping() {
+            eprintln!("scanner: {}", ir_arms::census(a, budget));
+        }
+        let site = |tail| PlainSite { runtime: &runtime, tail };
+        Some((ir_arms::token(a, &site(Tail::Batch), budget)?, ir_arms::token(a, &site(Tail::Pull), budget)?))
+    });
+    if parsed.overrides.is_some() && printed.is_none() {
+        return syn::Error::new(parsed.name.span(), "`#[plan]` has nothing to force: this lexer's scanner is not printed, it is lexed by its `IR`")
+            .to_compile_error();
     }
-    let structural_code = {
-        structural_planned
-        .map(|planned| {
-            if dumping() {
-                eprintln!("{}", planned.dump());
-            }
-            let parso_core::planner::Planned::Structural { arms, dispatch } =
-                planned
-            else {
-                unreachable!("Mode::Structural plans arms")
-            };
-                let mut arm_code: Vec<TokenStream2> = arms
-                    .iter()
-                    .enumerate()
-                    .filter(|(k, _)| {
-                        // Kinds claimed by a family arm have no
-                        // dispatch byte of their own (the family
-                        // carries them); their standalone arms are
-                        // unreachable and would emit an empty pattern.
-                        (0..256usize).any(|b| dispatch[b] == (*k + 1) as u8)
-                            && !decisions.merged_arms.contains(k)
-                    })
-                    .map(|(k, arm)| {
-                        structural_arm_code(arm, &dispatch, k, &runtime, &decisions)
-                    })
-                    .collect();
-                if !decisions.merged_arms.is_empty() {
-                    arm_code.push(structural_single_byte_arm(
-                        &decisions.merged_arms,
-                        &dispatch,
-                    ));
-                }
-                // The wildcard's expected set: every byte that starts
-                // some token — the filtered start row, baked as a
-                // constant.
-                let starts: Vec<u8> = (0..256u32)
-                    .filter(|&b| dispatch[b as usize] != 0)
-                    .map(|b| b as u8)
-                    .collect();
-                let starts_set = byte_set_expr(&runtime, starts);
-                quote! {
-                    /// simdjson-style stage 1 for this grammar (the
-                    /// shape gate ran at compile time), emitted as
-                    /// code — constant arms, no descriptor to
-                    /// interpret: one validating pass, one
-                    /// `(start, end)` pair per token (eight bytes)
-                    /// with the token's kind beside it — the kind the
-                    /// scan itself resolved, so no second walk and no
-                    /// first-byte tables exist to drift from it.
-                    /// Errors carry token-start offsets, the same
-                    /// convention as [`lex`].
-                    pub fn structural(
-                        input: &str,
-                    ) -> ::core::result::Result<
-                        Structural,
-                        #runtime::lex::LexError,
-                    > {
-                        let bytes = input.len();
-                        // One byte per token — the dense grammars
-                        // (json: a token every ~1.6 bytes) blow the
-                        // spans heuristic and pay a mid-scan realloc
-                        // otherwise; a full-length reserve is one
-                        // byte of input per byte of input and never
-                        // grows.
-                        let mut spans = ::std::vec::Vec::with_capacity(bytes / 3 + 1);
-                        let mut kinds = ::std::vec::Vec::with_capacity(bytes);
-                        structural_from(input, &mut spans, &mut kinds)?;
-                        ::core::result::Result::Ok(Structural { spans, kinds })
+    let (structural_token, pull_token) = match printed {
+        Some((batch, pull)) => (
+            quote! {
+                'outer: while i < bytes.len() {
+                    #structural_ws_skip
+                    if i >= bytes.len() {
+                        break;
                     }
-
-                    /// [`structural`] into two buffers of the caller's,
-                    /// emptied first and kept for the next input: many
-                    /// small inputs, a line each, then cost no
-                    /// allocation. After an error the buffers are empty.
-                    pub fn structural_into(
-                        input: &str,
-                        spans: &mut ::std::vec::Vec<(u32, u32)>,
-                        kinds: &mut ::std::vec::Vec<u8>,
-                    ) -> ::core::result::Result<(), #runtime::lex::LexError> {
-                        spans.clear();
-                        kinds.clear();
-                        spans.reserve(input.len() / 3 + 1);
-                        kinds.reserve(input.len());
-                        let scanned = structural_from(input, spans, kinds);
-                        if scanned.is_err() {
-                            spans.clear();
-                            kinds.clear();
-                        }
-                        scanned
-                    }
-
-                    // The loop, once, for the two above, filling buffers
-                    // it is lent: handed over by value and given back,
-                    // they were 85 instructions of moving a document.
-                    // Not inlined into them: tried, and every typed row
-                    // was 1% to 3% more instructions.
-                    fn structural_from(
-                        input: &str,
-                        out: &mut ::std::vec::Vec<(u32, u32)>,
-                        kinds: &mut ::std::vec::Vec<u8>,
-                    ) -> ::core::result::Result<(), #runtime::lex::LexError> {
-                        let bytes = input.as_bytes();
-                        // Said here for the loop to know, as it did when
-                        // the buffers were made beside it.
-                        ::core::assert!(kinds.is_empty() && kinds.capacity() >= bytes.len());
-                        ::core::assert!(out.is_empty() && out.capacity() > bytes.len() / 3);
-                        let mut i = 0usize;
-                        'outer: while i < bytes.len() {
-                            #structural_ws_skip
-                            if i >= bytes.len() {
-                                break;
-                            }
-                            let start = i;
-                            match bytes[i] {
-                                #(#arm_code)*
-                                _ => {
-                                    const STARTS: #runtime::lex::ByteSet =
-                                        #starts_set;
-                                    return ::core::result::Result::Err(
-                                        #runtime::lex::LexError {
-                                            offset: start,
-                                            expected: #runtime::lex::Expected::Bytes(STARTS),
-                                            found: ::core::option::Option::Some(bytes[start]),
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                        ::core::result::Result::Ok(())
-                    }
+                    let start = i;
+                    #batch
                 }
             },
-        )
-        // Tokens the scan has no shape for, a name with its keywords taken
-        // out: the whole input by [`lex`], which falls to the automaton
-        // where a first byte doesn't settle a token, so that whatever asks
-        // for a lexer's tokens at once has them of any lexer.
-        .unwrap_or_else(|| {
             quote! {
-                /// The whole input as tokens: [`lex`], this lexer's tokens
-                /// having no shape the one-pass scan takes.
-                pub fn structural(
-                    input: &str,
-                ) -> ::core::result::Result<Structural, #runtime::lex::LexError> {
-                    lex(input)
+                let mut i = start;
+                #pull
+            },
+        ),
+        None => (
+            quote! {
+                while let ::core::option::Option::Some(s) = IR.next_span(input, &mut i)? {
+                    out.push((s.start as u32, (s.start + s.len) as u32));
+                    kinds.push(s.kind as u8);
                 }
-            }
-        })
+            },
+            quote! {
+                IR.next_span_at(bytes, start).map(|token| token.map(|(kind, len)| (kind as u8, len)))
+            },
+        ),
     };
 
-    // Group code: run scans + literal comparisons + the walk-back,
-    // exactly the algorithm of `shape::scan`, unrolled per group —
-    // once per tail over the same plan.
-    let group_arms =
-        group_arms_code(&plan, &variants, &runtime, Tail::Batch, decisions.body_skip);
-    let pull_group_arms =
-        group_arms_code(&plan, &variants, &runtime, Tail::Pull, decisions.body_skip);
-
-    // Class-table consts for every run member, escape tables for every
-    // delimited member, and the SWAR helper when any delimited exists.
-    let mut emitted_tables: Vec<(Ident, Vec<bool>)> = Vec::new();
-    let mut escape_needles: Vec<(Ident, Vec<u8>)> = Vec::new();
-    let mut any_delimited = false;
-    for group in &plan.groups {
-        for m in &group.members {
-            match m {
-                parso_core::shape::Member::Run { kind, run } => {
-                    let table_name =
-                        format_ident!("__PARSO_CLASS_{}", variants[*kind]);
-                    let table: Vec<bool> = (0..256u32)
-                        .map(|b| {
-                            run.high_continues && b >= 0x80
-                                || b < 128
-                                    && run.class.contains(
-                                        &char::from_u32(b).expect("ascii"),
-                                    )
-                        })
-                        .collect();
-                    if !emitted_tables.iter().any(|(n, _)| *n == table_name) {
-                        emitted_tables.push((table_name, table));
-                    }
-                }
-                parso_core::shape::Member::Delimited { kind, d } => {
-                    any_delimited = true;
-                    // The escape tier's structural half: the body-exit
-                    // bytes, baked for the writers (the format joins
-                    // its policy bytes around them — see
-                    // parso-core's escape module).
-                    escape_needles.push((
-                        format_ident!(
-                            "ESCAPE_NEEDLES_{}",
-                            variants[*kind]
-                        ),
-                        d.needles.clone(),
-                    ));
-                    if let Some((_, kinds)) = &d.escapes {
-                        if let Some(follows) = kinds.iter().find_map(|k| {
-                            match k {
-                                parso_core::shape::Escape::Simple(f) => {
-                                    Some(f.clone())
-                                }
-                                _ => None,
-                            }
-                        }) {
-                            let table_name = format_ident!(
-                                "__PARSO_FOLLOW_{}",
-                                variants[*kind]
-                            );
-                            let table: Vec<bool> = (0..256u32)
-                                .map(|b| {
-                                    let c =
-                                        char::from_u32(b).expect("ascii");
-                                    follows.contains(&c)
-                                })
-                                .collect();
-                            emitted_tables.push((table_name, table));
-                        }
-                        if let Some((_, digits, _)) = kinds.iter().find_map(|k| {
-                            match k {
-                                parso_core::shape::Escape::Hex {
-                                    marker,
-                                    digits,
-                                    count,
-                                } => Some((*marker, digits.clone(), *count)),
-                                _ => None,
-                            }
-                        }) {
-                            let table_name = format_ident!(
-                                "__PARSO_HEX_{}",
-                                variants[*kind]
-                            );
-                            let table: Vec<bool> = (0..256u32)
-                                .map(|b| {
-                                    let c = char::from_u32(b).expect("ascii");
-                                    digits.contains(&c)
-                                })
-                                .collect();
-                            emitted_tables.push((table_name, table));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let class_tables: Vec<TokenStream2> = emitted_tables
+    // The body-exit bytes of every delimited token — the escape tier's
+    // STRUCTURAL half (a lower bound for DFA-shaped bodies: empty here,
+    // the format extends). Writers join their policy bytes around these
+    // (parso_core::escape).
+    let escape_needle_decls: Vec<TokenStream2> = plan
+        .groups
         .iter()
-        .map(|(table_name, table)| {
-            quote! {
-                #[allow(non_upper_case_globals)]
-                const #table_name: [bool; 256] = [#(#table),*];
+        .flat_map(|group| &group.members)
+        .filter_map(|m| match m {
+            parso_core::shape::Member::Delimited { kind, d } => {
+                let (name, needles, n) = (format_ident!("ESCAPE_NEEDLES_{}", variants[*kind]), &d.needles, d.needles.len());
+                Some(quote! {
+                    #[doc(hidden)]
+                    #[allow(non_upper_case_globals)]
+                    pub const #name: [u8; #n] = [#(#needles),*];
+                })
             }
+            _ => None,
         })
         .collect();
-    // The body-exit bytes, baked per delimited token — the escape
-    // tier's STRUCTURAL half (a lower bound for DFA-shaped bodies:
-    // empty here, the format extends). Writers join their policy
-    // bytes around these (parso_core::escape).
-    let escape_needle_decls: Vec<TokenStream2> = escape_needles
-        .iter()
-        .map(|(name, needles)| {
-            let n = needles.len();
-            quote! {
-                #[doc(hidden)]
-                #[allow(non_upper_case_globals)]
-                pub const #name: [u8; #n] = [#(#needles),*];
-            }
-        })
-        .collect();
-    // The fallback: inline const tables when the merged automaton fit
-    // the cap — same algorithm as `MergedByteDfa::scan_at`, with the
-    // run-state SWAR chunk skip emitted when the automaton has run
-    // states — else the lexer's `IR`.
-    let batch_fallback = fallback_code(&merged_tables, Tail::Batch, &runtime);
-    let pull_fallback = fallback_code(&merged_tables, Tail::Pull, &runtime);
-
-    let need_inline_swar = any_delimited
-        || merged_tables.as_ref().is_some_and(|m| m.any_runs);
-    let swar_helper = need_inline_swar.then(|| quote! {
-        #[inline]
-        fn __PARSO_HAS_ZERO(v: u64) -> bool {
-            v.wrapping_sub(0x0101_0101_0101_0101)
-                & !v
-                & 0x8080_8080_8080_8080
-                != 0
-        }
-    });
 
     // Per-token marker types: `grammar!` references these so an unknown
     // token name in a grammar fails to compile with "cannot find type
@@ -1686,14 +1350,8 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             /// members); empty when the ws names non-ASCII bytes.
             #[allow(non_upper_case_globals)]
             const WS_SET: [u8; #ws_set_len] = [#(#ws_set),*];
-            #[allow(non_upper_case_globals)]
-            const DISPATCH: [u8; 256] = [#(#dispatch),*];
-            #(#class_tables)*
             #(#escape_needle_decls)*
             #(#scanner_decls)*
-
-
-            #swar_helper
 
             /// Token index → variant (the index form `lex`'s and
             /// `structural`'s `kinds` carry).
@@ -1773,14 +1431,14 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                 )
             }
 
-            /// One token, COMPILED: the same plan [`lex`] walks —
-            /// dispatch, group arms, fallback — returning the token
-            /// instead of pushing it. `start` names a byte position
-            /// inside `bytes` that is not whitespace (the caller owns
-            /// ws and the end check). The error is [`lex`]'s exact
-            /// `LexError`; `Ok(None)` only at/after end of input.
+            /// One token, as [`structural`] scans it, returned and not
+            /// pushed. `start` names a byte position inside `bytes`
+            /// that is not whitespace (the caller owns ws and the end
+            /// check). The error is [`lex`]'s exact `LexError`;
+            /// `Ok(None)` only at/after end of input.
             #[doc(hidden)]
             #[inline]
+            #[allow(unused_labels, unused_variables, unused_mut, unused_assignments, unreachable_code)]
             pub fn __parso_scan_at(
                 bytes: &[u8],
                 start: usize,
@@ -1793,14 +1451,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                         ::core::option::Option::None,
                     );
                 }
-                match DISPATCH[bytes[start] as usize] {
-                    #(#pull_group_arms)*
-                    _ => {}
-                }
-                // Fallback: maximal munch — inline const tables
-                // when the merged automaton fit the cap, the
-                // runtime engine otherwise.
-                #pull_fallback
+                #pull_token
             }
 
             /// The pull form for direct cursors: inline ws skip
@@ -1891,51 +1542,86 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                 #runtime::read::TextAhead::new(input)
             }
 
-            /// The whole-document scan, in the same struct-of-arrays
-            /// shape `structural` returns: `(start, end)` span pairs
-            /// beside one kind byte per token (index form — map
-            /// through [`kind_of`]). Struct-of-arrays is what every
-            /// consumer walks: the batch token tier serves it
-            /// verbatim, and an array-of-structs intermediate cost a
-            /// remap pass that profiled at a tenth of the events
-            /// walk.
+            /// The whole input as tokens: [`structural`], under the
+            /// name every lexer has.
             pub fn lex(
                 input: &str,
             ) -> ::core::result::Result<
                 Structural,
                 #runtime::lex::LexError,
             > {
-                let bytes = input.as_bytes();
-                let mut out =
-                    ::std::vec::Vec::with_capacity(bytes.len() / 4 + 1);
-                // Same full-length reserve as `structural`: the dense
-                // grammars pay a mid-scan grow otherwise, and one byte
-                // per input byte never grows past the input's own
-                // footprint.
-                let mut kinds =
-                    ::std::vec::Vec::with_capacity(bytes.len());
-                let mut pos = 0usize;
-                'outer: loop {
-                    #lex_ws_skip
-                    if pos == bytes.len() {
-                        return ::core::result::Result::Ok(Structural {
-                            spans: out,
-                            kinds,
-                        });
-                    }
-                    let start = pos;
-                    match DISPATCH[bytes[pos] as usize] {
-                        #(#group_arms)*
-                        _ => {}
-                    }
-                    // Fallback: maximal munch — inline const tables
-                    // when the merged automaton fit the cap, the
-                    // runtime engine otherwise.
-                    #batch_fallback
-                }
+                structural(input)
             }
 
-            #structural_code
+            /// The whole input in one validating pass: one
+            /// `(start, end)` pair per token (eight bytes) with the
+            /// token's kind beside it (index form — map through
+            /// [`kind_of`]), the lexer's automaton as code. An error
+            /// carries the offset its token starts at.
+            pub fn structural(
+                input: &str,
+            ) -> ::core::result::Result<
+                Structural,
+                #runtime::lex::LexError,
+            > {
+                let bytes = input.len();
+                // One byte per token — the dense grammars
+                // (json: a token every ~1.6 bytes) blow the
+                // spans heuristic and pay a mid-scan realloc
+                // otherwise; a full-length reserve is one
+                // byte of input per byte of input and never
+                // grows.
+                let mut spans = ::std::vec::Vec::with_capacity(bytes / 3 + 1);
+                let mut kinds = ::std::vec::Vec::with_capacity(bytes);
+                structural_from(input, &mut spans, &mut kinds)?;
+                ::core::result::Result::Ok(Structural { spans, kinds })
+            }
+
+            /// [`structural`] into two buffers of the caller's,
+            /// emptied first and kept for the next input: many
+            /// small inputs, a line each, then cost no
+            /// allocation. After an error the buffers are empty.
+            pub fn structural_into(
+                input: &str,
+                spans: &mut ::std::vec::Vec<(u32, u32)>,
+                kinds: &mut ::std::vec::Vec<u8>,
+            ) -> ::core::result::Result<(), #runtime::lex::LexError> {
+                spans.clear();
+                kinds.clear();
+                spans.reserve(input.len() / 3 + 1);
+                kinds.reserve(input.len());
+                let scanned = structural_from(input, spans, kinds);
+                if scanned.is_err() {
+                    spans.clear();
+                    kinds.clear();
+                }
+                scanned
+            }
+
+            // The loop, once, for the two above, filling buffers
+            // it is lent: handed over by value and given back,
+            // they were 85 instructions of moving a document.
+            // Not inlined into them: tried, and every typed row
+            // was 1% to 3% more instructions. Said, because where
+            // `structural_into` is not called the compiler inlined
+            // it into `structural` anyway, and the one scanner was
+            // two codes, timed apart by which binary had which.
+            #[inline(never)]
+            #[allow(unused_labels, unused_variables, unused_mut, unused_assignments, unreachable_code)]
+            fn structural_from(
+                input: &str,
+                out: &mut ::std::vec::Vec<(u32, u32)>,
+                kinds: &mut ::std::vec::Vec<u8>,
+            ) -> ::core::result::Result<(), #runtime::lex::LexError> {
+                let bytes = input.as_bytes();
+                // Said here for the loop to know, as it did when
+                // the buffers were made beside it.
+                ::core::assert!(kinds.is_empty() && kinds.capacity() >= bytes.len());
+                ::core::assert!(out.is_empty() && out.capacity() > bytes.len() / 3);
+                let mut i = 0usize;
+                #structural_token
+                ::core::result::Result::Ok(())
+            }
 
             /// [`structural`] and how many modes the input ends inside,
             /// which for a lexer with none is none: what a lexer with
@@ -2123,11 +1809,6 @@ fn moded_structural_code(
     })
 }
 
-/// The `lexer!` lowering for an input with modes: the same kind ABI as
-/// the plain path (the enum, `K_*`, `KIND_COUNT`, `kind_index`,
-/// `kind_of`, the `grammar!` markers), over the runtime engine. The
-/// baked scan tier is off: its mask classification does not know the
-/// mode.
 fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream2 {
     struct Lowered<'a> {
         ws: Option<&'a Expr>,
@@ -2193,19 +1874,25 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
         });
     }
 
-    // The scan tier, when every mode has code: each mode's automaton printed by
-    // `ir_arms`, a scan of its own that returns when one of its tokens changes the mode.
+    // The scan tier, when every mode has code: each mode is a scan of its own that
+    // returns when one of its tokens changes the mode.
     let structural_code = {
         let mode_thens: Vec<Vec<bool>> = modes
             .iter()
             .map(|m| m.tokens.iter().map(|t| !matches!(t.2, Then::Stay)).collect())
             .collect();
-        parsed
+        let budget = parsed.overrides.unwrap_or(ir_arms::CODED_STATES);
+        let code = parsed
             .lowered
             .ir()
             .ok()
             .and_then(::core::result::Result::ok)
-            .and_then(|ir| moded_structural_code(&ir, &mode_thens, &transition_codes, runtime, ir_arms::CODED_STATES))
+            .and_then(|ir| moded_structural_code(&ir, &mode_thens, &transition_codes, runtime, budget));
+        if parsed.overrides.is_some() && code.is_none() {
+            return syn::Error::new(parsed.name.span(), "`#[plan]` has nothing to force: this lexer's scanner is not printed, it is lexed by its `IR`")
+                .to_compile_error();
+        }
+        code
     };
 
     let vis = &parsed.vis;
@@ -2295,13 +1982,6 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
             pub fn lexer() -> #runtime::modes::ModedLexer<char> {
                 #runtime::modes::ModedLexer::new(::std::vec![#(#mode_code),*])
                     .expect("the checks validated this at expansion")
-            }
-
-            // What a walk of a mode's tables looks for a run's end with.
-            #[allow(dead_code)]
-            #[inline]
-            fn __PARSO_HAS_ZERO(v: u64) -> bool {
-                v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080 != 0
             }
 
             #structural_code
@@ -4464,16 +4144,17 @@ mod plan_attr_tests {
         assert!(!out.contains("__PARSO_M_T") && !out.contains("IR . resume"), "{out}");
     }
 
-    /// A string's escapes are chained: after one the arm asks the next
-    /// byte itself and goes back to the body skip only for a byte that
-    /// isn't the mark.
+    /// A string's body is searched for where the state is come to: come
+    /// back to after an escape, the byte there is asked first, and come
+    /// to first it is not.
     #[test]
     fn an_escape_asks_the_next_byte_itself() {
         let out = expand(quote! {
             T { ws = [' ' '\n']; Str = '"' ([^'"' '\\'] | '\\' ['"' '\\' 'n'])* '"'; Comma = ','; Open = '['; }
         });
-        assert_eq!(out.matches("if j < bytes . len () && bytes [j] == 92u8 { continue 'esc ; } continue 'scan ;").count(), 1, "{out}");
-        assert_eq!(out.matches("j += 2 ; break 'one ;").count(), 1, "{out}");
+        // In the batch scan and in the pull core, each.
+        assert_eq!(out.matches("find_any_of").count(), 4, "{out}");
+        assert_eq!(out.matches("if ! (i < bytes . len () && :: core :: matches ! (bytes [i] , 34u8 | 92u8))").count(), 2, "{out}");
     }
 
     fn numbers(attr: TokenStream2) -> String {
@@ -4485,38 +4166,55 @@ mod plan_attr_tests {
                 Str = '"' [^'"' '\\']* '"';
                 Comma = ',';
                 Colon = ':';
+                Semi = ';';
             }
         })
     }
 
+    /// Digits a token starts with are a byte a step and those further
+    /// in are words; a search reads two words before it asks the
+    /// machine; final states of three kinds are one arm and a table.
     #[test]
-    fn the_default_keeps_byte_loops_and_two_inline_words() {
+    fn the_default_is_what_the_printer_decides() {
         let e = numbers(quote! {});
-        assert_eq!(e.matches("range_run_end").count(), 1, "words only in the optional stage");
+        assert_eq!(e.matches("range_run_end :: < 4 >").count(), 2, "words past the dot only, in each scan: {e}");
         assert!(e.contains("find_any_of :: < 2usize >"));
-        assert!(e.contains("KINDS"), "default merges single-byte arms");
+        assert!(e.contains("__T0 [__b as usize]"), "{e}");
+        assert!(!e.contains("IR . resume"), "{e}");
     }
 
+    /// A budget of states forced leaves the rest to the IR's tables.
     #[test]
-    fn forced_shapes_reach_the_emission() {
-        let e = numbers(quote! { #[plan(staged_run = head4)] });
-        assert_eq!(e.matches("range_run_end :: < 4usize >").count(), 2);
-        let e = numbers(quote! { #[plan(staged_run = bytes)] });
-        assert!(!e.contains("range_run_end"));
-        let e = numbers(quote! { #[plan(body_skip = dispatch)] });
-        assert!(e.contains("find_any_of :: < 0usize >"));
-        assert!(!e.contains("find_any_of :: < 2usize >"));
-        let e = numbers(quote! { #[plan(single_byte_arms = split)] });
-        assert!(!e.contains("KINDS"));
+    fn a_forced_budget_reaches_the_emission() {
+        let e = numbers(quote! { #[plan(states = 2)] });
+        assert!(e.contains("IR . resume (0"), "{e}");
+        assert!(!e.contains("range_run_end"), "{e}");
+        let moded = expand(quote! {
+            #[plan(states = 1)]
+            pub Moded { ws = [' ']; Open = "{" => push inner; mode inner { Word = ['a'..='z']+; Close = "}" => pop; } }
+        });
+        assert!(moded.contains("IR . resume (1usize"), "{moded}");
+    }
+
+    /// States come into at two places of a knot, which no nesting of
+    /// blocks and loops lays out, are a `match` of the place gone
+    /// round, and a start that is come back to is a loop's head; both
+    /// are code, nothing left to the tables.
+    #[test]
+    fn a_knot_is_a_match_gone_round() {
+        let e = expand(quote! { T { ws = [' ']; Pairs = 'x'? ('x' 'y')* 'z'; Dot = '.'; } });
+        assert!(e.contains("match __place {") && e.contains("continue '__k"), "{e}");
+        assert!(!e.contains("IR . resume"), "{e}");
+        let e = expand(quote! { T { ws = [' ']; Round = ('p' 'q')* 'r'; } });
+        assert!(e.contains("continue '__l1 ;") && !e.contains("IR . resume"), "{e}");
     }
 
     #[test]
     fn refusals_name_the_problem() {
         for (attr, want) in [
-            (quote! { #[plan(staged_run(7) = head4)] }, "out of range"),
-            (quote! { #[plan(staged_run = fast)] }, "takes one of"),
-            (quote! { #[plan(body_skip(1) = head1)] }, "has no sites"),
-            (quote! { #[plan(nonsense = head1)] }, "keys are"),
+            (quote! { #[plan(nonsense = 1)] }, "has one key"),
+            (quote! { #[plan(states = many)] }, "expected integer literal"),
+            (quote! { #[other(states = 1)] }, "the only attribute here"),
         ] {
             let parsed = syn::parse2::<LexerInput>(quote! {
                 #attr
@@ -4533,21 +4231,6 @@ mod plan_attr_tests {
             };
             assert!(msg.contains(want), "{want}: {msg}");
         }
-    }
-
-    #[test]
-    fn a_moded_lexer_refuses_the_attribute() {
-        let e = expand(quote! {
-            #[plan(body_skip = head1)]
-            pub Moded {
-                ws = [' '];
-                Open = "{" => push inner;
-                mode inner {
-                    Close = "}" => pop;
-                }
-            }
-        });
-        assert!(e.contains("printed from the IR"), "{e}");
     }
 }
 

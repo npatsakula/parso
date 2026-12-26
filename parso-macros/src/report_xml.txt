@@ -1,51 +1,51 @@
 lexer XmlLex
   mode main: 4 tokens; one automaton of 77 states
     emitted: the automaton as code, a state a block
-    Open        automaton               alone a byte a step, 9 states
-    TopComment  automaton               alone a run passed over by words, 37 states
-    TopPI       automaton               alone a run passed over by words, 21 states
-    DocOpen     automaton               alone a byte a step, 41 states
+    Open        alone a byte a step, 9 states
+    TopComment  alone a run passed over by words, 37 states
+    TopPI       alone a run passed over by words, 21 states
+    DocOpen     alone a byte a step, 41 states
   mode tag: 6 tokens; one automaton of 145 states
     emitted: the automaton as code, a state a block
-    Name    automaton               alone a byte a step, 9 states
-    Eq      automaton               alone a byte a step, 9 states
-    AttrDq  automaton               alone a byte a step, 65 states
-    AttrSq  automaton               alone a byte a step, 65 states
-    Enter   automaton               alone a byte a step, 9 states
-    Empty   automaton               alone a byte a step, 13 states
+    Name    alone a byte a step, 9 states
+    Eq      alone a byte a step, 9 states
+    AttrDq  alone a byte a step, 65 states
+    AttrSq  alone a byte a step, 65 states
+    Enter   alone a byte a step, 9 states
+    Empty   alone a byte a step, 13 states
   mode content: 7 tokens; one automaton of 153 states
     emitted: the automaton as code, a state a block
-    Text     automaton               alone a run passed over by words, 9 states
-    Entity   automaton               alone a byte a step, 61 states
-    Comment  automaton               alone a run passed over by words, 37 states
-    Cdata    automaton               alone a run passed over by words, 53 states
-    PI       automaton               alone a run passed over by words, 21 states
-    Child    automaton               alone a byte a step, 9 states
-    Closing  automaton               alone a byte a step, 13 states
+    Text     alone a run passed over by words, 9 states
+    Entity   alone a byte a step, 61 states
+    Comment  alone a run passed over by words, 37 states
+    Cdata    alone a run passed over by words, 53 states
+    PI       alone a run passed over by words, 21 states
+    Child    alone a byte a step, 9 states
+    Closing  alone a byte a step, 13 states
   mode close: 2 tokens; one automaton of 13 states
     emitted: the automaton as code, a state a block
-    EndName  automaton               alone a byte a step, 9 states
-    End      automaton               alone a byte a step, 9 states
+    EndName  alone a byte a step, 9 states
+    End      alone a byte a step, 9 states
   mode doc: 5 tokens; one automaton of 33 states
     emitted: the automaton as code, a state a block
-    DocText  automaton               alone a byte a step, 9 states
-    DocDq    automaton               alone a run passed over by words, 13 states
-    DocSq    automaton               alone a run passed over by words, 13 states
-    Subset   automaton               alone a byte a step, 9 states
-    DocEnd   automaton               alone a byte a step, 9 states
+    DocText  alone a byte a step, 9 states
+    DocDq    alone a run passed over by words, 13 states
+    DocSq    alone a run passed over by words, 13 states
+    Subset   alone a byte a step, 9 states
+    DocEnd   alone a byte a step, 9 states
   mode subset: 11 tokens; one automaton of 185 states
     emitted: the automaton as code, a state a block
-    SubText      automaton               alone a byte a step, 9 states
-    SubGt        automaton               alone a byte a step, 9 states
-    SubDq        automaton               alone a run passed over by words, 13 states
-    SubSq        automaton               alone a run passed over by words, 13 states
-    SubComment   automaton               alone a run passed over by words, 37 states
-    SubPI        automaton               alone a run passed over by words, 21 states
-    SubEntity    automaton               alone a byte a step, 37 states
-    SubElement   automaton               alone a byte a step, 41 states
-    SubAttlist   automaton               alone a byte a step, 41 states
-    SubNotation  automaton               alone a byte a step, 45 states
-    SubEnd       automaton               alone a byte a step, 9 states
+    SubText      alone a byte a step, 9 states
+    SubGt        alone a byte a step, 9 states
+    SubDq        alone a run passed over by words, 13 states
+    SubSq        alone a run passed over by words, 13 states
+    SubComment   alone a run passed over by words, 37 states
+    SubPI        alone a run passed over by words, 21 states
+    SubEntity    alone a byte a step, 37 states
+    SubElement   alone a byte a step, 41 states
+    SubAttlist   alone a byte a step, 41 states
+    SubNotation  alone a byte a step, 45 states
+    SubEnd       alone a byte a step, 9 states
   at run time, by the IR: 243 states, 28 passed by a way of their own, 28 final
 grammar xml_grammar
   20 nonterminals, 49 productions

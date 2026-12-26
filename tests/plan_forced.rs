@@ -1,5 +1,7 @@
-//! Scan decisions only change speed: every forced shape gives the same tokens
-//! and the same errors as the default plan, on every surface a lexer emits.
+//! How many of a lexer's states are code only changes speed: with any number
+//! forced, the rest walked by the IR's tables, the tokens and the errors are
+//! those of the default, on every surface a lexer emits. With one state coded
+//! all but a token's first byte is the tables', so the code is held to them.
 #![cfg(feature = "macros")]
 
 use parso::lex::LexError;
@@ -56,19 +58,13 @@ macro_rules! rich {
 }
 
 rich!(RichDefault);
-rich!(RichBytes, staged_run = bytes);
-rich!(RichHead4, staged_run = head4);
-rich!(RichSite0, staged_run(0) = head4);
-rich!(RichSite1, staged_run(1) = bytes);
-rich!(RichSite2, staged_run(2) = bytes, staged_run(0) = head4);
-rich!(RichSplit, single_byte_arms = split);
-rich!(RichMerged, single_byte_arms = merged);
-rich!(RichDispatch, body_skip = dispatch);
-rich!(RichBody1, body_skip = head1);
-rich!(RichBody2, body_skip = head2);
-rich!(RichBody4, body_skip = head4);
-rich!(RichAll, staged_run = head4, single_byte_arms = split, body_skip = dispatch);
-rich!(RichAll2, staged_run = bytes, body_skip = head4);
+rich!(Rich1, states = 1);
+rich!(Rich2, states = 2);
+rich!(Rich3, states = 3);
+rich!(Rich5, states = 5);
+rich!(Rich8, states = 8);
+rich!(Rich13, states = 13);
+rich!(Rich21, states = 21);
 
 /// A required run, a run in a non-ASCII-range class beside it, and a different
 /// range, so word walks meet other bounds than the digits.
@@ -87,10 +83,9 @@ macro_rules! other_ranges {
 }
 
 other_ranges!(OtherDefault);
-other_ranges!(OtherBytes, staged_run = bytes);
-other_ranges!(OtherHead4, staged_run = head4);
-other_ranges!(OtherSite, staged_run(0) = head4);
-other_ranges!(OtherSplit, single_byte_arms = split);
+other_ranges!(Other1, states = 1);
+other_ranges!(Other2, states = 2);
+other_ranges!(Other4, states = 4);
 
 /// A text run over a class of many ranges that continues through high bytes:
 /// what a structural run arm walks.
@@ -110,8 +105,9 @@ macro_rules! words {
 }
 
 words!(WordsDefault);
-words!(WordsCompares, run_test = compares);
-words!(WordsTable, run_test = table);
+words!(Words1, states = 1);
+words!(Words2, states = 2);
+words!(Words3, states = 3);
 
 /// Bodies that need an automaton: a quoted form with checked entities, and a
 /// `<`-family with comments, whose close spans several bytes.
@@ -133,9 +129,82 @@ macro_rules! markup {
 }
 
 markup!(MarkupDefault);
-markup!(MarkupWalk, dfa_skip = walk);
-markup!(MarkupNeedles, dfa_skip = needles);
-markup!(MarkupNeedlesTable, dfa_skip = needles, run_test = table);
+markup!(Markup1, states = 1);
+markup!(Markup3, states = 3);
+markup!(Markup6, states = 6);
+markup!(Markup10, states = 10);
+markup!(Markup16, states = 16);
+
+/// States no layout of blocks and loops takes whole: after the first `x`
+/// the pairs are a knot come into at two places, at an `x` and at a `y`;
+/// and a token whose start is come back to, alone in its lexer.
+macro_rules! knot {
+    ($name:ident $(, $($plan:tt)*)?) => {
+        parso::lexer! {
+            $(#[plan($($plan)*)])?
+            pub $name {
+                ws = [' '];
+                Pairs = 'x'? ('x' 'y')* 'z';
+                Dot = '.';
+            }
+        }
+    };
+}
+
+knot!(KnotDefault);
+knot!(Knot1, states = 1);
+knot!(Knot2, states = 2);
+knot!(Knot4, states = 4);
+
+macro_rules! again {
+    ($name:ident $(, $($plan:tt)*)?) => {
+        parso::lexer! {
+            $(#[plan($($plan)*)])?
+            pub $name {
+                ws = [' '];
+                Round = ('p' 'q')* 'r';
+            }
+        }
+    };
+}
+
+again!(AgainDefault);
+again!(Again1, states = 1);
+
+/// Modes: a tag's own tokens, a string that is left by its close, and a
+/// kind that changes the mode among final states that do not.
+macro_rules! moded {
+    ($name:ident $(, $($plan:tt)*)?) => {
+        parso::lexer! {
+            $(#[plan($($plan)*)])?
+            pub $name {
+                ws = [' ' '\n'];
+                Open = '<' => push tag;
+                Word = [^'<' ' ' '\n']+;
+                mode tag {
+                    ws = [' '];
+                    Name = ['a'..='z']+ ('-' ['a'..='z' '0'..='9']+)*;
+                    Eq = '=';
+                    Comma = ',';
+                    Semi = ';';
+                    Quote = '"' => push text;
+                    Close = '>' => pop;
+                    Slash = "/>" => pop;
+                }
+                mode text {
+                    Chars = [^'"' '&' '<']+;
+                    Entity = '&' ("lt" | "amp" | '#' ['0'..='9']+) ';';
+                    End = '"' => pop;
+                }
+            }
+        }
+    };
+}
+
+moded!(ModedDefault);
+moded!(Moded1, states = 1);
+moded!(Moded2, states = 2);
+moded!(Moded4, states = 4);
 
 struct Rng(u64);
 impl Rng {
@@ -339,16 +408,13 @@ fn corpus(seed: u64, token: fn(&mut Rng, &mut String), n: usize) -> Vec<String> 
 
 fn rich_variants() -> Vec<Surfaces> {
     vec![
-        surfaces!(richbytes), surfaces!(richhead4), surfaces!(richsite0),
-        surfaces!(richsite1), surfaces!(richsite2), surfaces!(richsplit),
-        surfaces!(richmerged), surfaces!(richdispatch), surfaces!(richbody1),
-        surfaces!(richbody2), surfaces!(richbody4), surfaces!(richall),
-        surfaces!(richall2),
+        surfaces!(rich1), surfaces!(rich2), surfaces!(rich3), surfaces!(rich5),
+        surfaces!(rich8), surfaces!(rich13), surfaces!(rich21),
     ]
 }
 
 #[test]
-fn every_forced_shape_matches_the_default_on_rich_tokens() {
+fn every_forced_budget_matches_the_default_on_rich_tokens() {
     let docs = corpus(0x1234_5678_9ABC_DEF1, rich_token, 300);
     let base = surfaces!(richdefault);
     let (mut ok, mut err, mut long_runs) = (0, 0, 0);
@@ -373,12 +439,12 @@ fn every_forced_shape_matches_the_default_on_rich_tokens() {
 }
 
 #[test]
-fn every_forced_shape_matches_the_default_on_other_ranges() {
+fn every_forced_budget_matches_the_default_on_other_ranges() {
     let docs = corpus(0xDEAD_BEEF_0BAD_F00D, other_token, 300);
     let base = surfaces!(otherdefault);
     let ok = docs.iter().filter(|d| (base.structural)(d).is_ok()).count();
     assert!(ok > 40 && ok < 260, "both paths: {ok} of {}", docs.len());
-    for v in [surfaces!(otherbytes), surfaces!(otherhead4), surfaces!(othersite), surfaces!(othersplit)] {
+    for v in [surfaces!(other1), surfaces!(other2), surfaces!(other4)] {
         if let Some(d) = first_divergence(&base, &v, &docs) {
             panic!("{d}");
         }
@@ -386,12 +452,12 @@ fn every_forced_shape_matches_the_default_on_other_ranges() {
 }
 
 #[test]
-fn every_forced_shape_matches_the_default_on_words() {
+fn every_forced_budget_matches_the_default_on_words() {
     let docs = corpus(0xFEED_FACE_CAFE_BEEF, word_token, 300);
     let base = surfaces!(wordsdefault);
     let ok = docs.iter().filter(|d| (base.structural)(d).is_ok()).count();
     assert!(ok > 40 && ok < 260, "both paths: {ok} of {}", docs.len());
-    for v in [surfaces!(wordscompares), surfaces!(wordstable)] {
+    for v in [surfaces!(words1), surfaces!(words2), surfaces!(words3)] {
         if let Some(d) = first_divergence(&base, &v, &docs) {
             panic!("{d}");
         }
@@ -399,12 +465,12 @@ fn every_forced_shape_matches_the_default_on_words() {
 }
 
 #[test]
-fn every_forced_shape_matches_the_default_on_markup() {
+fn every_forced_budget_matches_the_default_on_markup() {
     let docs = corpus(0xABAD_1DEA_F00D_CAFE, markup_token, 300);
     let base = surfaces!(markupdefault);
     let ok = docs.iter().filter(|d| (base.structural)(d).is_ok()).count();
     assert!(ok > 40 && ok < 260, "both paths: {ok} of {}", docs.len());
-    for v in [surfaces!(markupwalk), surfaces!(markupneedles), surfaces!(markupneedlestable)] {
+    for v in [surfaces!(markup1), surfaces!(markup3), surfaces!(markup6), surfaces!(markup10), surfaces!(markup16)] {
         if let Some(d) = first_divergence(&base, &v, &docs) {
             panic!("{d}");
         }
@@ -431,4 +497,66 @@ fn a_wrong_variant_is_caught() {
     let docs = corpus(0x1234_5678_9ABC_DEF1, rich_token, 200);
     let found = first_divergence(&base, &bad, &docs).expect("the harness must notice");
     assert!(found.contains("wrong structural"), "{found}");
+}
+
+fn pieces(seed: u64, pieces: &'static [&'static str], n: usize) -> Vec<String> {
+    let mut r = Rng(seed);
+    (0..n).map(|_| (0..r.below(14)).map(|_| pieces[r.below(pieces.len() as u64) as usize]).collect()).collect()
+}
+
+#[test]
+fn every_forced_budget_matches_the_default_on_knots() {
+    let docs = pieces(0x0DDB_A11C_0FFE_E000, &["x", "y", "z", ".", " ", "xy", "xyxy", "xxyxyz", "xyxyxyz"], 4000);
+    let base = surfaces!(knotdefault);
+    let ok = docs.iter().filter(|d| (base.structural)(d).is_ok()).count();
+    assert!(ok > 100 && ok < 3900, "both paths: {ok} of {}", docs.len());
+    let long = docs.iter().filter_map(|d| (base.structural)(d).ok()).flat_map(|(spans, _)| spans).filter(|(s, e)| e - s >= 6).count();
+    assert!(long > 20, "tokens that go round the knot: {long}");
+    for v in [surfaces!(knot1), surfaces!(knot2), surfaces!(knot4)] {
+        if let Some(d) = first_divergence(&base, &v, &docs) {
+            panic!("{d}");
+        }
+    }
+    let docs = pieces(0x5EED_5EED_5EED_5EED, &["p", "q", "r", " ", "pq", "pqr"], 2000);
+    let base = surfaces!(againdefault);
+    let ok = docs.iter().filter(|d| (base.structural)(d).is_ok()).count();
+    assert!(ok > 100 && ok < 1900, "both paths: {ok} of {}", docs.len());
+    if let Some(d) = first_divergence(&base, &surfaces!(again1), &docs) {
+        panic!("{d}");
+    }
+}
+
+/// A lexer with modes: its one surface, the scan with the modes left open,
+/// with a budget forced and by the IR's interpreter.
+#[test]
+fn every_forced_budget_matches_the_default_on_modes() {
+    type Open = Result<(Vec<(u32, u32)>, Vec<u8>, usize), String>;
+    macro_rules! open {
+        ($module:ident) => {
+            (|t: &str| $module::structural_open(t).map(|(s, depth)| (s.spans, s.kinds, depth)).map_err(|e| format!("{e:?}"))) as fn(&str) -> Open
+        };
+    }
+    let by_ir: fn(&str) -> Open = |t| {
+        modeddefault::IR
+            .spans_open(t)
+            .map(|(spans, depth)| {
+                (spans.iter().map(|s| (s.start as u32, (s.start + s.len) as u32)).collect(), spans.iter().map(|s| s.kind as u8).collect(), depth)
+            })
+            .map_err(|e| format!("{e:?}"))
+    };
+    let docs = pieces(
+        0xA5A5_5A5A_1234_4321,
+        &["<", ">", "/>", "a", "b-1", "=", ",", ";", "\"", "&lt;", "&#12;", "&", " ", "\n", "é", "word", "x y", "-", "/"],
+        6000,
+    );
+    let base = open!(modeddefault);
+    let (ok, deep) = (docs.iter().filter(|d| base(d).is_ok()).count(), docs.iter().filter(|d| matches!(base(d), Ok((_, _, depth)) if depth > 0)).count());
+    assert!(ok > 300 && ok < 5700 && deep > 100, "both paths, and inputs that end inside a mode: {ok} and {deep} of {}", docs.len());
+    for (name, other) in [("the IR", by_ir), ("1", open!(moded1)), ("2", open!(moded2)), ("4", open!(moded4))] {
+        for doc in &docs {
+            for t in truncations(doc) {
+                assert_eq!(base(t), other(t), "{name} on {t:?}");
+            }
+        }
+    }
 }

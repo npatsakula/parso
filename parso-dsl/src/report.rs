@@ -4,8 +4,8 @@
 //! their sizes, whether one token decides the grammar from the top,
 //! and where it is not LR(1), the place the construction stops at.
 //!
-//! Nothing here is measured. It is what the planner in `parso-core`
-//! decides, read back.
+//! Nothing here is measured. It is what `parso-core` makes of the
+//! description, read back.
 
 use std::fmt;
 
@@ -14,35 +14,14 @@ use parso_core::facts::TokenFacts;
 use parso_core::lr::{ExpectedTerm, Lr, Move, Refusal};
 use parso_core::nu::Certificate;
 use parso_core::re::Re;
-use parso_core::shape::{self, BodyScan, Decline, StructuralArm};
 
 use crate::grammar::{Grammar, NEXT_TIER};
 use crate::parser::{Parser, Tokens, split};
 use crate::{Error, bytes, lexer};
 
-/// How the scanner a macro emits takes a token.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scan {
-    /// Text compared.
-    Literal,
-    /// One class, as long as it lasts.
-    Run,
-    /// From its opening to its closing, the body searched for what ends it.
-    Delimited,
-    /// From its opening to its closing, the body walked by an automaton.
-    DelimitedWalked,
-    /// Runs and single characters one after another, a number.
-    Staged,
-    /// With the tokens that begin as it does, by the byte they part at.
-    Family,
-    /// By the automaton of all the tokens, a byte a step.
-    Automaton,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenReport {
     pub name: String,
-    pub emitted: Scan,
     /// At run time: whether its automaton has a state that goes round
     /// on all but a few bytes, which is passed over eight at a time.
     /// `None` where the automata were over their cap.
@@ -55,8 +34,10 @@ pub struct TokenReport {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModeReport {
     pub name: String,
-    /// Whether the emitted scanner has a shape for each token, or why not.
-    pub shapes: Result<(), Decline>,
+    /// Whether the scanner a macro emits is the mode's automaton as
+    /// code, a state a block, or why the mode is lexed by the IR's
+    /// tables and no scanner is emitted.
+    pub emitted: Result<(), String>,
     /// The states of the one automaton of all the tokens, which a lexer
     /// built at run time walks; `None` where it is over its cap and the
     /// tokens are tried one at a time.
@@ -68,10 +49,6 @@ pub struct ModeReport {
 pub struct LexerReport {
     pub name: String,
     pub modes: Vec<ModeReport>,
-    /// Whether the scanner a macro emits is each mode's automaton printed
-    /// as code, a state a block, as it is for a lexer with modes; else it
-    /// is the shapes of `modes`.
-    pub printed: bool,
     /// What a lexer built at run time runs, its IR: the states of all
     /// the modes once those that lead to no token are out, and of them
     /// the ones passed by a way of their own and the final ones; or why
@@ -136,38 +113,23 @@ pub struct Report {
     pub grammar: GrammarReport,
 }
 
-fn mode(name: &str, names: Vec<String>, regexes: &[Re<char>], ws: &[u8], facts: Option<TokenFacts>, exact: bool) -> ModeReport {
-    let firsts: Vec<[bool; 128]> = match (&facts, exact) {
-        (Some(facts), true) => facts.ascii_firsts(),
-        _ => regexes.iter().map(shape::first_ascii).collect(),
-    };
-    let arms = shape::structural_arms_explained(regexes, ws, &firsts);
+fn mode(name: &str, names: Vec<String>, facts: Option<TokenFacts>, ascii_ws: bool) -> ModeReport {
     let tokens = names
         .into_iter()
         .enumerate()
         .map(|(kind, name)| {
-            let emitted = match &arms {
-                Err(_) => Scan::Automaton,
-                // A kind no byte leads to by itself is in a family.
-                Ok((_, dispatch)) if !dispatch.contains(&(kind as u8 + 1)) => Scan::Family,
-                Ok((arms, _)) => match &arms[kind] {
-                    StructuralArm::Lit(_) => Scan::Literal,
-                    StructuralArm::Run(_) => Scan::Run,
-                    StructuralArm::Delimited(d) => match d.body {
-                        BodyScan::Plain => Scan::Delimited,
-                        BodyScan::Dfa(_) => Scan::DelimitedWalked,
-                    },
-                    StructuralArm::Staged(_) => Scan::Staged,
-                    StructuralArm::Family(_) => Scan::Family,
-                },
-            };
             let run = facts.as_ref().map(|facts| facts.runs[kind].is_some());
             let states = facts.as_ref().map(|facts| facts.tokens[kind].accepting.len());
-            TokenReport { name, emitted, run, states }
+            TokenReport { name, run, states }
         })
         .collect();
     let merged = facts.as_ref().and_then(|facts| facts.merged_automaton_data()).map(|merged| merged.accepting.len());
-    ModeReport { name: name.to_string(), shapes: arms.map(|_| ()), merged, tokens }
+    let emitted = match merged {
+        _ if !ascii_ws => Err("its whitespace is no set of ASCII bytes".to_string()),
+        None => Err("its automaton is over the cap of states".to_string()),
+        Some(_) => Ok(()),
+    };
+    ModeReport { name: name.to_string(), emitted, merged, tokens }
 }
 
 /// What a lexer over text costs; refused as the lexer is.
@@ -177,9 +139,8 @@ pub fn lexer(lexer: &lexer::Lexer) -> Result<LexerReport, Error> {
     let mut modes = Vec::new();
     if !lowered.is_moded() {
         let plain = lowered.plain()?;
-        let ws: Vec<u8> = plain.ws_chars.iter().map(|c| *c as u32 as u8).collect();
         let facts = TokenFacts::analyze(&plain.checked);
-        modes.push(mode("main", names(&lowered.modes[0]), &plain.regexes, &ws, facts, true));
+        modes.push(mode("main", names(&lowered.modes[0]), facts, plain.ws_chars.iter().all(char::is_ascii)));
     } else {
         lowered.moded()?;
         for each in &lowered.modes {
@@ -192,20 +153,16 @@ pub fn lexer(lexer: &lexer::Lexer) -> Result<LexerReport, Error> {
                 Some(ws) => TokenFacts::of_regexes(&ws.re(), &regexes),
                 None => TokenFacts::of_tokens(&regexes),
             };
-            // Whitespace past ASCII is given as it is, to be declined for.
-            let ws: Vec<u8> = chars.iter().map(|c| if c.is_ascii() { *c as u8 } else { 0x80 }).collect();
-            modes.push(mode(&each.name, names(each), &regexes, &ws, facts, false));
+            modes.push(mode(&each.name, names(each), facts, chars.iter().all(char::is_ascii)));
         }
     }
-    // A lexer with modes is scanned by its automata printed as code.
-    let printed = lowered.is_moded();
-    if printed {
-        for token in modes.iter_mut().flat_map(|mode| &mut mode.tokens) {
-            token.emitted = Scan::Automaton;
-        }
+    // A lexer with modes has a scanner of all of them or of none.
+    if let Some(why) = modes.iter().find_map(|mode| mode.emitted.clone().err()) {
+        let lexed = Err(format!("a mode's scanner is not emitted: {why}"));
+        modes.iter_mut().filter(|mode| mode.emitted.is_ok()).for_each(|mode| mode.emitted = lexed.clone());
     }
     let ir = lowered.ir()?.map(|ir| ir.census()).map_err(|e| e.to_string());
-    Ok(LexerReport { name: lowered.name.clone(), modes, printed, ir })
+    Ok(LexerReport { name: lowered.name.clone(), modes, ir })
 }
 
 /// What a lexer over bytes is made of; refused as the lexer is.
@@ -300,35 +257,6 @@ pub fn parser(parser: &Parser) -> Result<Report, Error> {
     Ok(Report { lexer, bytes, grammar: grammar(&halves.grammar, &halves.spelling)? })
 }
 
-impl fmt::Display for Scan {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Scan::Literal => "literal",
-            Scan::Run => "run",
-            Scan::Delimited => "delimited",
-            Scan::DelimitedWalked => "delimited, body walked",
-            Scan::Staged => "staged",
-            Scan::Family => "family",
-            Scan::Automaton => "automaton",
-        })
-    }
-}
-
-fn decline(why: &Decline, tokens: &[TokenReport]) -> String {
-    let name = |kind: &usize| format!("`{}`", tokens[*kind].name);
-    let names = |kinds: &[usize]| kinds.iter().map(name).collect::<Vec<_>>().join(", ");
-    match why {
-        Decline::Tokens(n) => format!("{n} tokens are more than the 254 a byte of dispatch names"),
-        Decline::Whitespace => "its whitespace is not ASCII".to_string(),
-        Decline::Shape(kind) => format!("{} is no literal, run, delimited or staged shape", name(kind)),
-        Decline::NotAscii(kind) => format!("the shape of {} has a character past ASCII", name(kind)),
-        Decline::High(kinds) => format!("{} each go on over bytes past ASCII", names(kinds)),
-        Decline::Shared { byte, kinds } => {
-            format!("{} begin with {:?} and share no prefix a family is made of", names(kinds), *byte as char)
-        }
-    }
-}
-
 impl fmt::Display for LexerReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "lexer {}", self.name)?;
@@ -338,10 +266,9 @@ impl fmt::Display for LexerReport {
                 None => "its automaton over the cap".to_string(),
             };
             writeln!(f, "  mode {}: {} tokens; {merged}", mode.name, mode.tokens.len())?;
-            match &mode.shapes {
-                _ if self.printed => writeln!(f, "    emitted: the automaton as code, a state a block")?,
-                Ok(()) => writeln!(f, "    emitted: a shape a token, by its first byte")?,
-                Err(why) => writeln!(f, "    emitted: the automaton, since {}", decline(why, &mode.tokens))?,
+            match &mode.emitted {
+                Ok(()) => writeln!(f, "    emitted: the automaton as code, a state a block")?,
+                Err(why) => writeln!(f, "    emitted: no scanner, the IR's tables walked: {why}")?,
             }
             let width = mode.tokens.iter().map(|token| token.name.chars().count()).max().unwrap_or(0);
             for token in &mode.tokens {
@@ -351,7 +278,7 @@ impl fmt::Display for LexerReport {
                     None => "not analysed",
                 };
                 let states = token.states.map_or(String::new(), |states| format!(", {states} states"));
-                writeln!(f, "    {:width$}  {:22}  alone {run}{states}", token.name, token.emitted.to_string())?;
+                writeln!(f, "    {:width$}  alone {run}{states}", token.name)?;
             }
         }
         match &self.ir {

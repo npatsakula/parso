@@ -1,86 +1,86 @@
 lexer Token
   mode main: 56 tokens; one automaton of 429 states
     emitted: the automaton as code, a state a block
-    Colon       automaton               alone a byte a step, 9 states
-    At          automaton               alone a byte a step, 9 states
-    Assert      automaton               alone a byte a step, 29 states
-    Semi        automaton               alone a byte a step, 9 states
-    With        automaton               alone a byte a step, 21 states
-    Let         automaton               alone a byte a step, 17 states
-    In          automaton               alone a byte a step, 13 states
-    If          automaton               alone a byte a step, 13 states
-    Then        automaton               alone a byte a step, 21 states
-    Else        automaton               alone a byte a step, 21 states
-    PipeGt      automaton               alone a byte a step, 13 states
-    LtPipe      automaton               alone a byte a step, 13 states
-    MinusGt     automaton               alone a byte a step, 13 states
-    PipePipe    automaton               alone a byte a step, 13 states
-    AmpAmp      automaton               alone a byte a step, 13 states
-    EqEq        automaton               alone a byte a step, 13 states
-    BangEq      automaton               alone a byte a step, 13 states
-    Lt          automaton               alone a byte a step, 9 states
-    LtEq        automaton               alone a byte a step, 13 states
-    Gt          automaton               alone a byte a step, 9 states
-    GtEq        automaton               alone a byte a step, 13 states
-    SlashSlash  automaton               alone a byte a step, 13 states
-    Bang        automaton               alone a byte a step, 9 states
-    Plus        automaton               alone a byte a step, 9 states
-    Minus       automaton               alone a byte a step, 9 states
-    Star        automaton               alone a byte a step, 9 states
-    Slash       automaton               alone a byte a step, 9 states
-    PlusPlus    automaton               alone a byte a step, 13 states
-    Question    automaton               alone a byte a step, 9 states
-    Dot         automaton               alone a byte a step, 9 states
-    Or          automaton               alone a byte a step, 13 states
-    LParen      automaton               alone a byte a step, 9 states
-    RParen      automaton               alone a byte a step, 9 states
-    Rec         automaton               alone a byte a step, 17 states
-    LBracket    automaton               alone a byte a step, 9 states
-    RBracket    automaton               alone a byte a step, 9 states
-    DotDotDot   automaton               alone a byte a step, 17 states
-    Comma       automaton               alone a byte a step, 9 states
-    Eq          automaton               alone a byte a step, 9 states
-    Inherit     automaton               alone a byte a step, 33 states
-    Id          automaton               alone a byte a step, 105 states
-    Int         automaton               alone a byte a step, 9 states
-    Float       automaton               alone a byte a step, 33 states
-    Path        automaton               alone a byte a step, 13 states
-    Home        automaton               alone a byte a step, 17 states
-    Slashed     automaton               alone a byte a step, 25 states
-    Search      automaton               alone a byte a step, 17 states
-    Uri         automaton               alone a byte a step, 17 states
-    PathOpen    automaton               alone a byte a step, 25 states
-    Open        automaton               alone a byte a step, 9 states
-    Close       automaton               alone a byte a step, 9 states
-    Splice      automaton               alone a byte a step, 13 states
-    Quote       automaton               alone a byte a step, 9 states
-    Quotes      automaton               alone a byte a step, 13 states
-    Hash        automaton               alone a byte a step, 9 states
-    Block       automaton               alone a run passed over by words, 21 states
+    Colon       alone a byte a step, 9 states
+    At          alone a byte a step, 9 states
+    Assert      alone a byte a step, 29 states
+    Semi        alone a byte a step, 9 states
+    With        alone a byte a step, 21 states
+    Let         alone a byte a step, 17 states
+    In          alone a byte a step, 13 states
+    If          alone a byte a step, 13 states
+    Then        alone a byte a step, 21 states
+    Else        alone a byte a step, 21 states
+    PipeGt      alone a byte a step, 13 states
+    LtPipe      alone a byte a step, 13 states
+    MinusGt     alone a byte a step, 13 states
+    PipePipe    alone a byte a step, 13 states
+    AmpAmp      alone a byte a step, 13 states
+    EqEq        alone a byte a step, 13 states
+    BangEq      alone a byte a step, 13 states
+    Lt          alone a byte a step, 9 states
+    LtEq        alone a byte a step, 13 states
+    Gt          alone a byte a step, 9 states
+    GtEq        alone a byte a step, 13 states
+    SlashSlash  alone a byte a step, 13 states
+    Bang        alone a byte a step, 9 states
+    Plus        alone a byte a step, 9 states
+    Minus       alone a byte a step, 9 states
+    Star        alone a byte a step, 9 states
+    Slash       alone a byte a step, 9 states
+    PlusPlus    alone a byte a step, 13 states
+    Question    alone a byte a step, 9 states
+    Dot         alone a byte a step, 9 states
+    Or          alone a byte a step, 13 states
+    LParen      alone a byte a step, 9 states
+    RParen      alone a byte a step, 9 states
+    Rec         alone a byte a step, 17 states
+    LBracket    alone a byte a step, 9 states
+    RBracket    alone a byte a step, 9 states
+    DotDotDot   alone a byte a step, 17 states
+    Comma       alone a byte a step, 9 states
+    Eq          alone a byte a step, 9 states
+    Inherit     alone a byte a step, 33 states
+    Id          alone a byte a step, 105 states
+    Int         alone a byte a step, 9 states
+    Float       alone a byte a step, 33 states
+    Path        alone a byte a step, 13 states
+    Home        alone a byte a step, 17 states
+    Slashed     alone a byte a step, 25 states
+    Search      alone a byte a step, 17 states
+    Uri         alone a byte a step, 17 states
+    PathOpen    alone a byte a step, 25 states
+    Open        alone a byte a step, 9 states
+    Close       alone a byte a step, 9 states
+    Splice      alone a byte a step, 13 states
+    Quote       alone a byte a step, 9 states
+    Quotes      alone a byte a step, 13 states
+    Hash        alone a byte a step, 9 states
+    Block       alone a run passed over by words, 21 states
   mode text: 6 tokens; one automaton of 33 states
     emitted: the automaton as code, a state a block
-    Chars     automaton               alone a run passed over by words, 9 states
-    Escape    automaton               alone a byte a step, 13 states
-    Dollar    automaton               alone a byte a step, 9 states
-    Dollars   automaton               alone a byte a step, 13 states
-    Interp    automaton               alone a byte a step, 13 states
-    EndQuote  automaton               alone a byte a step, 9 states
+    Chars     alone a run passed over by words, 9 states
+    Escape    alone a byte a step, 13 states
+    Dollar    alone a byte a step, 9 states
+    Dollars   alone a byte a step, 13 states
+    Interp    alone a byte a step, 13 states
+    EndQuote  alone a byte a step, 9 states
   mode lines: 10 tokens; one automaton of 49 states
     emitted: the automaton as code, a state a block
-    LChars      automaton               alone a run passed over by words, 9 states
-    LQuote      automaton               alone a byte a step, 9 states
-    LQuoted     automaton               alone a byte a step, 13 states
-    LDollar     automaton               alone a byte a step, 9 states
-    LDollars    automaton               alone a byte a step, 13 states
-    LTwo        automaton               alone a byte a step, 17 states
-    LEscDollar  automaton               alone a byte a step, 17 states
-    LEscape     automaton               alone a byte a step, 21 states
-    LInterp     automaton               alone a byte a step, 13 states
-    EndQuotes   automaton               alone a byte a step, 13 states
+    LChars      alone a run passed over by words, 9 states
+    LQuote      alone a byte a step, 9 states
+    LQuoted     alone a byte a step, 13 states
+    LDollar     alone a byte a step, 9 states
+    LDollars    alone a byte a step, 13 states
+    LTwo        alone a byte a step, 17 states
+    LEscDollar  alone a byte a step, 17 states
+    LEscape     alone a byte a step, 21 states
+    LInterp     alone a byte a step, 13 states
+    EndQuotes   alone a byte a step, 13 states
   mode comment: 2 tokens; one automaton of 13 states
     emitted: the automaton as code, a state a block
-    Words    automaton               alone a run passed over by words, 9 states
-    EndLine  automaton               alone a byte a step, 9 states
+    Words    alone a run passed over by words, 9 states
+    EndLine  alone a byte a step, 9 states
   at run time, by the IR: 169 states, 19 passed by a way of their own, 39 final
 grammar grammar
   38 nonterminals, 117 productions

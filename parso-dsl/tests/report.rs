@@ -1,7 +1,6 @@
 //! What a description costs, said from the description alone.
 
-use parso_core::shape::Decline;
-use parso_dsl::report::{self, Scan};
+use parso_dsl::report;
 use parso_dsl::text;
 
 /// A parser's report: its tokens by how they are scanned, the tables'
@@ -26,21 +25,9 @@ fn a_parser_is_explained() {
     let report = report::parser(&parser).unwrap();
     let lexer = report.lexer.as_ref().unwrap();
     assert_eq!(lexer.modes.len(), 1);
-    assert_eq!(lexer.modes[0].shapes, Ok(()));
-    let scans: Vec<(&str, Scan)> = lexer.modes[0].tokens.iter().map(|token| (token.name.as_str(), token.emitted)).collect();
-    assert_eq!(
-        scans,
-        [
-            ("Plus", Scan::Literal),
-            ("Minus", Scan::Literal),
-            ("Star", Scan::Literal),
-            ("LParen", Scan::Literal),
-            ("RParen", Scan::Literal),
-            ("Num", Scan::Staged),
-            ("Id", Scan::Staged),
-            ("Str", Scan::Delimited)
-        ]
-    );
+    assert_eq!(lexer.modes[0].emitted, Ok(()));
+    let names: Vec<&str> = lexer.modes[0].tokens.iter().map(|token| token.name.as_str()).collect();
+    assert_eq!(names, ["Plus", "Minus", "Star", "LParen", "RParen", "Num", "Id", "Str"]);
     // A string's body and a name are states that go round, passed over by words.
     assert_eq!(lexer.modes[0].tokens[7].run, Some(true));
     assert_eq!(lexer.modes[0].tokens[0].run, Some(false));
@@ -51,34 +38,30 @@ fn a_parser_is_explained() {
     assert_eq!(report.grammar.certificate.as_deref(), Ok("unambiguous, being LR(1); parsed in one pass"));
     let said = report.to_string();
     assert!(said.starts_with("lexer Token\n  mode main: 8 tokens; one automaton of "), "{said}");
-    assert!(said.contains("    emitted: a shape a token, by its first byte\n"), "{said}");
+    assert!(said.contains("    emitted: the automaton as code, a state a block\n"), "{said}");
     assert!(said.contains("\n  one token does not decide from the top, at expr, expr$lvl1, expr$lvl2: parsed by the tables\n"), "{said}");
 }
 
-/// Why a lexer is not scanned by shapes is said by its tokens' names.
+/// Tokens of any form have a scanner, their automaton as code; a lexer
+/// whose whitespace is no set of ASCII bytes has none, in any mode, and
+/// says so.
 #[test]
-fn a_lexer_with_no_shapes_says_which_token() {
-    // Pairs of letters over and over: no run, no stages, nothing delimited.
-    let odd = text::lexer("L { ws = ' '; Odd = ('a' 'b' | 'c' 'd')+ 'x'; Dot = '.'; }").unwrap();
+fn a_lexer_says_whether_its_scanner_is_emitted() {
+    // Pairs of letters over and over, and two tokens that begin alike.
+    let odd = text::lexer("L { ws = ' '; Odd = ('a' 'b' | 'c' 'd')+ 'x'; Reg = 'r' ['0'..='9']+; Ret = \"ret\"; }").unwrap();
     let report = report::lexer(&odd).unwrap();
-    assert_eq!(report.modes[0].shapes, Err(Decline::Shape(0)));
-    assert!(report.modes[0].tokens.iter().all(|token| token.emitted == Scan::Automaton));
-    assert!(report.to_string().contains("emitted: the automaton, since `Odd` is no literal, run, delimited or staged shape"), "{report}");
+    assert_eq!(report.modes[0].emitted, Ok(()));
+    assert!(report.to_string().contains("emitted: the automaton as code, a state a block"), "{report}");
 
-    // A number and a word that begin with one letter, told apart only after it.
-    let shared = text::lexer("L { ws = ' '; Reg = 'r' ['0'..='9']+; Ret = \"ret\"; }").unwrap();
-    let report = report::lexer(&shared).unwrap();
-    assert!(matches!(&report.modes[0].shapes, Err(Decline::Shared { kinds, .. }) if kinds == &[0, 1]), "{:?}", report.modes[0].shapes);
-
-    // A lexer with modes has shapes in all of them or in none.
     let moded = text::lexer(
         "L { ws = ' '; Open = '<' => push tag; Word = ['a'..='z']+;
-             mode tag { Odd = ('a' 'b' | 'c' 'd')+ 'x'; Close = '>' => pop; } }",
+             mode tag { ws = '\u{a0}'; Name = ['a'..='z']+; Close = '>' => pop; } }",
     )
     .unwrap();
     let report = report::lexer(&moded).unwrap();
-    assert_eq!((report.modes[0].shapes.clone(), report.modes[1].shapes.clone()), (Ok(()), Err(Decline::Shape(0))));
-    assert!(report.modes.iter().flat_map(|mode| &mode.tokens).all(|token| token.emitted == Scan::Automaton));
+    assert_eq!(report.modes[1].emitted, Err("its whitespace is no set of ASCII bytes".to_string()));
+    assert_eq!(report.modes[0].emitted, Err("a mode's scanner is not emitted: its whitespace is no set of ASCII bytes".to_string()));
+    assert!(report.to_string().contains("emitted: no scanner, the IR's tables walked: its whitespace is no set of ASCII bytes"), "{report}");
 }
 
 /// A grammar that is not LR(1) says where the construction stops: what

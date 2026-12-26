@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rung 3's screen: one forced decision at a time against the default.
+"""A screen: one forced decision at a time against the default.
 
 Each variant is built with `#[plan(...)]` patched into one format's lexer, then
 relinked with K shuffled function orders, and all binaries are timed in shuffled
@@ -21,13 +21,12 @@ CORPORA = os.path.join(ROOT, "parso-plan-lab", "corpora")
 LEXERS = {
     "json": ("parso-json/src/grammar.rs", "    pub JsonToken {\n"),
 }
-BODY = [("body-dispatch", "dispatch"), ("body-head1", "head1"), ("body-head4", "head4")]
+# What `#[plan]` forces since the scanners are printed from the IR: how many
+# states of a mode are code, the rest walked by the tables. The shapes it forced
+# before, a run's walk, a body's skip, the single-byte arms, are the printer's own
+# constants now, `parso-macros/src/ir_arms.rs`, and are screened by changing them.
 VARIANTS = [("default", None, "")]
-VARIANTS += [(f"digits-{w}", "json", f"staged_run = {w}") for w in ["bytes", "head4"]]
-VARIANTS += [(f"digits-site{i}-{w}", "json", f"staged_run({i}) = {w}") for i, w in [(0, "head4"), (1, "bytes"), (2, "bytes")]]
-VARIANTS += [(f"{g}-arms-split", g, "single_byte_arms = split") for g in LEXERS]
-# XML's lexer has modes, and `#[plan]` refuses a moded lexer, so only JSON is screened.
-VARIANTS += [(f"json-{n}", "json", f"body_skip = {v}") for n, v in BODY]
+VARIANTS += [(f"{g}-states-{n}", g, f"states = {n}") for g in LEXERS for n in [1, 4, 16]]
 if os.environ.get("SCREEN_ONLY"):
     wanted = os.environ["SCREEN_ONLY"].split(",")
     VARIANTS = [v for v in VARIANTS if v[0] == "default" or v[0] in wanted]

@@ -1,12 +1,6 @@
 //! A scanner printed from a mode's automaton: `parso_core::ir`'s rows
-//! and ways as Rust, which is what `lexer!` emits for each mode of a
-//! lexer with modes, XML's, TOML's and Nix's among them. A lexer of one
-//! mode keeps the planner's shapes, `arms.rs`: printed from its IR too,
-//! JSON's scanner took fewer instructions and no more cycles, yet the
-//! `tree` lab bin read three JSON documents 4% to 7% slower in three
-//! screens and the cause was not found, so that family was not moved
-//! (BENCHMARKS.md, "XML's, TOML's and Nix's scanners printed from their
-//! IR"; the rewrite of both is on the branch `scanner-from-ir`).
+//! and ways as Rust, which is what `lexer!` emits where it emitted the
+//! planner's shapes.
 //!
 //! A state is a block of code, entered with the byte that leads to it
 //! read: its way, where it has one, then a `match` of the next byte by

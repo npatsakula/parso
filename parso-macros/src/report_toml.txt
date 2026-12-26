@@ -1,57 +1,57 @@
 lexer TomlLex
   mode main: 13 tokens; one automaton of 105 states
     emitted: the automaton as code, a state a block
-    Newline    automaton               alone a byte a step, 13 states
-    Hash       automaton               alone a byte a step, 9 states
-    Bare       automaton               alone a byte a step, 9 states
-    Quoted     automaton               alone a byte a step, 49 states
-    Literal    automaton               alone a byte a step, 13 states
-    Dot        automaton               alone a byte a step, 9 states
-    Eq         automaton               alone a byte a step, 9 states
-    Header     automaton               alone a byte a step, 9 states
-    Tables     automaton               alone a byte a step, 13 states
-    Close      automaton               alone a byte a step, 9 states
-    Closes     automaton               alone a byte a step, 13 states
-    Comma      automaton               alone a byte a step, 9 states
-    EndInline  automaton               alone a byte a step, 9 states
+    Newline    alone a byte a step, 13 states
+    Hash       alone a byte a step, 9 states
+    Bare       alone a byte a step, 9 states
+    Quoted     alone a byte a step, 49 states
+    Literal    alone a byte a step, 13 states
+    Dot        alone a byte a step, 9 states
+    Eq         alone a byte a step, 9 states
+    Header     alone a byte a step, 9 states
+    Tables     alone a byte a step, 13 states
+    Close      alone a byte a step, 9 states
+    Closes     alone a byte a step, 13 states
+    Comma      alone a byte a step, 9 states
+    EndInline  alone a byte a step, 9 states
   mode value: 13 tokens; one automaton of 445 states
     emitted: the automaton as code, a state a block
-    Pad       automaton               alone a byte a step, 9 states
-    Str       automaton               alone a byte a step, 49 states
-    MlStr     automaton               alone a byte a step, 81 states
-    LitStr    automaton               alone a byte a step, 13 states
-    MlLitStr  automaton               alone a byte a step, 41 states
-    Int       automaton               alone a byte a step, 49 states
-    Float     automaton               alone a byte a step, 61 states
-    Bool      automaton               alone a byte a step, 33 states
-    DateTime  automaton               alone a byte a step, 113 states
-    Date      automaton               alone a byte a step, 45 states
-    Time      automaton               alone a byte a step, 45 states
-    Array     automaton               alone a byte a step, 9 states
-    Inline    automaton               alone a byte a step, 9 states
+    Pad       alone a byte a step, 9 states
+    Str       alone a byte a step, 49 states
+    MlStr     alone a byte a step, 81 states
+    LitStr    alone a byte a step, 13 states
+    MlLitStr  alone a byte a step, 41 states
+    Int       alone a byte a step, 49 states
+    Float     alone a byte a step, 61 states
+    Bool      alone a byte a step, 33 states
+    DateTime  alone a byte a step, 113 states
+    Date      alone a byte a step, 45 states
+    Time      alone a byte a step, 45 states
+    Array     alone a byte a step, 9 states
+    Inline    alone a byte a step, 9 states
   mode array: 17 tokens; one automaton of 493 states
     emitted: the automaton as code, a state a block
-    Line       automaton               alone a byte a step, 13 states
-    Note       automaton               alone a byte a step, 17 states
-    AStr       automaton               alone a byte a step, 49 states
-    AMlStr     automaton               alone a byte a step, 81 states
-    ALitStr    automaton               alone a byte a step, 13 states
-    AMlLitStr  automaton               alone a byte a step, 41 states
-    AInt       automaton               alone a byte a step, 49 states
-    AFloat     automaton               alone a byte a step, 61 states
-    ABool      automaton               alone a byte a step, 33 states
-    ADateTime  automaton               alone a byte a step, 113 states
-    ADate      automaton               alone a byte a step, 45 states
-    ATime      automaton               alone a byte a step, 45 states
-    AZoned     automaton               alone a byte a step, 69 states
-    Nested     automaton               alone a byte a step, 9 states
-    Table      automaton               alone a byte a step, 9 states
-    Sep        automaton               alone a byte a step, 9 states
-    End        automaton               alone a byte a step, 9 states
+    Line       alone a byte a step, 13 states
+    Note       alone a byte a step, 17 states
+    AStr       alone a byte a step, 49 states
+    AMlStr     alone a byte a step, 81 states
+    ALitStr    alone a byte a step, 13 states
+    AMlLitStr  alone a byte a step, 41 states
+    AInt       alone a byte a step, 49 states
+    AFloat     alone a byte a step, 61 states
+    ABool      alone a byte a step, 33 states
+    ADateTime  alone a byte a step, 113 states
+    ADate      alone a byte a step, 45 states
+    ATime      alone a byte a step, 45 states
+    AZoned     alone a byte a step, 69 states
+    Nested     alone a byte a step, 9 states
+    Table      alone a byte a step, 9 states
+    Sep        alone a byte a step, 9 states
+    End        alone a byte a step, 9 states
   mode comment: 2 tokens; one automaton of 17 states
     emitted: the automaton as code, a state a block
-    Text     automaton               alone a byte a step, 9 states
-    EndNote  automaton               alone a byte a step, 13 states
+    Text     alone a byte a step, 9 states
+    EndNote  alone a byte a step, 13 states
   at run time, by the IR: 339 states, 32 passed by a way of their own, 34 final
 grammar toml_grammar
   27 nonterminals, 72 productions

@@ -126,7 +126,7 @@ stay ahead on the files where they were ahead.
 
 - `MaskSource` is gone, and the pull tier is the byte engine rather than emitted code.
 - A moded lexer has no emitted `lex` or `Scanner`, only `structural`.
-- `#[plan]` is still refused on a moded lexer, so `screen.py` can't force XML shapes; and since November 2026 there are none to force: each mode's scanner is its automaton printed from the IR (`parso-macros/src/ir_arms.rs`, docs/runtime.md).
+- `#[plan]` was refused on a moded lexer when this was written; since the scanners are printed from the IR it forces, of any lexer, how many states are code (`#[plan(states = N)]`), and there are no shapes to force.
 - The regex-automata calibration rows are gone, because one regex can't express modes.
 
 **Found on the way.**

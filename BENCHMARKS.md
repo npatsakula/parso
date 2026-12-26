@@ -3933,7 +3933,7 @@ the places nested so that every jump is a `break` or a `continue`. It was the
 planner's shapes, a literal, a run, a delimited body or a family a token, and where a
 mode had a token of no shape, a number or a date beside another, the merged automaton
 walked from its tables a byte at a time, which is what TOML and Nix had in every mode.
-A lexer of one mode, JSON's, keeps the shapes; see below.
+A lexer of one mode, JSON's, kept the shapes for a commit; see below.
 
 Bin `accel`, the emitted scanner, a byte of the document; instructions the least of 3
 passes, cycles on a performance core of 7, the base in two runs, on a machine with
@@ -3985,10 +3985,10 @@ sixty-four it is at 2.10 and 2.05, 2.10 and 2.02, 2.07 and 2.08, 2.11 and 2.12 c
 unmoved. Nix's expansion has no such run near a token's start and is the same at
 each.
 
-The lexer of one mode, an anti-result. Printed the same way, JSON's scanner took 1% to
-10% fewer instructions, `numbers.json` `scan` +28% and `canada.json` +7% to +11% in the
-screens, and the `counters` bin had its user-mode cycles a token level or under the
-shapes' on all fourteen documents, `github_events.json` 17.1 and 16.6 to 16.7 and
+The lexer of one mode, first an anti-result. Printed the same way, JSON's scanner took
+1% to 10% fewer instructions, `numbers.json` `scan` +28% and `canada.json` +7% to +11%
+in the screens, and the `counters` bin had its user-mode cycles a token level or under
+the shapes' on all fourteen documents, `github_events.json` 17.1 and 16.6 to 16.7 and
 16.7, `twitter.json` 14.6 and 14.7 to 14.8 and 14.7. But `ab.py 0742226 . --bin tree`
 had the stage `scan` slower past its spread in three runs: `github_events.json` -4.8%,
 -6.8% and -5.1%, `twitter.json` -4.0% to -7.1%, `citm_catalog.json` -4.3% in one, and
@@ -3997,6 +3997,45 @@ the stages after it by as much; with the two binaries held to a performance core
 3,521 to 3,276, again; with every function aligned to 64 bytes, still 5% under. The
 `typed` bin times the same call, `jsontoken::structural`, and had `twitter.json` +1.5%.
 The wrappers that allocate the buffers are the same text; the token pushed before its
-span, as the shapes do, changed nothing. The cause was not found, so the lexer of one
-mode keeps the shapes, and the rewrite of both, with these figures, is on the branch
-`scanner-from-ir`, 38ff60a and ec6ccd0.
+span, as the shapes do, changed nothing. So JSON kept the shapes for a commit.
+
+## JSON's scanner printed from its IR too, and `arms.rs` gone (2026-11-16, M4 Max, parso-plan-lab)
+
+What the `tree` rows were. The `tree` bin has its own copy of JSON's lexer and calls only
+`structural`, never `structural_into`, so the compiler inlined the scanner's loop,
+`structural_from`, into `structural` there, where in parso-json, with two callers, it is
+a function of its own. The shapes' scanner inlined in the `tree` bin is faster than the
+same scanner anywhere else: `scan` MB/s by the median of 31 passes, `twitter.json` 3,246
+to 3,469 in `tree` and 2,964 to 3,053 in a probe bin with the same lexer inlined into a
+closure, `github_events.json` 3,740 to 3,898 and 3,458 to 3,585; the `typed` bin, the
+loop out of line, 3,216 and 3,648 in its screen. The printed scanner is 3,196 to 3,291
+and 3,513 to 3,713 in `tree`, 3,238 to 3,245 and 3,319 to 3,481 in the probe, 3,217 and
+3,665 in `typed`: the same in each. Instructions in `tree`, a byte, the shapes and the
+printed: `github_events.json` 5.80 and 5.86, `twitter.json` 6.79 and 6.73,
+`citm_catalog.json` 8.44 and 8.31, `canada.json` 10.59 and 10.37; cycles on a
+performance core 1.06 and 1.12 to 1.14, 1.19 and 1.22, 1.37 and 1.43, 1.40 and 1.27.
+So the shapes had one placement in one binary that the printed code does not reach, with
+fewer instructions, and that the shapes reach nowhere else. Not explained further: the
+two codes' blocks differ throughout, and no single difference was found that moves it.
+
+What is done: `structural_from` is `#[inline(never)]` in every expansion, so a lexer's
+scanner is one code whichever wrappers a crate calls; JSON is printed by
+`parso-macros/src/ir_arms.rs` as the lexers with modes are; `arms.rs`, 1,347 lines, is
+deleted, and with it `report`'s `Scan` and the shapes' gate (`ModeReport::emitted` says
+whether a scanner is emitted, `LexerReport::printed` is gone); `#[plan(states = N)]` is
+what `#[plan]` forces. The planner stays in `parso-core`, read by the macro only for a
+delimited token's `ESCAPE_NEEDLES`.
+
+`ab.py 66efffe . --bin typed`, the JSON rows and the binary formats beside them: none
+slower past its spread; `numbers.json` `scan` +27.7% and `typed` +9.0%, `canada.json`
+`scan` +7.6%, `twitterescaped.json` `scan` +6.9% and `typed` +4.2%, `twitter.json` and
+`github_events.json` level, `citm_catalog.json` -2.9% inside a spread of 6.4%. `--bin
+tree`, which stays the anti-result above: `numbers.json` `scan` +28.1%, `canada.json`
++9.9%, `mesh.json` +6.2%, and `twitter.json` -7.7%, `github_events.json` -5.2%,
+`citm_catalog.json` -4.4%, past spreads of 1.4% to 2.7%, the stage `typed` -3.7%, -2.0%
+and -1.7%.
+
+Tried and not kept: the kinds of a row's punctuation as an arm each with its constant,
+`FINALS_BY_TABLE` past any row, `twitter.json` 1.29 cycles a byte for 1.22; tokens
+gathered sixty-four at a time in arrays on the stack and appended, `twitter.json` `scan`
+3,000 MB/s for 3,200, every document slower.
