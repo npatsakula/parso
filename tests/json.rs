@@ -210,3 +210,26 @@ fn nesting_limit_guards_untrusted_input() {
     let generous = parso::json::Json::with_max_depth(300).unwrap();
     assert!(generous.parse::<serde_json::Value>(&deep).is_ok());
 }
+
+#[test]
+fn borrowed_fields_parse_zero_copy() {
+    // The one allocation bucket the engine doesn't require: owned
+    // `String` fields are the target type's choice. `&'de str` fields
+    // borrow straight from the input when escape-free (and this
+    // document is), so a record with three strings allocates nothing.
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct Borrowed<'a> {
+        name: &'a str,
+        a: &'a str,
+        b: &'a str,
+    }
+
+    let doc = r#"[{"name":"user1","a":"x","b":"y"}]"#;
+    let json = json();
+    let v: Vec<Borrowed<'_>> = json.parse(doc).unwrap();
+    // Point into the input: zero-copy.
+    assert!(v[0].name.as_ptr() >= doc.as_ptr(), "borrowed from input");
+    assert!(v[0].name.as_ptr() < doc.as_ptr().wrapping_add(doc.len()), "borrowed from input");
+    assert_eq!(v[0].name, "user1");
+}
