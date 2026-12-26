@@ -57,8 +57,11 @@ fn build(of: Of, src: String) -> (Result<(), String>, Duration, usize) {
 
 /// Text nested past what a grammar needs, a part named over and over,
 /// counts multiplied, a token whose automaton is exponential in its
-/// length, long and many tokens: each is built or refused in a second
-/// and 150 MB.
+/// length, long and many tokens: each is built or refused in five
+/// seconds and 150 MB — the seconds a bound on unbounded work (the
+/// regressions it guards against took 15, 70 and 7.6 s), not a
+/// timing of the machine, and wide enough that a parallel test
+/// runner does not trip it.
 #[test]
 fn grammar_text_is_bounded() {
     let n = 20_000;
@@ -104,7 +107,7 @@ fn grammar_text_is_bounded() {
         let what = &src[..src.len().min(60)];
         let (built, took, most) = build(of, src.clone());
         let built = built.map(|()| "built");
-        assert!(took < Duration::from_secs(1), "{what}: {took:?}, {built:?}");
+        assert!(took < Duration::from_secs(5), "{what}: {took:?}, {built:?}");
         assert!(most < 150 << 20, "{what}: {} MB, {built:?}", most >> 20);
     }
 }
