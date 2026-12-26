@@ -33,6 +33,25 @@ Every expansion carries its own text, `pub const DSL: &str`, so a parser
 a crate was compiled with is had at run time by
 `text::parser(parso_nix::grammar::nix::DSL)`.
 
+## A description in a file
+
+The same text may be a file of its own, which the macros read:
+
+```rust
+parso::parser!(pub file = "src/calc.parso");   // pub mod calc { … }
+parso::lexer!(file = "src/words.lexer");
+parso::grammar!(file = "src/lists.grammar");
+```
+
+The path is from the crate's `CARGO_MANIFEST_DIR`, and the file holds
+what the braces would, `calc { … }`, comments and all; the visibility is
+written before `file` as it is before a name. The expansion is the one
+the braces have, and `include_str!`s the file, so cargo builds again
+when it changes. A span cannot point into another file: where the
+description is refused, the refusal is said at the macro as
+`src/calc.parso:8:19: …` with the drawing over the file's text that
+`parso check` prints (below), `parso-dsl` refusing it as the macro does.
+
 | | |
 |---|---|
 | `print::parser` | the text a description would be written as; it reads back equal |
@@ -71,6 +90,54 @@ A `Tree` has no types to give, so a node is known by names: `rule` and
 a group and `sep` hold are children of the production they are written
 in. Text a rule says, `"+"`, is no child. `events` is the tree as enter,
 token, leave. `lex` is the tokens alone, and `tape` the reductions.
+
+### A compiled parser's handle
+
+A `parser!` in a crate that sees `parso::dsl` (the facade, or
+`parso-dsl` as a dependency) has `handle()`, the parser as a handle:
+
+```rust
+let handle: &'static Handle = calc::handle();
+```
+
+It is made of what the macro baked, the description's `DSL`, the
+lexer's `IR` and the grammar's LR(1) tables written out as text
+(`parso_dsl::baked`), on the first call: nothing is proved or built
+again. `Handle::build(&text::parser(calc::DSL)?)` checks the
+description, builds the tables and proves the grammar unambiguous once
+more: tests/tiers.rs's calculator 2.0 ms against 0.07 ms baked, Nix's
+208 ms against 1.6 ms. The tables are the same tables, held so by
+tests/file.rs and plan-lab's tests/handle.rs, and a baked handle extends
+as a built one does. The text costs an expansion about as much as the
+tables: 1.3 KB for the calculator, 66 KB for Nix's 2.45 MB. A crate
+that sees no `parso::dsl`, as the format crates of this workspace,
+has no `handle()`.
+
+## The `parso` command
+
+`parso-cli` is a command over a description in a file:
+
+```text
+$ parso check calc.parso
+calc.parso: `calc` is built: 16 tokens, 1 rules
+$ parso check ambiguous.parso          # exit 1, the refusal drawn on stderr
+Error[parso::refused]: the grammar is ambiguous: `Num '+' Num '+' Num` parses to two or more trees
+   ╭─[ambiguous.parso:8:19]
+ 8 │         e "+" e = "add",
+   …
+$ parso report calc.parso              # parso_dsl::report
+$ parso ebnf calc.parso                # parso_dsl::ebnf
+$ echo '1+2' | parso parse calc.parso - --spans
+(expr:add @0..3
+  (expr:num @0..1 (Num @0..1 "1"))
+  (expr:num @2..3 (Num @2..3 "2")))
+```
+
+`parse` prints the tree as S-expressions, `Tree::sexpr`: a node
+`(rule:label …)`, a token `(Kind "text")`, `@from..to` with `--spans`,
+a node of tokens alone on one line — stable, for a snapshot. A syntax
+error is drawn by `parso::diagnostic` over the input and exits 1; a
+use that is wrong exits 2.
 
 ## Extending
 

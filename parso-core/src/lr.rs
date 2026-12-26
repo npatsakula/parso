@@ -1532,3 +1532,76 @@ where
             .map(|i| i as u32)
     }
 }
+
+/// The tables as plain parts, every number as the tables have it: what a
+/// macro writes out of the tables it built, and what a handle is made of
+/// again with nothing built. No API.
+/// A rule of [`LrParts`]: its nonterminal, its production, its symbols.
+#[doc(hidden)]
+pub type PartsRule<Pr> = (u32, Option<Pr>, Vec<(bool, u32)>);
+
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LrParts<Ex, Pn, Pr, Nd> {
+    /// Each column's terminal but the end of input's, which is last.
+    pub terms: Vec<ExpectedTerm<Ex, Pn>>,
+    /// Each rule's nonterminal, its production and its symbols, a
+    /// terminal's column or, with `true`, a nonterminal's number.
+    pub rules: Vec<PartsRule<Pr>>,
+    pub nodes: Vec<Nd>,
+    pub cols: usize,
+    pub actions: Vec<Action>,
+    pub gotos: Vec<Option<u32>>,
+    pub initial: u32,
+}
+
+#[doc(hidden)]
+impl<Ex: Clone, Pn: Clone, Pr: Clone, Nd: Clone> Lr<Ex, Pn, Pr, Nd> {
+    /// The tables as their parts.
+    pub fn to_parts(&self) -> LrParts<Ex, Pn, Pr, Nd> {
+        let terms = self
+            .terms
+            .iter()
+            .map(|term| match term {
+                LrTerm::Exact(e) => ExpectedTerm::Exact(e.clone()),
+                LrTerm::Payload(p) => ExpectedTerm::Payload(p.clone()),
+            })
+            .collect();
+        let rules = self
+            .rules
+            .iter()
+            .map(|rule| {
+                let syms = rule.syms.iter().map(|sym| match sym {
+                    LrSym::Term(c) => (false, *c),
+                    LrSym::Nt(nt) => (true, *nt),
+                });
+                (rule.lhs, rule.key.clone(), syms.collect())
+            })
+            .collect();
+        let (actions, gotos) = (self.actions.clone(), self.gotos.clone());
+        LrParts { terms, rules, nodes: self.node_of.clone(), cols: self.cols, actions, gotos, initial: self.initial }
+    }
+
+    /// The tables of their parts, as [`Lr::to_parts`] gave them: taken
+    /// as they are, nothing checked.
+    pub fn from_parts(parts: LrParts<Ex, Pn, Pr, Nd>) -> Self {
+        let LrParts { terms, rules, nodes, cols, actions, gotos, initial } = parts;
+        let terms: Vec<LrTerm<Ex, Pn>> = terms
+            .into_iter()
+            .map(|term| match term {
+                ExpectedTerm::Exact(e) => LrTerm::Exact(e),
+                ExpectedTerm::Payload(p) => LrTerm::Payload(p),
+                ExpectedTerm::Eof => panic!("the end of input is no column's terminal"),
+            })
+            .collect();
+        let rules = rules
+            .into_iter()
+            .map(|(lhs, key, syms)| {
+                let syms = syms.into_iter().map(|(nt, at)| if nt { LrSym::Nt(at) } else { LrSym::Term(at) });
+                LrRule { lhs, key, syms: syms.collect() }
+            })
+            .collect();
+        let eof_col = terms.len() as u32;
+        Lr { terms, rules, node_of: nodes, cols, eof_col, actions, gotos, initial }
+    }
+}

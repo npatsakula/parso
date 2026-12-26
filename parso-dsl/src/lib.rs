@@ -12,6 +12,8 @@
 // costs nothing on the way that builds.
 #![allow(clippy::result_large_err)]
 
+#[doc(hidden)]
+pub mod baked;
 pub mod bytes;
 pub mod ebnf;
 pub mod grammar;

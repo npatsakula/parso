@@ -1,0 +1,9 @@
+// A grammar in a file, for `grammar!(file = …)`: its tokens those of
+// `words`, the lexer beside it.
+lists {
+    tokens words;
+    start list;
+    rule list {
+        Id Int* = "list",
+    }
+}

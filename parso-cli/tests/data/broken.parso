@@ -1,0 +1,6 @@
+calc {
+    ws = [" "];
+    Num = ['0'..='9']+;
+    start e;
+    rule e { Num Num Num = "three", Nm = "one" }
+}

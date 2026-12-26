@@ -58,6 +58,8 @@ use parso_dsl::Pos;
 mod ast;
 mod bytes;
 mod descent;
+mod file;
+mod handle;
 mod parser;
 mod reader;
 mod steps;
@@ -833,6 +835,9 @@ pub fn lexer(input: TokenStream) -> TokenStream {
 
 /// `lexer!` on tokens, which a test can make.
 fn lexer_tokens(raw: TokenStream2) -> TokenStream2 {
+    if let Some(out) = file::expand(&raw, file::Kind::Lexer, lexer_tokens) {
+        return out;
+    }
     let input = raw.clone();
     let mut out = if bytes::is_byte_lexer(&raw) {
         match (syn::parse2::<bytes::ByteLexerInput>(input), resolve_runtime()) {
@@ -2387,6 +2392,9 @@ pub fn grammar(input: TokenStream) -> TokenStream {
 
 /// `grammar!` on tokens, which a test can make.
 fn grammar_tokens(raw: TokenStream2) -> TokenStream2 {
+    if let Some(out) = file::expand(&raw, file::Kind::Grammar, grammar_tokens) {
+        return out;
+    }
     let mut out = match syn::parse2::<GrammarInput>(raw.clone()) {
         Ok(parsed) => expand_grammar(parsed),
         Err(e) => e.to_compile_error(),
@@ -2432,6 +2440,12 @@ fn grammar_tokens(raw: TokenStream2) -> TokenStream2 {
 /// `skip rule;` a `skip_<rule>` that passes over one by the grammar's
 /// recognizer. An error it makes is `expected <what>, found <the
 /// token>` at the token's byte, the token called by its `label`.
+///
+/// `parser!(pub file = "src/calc.parso")` reads the description from a
+/// file, from the crate's `CARGO_MANIFEST_DIR`; `lexer!` and `grammar!`
+/// take `file = …` alike. Where the crate sees `parso::dsl`, `calc::handle()`
+/// is the parser as a run-time `Handle`, made of the tables baked here
+/// (docs/runtime.md).
 #[proc_macro]
 pub fn parser(input: TokenStream) -> TokenStream {
     parser_tokens(input.into()).into()
@@ -2439,6 +2453,9 @@ pub fn parser(input: TokenStream) -> TokenStream {
 
 /// `parser!` on tokens, which a test can make.
 fn parser_tokens(input: TokenStream2) -> TokenStream2 {
+    if let Some(out) = file::expand(&input, file::Kind::Parser, parser_tokens) {
+        return out;
+    }
     // The one description, split by `parso-dsl`, is what a parser that
     // is taken expands from. One that is refused goes the other way,
     // by its tokens, which asks less of it: a half that does not read
@@ -2532,11 +2549,20 @@ fn parser_by_model(input: TokenStream2) -> Option<TokenStream2> {
         }
         _ => unreachable!("a lexer is split to one of its kind"),
     };
-    let grammar = expand_grammar(grammar);
+    let dsl_path = handle::resolve_dsl();
+    let (grammar, tables) = handle::keeping(dsl_path.is_some(), || expand_grammar(grammar));
     if stub::is_only_error(&lexer) || stub::is_only_error(&grammar) {
         return None;
     }
-    Some(parser::wrap(&halves.vis, &halves.name, lexer, grammar, true, reader, Some(&dsl)))
+    // `handle()`, where the crate sees `parso::dsl` and the grammar has
+    // its tables: a lexer of text by its `IR`, which one has where a
+    // handle can be had of it at all.
+    let ir = !halves.bytes && handle::has_ir(&lexer);
+    let handle = match (dsl_path, tables) {
+        (Some(path), Some(tables)) if halves.bytes || ir => handle::emit(&path, &tables, ir),
+        _ => TokenStream2::new(),
+    };
+    Some(parser::wrap(&halves.vis, &halves.name, lexer, quote! { #grammar #handle }, true, reader, Some(&dsl)))
 }
 
 fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
@@ -2823,6 +2849,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         parso_core::lr::Lr::try_compile(&grammar, &start_nt).and_then(|lr| {
             // A tier's step to the next makes nothing, so the tables do it in none.
             let lr = lr.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
+            handle::stash(&lr);
             if dump {
                 eprintln!("grammar {}: {}", parsed.name, lr.plan().dump());
             }
@@ -4167,6 +4194,8 @@ mod expansion_digests {
                 _ => None,
             };
             match named.as_deref() {
+                // A description in a file of its own is the file's, and none here.
+                Some("lexer" | "grammar" | "parser") if crate::file::is_file_form(&group.stream()) => {}
                 Some(name @ ("lexer" | "grammar" | "parser")) => out.push((name.to_string(), group.stream())),
                 _ => calls(group.stream(), out),
             }

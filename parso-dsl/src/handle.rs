@@ -117,6 +117,33 @@ impl Found for Said {
     }
 }
 
+/// The tokens' names, a kind's at its number, and the scanner of a
+/// lexer: of text by `ir` where that is given, else by its IR built here.
+fn scanner_of(tokens: &Tokens, ir: Option<&LexIr>) -> Result<(Vec<String>, Arc<Scanner>), Error> {
+    let over_cap = |pos| Error::new(pos, "the lexer's automata are over their cap of states");
+    match tokens {
+        Tokens::Text(lexer) => {
+            let lowered = lexer.lower()?;
+            let names = lowered.modes.iter().flat_map(|mode| &mode.tokens).map(|token| token.name.clone()).collect();
+            let scanner = match ir {
+                Some(ir) => Scanner::Ir(ir.clone()),
+                None => match lowered.ir()? {
+                    Ok(ir) => Scanner::Ir(ir),
+                    Err(NoIr::States) => return Err(over_cap(lexer.pos)),
+                },
+            };
+            Ok((names, Arc::new(scanner)))
+        }
+        Tokens::Bytes(lexer) => {
+            let lowered = lexer.lower()?;
+            let mut names: Vec<String> = lowered.tokens.iter().map(|token| token.name.clone()).collect();
+            names.extend(lowered.end.iter().map(|(name, _)| name.clone()));
+            let engine = lowered.checked()?.compile().ok_or_else(|| over_cap(lexer.pos))?;
+            Ok((names, Arc::new(Scanner::Counted(engine))))
+        }
+    }
+}
+
 /// The back end's walk of the tables, or the interpreter's and why
 /// where it declines.
 fn walk_of(ir: &ParseIr, cols: &[u32], backend: &dyn Backend) -> (Arc<dyn CompiledWalk>, Option<String>) {
@@ -209,28 +236,12 @@ impl Handle {
 
     /// `before` is a handle whose lexer is taken if it is this one.
     fn of(tokens: &Tokens, grammar: &Grammar, spelling: &[(char, String)], before: Option<&Handle>, backend: Arc<dyn Backend>) -> Result<Handle, Error> {
-        let over_cap = |pos| Error::new(pos, "the lexer's automata are over their cap of states");
         let (names, scanner): (Vec<String>, Arc<Scanner>) = match tokens {
             _ if before.is_some_and(|before| before.tokens == *tokens) => {
                 let before = before.expect("just seen");
                 (before.names.clone(), before.scanner.clone())
             }
-            Tokens::Text(lexer) => {
-                let lowered = lexer.lower()?;
-                let names = lowered.modes.iter().flat_map(|mode| &mode.tokens).map(|token| token.name.clone()).collect();
-                let scanner = match lowered.ir()? {
-                    Ok(ir) => Scanner::Ir(ir),
-                    Err(NoIr::States) => return Err(over_cap(lexer.pos)),
-                };
-                (names, Arc::new(scanner))
-            }
-            Tokens::Bytes(lexer) => {
-                let lowered = lexer.lower()?;
-                let mut names: Vec<String> = lowered.tokens.iter().map(|token| token.name.clone()).collect();
-                names.extend(lowered.end.iter().map(|(name, _)| name.clone()));
-                let engine = lowered.checked()?.compile().ok_or_else(|| over_cap(lexer.pos))?;
-                (names, Arc::new(Scanner::Counted(engine)))
-            }
+            _ => scanner_of(tokens, None)?,
         };
         // The grammar is held to what the macro holds it to: its names
         // first, at the name, and then its proof.
@@ -242,12 +253,6 @@ impl Handle {
         if let Some(refusal) = lowered.refusal(&built, &built.certify(&lowered.start.as_str()), spelling) {
             return Err(refusal);
         }
-        let mut ignored = vec![false; names.len()];
-        for name in &grammar.ignores {
-            if let Some(kind) = names.iter().position(|token| *token == name.name) {
-                ignored[kind] = true;
-            }
-        }
         // The tables, of the same rows in the same order as the macro's.
         let rows: Vec<Row> = lowered.rows.clone();
         let owned = parso_core::cfg::Grammar::from_prods(rows).expect("built once already");
@@ -255,6 +260,51 @@ impl Handle {
             return Err(Error::new(grammar.pos, "the grammar is not LR(1), and a handle parses by LR(1) tables"));
         };
         let lr = lr.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
+        Handle::assemble(tokens, grammar, &lowered, names, scanner, lr, backend)
+    }
+
+    /// A parser's handle of what `parser!` baked: its description as
+    /// text, its lexer's `IR` where it is a lexer of text, and its tables
+    /// as [`crate::baked`] wrote them. Nothing is proved again, the macro
+    /// having proved it, and no table is built: what `handle()` of a
+    /// `parser!` module is made by. No API.
+    #[doc(hidden)]
+    pub fn from_baked(dsl: &str, ir: Option<&LexIr>, tables: &str) -> Handle {
+        let parser = text::parser(dsl).expect("a parser's own text reads back");
+        let Split { tokens, grammar, .. } = split(&parser).expect("a parser's own text splits");
+        let (names, scanner) = scanner_of(&tokens, ir).expect("a parser's own lexer builds");
+        let lowered = grammar.lower().expect("a parser's own grammar lowers");
+        let lr = Lr::from_parts(crate::baked::decode(tables));
+        let mut handle =
+            Handle::assemble(&tokens, &grammar, &lowered, names, scanner, lr, Arc::new(Interp)).expect("a parser's own tables walk");
+        handle.parser = Some(parser);
+        handle
+    }
+
+    /// This handle's tables as [`crate::baked`] writes them, which
+    /// [`Handle::from_baked`] reads. No API.
+    #[doc(hidden)]
+    pub fn baked_tables(&self) -> String {
+        crate::baked::encode(&self.lr.to_parts())
+    }
+
+    /// The handle of a grammar held to its checks, and its tables.
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        tokens: &Tokens,
+        grammar: &Grammar,
+        lowered: &crate::grammar::Lowered,
+        names: Vec<String>,
+        scanner: Arc<Scanner>,
+        lr: Lr<char, String, String, String>,
+        backend: Arc<dyn Backend>,
+    ) -> Result<Handle, Error> {
+        let mut ignored = vec![false; names.len()];
+        for name in &grammar.ignores {
+            if let Some(kind) = names.iter().position(|token| *token == name.name) {
+                ignored[kind] = true;
+            }
+        }
         let plan = lr.plan();
         let said: Vec<String> = (0..plan.cols())
             .map(|col| match plan.term(col) {
@@ -607,6 +657,71 @@ impl Tree<'_> {
                 }));
             }
         }
+        out
+    }
+
+    /// The tree as S-expressions, `input` the bytes it was parsed of: a
+    /// node `(rule:label …)`, or `(rule …)` where its production has no
+    /// label, a token `(Kind "text")`, its text as a Rust string or, of
+    /// bytes that are no UTF-8, `0x…`. A node of tokens alone is one
+    /// line, and a node with nodes in it has each child on a line of its
+    /// own, two spaces in. With `spans` each says its bytes, `@from..to`,
+    /// after its name. Stable, for a snapshot.
+    pub fn sexpr(&self, input: &[u8], spans: bool) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        // Of each node open, whether its children are all tokens.
+        let mut open: Vec<bool> = Vec::new();
+        let line = |out: &mut String, depth: usize| {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.extend(std::iter::repeat_n("  ", depth));
+        };
+        for event in self.events() {
+            match event {
+                Event::Enter(node) => {
+                    line(&mut out, open.len());
+                    out.push('(');
+                    out.push_str(self.rule(node));
+                    if !self.label(node).is_empty() {
+                        write!(out, ":{}", self.label(node)).unwrap();
+                    }
+                    if spans {
+                        let (from, to) = self.span(node);
+                        write!(out, " @{from}..{to}").unwrap();
+                    }
+                    open.push(self.children(node).iter().all(|child| matches!(child, Child::Token(_))));
+                }
+                Event::Token(token) => {
+                    match open.last() {
+                        Some(true) => out.push(' '),
+                        _ => line(&mut out, open.len()),
+                    }
+                    let (from, to) = self.token_span(token);
+                    write!(out, "({}", self.kind(token)).unwrap();
+                    if spans {
+                        write!(out, " @{from}..{to}").unwrap();
+                    }
+                    let bytes = input.get(from as usize..to as usize).unwrap_or_default();
+                    match std::str::from_utf8(bytes) {
+                        Ok(text) => write!(out, " {text:?})").unwrap(),
+                        Err(_) => {
+                            out.push_str(" 0x");
+                            for byte in bytes {
+                                write!(out, "{byte:02x}").unwrap();
+                            }
+                            out.push(')');
+                        }
+                    }
+                }
+                Event::Leave(_) => {
+                    open.pop();
+                    out.push(')');
+                }
+            }
+        }
+        out.push('\n');
         out
     }
 }

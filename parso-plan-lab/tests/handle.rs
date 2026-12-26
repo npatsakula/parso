@@ -379,6 +379,35 @@ fn nix_is_read_as_emitted() {
     assert_eq!(too_deep.message(), "nesting past the limit of 2048");
 }
 
+/// A handle of Nix made of its tables written out, as a `parser!`'s
+/// `handle()` is, and of the scanner's `IR` the macro baked: the same
+/// trees and the same refusals as the handle built, for a part of the
+/// cost. Printed with `--nocapture`.
+#[test]
+fn a_handle_of_baked_tables_is_the_built_one() {
+    use parso_nix::grammar::nix::{self, token};
+    let time = |f: &dyn Fn() -> Handle| {
+        let start = std::time::Instant::now();
+        let handle = f();
+        (handle, start.elapsed().as_secs_f64() * 1e3)
+    };
+    let parser = text::parser(nix::DSL).unwrap();
+    let (built, built_ms) = time(&|| Handle::build(&parser).unwrap());
+    let tables = built.baked_tables();
+    let (baked, baked_ms) = time(&|| Handle::from_baked(nix::DSL, Some(&token::IR), &tables));
+    println!("nix: Handle::build {built_ms:.1} ms, of its baked parts {baked_ms:.2} ms; the tables {} bytes as text", tables.len());
+    assert_eq!(baked.baked_tables(), tables);
+    let mut docs: Vec<Vec<u8>> = vec![b"let f = x: if x == 1 then \"one ${toString x}\" else 2; in f 1".to_vec(), b"{ a = 1 }".to_vec()];
+    docs.extend(corpus("nix", ".nix", 60));
+    for doc in &docs {
+        match (built.parse_bytes(doc), baked.parse_bytes(doc)) {
+            (Ok(a), Ok(b)) => assert_eq!(a.sexpr(doc, true), b.sexpr(doc, true)),
+            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+            _ => panic!("one of the two refused {}", String::from_utf8_lossy(doc)),
+        }
+    }
+}
+
 #[test]
 fn msgpack_is_read_as_emitted() {
     use parso_msgpack::grammar::msgpack::{self, token};

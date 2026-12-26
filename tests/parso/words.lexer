@@ -1,0 +1,6 @@
+// A lexer in a file, for `lexer!(file = …)`.
+Words {
+    ws  = [' '];
+    Id  = ['a'..='z']+;
+    Int = ['0'..='9']+;
+}

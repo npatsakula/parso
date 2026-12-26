@@ -8,6 +8,7 @@ members = [
     "parso-core",
     "parso-record",
     "parso-dsl",
+    "parso-cli",
     "parso-jit-cranelift",
     "parso-macros",
     "parso-derive",

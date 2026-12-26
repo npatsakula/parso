@@ -1,0 +1,27 @@
+// The calculator of tests/tiers.rs, as a file: what `parser!(file = …)`
+// reads, and the text `parso::dsl::text::parser` reads.
+calc {
+    ws  = [' ' '\n'];
+    Num = ['0'..='9']+;
+    Id  = ['a'..='z']+;
+    start expr;
+    label Num = "a number";
+    label Id = "a name";
+    rule expr {
+        right {
+            Id "=>" expr              = "lambda",
+            "?" expr ":" expr ":" expr = "pick",
+        }
+        right { expr "->" expr = "implies" }
+        none  { expr "==" expr = "eq", expr "<" expr = "less" }
+        left  { expr "+" expr = "add", expr "-" expr = "sub" }
+        left  { expr "*" expr = "mul" }
+        right { "-" expr = "neg" }
+        left call { expr atom = "apply" }
+        left atom { expr "." Id = "field" }
+        Num                 = "num",
+        Id                  = "id",
+        "(" expr ")"        = "paren",
+        "[" atom* "]"       = "list",
+    }
+}

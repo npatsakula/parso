@@ -1,0 +1,11 @@
+// A parser in a file of its own whose sum is ambiguous: refused, and
+// said over this text by file, line and column.
+calc {
+    ws = [' '];
+    Num = ['0'..='9']+;
+    start e;
+    rule e {
+        e "+" e = "add",
+        Num = "num",
+    }
+}

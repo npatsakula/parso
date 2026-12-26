@@ -1168,6 +1168,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "parso-cli"
+version = "0.1.0"
+dependencies = [
+ "parso-core",
+ "parso-dsl",
+]
+
+[[package]]
 name = "parso-core"
 version = "0.1.0"
 dependencies = [

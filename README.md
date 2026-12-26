@@ -49,6 +49,7 @@ Depend on `parso` with a format's feature (`json`, `toml`, `msgpack`,
 | `parso-xml` | XML events, a DOM, typed reads, streaming | `parso_xml::read::<Item>(text, "item")?` |
 | `parso-http` | HTTP/1 request and response heads | `parso_http::request(bytes)?` |
 | `parso-nix` | the Nix language, read into a tree | `parso_nix::parse("{ a = 1; }")?` |
+| `parso-cli` | `parso`, the command over a description in a file: check, report, ebnf, a tree as S-expressions | `parso parse calc.parso input.txt` |
 
 A type is read and written by deriving the format's pair:
 
