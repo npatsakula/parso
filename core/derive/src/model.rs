@@ -149,10 +149,6 @@ impl Fmt {
             ),
             Fmt::Proto => (place == Place::Field && key == "key", ": a field is numbered, `key = n`, a `oneof`, or `unpacked`"),
             _ => match key {
-                "allow_undecided" => (
-                    self == Fmt::Json,
-                    ": it is JSON's, whose derive alone refuses an untagged enum whose variants it cannot tell apart",
-                ),
                 "index" => (
                     self.int_keys() || self == Fmt::Json,
                     ": a variant is named by an integer in MessagePack and CBOR, and under a `tag` in JSON",
@@ -433,6 +429,10 @@ pub struct Container {
     pub allow_undecided: bool,
     pub said: Keys,
     pub body: Body,
+    /// The pairs of variants of an untagged enum the structure does not
+    /// already tell apart, and where their payloads meet:
+    /// [`crate::untagged`]'s, found by [`check`].
+    pub untagged: Vec<crate::untagged::Pair>,
     /// The variants `skip`ped, taken out of `body` by [`Container::directed`].
     pub skipped: Vec<Ident>,
 }
@@ -1334,6 +1334,7 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
         allow_undecided: false,
         said: Keys::default(),
         body: Body::Struct(Shape::Unit),
+        untagged: Vec::new(),
         skipped: Vec::new(),
     };
     let (mut tag, mut untagged, mut content) = (None, None, None::<(String, proc_macro2::Span)>);
@@ -1475,13 +1476,14 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
         }
     }
     if fmt.by_name() {
-        check(&c)?;
+        check(&mut c)?;
     }
     Ok(c)
 }
 
-/// What cannot be read back as written is refused.
-fn check(c: &Container) -> syn::Result<()> {
+/// What cannot be read back as written is refused, and the untagged
+/// pairs found ([`crate::untagged::pairs`]).
+fn check(c: &mut Container) -> syn::Result<()> {
     // A read and a write count places each on its own side, so a field
     // skipped one way alone would move the places after it the other.
     let shapes: Vec<&Shape> = match &c.body {
@@ -1628,6 +1630,9 @@ fn check(c: &Container) -> syn::Result<()> {
             }
         }
     }
+    // The untagged pairs, found last, so the refusals above are said
+    // first.
+    c.untagged = crate::untagged::pairs(c);
     Ok(())
 }
 
@@ -1979,8 +1984,6 @@ mod tests {
             ("#[parso(tag = \"t\")] enum E { A }", Fmt::Xml, "`tag` is not read from XML; `deny_unknown`, `rename_all` and `ns` are"),
             ("struct S { #[parso(alias = \"b\")] a: u8 }", Fmt::Xml, "`alias` is not read from XML: a field is named"),
             ("struct S { #[parso(name = \"b\")] a: u8 }", Fmt::Der, "`name` is not read from DER"),
-            ("#[parso(untagged, allow_undecided)] enum E { A(u8) }", Fmt::Cbor, "`allow_undecided` is not read from CBOR: it is JSON's"),
-            ("#[parso(untagged, allow_undecided)] enum E { A(u8) }", Fmt::Toml, "`allow_undecided` is not read from TOML: it is JSON's"),
             ("enum E { #[parso(index = 1)] A }", Fmt::Json, "in JSON a variant's `index` is the value of its `tag`"),
             ("enum E { #[bson(index = 1)] A }", Fmt::Bson, "`index` is not read from BSON: a variant is named by an integer"),
             ("struct S { #[parso(bytes)] a: Vec<u8> }", Fmt::Json, "`bytes` is not read from JSON, which has no byte string"),
@@ -1994,6 +1997,65 @@ mod tests {
         }
         let c = parsed("#[parso(rename_all = \"kebab-case\", deny_unknown)] struct S { a_b: u8 }", Fmt::Xml);
         assert_eq!(c.fields()[0].name, "a-b");
+    }
+
+    /// The pairs of an untagged enum the structure does not already
+    /// tell apart, and where their payloads meet: the keys the later
+    /// variant writes — under its `write_name`, and not a field it does
+    /// write not — against the names the earlier one reads by. A pair
+    /// the structure tells apart (an earlier variant's required key the
+    /// later does not write) is left out.
+    #[test]
+    fn the_untagged_pairs_and_where_the_payloads_meet() {
+        // Two struct variants that share no key both always have: their
+        // objects may be empty, one leaf of two maps.
+        let c = parsed("#[parso(untagged)] enum E { A { a: Option<u8> }, B { b: u8 } }", Fmt::Msgpack);
+        assert_eq!(c.untagged.len(), 1);
+        let p = &c.untagged[0];
+        assert!(p.earlier == "A" && p.later == "B", "the pair's variants, in order");
+        assert!(
+            matches!(&p.leaves[..], [(crate::untagged::Leaf::Map, crate::untagged::Leaf::Map, key)] if key.is_empty()),
+            "the empty object: {:?}",
+            p.leaves.len()
+        );
+        // A key both have, as what each holds there.
+        let c = parsed("#[parso(untagged)] enum E { A { a: Option<u8> }, B { a: u8 } }", Fmt::Msgpack);
+        let leaves = &c.untagged[0].leaves;
+        assert!(matches!(&leaves[..], [(crate::untagged::Leaf::Ty(_), crate::untagged::Leaf::Ty(_), key)] if key == "a"));
+        // A field the later variant does not write is not one of its
+        // written keys; the earlier one's required key told apart by the
+        // later's writes leaves no pair at all.
+        let c = parsed(
+            "#[parso(untagged, deny_unknown)] enum E { A { a: u8 }, B { a: u8, #[parso(skip_write)] b: u8 } }",
+            Fmt::Msgpack,
+        );
+        assert!(!c.untagged.iter().any(|p| p.leaves.is_empty()), "B writes only `a`, which A reads");
+        let c = parsed("#[parso(untagged)] enum E { A { x: u8 }, B { y: u8 } }", Fmt::Msgpack);
+        assert!(c.untagged.is_empty(), "A requires `x`, which B does not write");
+        // The write name, not the read one.
+        let c = parsed(
+            "#[parso(untagged, rename_all_fields(read = \"lowercase\", write = \"UPPERCASE\"))] enum E { A { x: u8 }, B { x: u8, y: u8 } }",
+            Fmt::Msgpack,
+        );
+        assert!(c.untagged.is_empty(), "B writes `X` and `Y`, and A reads `x`");
+        // Values meet as one leaf, or place by place; a `flatten` field
+        // leaves the pair undecided; a `skip`ped variant is no pair's.
+        let c = parsed("#[parso(untagged)] enum E { U(u64), F(f64) }", Fmt::Msgpack);
+        assert!(matches!(&c.untagged[0].leaves[..], [(crate::untagged::Leaf::Ty(_), crate::untagged::Leaf::Ty(_), key)] if key.is_empty()));
+        let c = parsed("#[parso(untagged)] enum E { P(u8, bool), Q(u8, i64) }", Fmt::Msgpack);
+        assert_eq!(c.untagged[0].leaves.len(), 2, "place by place");
+        let c = parsed("#[parso(untagged)] enum E { P(u8, u8), Q(u8) }", Fmt::Msgpack);
+        assert!(
+            matches!(&c.untagged[0].leaves[..], [(crate::untagged::Leaf::Ty(_), crate::untagged::Leaf::Array, key)] if key.is_empty()),
+            "a value against an array of two: {:?}",
+            c.untagged[0].leaves.len()
+        );
+        let c = parsed("#[parso(untagged)] enum E { P(u8, u8, u8), Q(u8, i64) }", Fmt::Msgpack);
+        assert!(c.untagged.is_empty(), "an array of three is never one of two");
+        let c = parsed("#[parso(untagged)] enum E { A { #[parso(flatten)] a: Flat }, B(u8) }", Fmt::Msgpack);
+        assert!(c.untagged.len() == 1 && c.untagged[0].leaves.is_empty(), "a flatten field is undecided");
+        let c = parsed("#[parso(untagged)] enum E { A(u8), #[parso(skip)] B(i64), C(String) }", Fmt::Msgpack);
+        assert_eq!(c.untagged.len(), 1, "the skipped variant is no pair's");
     }
 
     /// An enum's `rename_all` names its variants and not their fields, as

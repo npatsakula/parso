@@ -11,6 +11,9 @@
 //!   that and parses nothing; a mistake in an attribute is a compile
 //!   error under it, in the same words for every format.
 //! - [`names`] is `rename_all = "camelCase"` and its conventions.
+//! - [`untagged`] is the untagged order check's structure: the pairs of
+//!   an untagged enum's variants a format must tell apart, and where
+//!   their payloads meet.
 //! - [`with_stand_in`] keeps a refused derive to one error.
 //! - [`record`] is a whole derive, for a format whose structs are maps
 //!   or arrays as MessagePack's and CBOR's are: say the crate and its
@@ -64,6 +67,7 @@
 pub mod model;
 pub mod names;
 pub mod record;
+pub mod untagged;
 
 use proc_macro2::{TokenStream, TokenTree};
 

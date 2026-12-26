@@ -98,13 +98,6 @@ enum JsonIndex {
     A,
 }
 
-// `allow_undecided` is JSON's.
-#[derive(ReadToml)]
-#[parso(untagged, allow_undecided)]
-enum TomlUndecided {
-    A(i64),
-}
-
 // A variant that holds what an earlier one holds is never read.
 #[derive(ReadCbor)]
 #[parso(untagged)]

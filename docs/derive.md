@@ -66,7 +66,7 @@ the key, with the nearest valid key suggested.
 | `tag = "…"`, `content = "…"`, `untagged` | enum | how variants are told apart, below |
 | `tag_alias = "…"`, `content_alias = "…"` | enum | one more key the tag, or the content, is read by; repeatable |
 | `repr` | enum of unit variants | read and written as its discriminant, `Level::High as i64` |
-| `allow_undecided` | enum | JSON only: accept an untagged enum its check cannot decide |
+| `allow_undecided` | enum | accept an untagged enum its check cannot decide |
 | `index = n` | variant | an integer that names the variant (MessagePack, CBOR; in JSON the `tag`'s value) |
 | `other` | variant | read for any name no other variant has; `Other(String)` holds that name and writes it back |
 | `skip` | variant | never read, and an error when written |
@@ -106,8 +106,7 @@ MessagePack's encoding, so the other derives ignore it in
 is an error). Keys that change what data is read or written are refused
 where a format cannot honour them: `keep_none` and `required` in TOML (no null, nor a variant whose one value is an `Option` but under a `tag`), `rest`
 in TOML, XML, DER and protobuf, `bytes` in JSON and TOML (no byte
-string), `index` outside MessagePack, CBOR and a tagged JSON enum, and `allow_undecided`
-outside JSON; say such a key in the namespace of the format that reads
+string), `index` outside MessagePack, CBOR and a tagged JSON enum; say such a key in the namespace of the format that reads
 it (`#[cbor(index = 1)]`) when other formats derive the type too. XML reads only `name`, `rename_all`,
 `deny_unknown` and its own keys; DER only `default` on a field;
 protobuf only `key` on a field. Any other shared key is refused by those
@@ -204,11 +203,20 @@ the name, to its content. These attributes change that:
   `ErrorKind::Limit`. A variant that holds what an earlier one holds
   is refused in every format: what it writes would read back as the
   earlier one. A unit variant is written as null, a tuple variant as
-  an array, a struct variant as an object. In JSON the derive refuses an order in which a later
-  variant's output would be read as an earlier one (`f64` before
-  `u64`, `Option<T>` before a unit variant, `{x}` before `{x, y}`,
-  since unknown keys are skipped). Where it cannot tell, because a
-  payload is another derived type, it refuses unless the enum says
+  an array, a struct variant as an object. The order itself is checked
+  in every by-name format: the pairs of variants the structure does
+  not already tell apart — an earlier variant's required key the later
+  does not write, its written keys said by `skip_write` and
+  `write_name` against the earlier one's read names — are found by the
+  shared model, and each format says what it can of where their
+  payloads meet. JSON refuses an order in which a later variant's
+  output would be read as an earlier one (`f64` before `u64`,
+  `Option<T>` before a unit variant, `{x}` before `{x, y}`, since
+  unknown keys are skipped); the record formats hold the order by
+  `Read::KINDS`, an inline `const` in the read that fails (E0080) at
+  the later variant where no meeting place tells the pair apart. Where
+  a format cannot tell — a payload another derive reads, or of one
+  kind the format does not split — it refuses unless the enum says
   `allow_undecided`.
 - `other` on a unit variant: any name no variant has reads as it.
   Without one, such a name is an error that names the enum and the
@@ -425,7 +433,9 @@ and unknown variants listed. Where they differ:
 - **Not buffered.** deser buffers an internally tagged or untagged
   value to read it; these derives read it again from where it stands.
 - **An untagged enum is checked at expansion.** A variant that an
-  earlier one would always swallow is refused (`allow_undecided` to
+  earlier one would always swallow is refused — JSON at the derive,
+  the record formats by a `const`'s `assert!` over `Read::KINDS` in the
+  read — (`allow_undecided` to
   accept one the check cannot decide); deser takes the first that reads.
 - **Adapters are functions.** `with = module` and the conversions
   stand where deser has `as = Adapter`, `serialize_as` and

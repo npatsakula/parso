@@ -51,6 +51,7 @@
 //! ```
 
 use crate::model::{self, trait_lifetime, Body, Container, Field, Fmt, Shape, Tagging, Var};
+use crate::untagged::{Leaf, Pair};
 use proc_macro2::{Literal, TokenStream as TokenStream2};
 use quote::{format_ident, quote, ToTokens as _};
 use syn::{DeriveInput, Ident};
@@ -1356,9 +1357,20 @@ impl Gen<'_> {
     /// The tries are one level of nesting, and what they read again is
     /// bounded (`Reader::retry`): a variant that ran out of input, or
     /// came to a limit, ends the read with its error.
+    ///
+    /// Before them, the order the model found is held by kind: for
+    /// every pair of variants, some leaf of it where the kinds of what
+    /// the later writes are none the earlier reads — an inline `const`
+    /// of `assert!`, evaluated where the read is, `E0080` at the later
+    /// variant where no leaf tells them apart. `allow_undecided` takes
+    /// the enum at its word instead.
     fn read_untagged(&self, vars: &[Var]) -> TokenStream2 {
         let (krate, life) = (self.krate(), &self.life);
         let name = &self.c.ident;
+        let checks = match self.c.allow_undecided {
+            true => quote! {},
+            false => self.c.untagged.iter().map(|p| self.pair_check(p)).collect::<TokenStream2>(),
+        };
         let tries = vars.iter().map(|v| {
             let vident = &v.ident;
             let value = self.read_shape(quote! { #name::#vident }, &v.shape, &format!("{name}::{vident}"), &[]);
@@ -1379,6 +1391,7 @@ impl Gen<'_> {
         });
         let wanted = format!("a value of one of `{name}`'s variants");
         quote! {{
+            #checks
             let __at = cur.pos();
             cur.enter_untagged()?;
             let __kind = cur.value_kind();
@@ -1386,6 +1399,52 @@ impl Gen<'_> {
             #(#tries)*
             return ::core::result::Result::Err(#krate::Error::mismatch(__at, #wanted, "one that none of them reads"));
         }}
+    }
+
+    /// One pair of an untagged enum's variants, held by kind: the
+    /// assert is that some leaf of it tells them apart — the kinds of
+    /// what the later variant writes there are none the earlier reads —
+    /// said at the later variant.
+    fn pair_check(&self, p: &Pair) -> TokenStream2 {
+        let told = p.leaves.iter().map(|(write, read, _)| {
+            let (wk, rj) = (self.leaf_kinds(write), self.leaf_kinds(read));
+            quote! { ((#wk) & (#rj) == 0u16) }
+        });
+        let told = match p.leaves.is_empty() {
+            // No leaf at all — a `flatten` field: nothing tells them apart.
+            true => quote! { false },
+            false => quote! { #(#told)||* },
+        };
+        let (earlier, later) = (&p.earlier, &p.later);
+        let msg = format!(
+            "untagged variants `{earlier}` and `{later}` are not told apart by kind: what `{later}` writes \
+             may read back as `{earlier}`; put `{later}` first, make what they hold read different kinds, \
+             or say `#[parso(allow_undecided)]`"
+        );
+        quote::quote_spanned! { later.span()=>
+            const { ::core::assert!(#told, #msg); }
+        }
+    }
+
+    /// The kinds of value a leaf of an untagged pair is: a type's
+    /// `Read::KINDS`, `ANY` for one the derive cannot see into, and a
+    /// shape's own — a map's, an array's, a unit's — as
+    /// [`Gen::shape_kinds`] says them.
+    fn leaf_kinds(&self, leaf: &Leaf) -> TokenStream2 {
+        let (krate, life) = (self.krate(), &self.life);
+        let read = self.f.read(&quote! { #life });
+        let kind = quote! { #krate::__private::kind };
+        match leaf {
+            Leaf::Ty(ty) => quote! { <#ty as #read>::KINDS },
+            Leaf::Any => quote! { #kind::ANY },
+            Leaf::Unit => quote! { <() as #read>::KINDS },
+            // A named shape is a map's, an array's only under `array`.
+            Leaf::Map => match self.c.array.is_some() {
+                true => quote! { #kind::MAP | #kind::ARRAY },
+                false => quote! { #kind::MAP },
+            },
+            Leaf::Array => quote! { #kind::ARRAY },
+        }
     }
 
     fn write_map(&self, fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2, tag: Option<(&str, &TokenStream2)>) -> (TokenStream2, TokenStream2) {
@@ -1824,5 +1883,34 @@ mod tests {
     fn errors_are_the_model_s() {
         let out = expand_read(quote! { struct S { #[parso(nonsense)] a: u8 } }, &msgpack()).to_string();
         assert!(out.contains("compile_error") && out.contains("`nonsense` is no attribute of a field"), "{out}");
+    }
+
+    /// An untagged enum's order is held by kind, an inline `const` of
+    /// `assert!` in its read: what a later variant writes must be of a
+    /// kind some leaf tells apart from what the earlier one reads. The
+    /// parent compiled the first enum and what `B` wrote read back as
+    /// `A` — `B { b: Some(1) }` as `A { a: None }`.
+    #[test]
+    fn an_untagged_enum_s_order_is_asserted_by_kind_at_read() {
+        let out = expand_read(
+            quote! { #[parso(untagged)] enum E { A { a: Option<u8> }, B { b: Option<u8> } } },
+            &msgpack(),
+        )
+        .to_string();
+        assert!(
+            out.contains("untagged variants `A` and `B` are not told apart by kind") && out.contains("what `B` writes may read back as `A`"),
+            "{out}"
+        );
+        // A pair the kinds tell apart is asserted the same way, and the
+        // assert holds: nothing of `S`'s kinds reads as `N`'s.
+        let out = expand_read(quote! { #[parso(untagged)] enum E { N(u64), S(String) } }, &msgpack()).to_string();
+        assert!(out.contains("const {"), "the assert stands whether or not it fires: {out}");
+        // The opt-out stands where it is said.
+        let out = expand_read(
+            quote! { #[parso(untagged, allow_undecided)] enum E { A { a: Option<u8> }, B { b: Option<u8> } } },
+            &msgpack(),
+        )
+        .to_string();
+        assert!(!out.contains("not told apart by kind"), "{out}");
     }
 }

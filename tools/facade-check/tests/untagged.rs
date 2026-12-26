@@ -1,7 +1,11 @@
 //! Untagged enums in the record formats: the variants that may read the
 //! kind of value ahead tried in order, each try a level of nesting and
 //! what the tries read again bounded, so a hostile input costs time in
-//! proportion to its length; a value cut short is no value yet.
+//! proportion to its length; a value cut short is no value yet. The
+//! order is held by kind — an inline `const` in the read, `E0080` at
+//! the later variant where no leaf of a pair tells it apart — so a pair
+//! the kinds cannot decide says `allow_undecided`, as JSON's always
+//! have.
 
 use parso::error::ErrorKind;
 
@@ -31,17 +35,25 @@ records! {
     }
 }
 
+/// The kinds do not tell `A` and `B` apart — an array of `Some`'s is
+/// read by both — so the enum says so: what `B` writes may read back
+/// as `A`, and the reads below never write a `B`.
 #[derive(Debug, PartialEq, parso::msgpack::ReadMsgpack, parso::cbor::ReadCbor)]
 #[parso(untagged)]
+#[parso(allow_undecided)]
 enum Nested {
     A(Vec<Nested>),
     B(Option<Vec<Nested>>),
     C(u8),
 }
 
-/// A variant that holds the enum where no container opens.
+/// A variant that holds the enum where no container opens. `Box`'s
+/// `KINDS` is `ANY`, so the kinds cannot tell `Byte`'s number from
+/// what `Again` reads: the opt-in takes the pair at the enum's word
+/// (the tries below end at the nesting limit, as the test says).
 #[derive(Debug, PartialEq, parso::msgpack::ReadMsgpack, parso::cbor::ReadCbor, parso::toml::ReadToml)]
 #[parso(untagged)]
+#[parso(allow_undecided)]
 enum Loop {
     Again(Box<Loop>),
     Byte(u8),

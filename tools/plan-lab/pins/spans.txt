@@ -17,14 +17,13 @@ refuse_der_tags.rs:66:7-66:10 evaluation panicked: a variant before this one is 
 refuse_der_tags.rs:78:7-78:11 evaluation panicked: a variant before this one is under a tag of this one's, and would read its value: a CHOICE's tags are distinct, so put one under a tag of its own, `#[der(explicit = N)]`
 refuse_der_tags.rs:84:7-84:12 evaluation panicked: a variant before this one is under a tag of this one's, and would read its value: a CHOICE's tags are distinct, so put one under a tag of its own, `#[der(explicit = N)]`
 refuse_der_tags.rs:9:8-9:11 evaluation panicked: an OPTIONAL or DEFAULT field before this one is under a tag of this one's, and would read its value: put one of them under a tag of its own, `#[der(explicit = N)]`
-refuse_derive_keys.rs:103:19-103:34 `allow_undecided` is not read from TOML: it is JSON's, whose derive alone refuses an untagged enum whose variants it cannot tell apart
-refuse_derive_keys.rs:114:5-114:6 untagged variant `C` is unreachable: it holds what `A` holds, so what it writes reads back as `A` (make the two hold different types)
-refuse_derive_keys.rs:122:5-122:6 untagged variant `U` is shadowed by `F`: both read an integer, so what `U` writes reads back as `F`; put `U` first or make the two hold different types
-refuse_derive_keys.rs:133:13-133:22 a field read by its place is skipped both ways or not at all: `skip`
-refuse_derive_keys.rs:139:33-139:43 a field read by its place is skipped both ways or not at all: `skip`
+refuse_derive_keys.rs:107:5-107:6 untagged variant `C` is unreachable: it holds what `A` holds, so what it writes reads back as `A` (make the two hold different types)
+refuse_derive_keys.rs:115:5-115:6 untagged variant `U` is shadowed by `F`: both read an integer, so what `U` writes reads back as `F`; put `U` first or make the two hold different types
+refuse_derive_keys.rs:126:13-126:22 a field read by its place is skipped both ways or not at all: `skip`
+refuse_derive_keys.rs:132:33-132:43 a field read by its place is skipped both ways or not at all: `skip`
+refuse_derive_keys.rs:138:7-138:18 TOML has no null to write this variant's `None` as
 refuse_derive_keys.rs:13:19-13:20 `name` takes a string: `name = "…"`
-refuse_derive_keys.rs:145:7-145:18 TOML has no null to write this variant's `None` as
-refuse_derive_keys.rs:151:15-151:34 this type holds only itself: reading it would never end
+refuse_derive_keys.rs:144:15-144:34 this type holds only itself: reading it would never end
 refuse_derive_keys.rs:20:13-20:19 `prefix` is said of a `flatten` field, the names of whose fields it begins
 refuse_derive_keys.rs:27:5-27:6 TOML keeps no fields as their bytes: `rest` is for JSON, MessagePack, CBOR and BSON
 refuse_derive_keys.rs:36:5-36:6 `SameName` has two fields named `x`
