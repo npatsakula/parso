@@ -82,8 +82,10 @@ are read and written as another type the format has: `Box`, `Rc` and
 (written where `[T]` is: not in MessagePack and CBOR, whose slice of
 bytes is a byte string); `VecDeque`, `BTreeSet`, `HashSet` and `[T; N]`
 as an array; `char` as a string of one character; `NonZeroU32` and the
-other `NonZero` integers as their integer; `PhantomData` as `()`;
-`Duration` as the array `[secs, nanos]`; `IpAddr`, `SocketAddr` and the
+other `NonZero` integers as their integer; `Wrapping`, `Saturating`,
+`Reverse` and a `Cell` as what they hold; `PhantomData` as `()`;
+`Duration` as the array `[secs, nanos]`, a `Range` or `RangeInclusive`
+as `[start, end]` (deser writes `{"start", "end"}`); `IpAddr`, `SocketAddr` and the
 other `std::net` addresses, and `PathBuf`, as text; `SystemTime` as
 the format's moment: RFC 3339 text in JSON (`"2012-12-24T12:15:30.501Z"`),
 an offset date-time in TOML, MessagePack's timestamp, CBOR's tag 0
@@ -435,7 +437,10 @@ and unknown variants listed. Where they differ:
   `skip_deserializing` are `skip_write` and `skip_read` here.
 - **Types:** a `Box<[T]>`, `Rc<[T]>` or `Arc<[T]>` of other than
   bytes is not written in MessagePack and CBOR; a `u128` past 64 bits
-  is refused there.
+  is refused there. Not read or written: `Result` and `Bound` (an enum
+  of your own, derived, holds them), `RangeFrom`/`RangeTo`,
+  `ManuallyDrop`, the atomics, `CString`; nor `OsString`, `OnceLock`,
+  which deser lacks too.
 - **Refused, by design.** XML, DER and protobuf refuse the keys they
   cannot read (`tag`, `default`, `alias`); deser has no such formats.
   A `Limits::depth` raised far past its default can overflow the stack

@@ -3,8 +3,10 @@
 //! they hold, and `Box<str>` or `Rc<[T]>` as a string or an array;
 //! `VecDeque`, `BTreeSet`, `HashSet` and `[T; N]` as an
 //! array; `char` as a string of one character; the `NonZero` integers
-//! as their integer; `PhantomData` as `()`; `Duration` as the array
-//! `[secs, nanos]`; the `std::net` addresses and `PathBuf` as text.
+//! as their integer, and `Wrapping`, `Saturating`, `Reverse` and a `Cell`
+//! as what they hold; `PhantomData` as `()`; `Duration` as the array
+//! `[secs, nanos]`, a `Range` or `RangeInclusive` as `[start, end]`; the
+//! `std::net` addresses and `PathBuf` as text.
 //! A value the other type reads that is not one of these, an array of
 //! the wrong length or a `0` for a `NonZeroU32`, is an error at its
 //! span.
@@ -49,6 +51,32 @@ macro_rules! shared {
     )*};
 }
 shared!(Rc, Arc);
+
+/// A wrapper read and written as what it holds: `make` it of that, `get`
+/// it back.
+macro_rules! held {
+    ($($p:ty, $t:ident $(: $b:path)?, |$v:ident| $make:expr, |$s:ident| $get:expr;)*) => {$(
+        impl<'i, F: Format, $t: Read<'i, F> $(+ $b)?> Read<'i, F> for $p {
+            const KINDS: u16 = $t::KINDS;
+            fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
+                $t::read(cur).map(|$v| $make)
+            }
+        }
+
+        impl<F: Format, $t: Write<F> $(+ $b)?> Write<F> for $p {
+            fn write(&self, out: &mut F::Writer) -> Result<(), F::WriteError> {
+                let $s = self;
+                $get.write(out)
+            }
+        }
+    )*};
+}
+held! {
+    std::num::Wrapping<T>, T, |v| std::num::Wrapping(v), |s| &s.0;
+    std::num::Saturating<T>, T, |v| std::num::Saturating(v), |s| &s.0;
+    std::cmp::Reverse<T>, T, |v| std::cmp::Reverse(v), |s| &s.0;
+    std::cell::Cell<T>, T: Copy, |v| std::cell::Cell::new(v), |s| &s.get();
+}
 
 /// A shared or boxed string read as text, a shared or boxed slice as an
 /// array; each is written as what it holds, by `Write` of `str` or `[T]`.
@@ -216,6 +244,36 @@ where
     fn write(&self, out: &mut F::Writer) -> Result<(), F::WriteError> {
         (self.as_secs(), self.subsec_nanos()).write(out)
     }
+}
+
+/// A range read and written as the array `[start, end]`.
+macro_rules! range {
+    ($($r:ident, |$a:ident, $b:ident| $make:expr, |$s:ident| $ends:expr;)*) => {$(
+        impl<'i, F: Format, T> Read<'i, F> for std::ops::$r<T>
+        where
+            (T, T): Read<'i, F>,
+        {
+            const KINDS: u16 = kind::ARRAY;
+            fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
+                <(T, T)>::read(cur).map(|($a, $b)| $make)
+            }
+        }
+
+        impl<F: Format, T> Write<F> for std::ops::$r<T>
+        where
+            T: Write<F>,
+            for<'a> (&'a T, &'a T): Write<F>,
+        {
+            fn write(&self, out: &mut F::Writer) -> Result<(), F::WriteError> {
+                let $s = self;
+                $ends.write(out)
+            }
+        }
+    )*};
+}
+range! {
+    Range, |a, b| a..b, |s| (&s.start, &s.end);
+    RangeInclusive, |a, b| a..=b, |s| (s.start(), s.end());
 }
 
 /// A type read from its text by `FromStr` and written by `Display`.

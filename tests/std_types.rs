@@ -32,6 +32,12 @@ struct Every {
     v6: Ipv6Addr,
     peer: SocketAddr,
     path: PathBuf,
+    wrapped: std::num::Wrapping<u8>,
+    saturated: std::num::Saturating<i16>,
+    reversed: std::cmp::Reverse<String>,
+    cell: std::cell::Cell<u32>,
+    span: std::ops::Range<u32>,
+    closed: std::ops::RangeInclusive<i64>,
 }
 
 /// TOML has no null for `()`.
@@ -58,6 +64,12 @@ fn every() -> Every {
         v6: Ipv6Addr::LOCALHOST,
         peer: "127.0.0.1:8080".parse().unwrap(),
         path: PathBuf::from("/etc/hosts"),
+        wrapped: std::num::Wrapping(250),
+        saturated: std::num::Saturating(-7),
+        reversed: std::cmp::Reverse("r".into()),
+        cell: std::cell::Cell::new(15),
+        span: 2..5,
+        closed: -1..=1,
     }
 }
 
@@ -66,6 +78,7 @@ fn std_types_round_trip_in_every_format() {
     let v = every();
     let text = json::write(&v).unwrap();
     assert!(text.contains(r#""letter":"é""#) && text.contains(r#""took":[13,14]"#) && text.contains(r#""peer":"127.0.0.1:8080""#), "{text}");
+    assert!(text.contains(r#""wrapped":250,"#) && text.contains(r#""cell":15,"span":[2,5],"closed":[-1,1]"#), "{text}");
     assert_eq!(json::read::<Every>(&text).unwrap(), v);
     assert_eq!(toml::read::<Every>(&toml::write(&v).unwrap()).unwrap(), v);
     assert_eq!(msgpack::read::<Every>(&msgpack::write(&v).unwrap()).unwrap(), v);
