@@ -1,0 +1,31 @@
+refuse_bytes_end_twice.rs:7:9-7:12 the end token is declared twice
+refuse_bytes_not_prefix_free.rs:6:13-6:17 the lexer fails construction: a `A` can be the start of a `B`, and nothing stands between a byte lexer's tokens, so where the first ends would depend on what follows it
+refuse_bytes_ws.rs:5:9-5:11 a byte lexer has no `ws`: its tokens abut and nothing is skipped between them
+refuse_grammar_ambiguous.rs:11:5-11:6 the grammar is ambiguous: `Id '+' Id '+' Id` parses to two or more trees (the DSL rejects ambiguous grammars — parso_core::cfg::Grammar with the forest engine is the permissive tier)
+refuse_grammar_no_start.rs:12:15-12:22 start names no rule
+refuse_grammar_rule_twice.rs:13:14-13:15 duplicate rule
+refuse_grammar_skip_twice.rs:16:14-16:15 `skip e` is declared twice
+refuse_grammar_skip_undecided.rs:15:14-15:15 `e` is not decided by one token of lookahead, so it has no top-down recognizer: "e": "Id" starts both "add" and "id"; "e": begins with itself
+refuse_grammar_skip_unknown.rs:15:14-15:15 `skip f`: no such rule
+refuse_grammar_terminal_twice.rs:15:24-15:28 terminal '+' is declared twice — one char, one token
+refuse_grammar_unknown_token.rs:16:20-16:26 cannot find type `__token_Number` in module `vocab`
+refuse_grammar_unknown_token.rs:16:20-16:26 cannot find value `K_Number` in module `vocab`
+refuse_grammar_unknown_token.rs:16:20-16:26 cannot find value `__token_Number` in module `vocab`
+refuse_grammar_unreachable.rs:14:14-14:15 unreachable rule
+refuse_lexer_adjacent.rs:7:9-7:11 the lexer fails construction: token `A` with whitespace after it can be read as the start of token `Ab`
+refuse_lexer_bad_expr.rs:6:29-6:30 expected an expression
+refuse_lexer_let_twice.rs:7:13-7:14 `d` is named twice
+refuse_lexer_nullable.rs:4:9-4:10 the lexer fails construction: whitespace or token regex is nullable
+refuse_lexer_overlap.rs:7:9-7:11 the lexer fails construction: tokens `Let` and `Id` both match some text, and no order decides between tokens: make them disjoint (a keyword that is also a name is read as the name and told apart after)
+refuse_lexer_unknown_let.rs:7:22-7:25 nothing is named `dot`: say `let dot = …;` on a line before this one
+refuse_lexer_unknown_mode.rs:6:30-6:34 no mode is named `text`
+refuse_lexer_ws_overlap.rs:6:9-6:12 the lexer fails construction: token `Pad` and whitespace can each be read as the start of the other
+refuse_parser_ambiguous.rs:4:9-4:13 the grammar is ambiguous: `Num '+' Num '+' Num` parses to two or more trees (the DSL rejects ambiguous grammars — parso_core::cfg::Grammar with the forest engine is the permissive tier)
+refuse_parser_bytes_conflict.rs:3:1-10:2 cannot find function `structural` in module `token`
+refuse_parser_bytes_conflict.rs:6:16-6:20 the lexer fails construction: a `Int` can be the start of a `Pair`, and nothing stands between a byte lexer's tokens, so where the first ends would depend on what follows it
+refuse_parser_tier_overlap.rs:4:9-4:13 the grammar is ambiguous: `Num '+' Num` parses to two or more trees (the DSL rejects ambiguous grammars — parso_core::cfg::Grammar with the forest engine is the permissive tier)
+refuse_parser_token_overlap.rs:3:1-14:2 cannot find function `structural` in module `token`
+refuse_parser_token_overlap.rs:7:9-7:13 the lexer fails construction: tokens `Id` and `Word` both match some text, and no order decides between tokens: make them disjoint (a keyword that is also a name is read as the name and told apart after)
+refuse_parser_unknown_rule.rs:9:16-9:20 cannot find type `__token_tail` in module `token`
+refuse_parser_unknown_rule.rs:9:16-9:20 cannot find value `K_tail` in module `token`
+refuse_parser_unknown_rule.rs:9:16-9:20 cannot find value `__token_tail` in module `token`

@@ -1,0 +1,13 @@
+[package]
+name = "parso-refusals"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Programs the macros refuse, one an example: what is said of each and
+# where is pinned by `parso-plan-lab/pins.py spans`. None of them builds,
+# so this is a workspace of its own and no member of parso's.
+[workspace]
+
+[dependencies]
+parso = { path = "..", features = ["macros"] }

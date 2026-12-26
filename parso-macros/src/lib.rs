@@ -1100,14 +1100,19 @@ pub(crate) fn fallback_code(
 
 #[proc_macro]
 pub fn lexer(input: TokenStream) -> TokenStream {
-    let raw = TokenStream2::from(input.clone());
+    lexer_tokens(input.into()).into()
+}
+
+/// `lexer!` on tokens, which a test can make.
+fn lexer_tokens(raw: TokenStream2) -> TokenStream2 {
+    let input = raw.clone();
     let mut out = if bytes::is_byte_lexer(&raw) {
-        match (syn::parse::<bytes::ByteLexerInput>(input), resolve_runtime()) {
+        match (syn::parse2::<bytes::ByteLexerInput>(input), resolve_runtime()) {
             (Ok(parsed), Ok(runtime)) => bytes::expand(parsed, &runtime),
             (Err(e), _) | (_, Err(e)) => e.to_compile_error(),
         }
     } else {
-        match syn::parse::<LexerInput>(input) {
+        match syn::parse2::<LexerInput>(input) {
             Ok(parsed) => expand_lexer(parsed),
             Err(e) => e.to_compile_error(),
         }
@@ -1116,7 +1121,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     if stub::is_only_error(&out) {
         out.extend(stub::lexer(raw, resolve_runtime().ok()));
     }
-    out.into()
+    out
 }
 
 /// Why a lexer without modes was refused, with the tokens by their names
@@ -3146,8 +3151,12 @@ fn fresh(counter: &mut usize) -> usize {
 
 #[proc_macro]
 pub fn grammar(input: TokenStream) -> TokenStream {
-    let raw = TokenStream2::from(input.clone());
-    let mut out = match syn::parse::<GrammarInput>(input) {
+    grammar_tokens(input.into()).into()
+}
+
+/// `grammar!` on tokens, which a test can make.
+fn grammar_tokens(raw: TokenStream2) -> TokenStream2 {
+    let mut out = match syn::parse2::<GrammarInput>(raw.clone()) {
         Ok(parsed) => expand_grammar(parsed),
         Err(e) => e.to_compile_error(),
     };
@@ -3155,7 +3164,7 @@ pub fn grammar(input: TokenStream) -> TokenStream {
     if stub::is_only_error(&out) {
         out.extend(stub::grammar(raw));
     }
-    out.into()
+    out
 }
 
 /// A lexer and a grammar written as one: tokens as in [`lexer!`], rules
@@ -3194,9 +3203,14 @@ pub fn grammar(input: TokenStream) -> TokenStream {
 /// token>` at the token's byte, the token called by its `label`.
 #[proc_macro]
 pub fn parser(input: TokenStream) -> TokenStream {
-    let lowered = match parser::lower(input.into()) {
+    parser_tokens(input.into()).into()
+}
+
+/// `parser!` on tokens, which a test can make.
+fn parser_tokens(input: TokenStream2) -> TokenStream2 {
+    let lowered = match parser::lower(input) {
         Ok(l) => l,
-        Err(e) => return e.to_compile_error().into(),
+        Err(e) => return e.to_compile_error(),
     };
     let mut lexer = if lowered.bytes {
         match (syn::parse2::<bytes::ByteLexerInput>(lowered.lexer.clone()), resolve_runtime()) {
@@ -3221,7 +3235,7 @@ pub fn parser(input: TokenStream) -> TokenStream {
     if grammar_refused {
         grammar.extend(stub::grammar(lowered.grammar));
     }
-    parser::wrap(&lowered.vis, &lowered.name, lexer, grammar, !grammar_refused, lowered.reader).into()
+    parser::wrap(&lowered.vis, &lowered.name, lexer, grammar, !grammar_refused, lowered.reader)
 }
 
 fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
@@ -5096,5 +5110,110 @@ mod plan_attr_tests {
             }
         });
         assert!(e.contains("no planner path"), "{e}");
+    }
+}
+
+/// What every `lexer!`, `grammar!` and `parser!` of this repository
+/// expands to, as a digest each, held to a file: the pin that the
+/// macros' front end is moved under (docs/runtime.md). An expansion
+/// that is meant to change is blessed, `PARSO_BLESS=1`, and the file's
+/// diff says which ones did.
+#[cfg(test)]
+mod expansion_digests {
+    use super::*;
+    use proc_macro2::TokenTree;
+    use std::fmt::Write as _;
+    use std::path::{Path, PathBuf};
+
+    /// Every macro call in `tokens`, however deep: which macro, and
+    /// what it is given.
+    fn calls(tokens: TokenStream2, out: &mut Vec<(String, TokenStream2)>) {
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        for (at, tree) in trees.iter().enumerate() {
+            let TokenTree::Group(group) = tree else { continue };
+            let named = match (at.checked_sub(2).map(|i| &trees[i]), at.checked_sub(1).map(|i| &trees[i])) {
+                (Some(TokenTree::Ident(name)), Some(TokenTree::Punct(bang))) if bang.as_char() == '!' => Some(name.to_string()),
+                _ => None,
+            };
+            match named.as_deref() {
+                Some(name @ ("lexer" | "grammar" | "parser")) => out.push((name.to_string(), group.stream())),
+                _ => calls(group.stream(), out),
+            }
+        }
+    }
+
+    fn sources(root: &Path, nix: bool) -> Vec<PathBuf> {
+        let mut dirs = vec![root.join("tests"), root.join("examples"), root.join("benches")];
+        for entry in std::fs::read_dir(root).unwrap() {
+            let dir = entry.unwrap().path();
+            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+            // This crate's own sources are the macros, and their tests'
+            // grammars are fragments in `quote!`.
+            if name.starts_with("parso-") && name != "parso-macros" && (name == "parso-nix") == nix {
+                dirs.extend([dir.join("src"), dir.join("src/bin"), dir.join("tests"), dir.join("benches")]);
+            }
+        }
+        if nix {
+            dirs.retain(|dir| dir.starts_with(root.join("parso-nix")));
+        }
+        let mut files: Vec<PathBuf> = dirs
+            .iter()
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "rs"))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// FNV-1a, 64 bits: a digest with no dependency.
+    fn digest(text: &str) -> u64 {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+    }
+
+    fn held(golden: &str, nix: bool) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut lines = String::new();
+        for file in sources(root, nix) {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let Ok(tokens) = text.parse::<TokenStream2>() else { continue };
+            let mut found = Vec::new();
+            calls(tokens, &mut found);
+            for (nth, (name, input)) in found.into_iter().enumerate() {
+                let out = match name.as_str() {
+                    "lexer" => lexer_tokens(input),
+                    "grammar" => grammar_tokens(input),
+                    _ => parser_tokens(input),
+                }
+                .to_string();
+                let path = file.strip_prefix(root).unwrap().display();
+                writeln!(lines, "{path} {nth} {name}! {} bytes {:016x}", out.len(), digest(&out)).unwrap();
+            }
+        }
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(golden);
+        if std::env::var_os("PARSO_BLESS").is_some() {
+            std::fs::write(&path, &lines).unwrap();
+        }
+        let kept = std::fs::read_to_string(&path).unwrap_or_default();
+        let differ: Vec<&str> = lines.lines().filter(|line| !kept.lines().any(|k| k == *line)).collect();
+        assert!(
+            differ.is_empty() && lines.lines().count() == kept.lines().count(),
+            "{} expansions are not what {golden} has; the first:\n{}",
+            differ.len(),
+            differ.iter().take(8).copied().collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    #[test]
+    fn every_expansion_is_what_it_was() {
+        held("expansion_digests.txt", false);
+    }
+
+    /// Nix's is seconds of LR construction: run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn nix_expands_to_what_it_did() {
+        held("expansion_digests_nix.txt", true);
     }
 }
