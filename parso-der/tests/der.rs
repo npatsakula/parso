@@ -197,7 +197,7 @@ proptest! {
         prop_assert!(cur.is_done().unwrap());
         prop_assert!(grammar::parse(&bytes).is_ok());
         // The emitted scan's tokens are the reference lexer's.
-        let reference: Vec<(u8, u32, u32)> = token::lexer()
+        let reference: Vec<(u8, u32, u32)> = reference_lexer()
             .lex(&bytes)
             .expect("lexes")
             .iter()
@@ -231,7 +231,7 @@ proptest! {
         let skipped = cur.skip_value().is_ok() && cur.is_done().unwrap_or(false);
         prop_assert_eq!(skipped, grammar::parse(&bytes).is_ok(), "{:02x?}", bytes);
         prop_assert_eq!(skipped, ours.is_ok(), "{:02x?}", bytes);
-        prop_assert_eq!(token::lexer().lex(&bytes).is_ok(), token::lex(&bytes).is_ok());
+        prop_assert_eq!(reference_lexer().lex(&bytes).is_ok(), token::lex(&bytes).is_ok());
         // What `der` takes we take; and it takes what we do but for a
         // universal tag it has no type for, or one in the other form.
         let theirs = theirs_takes(&bytes);
@@ -399,4 +399,11 @@ fn a_value_cut_anywhere_is_an_error() {
         assert!(Reader::new(&bytes[..cut]).skip_value().is_err(), "cut at {cut}");
         assert!(!theirs_takes(&bytes[..cut]), "cut at {cut}");
     }
+}
+
+/// The reference lexer, built once: `token::lexer()` builds and checks it
+/// on each call.
+fn reference_lexer() -> &'static parso_core::counted::CountedLexer {
+    static LEXER: std::sync::LazyLock<parso_core::counted::CountedLexer> = std::sync::LazyLock::new(token::lexer);
+    &LEXER
 }

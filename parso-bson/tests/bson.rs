@@ -202,7 +202,7 @@ proptest! {
         prop_assert!(cur.is_done().unwrap());
         prop_assert!(grammar::parse(&bytes).is_ok());
         // The emitted scan's tokens are the reference lexer's.
-        let reference: Vec<(u8, u32, u32)> = token::lexer()
+        let reference: Vec<(u8, u32, u32)> = reference_lexer()
             .lex(&bytes)
             .expect("lexes")
             .iter()
@@ -238,7 +238,7 @@ proptest! {
         // is that and its strings as their lengths say and UTF-8.
         prop_assert_eq!(skipped, grammar::parse(&bytes).is_ok(), "{:02x?}", bytes);
         prop_assert!(skipped || ours.is_err(), "{:02x?}", bytes);
-        prop_assert_eq!(token::lexer().lex(&bytes).is_ok(), token::lex(&bytes).is_ok());
+        prop_assert_eq!(reference_lexer().lex(&bytes).is_ok(), token::lex(&bytes).is_ok());
         match (theirs_read(&bytes), &ours) {
             (_, Ok(value)) if as_theirs(value).is_none() => {}
             (Some(theirs), Ok(value)) => {
@@ -491,4 +491,11 @@ fn a_reader_is_driven_by_hand() {
     }
     assert_eq!(seen, ["id", "tags", "skipped", "last"]);
     assert!(cur.is_done().unwrap());
+}
+
+/// The reference lexer, built once: `token::lexer()` builds and checks it
+/// on each call.
+fn reference_lexer() -> &'static parso_core::counted::CountedLexer {
+    static LEXER: std::sync::LazyLock<parso_core::counted::CountedLexer> = std::sync::LazyLock::new(token::lexer);
+    &LEXER
 }

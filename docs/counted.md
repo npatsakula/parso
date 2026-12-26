@@ -260,8 +260,10 @@ Two facts of a lexer, neither of a format:
   lookup. Where a first byte doesn't settle, `ab` beside `ac`, a name up to
   its zero byte, a varint, the scanner is the headers' automaton, and
   `lexer!` writes its tables out too: that scanner is a type of no size and
-  nothing is built at run time. Only an automaton past the state limit is
-  left to the engine, built on first use.
+  nothing is built at run time. An automaton past the state limit, or
+  more than 255 forms, is the headers' IR, `counted::ByIr`, a constant
+  the interpreter walks: nothing is built there either. `lexer()`, the
+  reference the scanner is held to, is built and checked on each call.
 - **Most tokens open nothing and fill at most their own container.**
   `Cursor::next_plain` takes those, an end already owed and an empty
   container, with no call, and is inlined where

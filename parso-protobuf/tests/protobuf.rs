@@ -28,7 +28,7 @@ fn theirs_takes(mut bytes: &[u8]) -> bool {
 
 /// The emitted scan's tokens, which are the reference lexer's.
 fn lexed(bytes: &[u8]) -> Option<Vec<(u8, u32, u32)>> {
-    let reference = token::lexer()
+    let reference = reference_lexer()
         .lex(bytes)
         .map(|spans| spans.iter().map(|s| (s.kind as u8, s.start as u32, (s.start + s.len) as u32)).collect::<Vec<_>>());
     let emitted = token::lex(bytes)
@@ -327,4 +327,11 @@ fn nesting_is_read_to_the_limit_and_refused_past_it() {
     let mut cur = Reader::new(&many);
     cur.skip().unwrap();
     assert!(cur.is_done().unwrap());
+}
+
+/// The reference lexer, built once: `token::lexer()` builds and checks it
+/// on each call.
+fn reference_lexer() -> &'static parso_core::counted::CountedLexer {
+    static LEXER: std::sync::LazyLock<parso_core::counted::CountedLexer> = std::sync::LazyLock::new(token::lexer);
+    &LEXER
 }

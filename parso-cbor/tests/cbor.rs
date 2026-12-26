@@ -275,7 +275,7 @@ proptest! {
         // Written back it is the shortest form, which is `ciborium`'s.
         prop_assert_eq!(write(&value.unwrap()).expect("writes"), theirs_written(&doc));
         // The table's tokens are the reference lexer's.
-        let reference: Vec<(u8, u32, u32)> = token::lexer()
+        let reference: Vec<(u8, u32, u32)> = reference_lexer()
             .lex(&bytes)
             .expect("lexes")
             .iter()
@@ -313,7 +313,7 @@ proptest! {
         // is that and its strings UTF-8.
         prop_assert_eq!(skipped, cbor::parse(&bytes).is_ok(), "{:02x?}", bytes);
         prop_assert!(skipped || ours.is_err(), "{:02x?}", bytes);
-        prop_assert_eq!(token::lexer().lex(&bytes).is_ok(), token::lex(&bytes).is_ok());
+        prop_assert_eq!(reference_lexer().lex(&bytes).is_ok(), token::lex(&bytes).is_ok());
         match (theirs_read::<Theirs>(&bytes), &ours) {
             // `ciborium` has no value for undefined, which it reads as
             // null, or for a simple one, which it refuses, and a big
@@ -707,4 +707,11 @@ fn a_reader_is_driven_by_hand() {
     let open = [&[0xbf][..], &bytes[1..], &[0xff]].concat();
     assert_eq!(read::<Point>(&open).unwrap(), point);
     assert_eq!(read::<Point>(&[0xa1, 0x61, b'x', 1]).unwrap_err().to_string(), "syntax error at byte 4: a point needs `x` and `y`");
+}
+
+/// The reference lexer, built once: `token::lexer()` builds and checks it
+/// on each call.
+fn reference_lexer() -> &'static parso_core::counted::CountedLexer {
+    static LEXER: std::sync::LazyLock<parso_core::counted::CountedLexer> = std::sync::LazyLock::new(token::lexer);
+    &LEXER
 }

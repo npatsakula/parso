@@ -529,6 +529,27 @@ impl CountedLexer {
         Lexer::new_unchecked(0, Re::Empty, vec![top.header.clone()]).compile_bytes()?.merged_automaton_data()
     }
 
+    /// The headers as an IR, the form the kind: what `lexer!` writes out
+    /// as a constant where their automaton is past what it writes as
+    /// tables of its own, the tokens' automata apart where it is past
+    /// the cap of states. `None` if a header has no automaton.
+    ///
+    /// Headers abut and the IR is asked for one at a place,
+    /// [`crate::ir::LexIr::next_span_at`], which passes no whitespace:
+    /// the whitespace it is made with is the separator's stand-in and
+    /// is never skipped, an IR having none for whitespace that is no
+    /// byte at all.
+    pub fn headers_ir(&self) -> Option<crate::ir::LexIr> {
+        let headers = self.forms.iter().map(|form| form.header.clone()).collect();
+        crate::ir::LexIr::of_raw(&Lexer::new_unchecked(0, Re::Sym(0), headers)).ok()
+    }
+
+    /// The top form's header as an IR, as [`CountedLexer::headers_ir`].
+    pub fn top_ir(&self) -> Option<crate::ir::LexIr> {
+        let top = self.top.as_ref()?;
+        crate::ir::LexIr::of_raw(&Lexer::new_unchecked(0, Re::Sym(0), vec![top.header.clone()])).ok()
+    }
+
     /// Kind and what follows, by form: the forms without their headers.
     pub fn thens(&self) -> Vec<(usize, Then)> {
         self.forms.iter().map(|form| (form.kind, form.then)).collect()
@@ -682,6 +703,55 @@ impl<const RICH: bool> Headers for Tabled<RICH> {
     #[inline(always)]
     fn header(&self, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError> {
         header_by_first(self.first, input, at)
+    }
+}
+
+/// A counted lexer whose headers are found by their IR, a constant:
+/// what `lexer!` emits where the headers' automaton is past the tables
+/// it writes out, with nothing built at run time.
+#[derive(Clone, Copy, Debug)]
+pub struct ByIr {
+    pub headers: &'static crate::ir::LexIr,
+    /// Kind and what follows, by form.
+    pub forms: &'static [(usize, Then)],
+    /// The kind of the end token.
+    pub end: usize,
+    /// The top form: its header, kind and what follows.
+    pub top: Option<(&'static crate::ir::LexIr, usize, Then)>,
+}
+
+impl ByIr {
+    /// Lexes the whole input, as [`CountedLexer::lex`] does.
+    pub fn lex(&self, input: &[u8]) -> Result<Vec<Spanned>, CountedError> {
+        self.cursor(input).collect()
+    }
+
+    /// The tokens one at a time.
+    pub fn cursor<'a>(&'a self, input: &'a [u8]) -> Cursor<'a, Self> {
+        Cursor::new(self, input, CountedLexer::DEFAULT_MAX_DEPTH)
+    }
+}
+
+impl Headers for ByIr {
+    const RICH: bool = true;
+
+    fn end(&self) -> usize {
+        self.end
+    }
+
+    #[inline]
+    fn header(&self, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError> {
+        let (form, len) = self.headers.next_span_at(input, at)?.expect("not at the end");
+        let (kind, then) = self.forms[form];
+        Ok((kind, then, len))
+    }
+
+    fn top(&self, input: &[u8], at: usize) -> Option<Result<(usize, Then, usize), LexError>> {
+        let (header, kind, then) = self.top?;
+        Some(header.next_span_at(input, at).map(|found| {
+            let (_, len) = found.expect("not at the end");
+            (kind, then, len)
+        }))
     }
 }
 

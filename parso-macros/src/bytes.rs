@@ -805,20 +805,49 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
                 }
             }
         }
-        // An automaton past the state limit: the engine, built on first use.
-        _ => quote! {
-            /// What finds a token's header: the engine, the headers'
-            /// automaton being too large to write out.
-            pub type Scanner = #counted::CountedEngine;
+        // An automaton past the state limit: the headers' IR, a constant,
+        // the tokens' automata apart in it and walked together.
+        _ => {
+            let bake = |ir: parso_core::ir::LexIr| -> TokenStream2 {
+                if let Err(why) = ir.verify() {
+                    panic!("the headers' IR is not their automaton: {why}");
+                }
+                ir.bake(&runtime.to_string()).parse().expect("an expression")
+            };
+            let Some(headers) = lexer.headers_ir().map(bake) else {
+                return syn::Error::new(name.span(), "a header of this lexer has no automaton").to_compile_error();
+            };
+            let top_ir = match (&top, lexer.top_ir().map(bake)) {
+                (None, _) => quote! { ::core::option::Option::None },
+                (Some((kind, form)), Some(ir)) => {
+                    let then = then_tokens(form.then, &counted);
+                    quote! {{
+                        static TOP: #runtime::ir::LexIr = #ir;
+                        ::core::option::Option::Some((&TOP, #kind, #then))
+                    }}
+                }
+                (Some(_), None) => return syn::Error::new(name.span(), "the top header of this lexer has no automaton").to_compile_error(),
+            };
+            quote! {
+                static HEADERS: #runtime::ir::LexIr = #headers;
+                static SCANNER: Scanner = #counted::ByIr {
+                    headers: &HEADERS,
+                    forms: &[#((#form_kinds, #form_thens)),*],
+                    end: #end_kind,
+                    top: #top_ir,
+                };
 
-            /// The scanner, built on first use.
-            pub fn scanner() -> &'static Scanner {
-                static ENGINE: ::std::sync::LazyLock<Scanner> = ::std::sync::LazyLock::new(|| {
-                    lexer().compile().expect("the headers' automaton fits its tables")
-                });
-                &ENGINE
+                /// What finds a token's header: the headers' IR, their
+                /// automaton being too large to write out as code.
+                pub type Scanner = #counted::ByIr;
+
+                /// The scanner, a constant and nothing built.
+                #[inline]
+                pub fn scanner() -> &'static Scanner {
+                    &SCANNER
+                }
             }
-        },
+        }
     };
 
     let dsl = crate::dsl_const("lexer", &parso_dsl::print::bytes(&parsed.model));
@@ -886,19 +915,16 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
             }
 
             /// The reference lexer from the same rules the checks
-            /// passed at expansion, built once: what the scanner is
-            /// held to.
+            /// passed at expansion, built on the call: what the
+            /// scanner is held to.
             #[allow(dead_code)]
-            pub fn lexer() -> &'static #counted::CountedLexer {
-                static LEXER: ::std::sync::LazyLock<#counted::CountedLexer> = ::std::sync::LazyLock::new(|| {
-                    #counted::CountedLexer::new(
-                        #end_kind,
-                        ::std::vec![#(#counted::Form { kind: #form_kinds, header: #form_headers, then: #form_thens }),*],
-                    )
-                    #with_top
-                    .expect("the checks passed when the macro expanded")
-                });
-                &LEXER
+            pub fn lexer() -> #counted::CountedLexer {
+                #counted::CountedLexer::new(
+                    #end_kind,
+                    ::std::vec![#(#counted::Form { kind: #form_kinds, header: #form_headers, then: #form_thens }),*],
+                )
+                #with_top
+                .expect("the checks passed when the macro expanded")
             }
 
             #scanner
@@ -1003,14 +1029,25 @@ mod tests {
     fn a_first_byte_that_settles_headers_is_a_table() {
         let out = expanded("pub bytes T { A = 0x01 any{2}; B = [0x02 0x03] bytes(tag & 0x03); }");
         assert!(out.contains("static FIRST"), "{out}");
-        assert!(!out.contains("LazyLock < Scanner >"), "{out}");
+        assert!(!out.contains("LazyLock"), "{out}");
         assert!(out.contains("pub mod t"), "{out}");
         assert!(out.contains("K_A") && out.contains("__token_B"), "{out}");
         // Two bytes then two: the second byte tells, so the automaton.
         let out = expanded("bytes T { A = 0x01 0x02; B = 0x01 0x03; }");
         assert!(!out.contains("static FIRST"), "{out}");
         assert!(out.contains("static FORMS") && out.contains("pub struct Scanner"), "{out}");
-        assert!(!out.contains("LazyLock < Scanner >"), "{out}");
+        assert!(!out.contains("LazyLock"), "{out}");
+    }
+
+    #[test]
+    fn headers_past_the_tables_are_their_ir_and_nothing_is_built() {
+        let forms = |tail: &str| (0..128).map(|n| format!("0x{n:02X} {tail}")).collect::<Vec<_>>().join(" | ");
+        let out = expanded(&format!("bytes T {{ A = {}; B = {}; top D = extent(u32le - 4); end E; }}", forms("0x02"), forms("0x03 0x04")));
+        assert!(out.contains("static HEADERS") && out.contains("static TOP") && out.contains("counted :: ByIr"), "{}", &out[..2000]);
+        assert!(!out.contains("LazyLock") && !out.contains("OnceLock"));
+        // And no lexer's expansion has a lock.
+        let out = expanded("pub bytes T { A = 0x01 any{2}; B = [0x02 0x03] bytes(tag & 0x03); }");
+        assert!(!out.contains("LazyLock") && !out.contains("OnceLock"));
     }
 
     #[test]
@@ -1055,7 +1092,7 @@ mod tests {
         // scanner that says it has what a plain one has not.
         let out = expanded("bytes T { A = 0x30 extent(u8); B = 0x02 bytes(varint); end E; }");
         assert!(out.contains("static FORMS") && out.contains("const RICH : bool = true"), "{out}");
-        assert!(!out.contains("LazyLock < Scanner >"), "{out}");
+        assert!(!out.contains("LazyLock"), "{out}");
         // Headers with no run in them are walked to the first state that
         // accepts, by a table of bytes; the walk with the error in it is beside.
         assert!(out.contains("static __PARSO_H : [u8 ;") && out.contains("fn header_at_stuck"), "{out}");
