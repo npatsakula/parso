@@ -7,13 +7,13 @@
 //!
 //! - a reduction's cell has the rule, its length and its nonterminal;
 //! - a row is a power of two wide, so a state is shifted to its row;
-//! - where a state is left by one rule alone, whatever comes next, and
-//!   the rule is of one symbol, the state under it is the one the walk
-//!   is in already: the rule is written and the state gone on to with
-//!   no load, and so for the rule after it. A shift's cell and a goto's
-//!   have these rules and the state they end in.
+//! - if a state always reduces by the same one-symbol rule, whatever the
+//!   next token, the walk writes that rule and moves to the goto target
+//!   at once, with no load, and so on down a chain of such rules. A
+//!   shift's cell and a goto's carry the chain's rules and the state it
+//!   ends in.
 //!
-//! The last of these reduces without looking at the next token, where
+//! That last step reduces without looking at the next token, where
 //! the tables reduce on some tokens only. So on an error the walk may
 //! have written reductions the tables would not; it still fails at the
 //! same token, since it never shifts a token the tables reject. A
