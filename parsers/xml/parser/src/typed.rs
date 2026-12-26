@@ -22,6 +22,7 @@
 
 use crate::{Attr, Error, ErrorKind, Event, Events, Found};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 // ---------------------------------------------------------------------
@@ -78,9 +79,9 @@ pub struct ElementHead<'e> {
     /// it owned across the phases.
     pub at: usize,
     attrs: &'e [Attr<'e>],
-    /// The namespace declarations in scope, this tag's own last; none
-    /// where the reader does not keep them.
-    scope: Option<&'e [Decl]>,
+    /// The namespace declarations in scope, this tag's own among them;
+    /// none where the reader does not keep them.
+    scope: Option<&'e Scope>,
 }
 
 /// A namespace declaration in scope: `xmlns:prefix="uri"`, or `xmlns="uri"`
@@ -95,32 +96,43 @@ pub(crate) struct Decl {
 /// The namespace the prefix `xml` is bound to, by definition and undeclared.
 pub const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 
+/// The namespace declarations of the open elements, outermost first, each
+/// at its depth, and where each prefix's stand among them, innermost last:
+/// a prefix is found by its own declarations, not by a walk past all the
+/// others in scope.
+#[derive(Debug, Default)]
+pub(crate) struct Scope {
+    decls: Vec<Decl>,
+    by_prefix: HashMap<Box<str>, Vec<usize>>,
+}
+
 /// The namespace `prefix` (empty: the default) stands for in `scope`: the
 /// innermost declaration of it, none where it is undeclared or declared
 /// empty (`xmlns=""`).
-fn resolve<'s>(scope: &'s [Decl], prefix: &str) -> Option<&'s str> {
+fn resolve<'s>(scope: &'s Scope, prefix: &str) -> Option<&'s str> {
     if prefix == "xml" {
         return Some(XML_NAMESPACE);
     }
-    scope.iter().rev().find(|d| &*d.prefix == prefix).map(|d| &*d.uri).filter(|u| !u.is_empty())
+    let &i = scope.by_prefix.get(prefix)?.last()?;
+    Some(&*scope.decls[i].uri).filter(|u| !u.is_empty())
 }
 
 /// The scope as it is inside the element whose tag holds `attrs`, opened
 /// at `depth`, where a scope is kept: the declarations of elements no
 /// longer open dropped, its own pushed.
 #[inline(always)]
-fn enter(scope: &mut Option<Vec<Decl>>, depth: usize, attrs: &[Attr<'_>]) {
+fn enter(scope: &mut Option<Scope>, depth: usize, attrs: &[Attr<'_>]) {
     if let Some(scope) = scope
-        && !(attrs.is_empty() && scope.is_empty())
+        && !(attrs.is_empty() && scope.decls.is_empty())
     {
         enter_some(scope, depth, attrs);
     }
 }
 
 #[inline(never)]
-fn enter_some(scope: &mut Vec<Decl>, depth: usize, attrs: &[Attr<'_>]) {
-    while scope.last().is_some_and(|d| d.depth >= depth) {
-        scope.pop();
+fn enter_some(scope: &mut Scope, depth: usize, attrs: &[Attr<'_>]) {
+    while let Some(d) = scope.decls.pop_if(|d| d.depth >= depth) {
+        scope.by_prefix.get_mut(&d.prefix).and_then(Vec::pop);
     }
     for a in attrs {
         if let Some(rest) = a.name.strip_prefix("xmlns") {
@@ -129,7 +141,12 @@ fn enter_some(scope: &mut Vec<Decl>, depth: usize, attrs: &[Attr<'_>]) {
                 None if rest.is_empty() => "",
                 None => continue,
             };
-            scope.push(Decl { depth, prefix: prefix.into(), uri: (*a.value).into() });
+            let at = scope.decls.len();
+            match scope.by_prefix.get_mut(prefix) {
+                Some(stands) => stands.push(at),
+                None => drop(scope.by_prefix.insert(prefix.into(), vec![at])),
+            }
+            scope.decls.push(Decl { depth, prefix: prefix.into(), uri: (*a.value).into() });
         }
     }
 }
@@ -465,7 +482,7 @@ pub struct Typed<'p, S> {
     /// The namespace declarations of the open elements, outermost first,
     /// each at its depth; those of an element closed are dropped at the
     /// next start tag. None where they are not kept.
-    scope: Option<Vec<Decl>>,
+    scope: Option<Scope>,
 }
 
 /// `at byte N (path: a.b[2])` — rendered only on errors.
@@ -511,7 +528,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
     /// types are behind a hand-written impl that does not say so asks
     /// here, and is refused, saying so, without it.
     pub fn namespaces(mut self) -> Self {
-        self.scope.get_or_insert_with(Vec::new);
+        self.scope.get_or_insert_with(Scope::default);
         self
     }
 
@@ -594,10 +611,10 @@ impl<'p, S: EventSource> Typed<'p, S> {
                 wanted(format!("<{want}>"), Found::Named(format!("{ev:?}").into()))));
         };
         if scope.is_none() && T::namespaced() {
-            *scope = Some(Vec::new());
+            *scope = Some(Scope::default());
         }
         enter(scope, path.len() + 1, attrs);
-        let head = ElementHead { name, at, attrs, scope: scope.as_deref() };
+        let head = ElementHead { name, at, attrs, scope: scope.as_ref() };
         let routed = match tag_in::<T>(&head, want, None) {
             Ok(r) => r,
             Err(e) => return Err(anchor(path, at, e)),
@@ -709,7 +726,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
             match ev {
                 Event::StartTag { name, attrs, self_closing } => {
                     enter(scope, path.len() + 1, &attrs);
-                    let head = ElementHead { name, at, attrs: &attrs[..], scope: scope.as_deref() };
+                    let head = ElementHead { name, at, attrs: &attrs[..], scope: scope.as_ref() };
                     let routed = match tag_in::<T>(&head, tag, None) {
                         Ok(r) => r,
                         Err(e) => return Err(anchor(path, at, e)),
@@ -787,7 +804,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
                 Some(Event::StartTag { name, attrs, self_closing }) => {
                     *child_at = at;
                     enter(scope, path.len() + 1, &attrs);
-                    return match head(&ElementHead { name, at, attrs: &attrs[..], scope: scope.as_deref() }) {
+                    return match head(&ElementHead { name, at, attrs: &attrs[..], scope: scope.as_ref() }) {
                         Ok(p) => Ok(Some((p, self_closing))),
                         Err((e, tag, index)) => {
                             path.push(PathSeg { tag, index, at });
@@ -913,7 +930,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
         let mut text = String::new();
         let depth = self.path.len();
         if self.scope.is_none() && T::namespaced() {
-            self.scope = Some(Vec::new());
+            self.scope = Some(Scope::default());
         }
         let mut open = self.open_root(root)?;
         let mut count = 0;

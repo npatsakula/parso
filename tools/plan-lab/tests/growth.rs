@@ -1,29 +1,28 @@
-//! Work that grows with the input grows as the input does: each run is
-//! measured at n, 4n and 16n, by instructions retired (where the kernel
-//! counts them), bytes allocated and the most held at once, never by
-//! time, and no step costs more than 5x the one before.
+//! What a hostile input costs as it grows: at sizes n, 4n and 16n each
+//! step may cost five times the one before, in instructions retired
+//! (macOS on Apple silicon; elsewhere bytes only) and in bytes allocated.
+//! Never wall time. A cost that is quadratic in the input is sixteen.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// The allocator, counting the bytes held, the most held at once and
-/// all the bytes ever asked for.
+/// The allocator, counting the bytes held, the most held at once, and
+/// every byte ever asked for.
 struct Counting;
-static HELD: AtomicU64 = AtomicU64::new(0);
-static MOST: AtomicU64 = AtomicU64::new(0);
-static TOTAL: AtomicU64 = AtomicU64::new(0);
+static HELD: AtomicUsize = AtomicUsize::new(0);
+static MOST: AtomicUsize = AtomicUsize::new(0);
+static TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let size = layout.size() as u64;
-        let held = HELD.fetch_add(size, Relaxed) + size;
+        let held = HELD.fetch_add(layout.size(), Relaxed) + layout.size();
         MOST.fetch_max(held, Relaxed);
-        TOTAL.fetch_add(size, Relaxed);
+        TOTAL.fetch_add(layout.size(), Relaxed);
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        HELD.fetch_sub(layout.size() as u64, Relaxed);
+        HELD.fetch_sub(layout.size(), Relaxed);
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -31,46 +30,47 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
-/// Instructions retired so far, where the kernel says; 0 elsewhere.
+/// One measurement at a time: the counters are the process's.
+static ONE: Mutex<()> = Mutex::new(());
+
 fn instructions() -> u64 {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     return parso_plan_lab::counters::retired()[0];
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    0
+    return 0;
 }
 
-/// One run's (instructions, bytes allocated, most held above the start),
-/// the least of three.
-fn cost(run: &dyn Fn()) -> (u64, u64, u64) {
-    let mut least = (u64::MAX, u64::MAX, u64::MAX);
+/// What `run` costs, the least of three: instructions, bytes allocated,
+/// and the most held at once past what was held before.
+fn cost(run: &mut dyn FnMut()) -> (u64, usize, usize) {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut least = (u64::MAX, usize::MAX, usize::MAX);
     for _ in 0..3 {
         let held = HELD.load(Relaxed);
         MOST.store(held, Relaxed);
-        let (total, ins) = (TOTAL.load(Relaxed), instructions());
+        let (total, before) = (TOTAL.load(Relaxed), instructions());
         run();
-        let got = (instructions() - ins, TOTAL.load(Relaxed) - total, MOST.load(Relaxed) - held);
-        least = (least.0.min(got.0), least.1.min(got.1), least.2.min(got.2));
+        let spent = (instructions() - before, TOTAL.load(Relaxed) - total, MOST.load(Relaxed) - held);
+        least = (least.0.min(spent.0), least.1.min(spent.1), least.2.min(spent.2));
     }
     least
 }
 
-/// The growth tests one at a time: the counters are the process's.
-static ONE: Mutex<()> = Mutex::new(());
 
-/// `run` at n, 4n and 16n: each step at most 5x the one before, by each
-/// measure.
-fn linear(name: &str, n: usize, run: impl Fn(usize)) {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut before: Option<(u64, u64, u64)> = None;
-    for size in [n, 4 * n, 16 * n] {
-        let now = cost(&|| run(size));
-        eprintln!("{name} at {size}: {now:?}");
-        if let Some(was) = before {
-            for (what, a, b) in [("instructions", was.0, now.0), ("bytes", was.1, now.1), ("peak", was.2, now.2)] {
-                assert!(b <= 5 * a.max(1), "{name}: {what} {a} at {} to {b} at {size}", size / 4);
-            }
-        }
-        before = Some(now);
+/// `run` at n, 4n and 16n is linear: each step costs five times the one
+/// before at most in instructions and in bytes allocated, and eight times
+/// in the most held at once, where a buffer's doubling can land a step
+/// (each floored at 1 KiB's worth, below which noise rules); a quadratic
+/// cost is sixteen.
+fn linear(name: &str, n: usize, mut run: impl FnMut(usize)) {
+    let costs = [n, 4 * n, 16 * n].map(|k| cost(&mut || run(k)));
+    eprintln!("{name}: (instructions, bytes, peak) at n, 4n, 16n: {costs:?}");
+    let within = |a: u64, b: u64| b <= 5 * a.max(1 << 10);
+    for step in costs.windows(2) {
+        let ((ia, ba, pa), (ib, bb, pb)) = (step[0], step[1]);
+        assert!(within(ia, ib), "{name}: instructions {costs:?}");
+        assert!(within(ba as u64, bb as u64), "{name}: bytes allocated {costs:?}");
+        assert!(pb as u64 <= 8 * (pa as u64).max(1 << 10), "{name}: most held {costs:?}");
     }
 }
 
@@ -104,5 +104,20 @@ fn xml_streaming_deep_names() {
         let doc = nested(n);
         let mut r = Xml::with_limits(Limits::depth(n)).events_reader(doc.as_bytes());
         while r.next_event().unwrap().is_some() {}
+    });
+}
+
+
+#[test]
+fn xml_namespace_prefixes() {
+    #[derive(parso_xml::ReadXml)]
+    #[xml(ns = "urn:a")]
+    struct F {
+        e: Vec<u8>,
+    }
+    linear("xml namespace prefixes", 5000, |n| {
+        let decls: String = (0..n).map(|i| format!(" xmlns:p{i}='urn:p{i}'")).collect();
+        let doc = format!("<a:f xmlns:a='urn:a'{decls}>{}</a:f>", "<a:e>1</a:e>".repeat(n));
+        assert_eq!(parso_xml::read::<F>(&doc, "f").unwrap().e.len(), n);
     });
 }
