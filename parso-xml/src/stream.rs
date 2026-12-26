@@ -91,6 +91,11 @@ fn wstr(window: &[u8], base: u64, start: u64, end: u64) -> &str {
 }
 
 impl<'h> StreamEvents<'h> {
+    /// The stream-absolute cursor position (the next token's start).
+    pub fn offset(&self) -> u64 {
+        self.pos
+    }
+
     /// One event over one window. `base` is the stream offset of
     /// `window[0]`; `last` declares the stream ends with this window.
     pub fn next_event_step<'b>(
@@ -518,6 +523,12 @@ impl Xml {
 }
 
 impl<'h, R: std::io::Read> ReaderEvents<'h, R> {
+    /// The stream-absolute cursor position — the `EventSource`
+    /// error position.
+    pub fn stream_offset(&self) -> usize {
+        self.cursor.offset() as usize
+    }
+
     /// The window size — the one policy the caller might reasonably
     /// want to pick (a document of megabyte tokens wants a megabyte
     /// window, or the growth path pays).

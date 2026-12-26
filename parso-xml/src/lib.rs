@@ -117,7 +117,9 @@ use parso_macros::grammar;
 use parso_macros::lexer;
 
 mod stream;
-pub use stream::{EventStep, StreamEvents};
+mod typed;
+pub use stream::{EventStep, ReaderEvents, StreamEvents};
+pub use typed::{ElementHead, EventSource, HeadValue, ReadXml, Typed};
 
 lexer! {
     pub XmlLex {
@@ -695,6 +697,12 @@ impl<'a> Events<'a> {
     pub fn next_event(&mut self) -> Result<Option<Event<'a>>, Error> {
         self.cursor.next_event()
     }
+
+    /// The next token's byte offset (input end at the tail) — the
+    /// `EventSource` error position.
+    pub fn byte_offset(&self) -> usize {
+        self.cursor.byte_offset()
+    }
 }
 
 /// The token batch: lexed whole on the first pull, so construction
@@ -767,6 +775,17 @@ impl<'a> EventCursor<'a> {
     }
 
     /// The materialized spans (only after [`materialize`]).
+    /// The next token's byte offset (input end at the tail; 0 before
+    /// the first pull materializes the batch).
+    pub fn byte_offset(&self) -> usize {
+        match &self.batch {
+            Batch::Ready(v) => {
+                v.get(self.i).map(|s| s.start).unwrap_or(self.input.len())
+            }
+            _ => 0,
+        }
+    }
+
     fn spans_ref(&self) -> &[Spanned] {
         match &self.batch {
             Batch::Ready(v) => v,
@@ -1356,10 +1375,16 @@ enum ErrorKind {
 }
 
 impl Error {
-    fn custom(msg: impl Into<String>) -> Error {
+    pub(crate) fn custom(msg: impl Into<String>) -> Error {
         Error {
             kind: ErrorKind::Message(msg.into()),
         }
+    }
+
+    /// Whether this error already carries a byte offset (the typed
+    /// layer anchors its head-phase errors only when not).
+    pub(crate) fn is_syntax(&self) -> bool {
+        matches!(self.kind, ErrorKind::Syntax { .. })
     }
 
     /// A syntax error at `offset`, rendered in the house format.
