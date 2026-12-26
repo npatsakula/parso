@@ -27,6 +27,12 @@
 //!
 //! * [`Value`] is a document of no particular type. It borrows from the
 //!   input and keeps a number as it was written ([`NumText`]).
+//! * [`read_slice`] reads bytes, held to UTF-8, and [`read_from`] an
+//!   [`std::io::Read`]; [`values`] the values of a buffer one after
+//!   another and [`lines`] one a line (NDJSON), read on past a bad one.
+//! * [`write_into`] appends to a string kept for the next value,
+//!   [`write_to`] writes into an [`std::io::Write`], and
+//!   [`write_pretty`] lays the text out for a reader.
 //! * [`Json`] reads and writes serde types.
 //! * [`Reader`] is the cursor a [`Read<'_, Json>`](crate::Read) written by hand reads from.
 //! * [`grammar`] is JSON's definition: the tokens and the rules, each a
@@ -36,6 +42,7 @@
 
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use inline::Inline;
+pub use input::{lines, read_from, read_slice, values, Lines, Values};
 pub use parso_core::format::{Read, Write};
 pub use parso_json_derive::{ReadJson, WriteJson};
 pub use read::read;
@@ -56,6 +63,7 @@ impl parso_core::format::Format for Json {
 mod error;
 pub mod grammar;
 mod inline;
+mod input;
 mod number;
 mod read;
 mod reader;

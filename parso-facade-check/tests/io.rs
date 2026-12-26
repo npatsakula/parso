@@ -208,3 +208,68 @@ fn json_is_laid_out_as_serde_json_lays_it_out() {
     );
     assert_eq!(parso::json::write_pretty(&7u8, "  ").unwrap(), "7");
 }
+
+#[test]
+fn json_is_read_from_bytes_held_to_utf8_and_from_a_source() {
+    let text = parso::json::write(&server(1)).unwrap();
+    assert_eq!(parso::json::read_slice::<Server>(text.as_bytes()).unwrap(), server(1));
+    assert_eq!(parso::json::read_from::<Server>(text.as_bytes()).unwrap(), server(1));
+    // A byte that is no UTF-8, in a string and outside one: at that byte.
+    let mut bad = br#"{"host": "db"#.to_vec();
+    bad.extend([0xC3, 0x28]);
+    bad.extend(br#"", "port": 1}"#);
+    let e = parso::json::read_slice::<Server>(&bad).unwrap_err();
+    assert!(matches!(e.kind(), ErrorKind::Syntax { .. }), "{e}");
+    assert_eq!(e.offset(), Some(12));
+    assert_eq!(e.to_string(), "syntax error at byte 12: expected UTF-8 text, found `\\xc3`");
+    let e = parso::json::read_slice::<u8>(&[b'1', 0xFF]).unwrap_err();
+    assert_eq!(e.offset(), Some(1));
+    // A source that fails.
+    struct Broken;
+    impl std::io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("the disk is gone"))
+        }
+    }
+    let e = parso::json::read_from::<Server>(Broken).unwrap_err();
+    assert!(matches!(e.kind(), ErrorKind::Io { kind: std::io::ErrorKind::Other, .. }));
+    assert_eq!(e.to_string(), "the disk is gone");
+}
+
+#[test]
+fn json_values_one_after_another_and_a_line_each() {
+    let all: Vec<u32> = parso::json::values(" 1 2\n3[4]").map(|v| v.unwrap_or(0)).collect();
+    assert_eq!(all, [1, 2, 3, 0]);
+    let mut text = String::new();
+    for i in 0..4 {
+        parso::json::write_into(&server(i), &mut text).unwrap();
+        if i % 2 == 0 {
+            text.push('\n');
+        }
+    }
+    let read: Vec<Server> = parso::json::values(&text).collect::<Result<_, _>>().unwrap();
+    assert_eq!(read, (0..4).map(server).collect::<Vec<_>>());
+    // Nothing after an error. The scan of the whole buffer refuses `x`: the first item asked is that.
+    let mut bad = parso::json::values::<u32>("1 2 @");
+    assert!(bad.next().unwrap().is_err());
+    assert!(bad.next().is_none());
+    let mut typed = parso::json::values::<u32>("1 \"two\" 3");
+    assert_eq!(typed.next().unwrap().unwrap(), 1);
+    let e = typed.next().unwrap().unwrap_err();
+    assert_eq!(e.offset(), Some(2));
+    assert!(typed.next().is_none());
+
+    // A line each: a bad line is said at its byte, and the next is read.
+    let ndjson = b"{\"a\": 1}\n\n  \r\n{\"a\": tru}\r\n{\"a\": 3}\n{\"a\": \xFF}\n{\"a\": 5}";
+    #[derive(Debug, PartialEq, parso::json::ReadJson)]
+    struct A {
+        a: u8,
+    }
+    let read: Vec<Result<A, parso::Error>> = parso::json::lines(&ndjson[..]).collect();
+    assert_eq!(read.len(), 5);
+    assert_eq!(read[0].as_ref().unwrap(), &A { a: 1 });
+    assert_eq!(read[1].as_ref().unwrap_err().offset(), Some(20));
+    assert_eq!(read[2].as_ref().unwrap(), &A { a: 3 });
+    assert_eq!(read[3].as_ref().unwrap_err().offset(), Some(41));
+    assert_eq!(read[4].as_ref().unwrap(), &A { a: 5 });
+}

@@ -317,3 +317,26 @@ pairs no field took as their bytes, written back as they stood.
 
 `Raw<'i>`, `Spanned<T>` and `WithRaw<'i, T>` read a value's bytes, its
 place, or both (JSON, MessagePack and CBOR; `Spanned` in BSON too).
+
+## What is read (2026-11-17)
+
+`read(&str)` is the one read, and the others are it after a step:
+
+- `read_slice(&[u8])` holds the bytes to UTF-8 first, all of them at
+  once with `std::str::from_utf8`, and refuses at the first byte that is
+  not: `syntax error at byte 12: expected UTF-8 text, found `\xc3``. The
+  lexer then reads a `&str` as before, so nothing after it changed.
+- `read_from(impl io::Read)` reads the source to its end and is
+  `read_slice` of that; the value owns what it holds (`T: for<'i>
+  Read<'i, Json>`), the bytes being gone when it is made, and a failure
+  of the source is `ErrorKind::Io`.
+- `values(buf)` gives the values of a buffer one after another, with or
+  without whitespace between them (`{..}{..}`, `[1] [2]`, lines). One
+  reader over the whole buffer, scanned whole on the first `next`: a
+  byte no token starts with anywhere is the first item, and nothing
+  comes after an error.
+- `lines(buf)` is newline-delimited JSON: each line is `read` alone, an
+  empty or blank line passed over, an error said at its byte in the
+  whole buffer (`Error::shifted`), and the lines after a bad one read
+  on. The reader's token buffers are the thread's, so a line costs no
+  allocation after the first.
