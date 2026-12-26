@@ -182,11 +182,13 @@ the name, to its content. These attributes change that:
   (at least 32 × 64 KiB); past that, the read fails with
   `ErrorKind::Limit`. A variant that holds what an earlier one holds
   is refused in every format: what it writes would read back as the
-  earlier one. In JSON every variant must be a newtype, `V(T)`,
-  and the derive refuses an order in which a later variant's output
-  would be read as an earlier one (`f64` before `u64`, `Option<T>`
-  before `T`). Where it cannot tell, because a payload is another
-  derived type, it refuses unless the enum says `allow_undecided`.
+  earlier one. A unit variant is written as null, a tuple variant as
+  an array, a struct variant as an object. In JSON the derive refuses an order in which a later
+  variant's output would be read as an earlier one (`f64` before
+  `u64`, `Option<T>` before a unit variant, `{x}` before `{x, y}`,
+  since unknown keys are skipped). Where it cannot tell, because a
+  payload is another derived type, it refuses unless the enum says
+  `allow_undecided`.
 - `other` on a unit variant: any name no variant has reads as it.
 
 ```rust

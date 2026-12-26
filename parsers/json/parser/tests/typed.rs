@@ -1883,3 +1883,31 @@ fn a_tag_is_the_variant_index_as_a_number() {
     }
     assert_eq!(read::<Op>(r#"{"t":9,"c":[1]}"#).unwrap(), Op::Unknown);
 }
+
+/// An untagged enum's variants may be of any shape: a struct variant an
+/// object, a tuple an array, a unit `null` — before, each had to hold one
+/// value (the review's j12).
+#[test]
+fn an_untagged_enum_has_variants_of_every_shape() {
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    #[parso(untagged)]
+    enum Value {
+        Point { x: i32, y: i32 },
+        Named { name: String },
+        Pair(u8, bool),
+        Text(String),
+        Nothing,
+    }
+    let all = [
+        Value::Point { x: 1, y: -2 },
+        Value::Named { name: "n".to_string() },
+        Value::Pair(3, true),
+        Value::Text("t".to_string()),
+        Value::Nothing,
+    ];
+    let text = parso_json::write(&all.iter().collect::<Vec<_>>()).unwrap();
+    assert_eq!(text, r#"[{"x":1,"y":-2},{"name":"n"},[3,true],"t",null]"#);
+    assert_eq!(read::<Vec<Value>>(&text).unwrap(), all);
+    assert_eq!(read::<Value>(r#"{"name":"m","extra":1}"#).unwrap(), Value::Named { name: "m".to_string() });
+    assert!(read::<Value>(r#"{"x":1}"#).is_err());
+}

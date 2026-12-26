@@ -629,7 +629,7 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
                 }
             }
             Body::Enum(vars) => match &c.tagging {
-                Tagging::Untagged => untagged_body(&life, name, vars, c.allow_undecided)?,
+                Tagging::Untagged => untagged_body(&life, name, vars, c.allow_undecided, c.deny_unknown)?,
                 Tagging::Internal(tag) => tagged_body(&life, name, vars, c.deny_unknown, tag)?,
                 Tagging::Adjacent(tag, content) => adjacent_body(&life, name, vars, c.deny_unknown, tag, content),
                 Tagging::External => enum_body(&life, name, vars, c.deny_unknown)?,
@@ -684,7 +684,9 @@ fn container_kinds(c: &Container, read_trait: &TokenStream2) -> TokenStream2 {
             Tagging::Untagged => {
                 let each = vars.iter().map(|v| match &v.shape {
                     MShape::Tuple(f) if f.len() == 1 => field_kinds(&f[0], read_trait),
-                    _ => quote! { #kind::ANY },
+                    MShape::Unit => quote! { #kind::NULL },
+                    MShape::Tuple(_) => quote! { #kind::ARRAY },
+                    MShape::Named(_) => quote! { #kind::MAP },
                 });
                 quote! { 0 #(| #each)* }
             }
@@ -897,6 +899,8 @@ enum Shape {
     Num { int: bool, float: bool },
     /// `[elem; min..=max]` (Vec: 0..∞; tuple: exact).
     Arr { elem: Box<Shape>, min: u32, max: u32 },
+    /// A tuple's array: exactly these items, in order.
+    Fixed(Vec<Shape>),
     /// `null` ∪ the inner shape (Option).
     Opt(Box<Shape>),
     /// An opaque payload riding the trait fallback — undecided.
@@ -906,13 +910,6 @@ enum Shape {
 const SHAPE_INF: u32 = u32::MAX;
 
 impl Shape {
-    fn read(ty: &syn::Type) -> Shape {
-        Self::walk(ty, false)
-    }
-    fn write(ty: &syn::Type) -> Shape {
-        Self::walk(ty, true)
-    }
-
     fn walk(ty: &syn::Type, writing: bool) -> Shape {
         let ty = match ty {
             syn::Type::Reference(r) => &r.elem,
@@ -1011,7 +1008,119 @@ fn shape_overlap(a: &Shape, b: &Shape) -> Option<String> {
             let w = shape_overlap(e1, e2)?;
             Some(format!("an array of {w}"))
         }
+        (Shape::Fixed(a), Shape::Fixed(b)) if a.len() == b.len() => {
+            let each = a.iter().zip(b).map(|(a, b)| shape_overlap(a, b)).collect::<Option<Vec<_>>>()?;
+            Some(format!("[{}]", each.join(", ")))
+        }
+        (Shape::Fixed(a), Shape::Arr { elem, min, max }) | (Shape::Arr { elem, min, max }, Shape::Fixed(a))
+            if (*min as usize..=*max as usize).contains(&a.len()) =>
+        {
+            let each = a.iter().map(|a| shape_overlap(a, elem)).collect::<Option<Vec<_>>>()?;
+            Some(format!("[{}]", each.join(", ")))
+        }
         _ => None,
+    }
+}
+
+impl Shape {
+    /// Whether it holds a type the derive cannot see into.
+    fn unknown(&self) -> bool {
+        match self {
+            Shape::Unknown => true,
+            Shape::Opt(s) => s.unknown(),
+            Shape::Arr { elem, .. } => elem.unknown(),
+            Shape::Fixed(items) => items.iter().any(Shape::unknown),
+            _ => false,
+        }
+    }
+}
+
+/// What the gate makes of a pair: what one variant writes is read by
+/// the other (with a value both take), is not, or cannot be told.
+enum Gate {
+    Overlap(String),
+    Disjoint,
+    Undecided,
+}
+
+/// What an untagged variant's content is: a value of one shape, or an
+/// object of fields.
+enum Payload<'a> {
+    Value(Shape),
+    Obj(&'a [Field]),
+}
+
+impl Payload<'_> {
+    fn of(v: &Var, writing: bool) -> Payload<'_> {
+        let field = |f: &Field| Payload::of_field(f, writing);
+        match &v.shape {
+            MShape::Unit => Payload::Value(Shape::Null),
+            MShape::Tuple(f) if f.len() == 1 => Payload::Value(field(&f[0])),
+            MShape::Tuple(f) => Payload::Value(Shape::Fixed(f.iter().filter(|f| !f.skip()).map(field).collect())),
+            MShape::Named(f) => Payload::Obj(f),
+        }
+    }
+}
+
+/// Whether what a variant writes, `k`, is read by the variant `j`, whose
+/// enum refuses unknown keys where `deny`.
+fn gate(k: &Payload, j: &Payload, deny: bool) -> Gate {
+    let values = |a: &Shape, b: &Shape| match shape_overlap(a, b) {
+        Some(w) => Gate::Overlap(w),
+        None if a.unknown() || b.unknown() => Gate::Undecided,
+        None => Gate::Disjoint,
+    };
+    match (k, j) {
+        (Payload::Value(a), Payload::Value(b)) => values(a, b),
+        (Payload::Value(a), Payload::Obj(_)) | (Payload::Obj(_), Payload::Value(a)) => match a.unknown() {
+            true => Gate::Undecided,
+            false => Gate::Disjoint,
+        },
+        (Payload::Obj(kf), Payload::Obj(jf)) => {
+            if kf.iter().chain(jf.iter()).any(|f| matches!(f.role, model::Role::Flatten(_))) {
+                return Gate::Undecided;
+            }
+            let option = |f: &Field| model::inside(&f.ty, "Option").is_some();
+            // What `k` writes: each keyed field, always unless an Option
+            // left out as `None` or one `skip_if` leaves out.
+            let written: Vec<(&Field, bool)> = kf.iter().filter(|f| f.is_keyed()).map(|f| (f, (!option(f) || f.keep_none) && f.skip_if.is_none())).collect();
+            let read = |n: &str| jf.iter().find(|f| f.is_keyed() && f.read_names().any(|r| r == n));
+            let required = |f: &Field| (!option(f) && f.default.is_none()) || f.required;
+            if jf.iter().filter(|f| f.is_keyed() && required(f)).any(|f| !written.iter().any(|(w, _)| f.read_names().any(|r| r == w.name))) {
+                return Gate::Disjoint;
+            }
+            if deny && written.iter().any(|(w, always)| *always && read(&w.name).is_none()) {
+                return Gate::Disjoint;
+            }
+            let (mut undecided, mut keys) = (false, Vec::new());
+            for (w, always) in &written {
+                let Some(f) = read(&w.name) else { continue };
+                if !always && !required(f) {
+                    continue;
+                }
+                let (a, b) = (Payload::of_field(w, true), Payload::of_field(f, false));
+                match values(&a, &b) {
+                    Gate::Disjoint => return Gate::Disjoint,
+                    Gate::Undecided => undecided = true,
+                    Gate::Overlap(_) => {}
+                }
+                keys.push(format!("`{}`", w.name));
+            }
+            match (undecided, keys.is_empty()) {
+                (true, _) => Gate::Undecided,
+                (false, true) => Gate::Overlap("`{}`".into()),
+                (false, false) => Gate::Overlap(format!("an object of {}", keys.join(", "))),
+            }
+        }
+    }
+}
+
+impl Payload<'_> {
+    fn of_field(f: &Field, writing: bool) -> Shape {
+        match f.with.is_some() || f.from.is_some() || f.into.is_some() {
+            true => Shape::Unknown,
+            false => Shape::walk(&f.ty, writing),
+        }
     }
 }
 
@@ -1024,59 +1133,37 @@ fn untagged_body(
     name: &Ident,
     vars: &[Var],
     allow_undecided: bool,
+    deny: bool,
 ) -> Result<TokenStream2, syn::Error> {
-    let mut arms: Vec<(Ident, syn::Type, Ident)> = Vec::new();
-    for v in vars {
-        match &v.shape {
-            MShape::Tuple(f) if f.len() == 1 => arms.push((v.ident.clone(), f[0].ty.clone(), v.ident.clone())),
-            _ => {
-                return Err(syn::Error::new(
-                    v.ident.span(),
-                    "an untagged enum's variants each hold one value, `V(T)`: the value is all that is written",
-                ));
-            }
-        }
-    }
     // The gate: for j < k, nothing variant k writes is read by j. A
     // proven overlap is refused with a value both take; an undecided
     // pair is refused unless the enum says `allow_undecided`.
-    for (k, (_, ty_k, vident_k)) in arms.iter().enumerate() {
-        let w_k = Shape::write(ty_k);
-        for (j, (_, ty_j, vident_j)) in arms.iter().enumerate() {
-            if j >= k {
-                continue;
-            }
-            let undecided = matches!(
-                (w_k.clone(), Shape::read(ty_j)),
-                (Shape::Unknown, _) | (_, Shape::Unknown)
-            );
-            if undecided {
-                if !allow_undecided {
+    for (k, vk) in vars.iter().enumerate() {
+        let written = Payload::of(vk, true);
+        for vj in &vars[..k] {
+            let (j, k) = (&vj.ident, &vk.ident);
+            match gate(&written, &Payload::of(vj, false), deny) {
+                Gate::Disjoint => {}
+                Gate::Undecided if allow_undecided => {}
+                Gate::Undecided => {
                     return Err(syn::Error::new(
-                        vident_k.span(),
+                        k.span(),
                         format!(
                             "untagged variants `{j}` and `{k}` cannot be told apart: one holds a type the derive \
                              cannot see into, so it cannot tell whether what `{k}` writes reads back as `{j}`; if \
-                             it never does, say `#[parso(allow_undecided)]` on the enum",
-                            j = vident_j,
-                            k = vident_k,
+                             it never does, say `#[parso(allow_undecided)]` on the enum"
                         ),
                     ));
                 }
-                continue;
-            }
-            if let Some(witness) =
-                shape_overlap(&w_k, &Shape::read(ty_j))
-            {
-                return Err(syn::Error::new(
-                    vident_k.span(),
-                    format!(
-                        "untagged variant `{k}` is shadowed by `{j}`: both read {witness}, so what `{k}` writes \
-                         reads back as `{j}`; put `{k}` first or make the two hold different types",
-                        k = vident_k,
-                        j = vident_j,
-                    ),
-                ));
+                Gate::Overlap(witness) => {
+                    return Err(syn::Error::new(
+                        k.span(),
+                        format!(
+                            "untagged variant `{k}` is shadowed by `{j}`: both read {witness}, so what `{k}` writes \
+                             reads back as `{j}`; put `{k}` first or make the two hold different types"
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -1085,13 +1172,35 @@ fn untagged_body(
     // what they read again bounded (`Reader::retry`).
     let name_str = name.to_string();
     let read_trait = quote! { #KRATE::Read<#life, #KRATE::Json> };
-    let tries = arms.iter().map(|(vident, ty, _)| {
+    let kind = quote! { #KRATE::__private::kind };
+    let tries = vars.iter().map(|v| {
+        let vident = &v.ident;
+        let path = quote! { #name::#vident };
+        let (kinds, value) = match &v.shape {
+            MShape::Tuple(f) if f.len() == 1 => {
+                let ty = &f[0].ty;
+                (quote! { <#ty as #read_trait>::KINDS }, quote! { <#ty as #read_trait>::read(cur).map(#path) })
+            }
+            // Only `null` is of this kind: it is read whole by the kind.
+            MShape::Unit => (quote! { #kind::NULL }, quote! {{
+                cur.pull_raw();
+                ::core::result::Result::<_, #KRATE::Error>::Ok(#path)
+            }}),
+            MShape::Tuple(f) => {
+                let value = tuple_read(life, path, f, &format!("variant `{}`", v.name));
+                (quote! { #kind::ARRAY }, quote! { (|| -> ::core::result::Result<_, #KRATE::Error> { ::core::result::Result::Ok(#value) })() })
+            }
+            MShape::Named(f) => {
+                let walk = object_walk(life, path, f, deny, &[], None);
+                (quote! { #kind::MAP }, quote! { (|| -> ::core::result::Result<_, #KRATE::Error> { #walk })() })
+            }
+        };
         quote! {
-            if <#ty as #read_trait>::KINDS & __kind != 0 {
-                match <#ty as #read_trait>::read(cur) {
+            if #kinds & __kind != 0 {
+                match #value {
                     ::core::result::Result::Ok(v) => {
                         cur.exit();
-                        return ::core::result::Result::Ok(#name::#vident(v));
+                        return ::core::result::Result::Ok(v);
                     }
                     ::core::result::Result::Err(e) => cur.retry(__mark, e)?,
                 }
@@ -1912,13 +2021,40 @@ mod untagged_gate_tests {
         };
         let life = syn::Lifetime::new("'i", proc_macro2::Span::call_site());
         let Body::Enum(vars) = &c.body else { panic!("test inputs are enums") };
-        untagged_body(&life, &c.ident, vars, c.allow_undecided)
+        untagged_body(&life, &c.ident, vars, c.allow_undecided, c.deny_unknown)
             .map(|t| t.to_string())
             .unwrap_or_else(|err| format!("error: {}", err))
     }
 
     /// Variant sets whose writes read back as an earlier variant are
     /// refused at expansion, with a value both take.
+    /// A struct variant is shadowed by an earlier one that reads every
+    /// key it writes (unknown keys skipped); the one with more required
+    /// keys first is told apart, as are a unit (`null`) and a tuple.
+    #[test]
+    fn objects_are_told_apart_by_their_keys() {
+        let shadowed = lower(quote! {
+            #[parso(untagged)]
+            enum E { Few { x: u32 }, More { x: u32, y: u32 } }
+        });
+        assert!(shadowed.contains("`More` is shadowed by `Few`: both read an object of `x`"), "got: {shadowed}");
+        let told = lower(quote! {
+            #[parso(untagged)]
+            enum E { More { x: u32, y: u32 }, Few { x: u32 }, Other { x: String }, Pair(u8, bool), Single(u8), Nothing }
+        });
+        assert!(!told.starts_with("error"), "got: {told}");
+        let strict = lower(quote! {
+            #[parso(untagged, deny_unknown)]
+            enum E { Few { x: u32 }, More { x: u32, y: u32 } }
+        });
+        assert!(!strict.starts_with("error"), "got: {strict}");
+        let null = lower(quote! {
+            #[parso(untagged)]
+            enum E { Maybe(Option<u8>), Nothing }
+        });
+        assert!(null.contains("`Nothing` is shadowed by `Maybe`: both read null"), "got: {null}");
+    }
+
     #[test]
     fn identical_payloads_error() {
         let out = lower(quote! {

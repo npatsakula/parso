@@ -326,22 +326,16 @@ fn bind(v: &Var) -> TokenStream2 {
 /// The untagged write: the payload alone, no tag (the read side's
 /// mirror — a format property, json's self-delimiting values).
 fn untagged_body(name: &Ident, vars: &[Var], by_bind: &dyn Fn(&Field) -> TokenStream2, skipped: &TokenStream2) -> Result<TokenStream2, syn::Error> {
-    let mut arms = Vec::new();
-    for v in vars {
-        match &v.shape {
-            MShape::Tuple(f) if f.len() == 1 => {
-                let (vident, pat) = (&v.ident, bind(v));
-                let code = value_of(&f[0], by_bind(&f[0]), &f[0].ty);
-                arms.push(quote! { #name::#vident #pat => { #code } });
-            }
-            _ => {
-                return Err(syn::Error::new(
-                    v.ident.span(),
-                    "an untagged enum's variants each hold one value, `V(T)`: the value is all that is written",
-                ));
-            }
-        }
-    }
+    let arms = vars.iter().map(|v| {
+        let (vident, pat) = (&v.ident, bind(v));
+        let code = match &v.shape {
+            MShape::Tuple(f) if f.len() == 1 => value_of(&f[0], by_bind(&f[0]), &f[0].ty),
+            MShape::Unit => quote! { #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Null); },
+            MShape::Tuple(f) => tuple_body(f, by_bind),
+            MShape::Named(f) => object_body(f.iter().map(|f| field_block(f, by_bind(f))).collect()),
+        };
+        quote! { #name::#vident #pat => { #code } }
+    });
     Ok(quote! {
         match self {
             #( #arms )*
