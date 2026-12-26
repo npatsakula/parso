@@ -20,7 +20,7 @@
 //! is this file, and the rule it leaves behind: **hand-written
 //! mechanism is fine, hand-written grammar is not.**
 
-use crate::typed::{reconstruct_path, JsonSource};
+use crate::typed::{reconstruct_path, JsonSource, Tok, TK_END};
 use crate::{Error, Spanned};
 use parso_core::simd::classify_sets;
 use parso_core::simd_bridge::{bridge_facts, BridgeFacts};
@@ -262,18 +262,14 @@ impl<'a> SimdStructuralSource<'a> {
 }
 
 impl<'a> JsonSource<'a> for SimdStructuralSource<'a> {
-    fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
+    fn next_tok(&mut self) -> Tok {
         match self.spans.get(self.i) {
             Some(&(start, end)) => {
-                let s = Spanned {
-                    kind: self.kinds[self.i] as usize,
-                    start: start as usize,
-                    len: (end - start) as usize,
-                };
+                let kind = self.kinds[self.i];
                 self.i += 1;
-                Ok(Some(s))
+                Tok { kind, start, len: end - start }
             }
-            None => Ok(None),
+            None => Tok { kind: TK_END, start: 0, len: 0 },
         }
     }
     fn offset(&self) -> usize {

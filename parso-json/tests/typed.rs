@@ -187,10 +187,16 @@ fn simd_source_matches_the_scanner() {
 
     fn stream<S: JsonSource<'static>>(mut s: S) -> Result<Vec<(u8, u32, u32)>, parso_json::Error> {
         let mut out = Vec::new();
-        while let Some(t) = s.next_token()? {
-            out.push((t.kind as u8, t.start as u32, (t.start + t.len) as u32));
+        loop {
+            let t = s.next_tok();
+            if t.is_end() {
+                if let Some(e) = s.take_sticky() {
+                    return Err(e);
+                }
+                return Ok(out);
+            }
+            out.push((t.kind, t.start, t.start + t.len));
         }
-        Ok(out)
     }
 
     let corpus = [
@@ -232,16 +238,24 @@ fn simd_source_matches_the_scanner() {
         let scanner: Vec<(u8, u32, u32)> = {
             let mut s = StructuralSource::new(doc).unwrap();
             let mut out = Vec::new();
-            while let Some(t) = s.next_token().unwrap() {
-                out.push((t.kind as u8, t.start as u32, (t.start + t.len) as u32));
+            loop {
+                let t = s.next_tok();
+                if t.is_end() {
+                    break;
+                }
+                out.push((t.kind, t.start, t.start + t.len));
             }
             out
         };
         let bridge = {
             let mut s = SimdStructuralSource::new(doc).unwrap();
             let mut out = Vec::new();
-            while let Some(t) = s.next_token().unwrap() {
-                out.push((t.kind as u8, t.start as u32, (t.start + t.len) as u32));
+            loop {
+                let t = s.next_tok();
+                if t.is_end() {
+                    break;
+                }
+                out.push((t.kind, t.start, t.start + t.len));
             }
             out
         };
@@ -265,18 +279,30 @@ fn fused_cursor_matches_the_scanner() {
     fn stream_scanner(doc: &str) -> Result<Vec<(u8, u32, u32)>, parso_json::Error> {
         let mut s = StructuralSource::new(doc)?;
         let mut out = Vec::new();
-        while let Some(t) = s.next_token()? {
-            out.push((t.kind as u8, t.start as u32, (t.start + t.len) as u32));
+        loop {
+            let t = s.next_tok();
+            if t.is_end() {
+                if let Some(e) = s.take_sticky() {
+                    return Err(e);
+                }
+                return Ok(out);
+            }
+            out.push((t.kind, t.start, t.start + t.len));
         }
-        Ok(out)
     }
     fn stream_fused(doc: &str) -> Result<Vec<(u8, u32, u32)>, parso_json::Error> {
         let mut s = FusedSource::new(doc)?;
         let mut out = Vec::new();
-        while let Some(t) = s.next_token()? {
-            out.push((t.kind as u8, t.start as u32, (t.start + t.len) as u32));
+        loop {
+            let t = s.next_tok();
+            if t.is_end() {
+                if let Some(e) = s.take_sticky() {
+                    return Err(e);
+                }
+                return Ok(out);
+            }
+            out.push((t.kind, t.start, t.start + t.len));
         }
-        Ok(out)
     }
 
     let corpus = [

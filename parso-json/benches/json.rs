@@ -317,8 +317,12 @@ fn bench_json(c: &mut Criterion) {
                 let mut s =
                     parso_json::FusedSource::new(black_box(&big)).unwrap();
                 let mut n = 0usize;
-                while let Some(t) = s.next_token().unwrap() {
-                    n += t.len;
+                loop {
+                    let t = s.next_tok();
+                    if t.is_end() {
+                        break;
+                    }
+                    n += t.len as usize;
                 }
                 n
             })

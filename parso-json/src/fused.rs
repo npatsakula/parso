@@ -11,7 +11,7 @@
 //! verdicts — because both derive from the same automata; that
 //! equality is the rung's differential.
 
-use crate::typed::JsonSource;
+use crate::typed::{JsonSource, Tok, TK_END};
 use crate::{Error, Spanned};
 use parso_core::scanner::Scanner;
 
@@ -35,8 +35,11 @@ pub struct Frame {
 pub struct FusedCursor<'i> {
     input: &'i str,
     pos: usize,
-    /// One-token lookahead (the object loop's key peek).
-    pending: Option<Spanned>,
+    /// The recorded scanner failure (sticky-error protocol): set when
+    /// a pull hits a stuck byte, surfaced once by the walk's error
+    /// path — the same `LexError` data the batch paths report, kept
+    /// idempotent.
+    sticky: Option<Error>,
     frames: Vec<Frame>,
     depth: u32,
     max_depth: u32,
@@ -47,7 +50,7 @@ impl<'i> FusedCursor<'i> {
         Ok(FusedCursor {
             input,
             pos: 0,
-            pending: None,
+            sticky: None,
             frames: Vec::new(),
             depth: 0,
             max_depth: 128,
@@ -68,42 +71,38 @@ impl<'i> FusedCursor<'i> {
     }
 
     /// Scans the next token from the cursor: first-kind dispatch,
-    /// then the token's DFA to longest accepting. Advances the
-    /// cursor past it. Inlined into the walk's pulls (the compiled
-    /// scan rides inside).
+    /// then the compiled one-token form to longest accepting.
+    /// Advances the cursor past it — the register protocol: one
+    /// 12-byte `Tok`, no `Result` on the hot path; a stuck byte
+    /// returns [`TK_END`] and records the error for
+    /// [`FusedSource::take_sticky`].
     #[inline]
-    pub fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
-        if let Some(t) = self.pending.take() {
-            return Ok(Some(t));
-        }
+    pub fn next_tok(&mut self) -> Tok {
         self.skip_ws();
         let b = self.bytes();
         if self.pos >= b.len() {
-            return Ok(None);
+            return Tok { kind: TK_END, start: 0, len: 0 };
         }
         let start = self.pos;
-        let (kind, len) = Sc::scan_one(b, start)
-            .map_err(crate::Error::from_lex)?;
-        self.pos = start + len;
-        Ok(Some(Spanned {
-            kind: kind as usize,
-            start,
-            len,
-        }))
-    }
-
-    /// Peeks the next token without consuming (one-slot lookahead).
-    pub fn peek(&mut self) -> Result<Option<Spanned>, Error> {
-        match self.pending {
-            Some(t) => Ok(Some(t)),
-            None => {
-                let t = self.next_token()?;
-                if let Some(t) = t {
-                    self.pending = Some(t);
+        match Sc::scan_one(b, start) {
+            Ok((kind, len)) => {
+                self.pos = start + len;
+                Tok {
+                    kind,
+                    start: start as u32,
+                    len: len as u32,
                 }
-                Ok(self.pending)
+            }
+            Err(e) => {
+                self.sticky = Some(crate::Error::from_lex(e));
+                Tok { kind: TK_END, start: 0, len: 0 }
             }
         }
+    }
+
+    /// The recorded scanner failure, when the last pull stuck.
+    pub fn take_sticky(&mut self) -> Option<Error> {
+        self.sticky.clone()
     }
 
     /// Container bookkeeping (a frame per container, not per token).
@@ -155,7 +154,7 @@ impl<'i> FusedCursor<'i> {
 
     /// The next token's byte offset (errors).
     pub fn offset(&self) -> usize {
-        self.pending.map_or(self.pos, |t| t.start)
+        self.pos
     }
 
     /// An error at the cursor with the maintained path.
@@ -175,12 +174,16 @@ impl<'i> FusedCursor<'i> {
     pub fn skip_value(&mut self) -> Result<(), Error> {
         let mut depth = 0i64;
         loop {
-            let Some(t) = self.next_token()? else {
+            let t = self.next_tok();
+            if t.is_end() {
+                if let Some(e) = self.sticky.take() {
+                    return Err(e);
+                }
                 return Err(Error::syntax(
                     self.pos,
                     "expected a value, found end of input",
                 ));
-            };
+            }
             match t.kind {
                 2 | 4 => depth += 1, // '{' '['
                 3 | 5 => {
@@ -191,7 +194,7 @@ impl<'i> FusedCursor<'i> {
                     }
                     if depth < 0 {
                         return Err(Error::syntax(
-                            t.start,
+                            t.start as usize,
                             "unexpected closing brace",
                         ));
                     }
@@ -228,8 +231,12 @@ impl<'i> FusedSource<'i> {
 
 impl<'a> JsonSource<'a> for FusedSource<'a> {
     #[inline]
-    fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
-        self.cursor.next_token()
+    fn next_tok(&mut self) -> Tok {
+        self.cursor.next_tok()
+    }
+    #[inline]
+    fn take_sticky(&mut self) -> Option<Error> {
+        self.cursor.take_sticky()
     }
     fn offset(&self) -> usize {
         self.cursor.offset()
@@ -239,7 +246,7 @@ impl<'a> JsonSource<'a> for FusedSource<'a> {
         &i[span.start..span.start + span.len]
     }
     // The raw arrays do not exist — the lowered index-mode derive
-    // cannot ride this source (by design; pull-mode is rung 2). The
+    // cannot ride this source (by design; pull-mode is the tier). The
     // driver tier never calls these.
     fn pairs(&self) -> &[(u32, u32)] {
         &[]
@@ -255,7 +262,6 @@ impl<'a> JsonSource<'a> for FusedSource<'a> {
     }
     fn set_index(&mut self, i: usize) {
         self.cursor.pos = i;
-        self.cursor.pending = None;
     }
     fn push_frame(&mut self, key: &'static str) {
         self.cursor.frames.push(Frame {

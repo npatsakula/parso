@@ -32,8 +32,45 @@ pub const EOF_KIND: u8 = 11;
 /// encoded in the types. The streaming driver's window gives a
 /// shorter `'i`, and a borrowing struct simply will not compile held
 /// across refills.
+/// The register token: kind + span, 12 bytes, `Copy` — the hot pull
+/// protocol. `kind == ` [`TK_END`] means no token (end of input, or
+/// the source recorded the lexer's own error — [`JsonSource::
+/// take_sticky`] hands it up, the same `LexError` data the batch
+/// paths report). Small enough to return in registers: no sret
+/// memory round-trip, no per-pull `Result`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Tok {
+    pub kind: u8,
+    pub start: u32,
+    pub len: u32,
+}
+
+/// No token: end of input or a stuck byte (the construction gate caps
+/// kinds at 254, so 255 is a total sentinel — the same argument as
+/// the scanner's `FIRST_KIND`).
+pub const TK_END: u8 = 255;
+
+impl Tok {
+    #[inline]
+    pub fn is_end(self) -> bool {
+        self.kind == TK_END
+    }
+}
+
+/// One token in registers, or the recorded failure — the sticky-error
+/// protocol (simdjson's validate-at-read, our spelling): the hot pull
+/// never crosses a `Result`, and every error still surfaces exactly
+/// once with the batch paths' own data.
 pub trait JsonSource<'i> {
-    fn next_token(&mut self) -> Result<Option<Spanned>, Error>;
+    /// Pulls one token. Infallible on the hot path: end-of-input and
+    /// lexer failure both return [`TK_END`]; the failure is recorded
+    /// and fetched via [`Self::take_sticky`].
+    fn next_tok(&mut self) -> Tok;
+    /// The recorded lexer failure, when the last [`Self::next_tok`]
+    /// returned `TK_END` because the scanner got stuck. Idempotent.
+    fn take_sticky(&mut self) -> Option<Error> {
+        None
+    }
     fn offset(&self) -> usize;
     fn text(&self, span: Spanned) -> &str;
     /// The raw protocol the lowering targets.
@@ -82,18 +119,14 @@ impl<'a> StructuralSource<'a> {
 
 impl<'i, 'a: 'i> JsonSource<'i> for StructuralSource<'a> {
     #[inline]
-    fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
+    fn next_tok(&mut self) -> Tok {
         match self.spans.get(self.i) {
             Some(&(start, end)) => {
-                let s = Spanned {
-                    kind: self.kinds[self.i] as usize,
-                    start: start as usize,
-                    len: (end - start) as usize,
-                };
+                let kind = self.kinds[self.i];
                 self.i += 1;
-                Ok(Some(s))
+                Tok { kind, start, len: end - start }
             }
-            None => Ok(None),
+            None => Tok { kind: TK_END, start: 0, len: 0 },
         }
     }
     #[inline]
@@ -215,18 +248,14 @@ impl<'a> BatchSource<'a> {
 }
 
 impl<'i, 'a: 'i> JsonSource<'i> for BatchSource<'a> {
-    fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
+    fn next_tok(&mut self) -> Tok {
         match self.pairs.get(self.i) {
             Some(&(s, e)) => {
-                let sp = Spanned {
-                    kind: self.kinds[self.i] as usize,
-                    start: s as usize,
-                    len: (e - s) as usize,
-                };
+                let kind = self.kinds[self.i];
                 self.i += 1;
-                Ok(Some(sp))
+                Tok { kind, start: s, len: e - s }
             }
-            None => Ok(None),
+            None => Tok { kind: TK_END, start: 0, len: 0 },
         }
     }
     fn offset(&self) -> usize {
@@ -291,7 +320,7 @@ pub(crate) const K_NULL: usize = 10;
 /// one passed in).
 pub struct JsonTyped<'i, S: JsonSource<'i>> {
     src: S,
-    pending: Option<Spanned>,
+    pending: Option<Tok>,
     depth: u32,
     max_depth: u32,
     /// The input-lifetime marker (borrowing reads flow through
@@ -493,14 +522,96 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
         }
     }
 
-    // --- pulls (hand readers, adapters, the derive's slow path) ---
+    // --- pulls ------------------------------------------------------
+    // Two tiers over one protocol: the RAW tier (register tokens, no
+    // Result — the derive's hot path; the ABI receipts in
+    // BENCHMARKS.md) and the driver tier (Result<Option<Spanned>>,
+    // hand readers and the derive's slow twin).
 
+    /// One token in registers — the walk's heartbeat. Infallible:
+    /// [`TK_END`] means end-of-input or a stuck byte, and the walk's
+    /// next check flows into [`Self::tok_err`], which surfaces the
+    /// recorded lexer error (or the EOF message) exactly as a
+    /// `Result`-returning pull would have.
+    #[inline]
+    pub fn pull_raw(&mut self) -> Tok {
+        match self.pending.take() {
+            Some(t) => t,
+            None => self.src.next_tok(),
+        }
+    }
+
+    /// Peeks the next token without consuming (register tier).
+    #[inline]
+    pub fn peek_raw(&mut self) -> Tok {
+        match self.pending {
+            Some(t) => t,
+            None => {
+                let t = self.src.next_tok();
+                if !t.is_end() {
+                    self.pending = Some(t);
+                }
+                t
+            }
+        }
+    }
+
+    /// The recorded failure, if the last raw pull hit a stuck byte
+    /// (idempotent — the source keeps it; errors surface once).
+    #[inline]
+    pub fn sticky(&mut self) -> Option<Error> {
+        self.src.take_sticky()
+    }
+
+    /// Spanned → Tok (the driver tier's push-backs).
+    #[inline]
+    fn spanned_tok(t: Spanned) -> Tok {
+        Tok {
+            kind: t.kind as u8,
+            start: t.start as u32,
+            len: t.len as u32,
+        }
+    }
+
+    /// The mismatch/end error for a raw-pulled token: the lexer's own
+    /// error when the pull stuck, the EOF message at end of input,
+    /// otherwise `what, found `<tok>`` — message-identical to the
+    /// `Result` tier, pinned by the traps.
+    pub fn tok_err(&mut self, t: Tok, what: &str) -> Error {
+        if t.is_end() {
+            if let Some(e) = self.src.take_sticky() {
+                return e;
+            }
+            return self.error_here("expected a value, found end of input");
+        }
+        let found = self.text_i(t);
+        self.err_tok(
+            t,
+            format!("{what}, found `{}`", found.escape_debug()),
+        )
+    }
+
+    /// An error at a raw token's position (custom message — the
+    /// number-parse failure path).
+    pub fn err_tok(&self, t: Tok, what: impl std::fmt::Display) -> Error {
+        self.render_err(self.src.index(), t.start as usize, what)
+    }
+
+    /// The driver tier's pull, over the same protocol.
     #[inline]
     fn pull_opt(&mut self) -> Result<Option<Spanned>, Error> {
-        match self.pending.take() {
-            Some(t) => Ok(Some(t)),
-            None => self.src.next_token(),
+        let t = self.pull_raw();
+        if t.is_end() {
+            if let Some(e) = self.src.take_sticky() {
+                return Err(e);
+            }
+            return Ok(None);
         }
+        Ok(Some(Spanned {
+            kind: t.kind as usize,
+            start: t.start as usize,
+            len: t.len as usize,
+        }))
     }
 
     pub fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
@@ -537,7 +648,7 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
                 Ok(false)
             }
             Some(t) => {
-                self.pending = Some(t);
+                self.pending = Some(Self::spanned_tok(t));
                 Ok(true)
             }
             None => Err(self.error_here("expected '}' or a key")),
@@ -601,7 +712,7 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
                 Ok(false)
             }
             Some(t) => {
-                self.pending = Some(t);
+                self.pending = Some(Self::spanned_tok(t));
                 Ok(true)
             }
             None => Err(self.error_here("expected ']' or a value")),
@@ -638,10 +749,8 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
         T::read(self)
     }
 
-    /// Pulls one token for a scalar read — consumed on success. The
-    /// hot body is the pending check + one source pull; the EOF error
-    /// is split cold so this inlines into the walk (the profiler
-    /// caught the outlined frame costing 10% of the fused read).
+    /// Pulls one token for a scalar read — consumed on success (the
+    /// driver tier; the derive rides [`Self::pull_raw`]).
     #[inline]
     pub fn pull_value(&mut self) -> Result<Spanned, Error> {
         match self.pull_opt() {
@@ -656,23 +765,29 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
         self.error_here("expected a value, found end of input")
     }
 
-    /// Peeks the next token's kind and span WITHOUT consuming it.
+    /// Peeks the next token's kind and span WITHOUT consuming it (the
+    /// driver tier; the derive rides [`Self::peek_raw`]).
     pub fn peek_kind(&mut self) -> Result<(usize, Spanned), Error> {
-        match self.pull_opt()? {
-            Some(t) => {
-                self.pending = Some(t);
-                Ok((t.kind, t))
+        let t = self.peek_raw();
+        if t.is_end() {
+            if let Some(e) = self.src.take_sticky() {
+                return Err(e);
             }
-            None => Err(
-                self.error_here("expected a value, found end of input")
-            ),
+            return Err(self.value_eof_err());
         }
+        Ok((t.kind as usize, Spanned {
+            kind: t.kind as usize,
+            start: t.start as usize,
+            len: t.len as usize,
+        }))
     }
 
     /// A token's text borrowed for `'i` (the pull-mode reads).
     #[inline]
-    pub fn text_i(&self, span: Spanned) -> &'i str {
-        &self.src.input()[span.start..span.start + span.len]
+    /// A token's text borrowed for `'i` (the raw-tier reads).
+    #[inline]
+    pub fn text_i(&self, t: Tok) -> &'i str {
+        &self.src.input()[t.start as usize..(t.start + t.len) as usize]
     }
 
     /// Pulls one token — the pull-mode walk's heartbeat (consumed on
@@ -706,20 +821,11 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
         self.src.bump_frame();
     }
 
-    /// An error at a pulled token's position (the pull-mode channel:
+    /// An error at a pulled token's position (the raw-tier channel:
     /// the offset is the token's start; the path from the source).
-    pub fn err_span(
-        &self,
-        t: Spanned,
-        what: impl std::fmt::Display,
-    ) -> Error {
-        self.render_err(self.src.index(), t.start, what)
-    }
-
-    /// `what, found <token>` — the pull-mode value error.
-    pub fn value_err_span(&self, t: Spanned, what: &str) -> Error {
-        let found = self.text_i(t);
-        self.err_span(t, format!("{what}, found `{}`", found.escape_debug()))
+    #[inline]
+    pub fn err_span(&self, t: Tok, what: impl std::fmt::Display) -> Error {
+        self.render_err(self.src.index(), t.start as usize, what)
     }
 
     pub fn consume_peeked(&mut self) {

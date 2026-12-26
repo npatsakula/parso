@@ -149,15 +149,15 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 if pp.path.segments.last().is_some_and(|s| s.ident == "str"))
         {
             return quote! {{
-                let v = cur.pull()?;
+                let v = cur.pull_raw();
                 if v.kind != 0 {
                     return ::core::result::Result::Err(
-                        cur.value_err_span(v, "expected a string"),
+                        cur.tok_err(v, "expected a string"),
                     );
                 }
                 if cur.text_i(v).as_bytes().contains(&b'\\') {
                     return ::core::result::Result::Err(
-                        cur.value_err_span(
+                        cur.tok_err(
                             v,
                             "string contains escapes and cannot borrow \\
                              — use Cow or String",
@@ -165,8 +165,8 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     );
                 }
                 cur.borrow_range(
-                    v.start as u32 + 1,
-                    (v.start + v.len) as u32 - 1,
+                    v.start + 1,
+                    v.start + v.len - 1,
                 )
             }};
         }
@@ -185,10 +185,10 @@ pub fn expand(input: TokenStream) -> TokenStream {
             | "i64" | "isize" | "f32" | "f64" => {
                 let t = &seg.ident;
                 quote! {{
-                    let v = cur.pull()?;
+                    let v = cur.pull_raw();
                     if v.kind != 1 {
                         return ::core::result::Result::Err(
-                            cur.value_err_span(v, "expected a number"),
+                            cur.tok_err(v, "expected a number"),
                         );
                     }
                     match cur.text_i(v).parse::<#t>() {
@@ -206,27 +206,27 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 }}
             }
             "bool" => quote! {{
-                let v = cur.pull()?;
+                let v = cur.pull_raw();
                 match v.kind {
                     8 => true,
                     9 => false,
                     _ => {
                         return ::core::result::Result::Err(
-                            cur.value_err_span(v, "expected a boolean"),
+                            cur.tok_err(v, "expected a boolean"),
                         )
                     }
                 }
             }},
             "String" => quote! {{
-                let v = cur.pull()?;
+                let v = cur.pull_raw();
                 if v.kind != 0 {
                     return ::core::result::Result::Err(
-                        cur.value_err_span(v, "expected a string"),
+                        cur.tok_err(v, "expected a string"),
                     );
                 }
                 let body = cur.borrow_range(
-                    v.start as u32 + 1,
-                    (v.start + v.len) as u32 - 1,
+                    v.start + 1,
+                    v.start + v.len - 1,
                 );
                 match ::parso_json::unescape_value(body) {
                     ::core::result::Result::Ok(d) => d.into_owned(),
@@ -236,15 +236,15 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 }
             }},
             "Cow" => quote! {{
-                let v = cur.pull()?;
+                let v = cur.pull_raw();
                 if v.kind != 0 {
                     return ::core::result::Result::Err(
-                        cur.value_err_span(v, "expected a string"),
+                        cur.tok_err(v, "expected a string"),
                     );
                 }
                 let body = cur.borrow_range(
-                    v.start as u32 + 1,
-                    (v.start + v.len) as u32 - 1,
+                    v.start + 1,
+                    v.start + v.len - 1,
                 );
                 if !body.as_bytes().contains(&b'\\') {
                     ::std::borrow::Cow::Borrowed(body)
@@ -261,7 +261,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 let inner = generic_arg(&seg);
                 let inner_expr = val_expr(life, inner);
                 quote! {{
-                    if cur.peek_kind()?.0 == 10 {
+                    if cur.peek_raw().kind == 10 {
                         cur.consume_peeked();
                         ::core::option::Option::None
                     } else {
@@ -273,25 +273,25 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 let inner = generic_arg(&seg);
                 let elem = val_expr(life, inner);
                 quote! {{
-                    let v = cur.pull()?;
+                    let v = cur.pull_raw();
                     if v.kind != 4 {
                         return ::core::result::Result::Err(
-                            cur.value_err_span(v, "expected '['"),
+                            cur.tok_err(v, "expected '['"),
                         );
                     }
                     cur.f_enter("")?;
                     let mut out = ::std::vec::Vec::new();
-                    if cur.peek_kind()?.0 != 5 {
+                    if cur.peek_raw().kind != 5 {
                         loop {
                             cur.f_bump();
                             out.push(#elem);
-                            let s = cur.pull()?;
+                            let s = cur.pull_raw();
                             match s.kind {
                                 6 => continue,
                                 5 => break,
                                 _ => {
                                     return ::core::result::Result::Err(
-                                        cur.value_err_span(
+                                        cur.tok_err(
                                             s,
                                             "expected ',' or ']'",
                                         ),
@@ -333,7 +333,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
         };
         let null_check = if f.optional {
             quote! {
-                if cur.peek_kind()?.0 == 10 {
+                if cur.peek_raw().kind == 10 {
                     let m = concat!(
                         "null where a value was expected for `", #n, "`"
                     );
@@ -402,30 +402,30 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     // The pull-mode walk: tokens in registers, the
                     // cursor handed down, the path maintained through
                     // frame hooks.
-                    let t = cur.pull()?;
+                    let t = cur.pull_raw();
                     if t.kind != 2 {
                         return ::core::result::Result::Err(
-                            cur.value_err_span(t, "expected '{'"),
+                            cur.tok_err(t, "expected '{'"),
                         );
                     }
                     cur.f_enter("")?;
                     #( #acc_decls )*
-                    let mut t = cur.pull()?;
+                    let mut t = cur.pull_raw();
                     if t.kind != 3 {
                         'fields: loop {
                             if t.kind != 0 {
                                 return ::core::result::Result::Err(
-                                    cur.value_err_span(
+                                    cur.tok_err(
                                         t, "expected a string key",
                                     ),
                                 );
                             }
-                            let ks = t.start as u32 + 1;
-                            let ke = (t.start + t.len) as u32 - 1;
-                            let c = cur.pull()?;
+                            let ks = t.start + 1;
+                            let ke = t.start + t.len - 1;
+                            let c = cur.pull_raw();
                             if c.kind != 7 {
                                 return ::core::result::Result::Err(
-                                    cur.value_err_span(c, "expected ':'"),
+                                    cur.tok_err(c, "expected ':'"),
                                 );
                             }
                             match (cur.byte_at(ks), ke - ks) {
@@ -449,13 +449,13 @@ pub fn expand(input: TokenStream) -> TokenStream {
                                     }
                                 }
                             }
-                            let s = cur.pull()?;
+                            let s = cur.pull_raw();
                             match s.kind {
                                 6 => {
-                                    t = cur.pull()?;
+                                    t = cur.pull_raw();
                                     if t.kind == 3 {
                                         return ::core::result::Result::Err(
-                                            cur.value_err_span(
+                                            cur.tok_err(
                                                 t,
                                                 "expected a string key",
                                             ),
@@ -466,7 +466,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
                                 3 => break 'fields,
                                 _ => {
                                     return ::core::result::Result::Err(
-                                        cur.value_err_span(
+                                        cur.tok_err(
                                             s,
                                             "expected ',' or '}'",
                                         ),
