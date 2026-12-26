@@ -18,7 +18,21 @@ use criterion::Throughput;
 use parso::cfg::Tok;
 use parso::json::Json;
 use parso::json::JsonTok;
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Value;
+
+/// A typed mirror of the bench document's records: the common case,
+/// where serde's derive writes fields directly and no Value tree is
+/// ever built.
+#[derive(Deserialize, Serialize)]
+struct Entry {
+    id: u64,
+    name: String,
+    tags: Vec<String>,
+    active: bool,
+    score: f64,
+}
 
 fn big_doc(entries: usize) -> String {
     use std::fmt::Write;
@@ -74,6 +88,27 @@ fn bench_json(c: &mut Criterion) {
     });
     g.bench_function("serde_json", |b| {
         b.iter(|| serde_json::to_string(black_box(&value)).unwrap())
+    });
+    g.finish();
+
+    // Typed target: no Value tree on either side.
+    let mut g = c.benchmark_group("json/typed");
+    g.throughput(Throughput::Bytes(big.len() as u64))
+        .warm_up_time(Duration::from_millis(300))
+        .measurement_time(Duration::from_secs(2))
+        .sample_size(20);
+    g.bench_function("parso-parse", |b| {
+        b.iter(|| json.parse::<Vec<Entry>>(black_box(&big)).unwrap())
+    });
+    g.bench_function("serde_json-parse", |b| {
+        b.iter(|| serde_json::from_str::<Vec<Entry>>(black_box(&big)).unwrap())
+    });
+    let entries: Vec<Entry> = json.parse(&big).unwrap();
+    g.bench_function("parso-to_string", |b| {
+        b.iter(|| json.to_string(black_box(&entries)).unwrap())
+    });
+    g.bench_function("serde_json-to_string", |b| {
+        b.iter(|| serde_json::to_string(black_box(&entries)).unwrap())
     });
     g.finish();
 
