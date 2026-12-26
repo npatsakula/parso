@@ -21,9 +21,12 @@
 //! head's parts are slices of the input.
 //!
 //! The tokens and the rule are in `grammar.rs`, a line a token; held to
-//! `httparse`, whose language this is. Not here: a body, its length or
-//! its chunks; a header's value read as anything but bytes; a line
-//! folded onto the next, which `httparse` refuses too unless asked.
+//! `httparse`, whose language this is. A head whose headers say the
+//! body's length two ways, two `Content-Length`s of other values or one
+//! beside a `Transfer-Encoding`, is refused, where `httparse` reads it.
+//! Not here: a body, its length or its chunks; a header's value read as
+//! anything but bytes; a line folded onto the next, which `httparse`
+//! refuses too unless asked.
 
 #![forbid(unsafe_code)]
 
@@ -68,19 +71,62 @@ pub struct Response<'i> {
 impl<'i> Request<'i> {
     /// The first header of this name, in any case of letters.
     pub fn header(&self, name: &str) -> Option<&'i [u8]> {
-        header(&self.headers, name)
+        headers_named(&self.headers, name).next()
+    }
+
+    /// Every header of this name, in any case of letters, in their
+    /// order: a field said on several lines, as `Set-Cookie` is or a
+    /// list split over lines.
+    pub fn headers<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'i [u8]> + 'a {
+        headers_named(&self.headers, name)
     }
 }
 
 impl<'i> Response<'i> {
     /// The first header of this name, in any case of letters.
     pub fn header(&self, name: &str) -> Option<&'i [u8]> {
-        header(&self.headers, name)
+        headers_named(&self.headers, name).next()
+    }
+
+    /// Every header of this name, in any case of letters, in their
+    /// order, as [`Request::headers`].
+    pub fn headers<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'i [u8]> + 'a {
+        headers_named(&self.headers, name)
     }
 }
 
-fn header<'i>(headers: &[Header<'i>], name: &str) -> Option<&'i [u8]> {
-    headers.iter().find(|h| h.name.eq_ignore_ascii_case(name)).map(|h| h.value)
+fn headers_named<'a, 'i>(headers: &'a [Header<'i>], name: &'a str) -> impl Iterator<Item = &'i [u8]> + 'a {
+    headers.iter().filter(move |h| h.name.eq_ignore_ascii_case(name)).map(|h| h.value)
+}
+
+/// What the headers say of the body's length so far: a head whose
+/// headers would say it two ways is refused, as RFC 9112 §6.3 has a
+/// recipient do, the two ways being how one message is smuggled past
+/// another reader as two.
+#[derive(Default)]
+struct Framing<'i> {
+    length: Option<&'i [u8]>,
+    chunked: bool,
+}
+
+impl<'i> Framing<'i> {
+    #[inline]
+    fn see(&mut self, header: &Header<'i>, at: usize) -> Result<()> {
+        match header.name.len() {
+            14 if header.name.eq_ignore_ascii_case("content-length") => {
+                if self.length.is_some_and(|length| length != header.value) {
+                    return Err(Error::at(at, "a second Content-Length, of another value"));
+                }
+                self.length = Some(header.value);
+            }
+            17 if header.name.eq_ignore_ascii_case("transfer-encoding") => self.chunked = true,
+            _ => return Ok(()),
+        }
+        if self.chunked && self.length.is_some() {
+            return Err(Error::at(at, "Content-Length and Transfer-Encoding both, which say the body's length two ways"));
+        }
+        Ok(())
+    }
 }
 
 /// Reads a request's head off the front of `input`: the head and how
@@ -148,6 +194,7 @@ fn first_line<'i>(cur: &mut Reader<'i, Error>, wanted: Prod, what: &str) -> Resu
 /// the head ends.
 fn headers<'i>(cur: &mut Reader<'i, Error>) -> Result<(Vec<Header<'i>>, usize)> {
     let mut headers = Vec::new();
+    let mut framing = Framing::default();
     loop {
         let Some(token) = cur.peek() else { return Err(cur.refused("a header or an empty line")) };
         if token.kind != K_Header {
@@ -160,7 +207,9 @@ fn headers<'i>(cur: &mut Reader<'i, Error>) -> Result<(Vec<Header<'i>>, usize)> 
         }
         let text = line(cur.text(token));
         let colon = text.iter().position(|&b| b == b':').expect("a header has a colon");
-        headers.push(Header { name: ascii(&text[..colon]), value: text[colon + 1..].trim_ascii() });
+        let header = Header { name: ascii(&text[..colon]), value: text[colon + 1..].trim_ascii() };
+        framing.see(&header, token.start())?;
+        headers.push(header);
         cur.bump();
     }
 }
