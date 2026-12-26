@@ -1367,6 +1367,10 @@ impl ParseIr {
         self.nts
     }
 
+    pub fn rules(&self) -> usize {
+        self.rules
+    }
+
     pub fn initial(&self) -> usize {
         self.initial as usize
     }

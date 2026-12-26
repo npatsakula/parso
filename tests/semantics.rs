@@ -3299,3 +3299,380 @@ fn fifty_thousand_flat_and_deep_stay_off_call_stack() {
         }
     });
 }
+
+// ---------------------------------------------------------------------------
+// Stage 3: Hybrid per-SCC LrSubwalk end-to-end tests
+// ---------------------------------------------------------------------------
+
+// Predictive outer (`program -> stmt*`, cyclic `stmt` with `if` blocks, `let`,
+// `emit @before expr`), tiered `expr` with `left`/`right` tiers and positioned
+// action `@add_lhs` inside `expr`, `nesting 12`, and move-only AST nodes.
+parso::parser! {
+    hybrid_lang {
+        ws = [' ' '\n' '\t'];
+        Id = ['a'..='z']+;
+        Num = ['0'..='9']+;
+        start program;
+        semantics;
+        nesting 12;
+        rule program { stmt* = "prog" }
+        rule stmt {
+            "let" Id "=" expr ";" = "assign",
+            "emit" @before expr ";" = "emit",
+            "if" expr "{" stmt* "}" = "branch",
+        }
+        rule expr {
+            left { expr "+" @add_lhs expr = "add" }
+            left { expr "*" expr = "mul" }
+            right { "-" expr = "neg" }
+            "(" expr ")" = "paren",
+            Num = "num",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct HybridNode(String);
+
+#[derive(Debug, PartialEq, Eq)]
+struct HybridErr(String);
+
+impl std::fmt::Display for HybridErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for HybridErr {}
+
+#[derive(Default)]
+struct HybridState {
+    events: Vec<String>,
+    fail_on_num: Option<String>,
+}
+
+impl<'i> hybrid_lang::semantics::Semantics<'i> for HybridState {
+    type Error = HybridErr;
+    type Program = HybridNode;
+    type Stmt = HybridNode;
+    type Expr = HybridNode;
+    type Before = ();
+    type AddLhs = HybridNode;
+
+    fn program_prog(&mut self, _: Span, stmts: Vec<HybridNode>) -> Result<HybridNode, HybridErr> {
+        let joined = stmts.into_iter().map(|n| n.0).collect::<Vec<_>>().join(",");
+        self.events.push(format!("prog({joined})"));
+        Ok(HybridNode(format!("[{joined}]")))
+    }
+
+    fn stmt_assign(&mut self, _: Span, id: &str, expr: HybridNode) -> Result<HybridNode, HybridErr> {
+        self.events.push(format!("let({id}={})", expr.0));
+        Ok(HybridNode(format!("let {id}={}", expr.0)))
+    }
+
+    fn before(&mut self, _: Span) -> Result<(), HybridErr> {
+        self.events.push("before".into());
+        Ok(())
+    }
+
+    fn stmt_emit(&mut self, _: Span, (): (), expr: HybridNode) -> Result<HybridNode, HybridErr> {
+        self.events.push(format!("emit({})", expr.0));
+        Ok(HybridNode(format!("emit {}", expr.0)))
+    }
+
+    fn stmt_branch(&mut self, _: Span, cond: HybridNode, body: Vec<HybridNode>) -> Result<HybridNode, HybridErr> {
+        let joined = body.into_iter().map(|n| n.0).collect::<Vec<_>>().join(",");
+        self.events.push(format!("if({},[{joined}])", cond.0));
+        Ok(HybridNode(format!("if {} {{{joined}}}", cond.0)))
+    }
+
+    fn add_lhs(&mut self, _: Span, lhs: HybridNode) -> Result<HybridNode, HybridErr> {
+        self.events.push(format!("add_lhs({})", lhs.0));
+        Ok(lhs)
+    }
+
+    fn expr_add(&mut self, _: Span, lhs: HybridNode, rhs: HybridNode) -> Result<HybridNode, HybridErr> {
+        self.events.push(format!("add({},{})", lhs.0, rhs.0));
+        Ok(HybridNode(format!("({}+{})", lhs.0, rhs.0)))
+    }
+
+    fn expr_mul(&mut self, _: Span, lhs: HybridNode, rhs: HybridNode) -> Result<HybridNode, HybridErr> {
+        self.events.push(format!("mul({},{})", lhs.0, rhs.0));
+        Ok(HybridNode(format!("({}*{})", lhs.0, rhs.0)))
+    }
+
+    fn expr_neg(&mut self, _: Span, x: HybridNode) -> Result<HybridNode, HybridErr> {
+        self.events.push(format!("neg({})", x.0));
+        Ok(HybridNode(format!("(-{})", x.0)))
+    }
+
+    fn expr_paren(&mut self, _: Span, x: HybridNode) -> Result<HybridNode, HybridErr> {
+        self.events.push(format!("paren({})", x.0));
+        Ok(HybridNode(format!("({})", x.0)))
+    }
+
+    fn expr_num(&mut self, _: Span, text: &str) -> Result<HybridNode, HybridErr> {
+        self.events.push(format!("num({text})"));
+        if self.fail_on_num.as_deref() == Some(text) {
+            return Err(HybridErr(format!("bad {text}")));
+        }
+        Ok(HybridNode(text.to_string()))
+    }
+}
+
+fn drive_hybrid_session(text: &str, fail_on_num: Option<&str>) -> (Result<HybridNode, hybrid_lang::semantics::Error<HybridErr>>, Vec<String>, usize) {
+    use hybrid_lang::semantics::{Input, Parser, Progress};
+    let scan = hybrid_lang::token::structural(text).unwrap();
+    let mut sess = Parser::new(text, &scan.spans);
+    let mut st = HybridState { events: Vec::new(), fail_on_num: fail_on_num.map(str::to_string) };
+    let mut idx = 0usize;
+    let mut outputs = 0usize;
+    let mut paused = false;
+    loop {
+        let inp = if paused {
+            paused = false;
+            Input::Pending
+        } else if idx < scan.kinds.len() {
+            let k = scan.kinds[idx];
+            idx += 1;
+            Input::Token(k)
+        } else {
+            Input::Eof
+        };
+        match sess.advance(inp, &mut st) {
+            Progress::NeedInput => {}
+            Progress::Output => {
+                outputs += 1;
+                paused = true;
+            }
+            Progress::Finished => return (Ok(sess.take_root()), st.events, outputs),
+            Progress::Error => return (Err(sess.take_error()), st.events, outputs),
+        }
+    }
+}
+
+fn drive_hybrid_scan(sess: &mut hybrid_lang::semantics::Parser<'_, '_, HybridState>, st: &mut HybridState) -> (Result<HybridNode, hybrid_lang::semantics::Error<HybridErr>>, usize) {
+    use hybrid_lang::semantics::Progress;
+    let mut outputs = 0usize;
+    loop {
+        match sess.advance_scan(st) {
+            Progress::Output => outputs += 1,
+            Progress::NeedInput => unreachable!("advance_scan never returns NeedInput"),
+            Progress::Finished => return (Ok(sess.take_root()), outputs),
+            Progress::Error => return (Err(sess.take_error()), outputs),
+        }
+    }
+}
+
+#[test]
+fn hybrid_lang_matches_lr_and_handles_pauses_errors_and_resets() {
+    let inputs = [
+        "",
+        "let a = 1 + 2 * 3;",
+        "emit -1 + (2 + 3) * 4;",
+        "if 1 + 2 { let x = 3; emit 4 + 5; }",
+        "let a = 1; if 2 { if 3 { emit 4; } } let b = 5;",
+    ];
+    for text in inputs {
+        let scan = hybrid_lang::token::structural(text).unwrap();
+        let mut s_walk = HybridState::default();
+        let mut s_lr = HybridState::default();
+        let mut s_tape = HybridState::default();
+        let r_parse = hybrid_lang::semantics::parse(text, &mut HybridState::default());
+        let r_walk = hybrid_lang::semantics::parse_tokens(text, &scan.spans, &scan.kinds, &mut s_walk);
+        let r_lr = hybrid_lang::semantics::__parso_parse_tokens_lr(text, &scan.spans, &scan.kinds, &mut s_lr);
+        let r_tape = hybrid_lang::semantics::parse_tokens_by_tape(text, &scan.spans, &scan.kinds, &mut s_tape);
+        assert_eq!(r_parse, r_lr, "{text:?}");
+        assert_eq!(r_walk, r_lr, "{text:?}");
+        assert_eq!(r_tape, r_lr, "{text:?}");
+        assert_eq!(s_walk.events, s_lr.events, "{text:?}");
+        assert_eq!(s_tape.events, s_lr.events, "{text:?}");
+
+        let (r_sess, sess_events, outputs) = drive_hybrid_session(text, None);
+        assert_eq!(r_sess, r_lr, "{text:?}");
+        assert_eq!(sess_events, s_lr.events, "{text:?}");
+        let expected_outputs = s_lr.events.iter().filter(|e| *e == "before" || e.starts_with("add_lhs(")).count();
+        assert_eq!(outputs, expected_outputs, "commit pauses mismatch on {text:?}");
+    }
+
+    // Verify Parser::reset and Parser::reset_scan update sub_build.input properly.
+    let a = "let x = 111 + 222;";
+    let b = "emit 333 + 444;";
+    let sa = hybrid_lang::token::structural(a).unwrap();
+    let sb = hybrid_lang::token::structural(b).unwrap();
+    let mut sess = hybrid_lang::semantics::Parser::new(a, &sa.spans);
+    let mut st = HybridState::default();
+    let mut idx = 0usize;
+    let mut paused = false;
+    let ra = loop {
+        let inp = if paused {
+            paused = false;
+            hybrid_lang::semantics::Input::Pending
+        } else if idx < sa.kinds.len() {
+            idx += 1;
+            hybrid_lang::semantics::Input::Token(sa.kinds[idx - 1])
+        } else {
+            hybrid_lang::semantics::Input::Eof
+        };
+        match sess.advance(inp, &mut st) {
+            hybrid_lang::semantics::Progress::Output => paused = true,
+            hybrid_lang::semantics::Progress::Finished => break sess.take_root(),
+            hybrid_lang::semantics::Progress::NeedInput => {}
+            hybrid_lang::semantics::Progress::Error => panic!("{:?}", sess.take_error()),
+        }
+    };
+    assert_eq!(ra.0, "[let x=(111+222)]");
+    sess.reset(b, &sb.spans);
+    st = HybridState::default();
+    idx = 0;
+    paused = false;
+    let rb = loop {
+        let inp = if paused {
+            paused = false;
+            hybrid_lang::semantics::Input::Pending
+        } else if idx < sb.kinds.len() {
+            idx += 1;
+            hybrid_lang::semantics::Input::Token(sb.kinds[idx - 1])
+        } else {
+            hybrid_lang::semantics::Input::Eof
+        };
+        match sess.advance(inp, &mut st) {
+            hybrid_lang::semantics::Progress::Output => paused = true,
+            hybrid_lang::semantics::Progress::Finished => break sess.take_root(),
+            hybrid_lang::semantics::Progress::NeedInput => {}
+            hybrid_lang::semantics::Progress::Error => panic!("{:?}", sess.take_error()),
+        }
+    };
+    assert_eq!(rb.0, "[emit (333+444)]");
+
+    let mut scan_sess = hybrid_lang::semantics::Parser::scan(a);
+    let mut st1 = HybridState::default();
+    let (r1, o1) = drive_hybrid_scan(&mut scan_sess, &mut st1);
+    assert_eq!(r1.unwrap().0, "[let x=(111+222)]");
+    assert_eq!(o1, 1);
+    scan_sess.reset_scan(b);
+    let mut st2 = HybridState::default();
+    let (r2, o2) = drive_hybrid_scan(&mut scan_sess, &mut st2);
+    assert_eq!(r2.unwrap().0, "[emit (333+444)]");
+    assert_eq!(o2, 2);
+
+    // Semantic error inside expr + later syntax error outside expr:
+    // batch prioritizes syntax error and runs no methods after finding;
+    // session stops immediately at semantic error.
+    let bad = "let x = 9 + 1; let y = ;";
+    let scan_bad = hybrid_lang::token::structural(bad).unwrap();
+    let mut sw = HybridState { events: Vec::new(), fail_on_num: Some("9".into()) };
+    let mut sl = HybridState { events: Vec::new(), fail_on_num: Some("9".into()) };
+    let ew = hybrid_lang::semantics::parse_tokens(bad, &scan_bad.spans, &scan_bad.kinds, &mut sw).unwrap_err();
+    let el = hybrid_lang::semantics::__parso_parse_tokens_lr(bad, &scan_bad.spans, &scan_bad.kinds, &mut sl).unwrap_err();
+    assert_eq!(ew, el);
+    assert!(matches!(ew, hybrid_lang::semantics::Error::Syntax(_)));
+    assert_eq!(sw.events, vec!["num(9)"]);
+    assert_eq!(sl.events, vec!["num(9)"]);
+    let (es, sess_ev, _) = drive_hybrid_session(bad, Some("9"));
+    assert_eq!(es.unwrap_err(), hybrid_lang::semantics::Error::Semantic(HybridErr("bad 9".into())));
+    assert_eq!(sess_ev, vec!["num(9)"]);
+
+    // Nesting limit crossing stmt/expr boundary matches LR.
+    let deep_expr = format!("let x = {}{}{};", "(".repeat(12), "1", ")".repeat(12));
+    let scan_de = hybrid_lang::token::structural(&deep_expr).unwrap();
+    let ed_w = hybrid_lang::semantics::parse_tokens(&deep_expr, &scan_de.spans, &scan_de.kinds, &mut HybridState::default());
+    let ed_l = hybrid_lang::semantics::__parso_parse_tokens_lr(&deep_expr, &scan_de.spans, &scan_de.kinds, &mut HybridState::default());
+    assert_eq!(ed_w, ed_l);
+    assert!(matches!(ed_w, Err(hybrid_lang::semantics::Error::Syntax(_))));
+    let (ed_s, _, _) = drive_hybrid_session(&deep_expr, None);
+    assert_eq!(ed_s, ed_l);
+
+    // 5,000 flat statements and deep `if` nesting stay off the Rust call stack.
+    let wide = "let x = 1;".repeat(5_000);
+    parso_test_support::small(move || {
+        let scan_w = hybrid_lang::token::structural(&wide).unwrap();
+        let rw = hybrid_lang::semantics::parse_tokens(&wide, &scan_w.spans, &scan_w.kinds, &mut HybridState::default());
+        assert!(rw.is_ok());
+    });
+}
+
+// Multi-context nullable `LrSubwalk`: refuses invalid caller follow contexts
+// with zero semantic calls and agrees completely with LR in batch and session.
+parso::parser! {
+    hybrid_nullable_subwalk {
+        ws = [' '];
+        One = "1";
+        Two = "2";
+        P = "p";
+        Q = "q";
+        X = "x";
+        start doc;
+        semantics;
+        rule doc { One sub P = "one", Two sub Q = "two" }
+        rule sub { = "nil", sub X = "more" }
+    }
+}
+
+#[derive(Default)]
+struct HybNullState(Vec<String>);
+impl<'i> hybrid_nullable_subwalk::semantics::Semantics<'i> for HybNullState {
+    type Error = std::convert::Infallible;
+    type Doc = String;
+    type Sub = usize;
+    fn doc_one(&mut self, _: Span, n: usize) -> Result<String, std::convert::Infallible> {
+        self.0.push(format!("one({n})"));
+        Ok(format!("1:{n}"))
+    }
+    fn doc_two(&mut self, _: Span, n: usize) -> Result<String, std::convert::Infallible> {
+        self.0.push(format!("two({n})"));
+        Ok(format!("2:{n}"))
+    }
+    fn sub_nil(&mut self, _: Span) -> Result<usize, std::convert::Infallible> {
+        self.0.push("nil".into());
+        Ok(0)
+    }
+    fn sub_more(&mut self, _: Span, n: usize) -> Result<usize, std::convert::Infallible> {
+        self.0.push(format!("more({n})"));
+        Ok(n + 1)
+    }
+}
+
+#[test]
+fn hybrid_nullable_subwalk_matches_lr_and_refuses_bad_follow() {
+    for good in ["1 p", "1 x x p", "2 q", "2 x q"] {
+        let scan = hybrid_nullable_subwalk::token::structural(good).unwrap();
+        let mut sw = HybNullState::default();
+        let mut sl = HybNullState::default();
+        assert_eq!(
+            hybrid_nullable_subwalk::semantics::parse_tokens(good, &scan.spans, &scan.kinds, &mut sw),
+            hybrid_nullable_subwalk::semantics::__parso_parse_tokens_lr(good, &scan.spans, &scan.kinds, &mut sl),
+            "{good:?}"
+        );
+        assert_eq!(sw.0, sl.0, "{good:?}");
+        let mut ss = HybNullState::default();
+        let mut sess = hybrid_nullable_subwalk::semantics::Parser::new(good, &scan.spans);
+        let mut idx = 0usize;
+        loop {
+            let inp = if idx < scan.kinds.len() {
+                idx += 1;
+                hybrid_nullable_subwalk::semantics::Input::Token(scan.kinds[idx - 1])
+            } else {
+                hybrid_nullable_subwalk::semantics::Input::Eof
+            };
+            match sess.advance(inp, &mut ss) {
+                hybrid_nullable_subwalk::semantics::Progress::NeedInput
+                | hybrid_nullable_subwalk::semantics::Progress::Output => {}
+                hybrid_nullable_subwalk::semantics::Progress::Finished => break,
+                hybrid_nullable_subwalk::semantics::Progress::Error => panic!("{:?}", sess.take_error()),
+            }
+        }
+        assert_eq!(ss.0, sl.0, "{good:?}");
+    }
+
+    for bad in ["1 q", "2 p", "1 x q"] {
+        let scan = hybrid_nullable_subwalk::token::structural(bad).unwrap();
+        let mut sw = HybNullState::default();
+        let mut sl = HybNullState::default();
+        assert!(hybrid_nullable_subwalk::semantics::parse_tokens(bad, &scan.spans, &scan.kinds, &mut sw).is_err(), "{bad:?}");
+        assert!(hybrid_nullable_subwalk::semantics::__parso_parse_tokens_lr(bad, &scan.spans, &scan.kinds, &mut sl).is_err(), "{bad:?}");
+        assert_eq!(sw.0, sl.0, "{bad:?}");
+        if bad == "1 q" || bad == "2 p" {
+            assert!(sw.0.is_empty(), "expected zero calls on {bad:?}, got {:?}", sw.0);
+        }
+    }
+}

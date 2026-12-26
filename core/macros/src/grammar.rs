@@ -803,11 +803,12 @@ pub(crate) fn expand_grammar(
                 .position(|n| *n == start_nt)
                 .expect("the start is a rule") as u32;
             let tokens = tokens_path.as_ref().expect("the direct tier has `tokens`");
-            // Emit the dense token kind constants for predictive `WalkIr` semantics.
-            if lr.is_some() && plan.is_ll1() && !kinds_named {
+            let (sem_tokens, used_walk) = semantics::semantics_mod(&plan, start_ix, &runtime, tokens, &name_spans, &ignored, nesting, lr.as_ref(), output.as_slice(), silents.as_slice())?;
+            // Emit dense token kind constants for predictive and hybrid `WalkIr` semantics.
+            if used_walk && !kinds_named {
                 descent_tier.extend(descent::kind_consts(&plan, &kind_of));
             }
-            semantics::semantics_mod(&plan, start_ix, &runtime, tokens, &name_spans, &ignored, nesting, lr.as_ref(), output.as_slice(), silents.as_slice())?
+            sem_tokens
         }
     };
     // ---- how each exact terminal is written: its token's one spelling,

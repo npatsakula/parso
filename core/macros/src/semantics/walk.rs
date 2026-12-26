@@ -203,7 +203,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
 
         let mut uses_follow = vec![false; n_nts];
         for a in 0..n_nts {
-            if ir.nts[a].nullable {
+            if ir.nts[a].nullable || ir.nts[a].scc_kind == SccKind::LrSubwalk {
                 uses_follow[a] = true;
             }
         }
@@ -226,6 +226,17 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     Op::CallAcyclic { nt, follow, .. }
                     | Op::CallMachine { nt, follow, .. }
                     | Op::TailJump { nt, follow } => {
+                        let lat = eval_lat(follow, caller);
+                        if incoming[nt as usize].join(&lat) {
+                            *changed = true;
+                        }
+                        if matches!(follow, FollowRef::Union(_)) && uses_follow[nt as usize] && !uses_follow[owner_nt] {
+                            uses_follow[owner_nt] = true;
+                            *changed = true;
+                        }
+                    }
+                    Op::CallLrSubwalk { subwalk, follow, .. } => {
+                        let nt = ir.subwalk_metas[subwalk as usize].entry_nt;
                         let lat = eval_lat(follow, caller);
                         if incoming[nt as usize].join(&lat) {
                             *changed = true;
@@ -333,6 +344,9 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 | Op::TailJump { nt, follow: FollowRef::Union(_) }
                 | Op::PushFrame { target_nt: nt, follow: FollowRef::Union(_), .. } => {
                     uses_follow[nt as usize]
+                }
+                Op::CallLrSubwalk { subwalk, follow: FollowRef::Union(_), .. } => {
+                    uses_follow[ir.subwalk_metas[subwalk as usize].entry_nt as usize]
                 }
                 _ => false,
             });
@@ -553,11 +567,63 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         }
     }
 
-    fn emit_helpers(&self) -> TokenStream2 {
-        if !self.any_follow_arg {
+    fn has_subwalks(&self) -> bool {
+        !self.ir.subwalks.is_empty()
+    }
+
+    fn batch_generics(&self) -> TokenStream2 {
+        if self.has_subwalks() {
+            quote! { <'i, 's, S: Semantics<'i>> }
+        } else {
+            quote! { <'i, S: Semantics<'i>> }
+        }
+    }
+
+    fn batch_spans_ty(&self) -> TokenStream2 {
+        if self.has_subwalks() {
+            quote! { &'s [(u32, u32)] }
+        } else {
+            quote! { &[(u32, u32)] }
+        }
+    }
+
+    fn batch_sw_params(&self) -> TokenStream2 {
+        if self.has_subwalks() {
+            quote! { , sub_build: &mut Build<'i, 's, S>, sub_stack: &mut ::std::vec::Vec<u32> }
+        } else {
+            TokenStream2::new()
+        }
+    }
+
+    fn batch_sw_args(&self) -> TokenStream2 {
+        if self.has_subwalks() {
+            quote! { , sub_build, sub_stack }
+        } else {
+            TokenStream2::new()
+        }
+    }
+
+    fn emit_subwalk_statics(&self) -> TokenStream2 {
+        if !self.has_subwalks() {
             return TokenStream2::new();
         }
-        let follow_ty = &self.follow_ty;
+        let rt = self.runtime;
+        let rt_str = rt.to_string();
+        let statics = self.ir.subwalks.iter().enumerate().map(|(sw, pir)| {
+            let name = format_ident!("__PARSO_SUBWALK_{sw}");
+            let baked: TokenStream2 = pir.bake(&rt_str).parse().expect("baked ParseIr");
+            quote! {
+                static #name: #rt::ir_walk::ParseIr = #baked;
+            }
+        });
+        quote! { #(#statics)* }
+    }
+
+    fn emit_helpers(&self) -> TokenStream2 {
+        let need_col = self.any_follow_arg || self.has_subwalks();
+        if !need_col {
+            return TokenStream2::new();
+        }
         let col_arms = (0..self.ir.eof_col).map(|col| {
             let pat = self.kind_pat(col);
             let lit = Literal::u32_unsuffixed(col);
@@ -566,18 +632,29 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let eof_pat = self.kind_pat(self.ir.eof_col);
         let eof_lit = Literal::u32_unsuffixed(self.ir.eof_col);
         let invalid_lit = Literal::u32_unsuffixed(self.ir.eof_col + 1);
-        let has_body = if self.ir.mask_words == 1 {
+        let mask_fn = if self.any_follow_arg {
+            let follow_ty = &self.follow_ty;
+            let has_body = if self.ir.mask_words == 1 {
+                quote! {
+                    let c = __parso_col_of(k);
+                    c < 64 && ((mask >> c) & 1) != 0
+                }
+            } else {
+                let words = self.ir.mask_words;
+                quote! {
+                    let c = __parso_col_of(k) as usize;
+                    let w = c / 64;
+                    w < #words && ((mask[w] >> (c % 64)) & 1) != 0
+                }
+            };
             quote! {
-                let c = __parso_col_of(k);
-                c < 64 && ((mask >> c) & 1) != 0
+                #[inline(always)]
+                fn __parso_mask_has(mask: #follow_ty, k: u8) -> bool {
+                    #has_body
+                }
             }
         } else {
-            let words = self.ir.mask_words;
-            quote! {
-                let c = __parso_col_of(k) as usize;
-                let w = c / 64;
-                w < #words && ((mask[w] >> (c % 64)) & 1) != 0
-            }
+            TokenStream2::new()
         };
         quote! {
             #[inline(always)]
@@ -589,10 +666,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 }
             }
 
-            #[inline(always)]
-            fn __parso_mask_has(mask: #follow_ty, k: u8) -> bool {
-                #has_body
-            }
+            #mask_fn
         }
     }
 
@@ -683,6 +757,9 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             Op::CallMachine { nt, follow, parent_slot } => {
                 Op::CallMachine { nt, follow, parent_slot: parent_slot + off }
             }
+            Op::CallLrSubwalk { subwalk, follow, parent_slot } => {
+                Op::CallLrSubwalk { subwalk, follow, parent_slot: parent_slot + off }
+            }
             Op::Close { rule, slot, parent_slot, commit } => {
                 Op::Close { rule, slot: slot + off, parent_slot: parent_slot.map(|p| p + off), commit }
             }
@@ -698,7 +775,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 Op::LeafChild { parent_slot, .. }
                 | Op::EmptyChild { parent_slot, .. }
                 | Op::CallAcyclic { parent_slot, .. }
-                | Op::CallMachine { parent_slot, .. } => m = m.max(parent_slot),
+                | Op::CallMachine { parent_slot, .. }
+                | Op::CallLrSubwalk { parent_slot, .. } => m = m.max(parent_slot),
                 Op::Close { slot, parent_slot, .. } => {
                     m = m.max(slot);
                     if let Some(p) = parent_slot {
@@ -1005,6 +1083,21 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         for &scc in &self.cyclic_sccs {
             fns.push(self.emit_batch_cyclic(scc)?);
         }
+        // Emit embedded LR(1) subwalks.
+        for sw in 0..self.ir.subwalks.len() as u32 {
+            fns.push(self.emit_batch_subwalk(sw));
+        }
+
+        let subwalk_statics = self.emit_subwalk_statics();
+        let sw_init = self.has_subwalks().then(|| {
+            quote! {
+                let mut __sub_build = Build::new(input, spans);
+                let mut __sub_stack: ::std::vec::Vec<u32> = ::std::vec::Vec::with_capacity(64);
+            }
+        });
+        let sw_start_args = self.has_subwalks().then(|| quote! { , &mut __sub_build, &mut __sub_stack });
+        let batch_generics = self.batch_generics();
+        let batch_spans_ty = self.batch_spans_ty();
 
         let start_call = self.batch_call_nt_expr(
             start,
@@ -1024,7 +1117,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 } else {
                     TokenStream2::new()
                 };
-                let raw = quote! { #sfn(input, spans, kinds, &mut pos, &mut la, state, #entry_lit #f_arg)? };
+                let raw = quote! { #sfn(input, spans, kinds, &mut pos, &mut la, state, #entry_lit #sw_start_args #f_arg)? };
                 if self.nesting.is_some() {
                     let uw = self.scc_val_unwrap(scc, start, quote! { __ret.0 });
                     quote! { { let __ret = #raw; #uw } }
@@ -1043,7 +1136,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 } else {
                     TokenStream2::new()
                 };
-                let raw = quote! { #fn_name(input, spans, kinds, &mut pos, &mut la, state #f_arg)? };
+                let raw = quote! { #fn_name(input, spans, kinds, &mut pos, &mut la, state #sw_start_args #f_arg)? };
                 if self.nesting.is_some() {
                     quote! { #raw.0 }
                 } else {
@@ -1110,15 +1203,17 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 }
             }
 
+            #subwalk_statics
+
             enum __BatchErr<E> {
                 Syntax(usize),
                 Finding(Error<E>),
             }
 
             #[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, non_camel_case_types, clippy::all)]
-            fn __parso_walk_batch<'i, S: Semantics<'i>>(
+            fn __parso_walk_batch #batch_generics(
                 input: &'i Text,
-                spans: &[(u32, u32)],
+                spans: #batch_spans_ty,
                 kinds: &[u8],
                 state: &mut S,
             ) -> ::core::result::Result<#start_ty, __BatchErr<S::Error>> {
@@ -1127,6 +1222,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 #span_of
                 let mut pos = 0usize;
                 let mut la = kinds.first().copied().unwrap_or(#rt::source::TK_END);
+                #sw_init
                 #(#fns)*
                 let root = #start_call;
                 if la != #eof_pat {
@@ -1151,16 +1247,105 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
 
     fn batch_call_nt_expr(&self, nt: u32, follow: FollowRef, caller_follow: Option<&FollowExpr>) -> TokenStream2 {
         let f_arg = self.follow_arg_for_callee(nt, follow, caller_follow).map(|e| quote! { , #e });
+        let sw_args = self.batch_sw_args();
         match self.ir.nts[nt as usize].scc_kind {
             SccKind::Cyclic => {
                 let scc = self.ir.nts[nt as usize].scc;
                 let sfn = format_ident!("batch_scc_{scc}");
                 let entry_lit = Literal::u32_unsuffixed(nt);
-                quote! { #sfn(input, spans, kinds, pos, la, state, #entry_lit #f_arg)? }
+                quote! { #sfn(input, spans, kinds, pos, la, state, #entry_lit #sw_args #f_arg)? }
             }
             _ => {
                 let fn_name = format_ident!("batch_nt_{nt}");
-                quote! { #fn_name(input, spans, kinds, pos, la, state #f_arg)? }
+                quote! { #fn_name(input, spans, kinds, pos, la, state #sw_args #f_arg)? }
+            }
+        }
+    }
+
+    fn emit_batch_subwalk(&self, sw: u32) -> TokenStream2 {
+        let meta = self.ir.subwalk_metas[sw as usize];
+        let entry_nt = meta.entry_nt;
+        let canon_entry = self.model.canon[entry_nt as usize];
+        let entry_stack = super::stack(canon_entry);
+        let sw_static = format_ident!("__PARSO_SUBWALK_{sw}");
+        let fn_name = format_ident!("batch_sub_{sw}");
+        let ret_ty = self.batch_ret_ty(self.nt_ret_ty(entry_nt));
+        let (f_param, _f_expr) = self.batch_follow_param(entry_nt);
+        let active_follow = self.effective_follow_for_nt(entry_nt, "follow");
+        let first_check = self.bits_pat_check(quote! { *la }, self.mask_bits(meta.first_mask));
+        let accept_check = self.follow_has_check(quote! { *la }, &active_follow);
+        let entry_guard = if self.ir.nts[entry_nt as usize].nullable {
+            quote! {
+                if !((#first_check) || (#accept_check)) {
+                    return ::core::result::Result::Err(BatchErr::Syntax(*pos));
+                }
+            }
+        } else {
+            quote! {
+                if !(#first_check) {
+                    return ::core::result::Result::Err(BatchErr::Syntax(*pos));
+                }
+            }
+        };
+        let rt = self.runtime;
+        let advance = self.batch_advance();
+        let ret_ok = if self.nesting.is_some() {
+            quote! {
+                let (_, __val) = sub_build.#entry_stack.pop().expect("subwalk value");
+                let __deep = sub_build.depths.pop().expect("subwalk depth");
+                return ::core::result::Result::Ok((__val, __deep));
+            }
+        } else {
+            quote! {
+                let (_, __val) = sub_build.#entry_stack.pop().expect("subwalk value");
+                return ::core::result::Result::Ok(__val);
+            }
+        };
+        quote! {
+            fn #fn_name<'i, 's, S: Semantics<'i>>(
+                input: &'i Text,
+                spans: &'s [(u32, u32)],
+                kinds: &[u8],
+                pos: &mut usize,
+                la: &mut u8,
+                state: &mut S,
+                sub_build: &mut Build<'i, 's, S>,
+                sub_stack: &mut ::std::vec::Vec<u32>
+                #f_param
+            ) -> #ret_ty {
+                #entry_guard
+                sub_build.clear();
+                sub_stack.clear();
+                sub_stack.push(#sw_static.initial() as u32);
+                loop {
+                    let __col = __parso_col_of(*la) as usize;
+                    if __col > #sw_static.eof() {
+                        return ::core::result::Result::Err(BatchErr::Syntax(*pos));
+                    }
+                    match #sw_static.step(sub_stack, __col) {
+                        #rt::ir_walk::Step::Reduced { rule, landing } => {
+                            sub_build.reduce(rule, *pos as u32, state).map_err(BatchErr::Finding)?;
+                            for &__lr_r in landing {
+                                sub_build.reduce(#rt::lr::RuleId(__lr_r), *pos as u32, state).map_err(BatchErr::Finding)?;
+                            }
+                        }
+                        #rt::ir_walk::Step::Shifted { landing } => {
+                            #advance
+                            for &__lr_r in landing {
+                                sub_build.reduce(#rt::lr::RuleId(__lr_r), *pos as u32, state).map_err(BatchErr::Finding)?;
+                            }
+                        }
+                        #rt::ir_walk::Step::Finished => {
+                            if !(#accept_check) {
+                                return ::core::result::Result::Err(BatchErr::Syntax(*pos));
+                            }
+                            #ret_ok
+                        }
+                        #rt::ir_walk::Step::Refused => {
+                            return ::core::result::Result::Err(BatchErr::Syntax(*pos));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1512,6 +1697,35 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                             let __cv = #call;
                             let #var = #uw;
                         });
+                    } else {
+                        code.extend(quote! { let _ = #call; });
+                    }
+                    top.next_sym += 1;
+                }
+                Op::CallLrSubwalk { subwalk, follow, parent_slot } => {
+                    let top = active.last_mut().expect("active rule");
+                    let d = top.next_sym;
+                    let nt = self.ir.subwalk_metas[subwalk as usize].entry_nt;
+                    let f_arg = self.follow_arg_for_callee(nt, follow, caller_follow).map(|e| quote! { , #e });
+                    let sw_fn = format_ident!("batch_sub_{subwalk}");
+                    let call = quote! { #sw_fn(input, spans, kinds, pos, la, state, sub_build, sub_stack #f_arg)? };
+                    let var = Self::slot_var(top.slot, d);
+                    let carries = !self.is_silent_nt(nt);
+                    if self.nesting.is_some() {
+                        let pdv = Self::deep_var(parent_slot);
+                        if carries {
+                            code.extend(quote! {
+                                let (#var, __cd) = #call;
+                                #pdv = #pdv.max(__cd);
+                            });
+                        } else {
+                            code.extend(quote! {
+                                let (_, __cd) = #call;
+                                #pdv = #pdv.max(__cd);
+                            });
+                        }
+                    } else if carries {
+                        code.extend(quote! { let #var = #call; });
                     } else {
                         code.extend(quote! { let _ = #call; });
                     }
@@ -1951,6 +2165,11 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let (f_param, f_expr) = self.batch_follow_param(a);
         let active_follow = self.effective_follow_for_nt(a, "follow");
 
+        let batch_generics = self.batch_generics();
+        let batch_spans_ty = self.batch_spans_ty();
+        let sw_params = self.batch_sw_params();
+        let sw_args = self.batch_sw_args();
+
         // Fast path for forward `Sep` delegating to `TailLoop` `Tail`.
         if self.model.class[a as usize] == Class::Sep && self.is_forward_list[a as usize] {
             let some_r = self.model.rule_named(a, "some");
@@ -2014,7 +2233,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                             #init_deep
                             #prefix_code
                             let mut __out = ::std::vec![#first_item];
-                            let __td = #tail_into(input, spans, kinds, pos, la, state, &mut __out #tf)?;
+                            let __td = #tail_into(input, spans, kinds, pos, la, state, &mut __out #sw_args #tf)?;
                             #out_check
                             ::core::result::Result::Ok((__out, deep_0.max(__td)))
                         })
@@ -2022,7 +2241,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         Ok(quote! {
                             #prefix_code
                             let mut __out = ::std::vec![#first_item];
-                            #tail_into(input, spans, kinds, pos, la, state, &mut __out #tf)?;
+                            #tail_into(input, spans, kinds, pos, la, state, &mut __out #sw_args #tf)?;
                             #out_check
                             ::core::result::Result::Ok(__out)
                         })
@@ -2031,13 +2250,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             )?;
             return Ok(quote! {
                 #[inline(always)]
-                fn #fn_name<'i, S: Semantics<'i>>(
+                fn #fn_name #batch_generics(
                     input: &'i Text,
-                    spans: &[(u32, u32)],
+                    spans: #batch_spans_ty,
                     kinds: &[u8],
                     pos: &mut usize,
                     la: &mut u8,
                     state: &mut S
+                    #sw_params
                     #f_param
                 ) -> #ret_ty {
                     #body
@@ -2072,13 +2292,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         )?;
         Ok(quote! {
             #[inline(always)]
-            fn #fn_name<'i, S: Semantics<'i>>(
+            fn #fn_name #batch_generics(
                 input: &'i Text,
-                spans: &[(u32, u32)],
+                spans: #batch_spans_ty,
                 kinds: &[u8],
                 pos: &mut usize,
                 la: &mut u8,
                 state: &mut S
+                #sw_params
                 #f_param
             ) -> #ret_ty {
                 #body
@@ -2096,19 +2317,24 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         } else {
             TokenStream2::new()
         };
+        let batch_generics = self.batch_generics();
+        let batch_spans_ty = self.batch_spans_ty();
+        let sw_params = self.batch_sw_params();
+        let sw_args = self.batch_sw_args();
 
         if is_silent {
             let ret_ty = self.batch_ret_ty(quote! { () });
             let ret_body = self.emit_batch_tail_loop_raw(a, false)?;
             Ok(quote! {
                 #[inline(always)]
-                fn #fn_name<'i, S: Semantics<'i>>(
+                fn #fn_name #batch_generics(
                     input: &'i Text,
-                    spans: &[(u32, u32)],
+                    spans: #batch_spans_ty,
                     kinds: &[u8],
                     pos: &mut usize,
                     la: &mut u8,
                     state: &mut S
+                    #sw_params
                     #f_param_mut
                 ) -> #ret_ty {
                     #ret_body
@@ -2131,39 +2357,41 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             let wrap_body = if self.nesting.is_some() {
                 quote! {
                     let mut out = ::std::vec::Vec::new();
-                    let __d = #into_name(input, spans, kinds, pos, la, state, &mut out #f_pass)?;
+                    let __d = #into_name(input, spans, kinds, pos, la, state, &mut out #sw_args #f_pass)?;
                     ::core::result::Result::Ok((out, __d))
                 }
             } else {
                 quote! {
                     let mut out = ::std::vec::Vec::new();
-                    #into_name(input, spans, kinds, pos, la, state, &mut out #f_pass)?;
+                    #into_name(input, spans, kinds, pos, la, state, &mut out #sw_args #f_pass)?;
                     ::core::result::Result::Ok(out)
                 }
             };
             Ok(quote! {
                 #[inline(always)]
-                fn #into_name<'i, S: Semantics<'i>>(
+                fn #into_name #batch_generics(
                     input: &'i Text,
-                    spans: &[(u32, u32)],
+                    spans: #batch_spans_ty,
                     kinds: &[u8],
                     pos: &mut usize,
                     la: &mut u8,
                     state: &mut S,
                     out: &mut ::std::vec::Vec<#item_ty>
+                    #sw_params
                     #f_param_mut
                 ) -> #into_ret {
                     #into_body
                 }
 
                 #[inline(always)]
-                fn #fn_name<'i, S: Semantics<'i>>(
+                fn #fn_name #batch_generics(
                     input: &'i Text,
-                    spans: &[(u32, u32)],
+                    spans: #batch_spans_ty,
                     kinds: &[u8],
                     pos: &mut usize,
                     la: &mut u8,
                     state: &mut S
+                    #sw_params
                     #f_param
                 ) -> #wrap_ret {
                     #wrap_body
@@ -2483,15 +2711,19 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             )
         };
 
+        let batch_generics = self.batch_generics();
+        let batch_spans_ty = self.batch_spans_ty();
+        let sw_params = self.batch_sw_params();
         Ok(quote! {
             #[inline(always)]
-            fn #fn_name<'i, S: Semantics<'i>>(
+            fn #fn_name #batch_generics(
                 input: &'i Text,
-                spans: &[(u32, u32)],
+                spans: #batch_spans_ty,
                 kinds: &[u8],
                 pos: &mut usize,
                 la: &mut u8,
                 state: &mut S
+                #sw_params
                 #f_param_mut
             ) -> #ret_ty {
                 enum #col_ty<'i, S: Semantics<'i>> {
@@ -2784,17 +3016,21 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             quote! { let (__frame, __child_val) = match todo { #resume_match _ => ::core::unreachable!() }; }
         };
 
+        let batch_generics = self.batch_generics();
+        let batch_spans_ty = self.batch_spans_ty();
+        let sw_params = self.batch_sw_params();
         let _ = (scc, f_expr);
         Ok(quote! {
             #val_enum_def
-            fn #sfn<'i, S: Semantics<'i>>(
+            fn #sfn #batch_generics(
                 input: &'i Text,
-                spans: &[(u32, u32)],
+                spans: #batch_spans_ty,
                 kinds: &[u8],
                 pos: &mut usize,
                 la: &mut u8,
                 state: &mut S,
                 entry_nt: u32
+                #sw_params
                 #f_param
             ) -> #ret_ty {
                 enum #cty<'i, S: Semantics<'i>> {
@@ -3113,7 +3349,17 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         #disp
                     })
                 }
-                SccKind::LrSubwalk => unreachable!("LrSubwalk not emitted by walk"),
+                SccKind::LrSubwalk => {
+                    let sw = self.ir.nts[nt as usize].subwalk.expect("LrSubwalk entry has subwalk");
+                    let fvar = format_ident!("SW{sw}");
+                    let f_field = self.takes_follow[nt as usize].then(|| quote! { follow: __nf, });
+                    Ok(quote! {
+                        #bind_nf
+                        #before_push
+                        frames.push(SessFrame::#fvar { started: false, landing: &[], #f_field });
+                        #reset_td
+                    })
+                }
             }
         };
 
@@ -3375,7 +3621,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         top.next_sym += 1;
                         op_idx += 1;
                     }
-                    Op::CallAcyclic { nt, follow, parent_slot } | Op::CallMachine { nt, follow, parent_slot } => {
+                    Op::CallAcyclic { follow, parent_slot, .. }
+                    | Op::CallMachine { follow, parent_slot, .. }
+                    | Op::CallLrSubwalk { follow, parent_slot, .. } => {
+                        let nt = match op {
+                            Op::CallLrSubwalk { subwalk, .. } => self.ir.subwalk_metas[subwalk as usize].entry_nt,
+                            Op::CallAcyclic { nt, .. } | Op::CallMachine { nt, .. } => nt,
+                            _ => unreachable!(),
+                        };
                         let top = active.last_mut().expect("active");
                         let d = top.next_sym;
                         let call_pc = pc;
@@ -3831,7 +4084,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
 
         // 1. Emit `R{r}` for every Acyclic and Cyclic rule.
         for r in 1..self.model.plan.rules() as u32 {
-            let lhs = self.model.lhs(r);
+            let lhs = self.ir.rules[r as usize].lhs;
             let sk = self.ir.nts[lhs as usize].scc_kind;
             if !matches!(sk, SccKind::Acyclic | SccKind::Cyclic) {
                 continue;
@@ -3951,6 +4204,184 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             frame_arms.push(arm);
         }
 
+        // 5. Emit `SW{sw}` for every embedded LR(1) subwalk.
+        for sw in 0..self.ir.subwalks.len() as u32 {
+            let meta = self.ir.subwalk_metas[sw as usize];
+            let entry_nt = meta.entry_nt;
+            let canon_entry = self.model.canon[entry_nt as usize];
+            let entry_stack = super::stack(canon_entry);
+            let sw_static = format_ident!("__PARSO_SUBWALK_{sw}");
+            let fvar = format_ident!("SW{sw}");
+            let takes_f = self.takes_follow[entry_nt as usize];
+            let fdef_follow = takes_f.then(|| {
+                let fty = &self.follow_ty;
+                quote! { follow: #fty, }
+            });
+            let fpat_follow = takes_f.then(|| quote! { follow, });
+            let active_follow = if takes_f {
+                FollowExpr::Dyn(quote! { (*follow) })
+            } else if let Some(bits) = &self.const_follow[entry_nt as usize] {
+                FollowExpr::Static(bits.clone())
+            } else {
+                FollowExpr::Static(vec![0u64; self.ir.mask_words])
+            };
+            let first_check = self.bits_pat_check(quote! { __k }, self.mask_bits(meta.first_mask));
+            let accept_check = self.follow_has_check(quote! { __k }, &active_follow);
+            let entry_guard = if self.ir.nts[entry_nt as usize].nullable {
+                quote! {
+                    if !((#first_check) || (#accept_check)) {
+                        return Outcome::Refused;
+                    }
+                }
+            } else {
+                quote! {
+                    if !(#first_check) {
+                        return Outcome::Refused;
+                    }
+                }
+            };
+            let finish_pop = if self.nesting.is_some() {
+                let wrapped = wrap_val(entry_nt, quote! { __val });
+                quote! {
+                    let (_, __val) = sub_build.#entry_stack.pop().expect("subwalk value");
+                    let __deep = sub_build.depths.pop().expect("subwalk depth");
+                    frames.pop();
+                    *pending_ret = ::core::option::Option::Some((#wrapped, __deep));
+                    continue 'walk;
+                }
+            } else {
+                let wrapped = wrap_val(entry_nt, quote! { __val });
+                quote! {
+                    let (_, __val) = sub_build.#entry_stack.pop().expect("subwalk value");
+                    frames.pop();
+                    *pending_ret = ::core::option::Option::Some((#wrapped, 0u32));
+                    continue 'walk;
+                }
+            };
+            frame_variants.push(quote! {
+                #fvar { started: bool, landing: &'static [u16], #fdef_follow },
+            });
+            frame_arms.push(quote! {
+                SessFrame::#fvar { started, landing, #fpat_follow } => {
+                    if !*started {
+                        let ::core::option::Option::Some(__k) = Self::peek(src, *pos, kinds, *eof) else { return Outcome::NeedInput; };
+                        #entry_guard
+                        sub_build.clear();
+                        sub_stack.clear();
+                        sub_stack.push(#sw_static.initial() as u32);
+                        *started = true;
+                    }
+                    while let ::core::option::Option::Some((&__lr_r, __rest)) = landing.split_first() {
+                        *landing = __rest;
+                        let __rid = #rt::lr::RuleId(__lr_r);
+                        ::core::mem::swap(&mut sub_build.spans, spans);
+                        let __rres = sub_build.reduce(__rid, *pos as u32, state);
+                        ::core::mem::swap(&mut sub_build.spans, spans);
+                        if let ::core::result::Result::Err(__e) = __rres {
+                            *first = ::core::option::Option::Some(__e);
+                            return Outcome::Finding;
+                        }
+                        if __parso_is_action(__rid) {
+                            committed.push(*pos as u32);
+                            *budget = (*budget).saturating_sub(1);
+                            if *budget == 0 {
+                                *pending = true;
+                                return Outcome::Output;
+                            }
+                        }
+                    }
+                    loop {
+                        let ::core::option::Option::Some(__k) = Self::peek(src, *pos, kinds, *eof) else { return Outcome::NeedInput; };
+                        let __col = __parso_col_of(__k) as usize;
+                        if __col > #sw_static.eof() {
+                            return Outcome::Refused;
+                        }
+                        match #sw_static.step(sub_stack, __col) {
+                            #rt::ir_walk::Step::Reduced { rule, landing: __after } => {
+                                ::core::mem::swap(&mut sub_build.spans, spans);
+                                let __rres = sub_build.reduce(rule, *pos as u32, state);
+                                ::core::mem::swap(&mut sub_build.spans, spans);
+                                if let ::core::result::Result::Err(__e) = __rres {
+                                    *landing = __after;
+                                    *first = ::core::option::Option::Some(__e);
+                                    return Outcome::Finding;
+                                }
+                                if __parso_is_action(rule) {
+                                    committed.push(*pos as u32);
+                                    *budget = (*budget).saturating_sub(1);
+                                    if *budget == 0 {
+                                        *landing = __after;
+                                        *pending = true;
+                                        return Outcome::Output;
+                                    }
+                                }
+                                let mut __i = 0usize;
+                                while __i < __after.len() {
+                                    let __rid = #rt::lr::RuleId(__after[__i]);
+                                    ::core::mem::swap(&mut sub_build.spans, spans);
+                                    let __rres = sub_build.reduce(__rid, *pos as u32, state);
+                                    ::core::mem::swap(&mut sub_build.spans, spans);
+                                    if let ::core::result::Result::Err(__e) = __rres {
+                                        *landing = &__after[__i + 1..];
+                                        *first = ::core::option::Option::Some(__e);
+                                        return Outcome::Finding;
+                                    }
+                                    if __parso_is_action(__rid) {
+                                        committed.push(*pos as u32);
+                                        *budget = (*budget).saturating_sub(1);
+                                        if *budget == 0 {
+                                            *landing = &__after[__i + 1..];
+                                            *pending = true;
+                                            return Outcome::Output;
+                                        }
+                                    }
+                                    __i += 1;
+                                }
+                            }
+                            #rt::ir_walk::Step::Shifted { landing: __after } => {
+                                let __at = *pos;
+                                if let ::core::option::Option::Some(__told) = *told {
+                                    __told(&mut *state, __k, spans.of()[__at].0);
+                                }
+                                *pos += 1;
+                                let mut __i = 0usize;
+                                while __i < __after.len() {
+                                    let __rid = #rt::lr::RuleId(__after[__i]);
+                                    ::core::mem::swap(&mut sub_build.spans, spans);
+                                    let __rres = sub_build.reduce(__rid, *pos as u32, state);
+                                    ::core::mem::swap(&mut sub_build.spans, spans);
+                                    if let ::core::result::Result::Err(__e) = __rres {
+                                        *landing = &__after[__i + 1..];
+                                        *first = ::core::option::Option::Some(__e);
+                                        return Outcome::Finding;
+                                    }
+                                    if __parso_is_action(__rid) {
+                                        committed.push(*pos as u32);
+                                        *budget = (*budget).saturating_sub(1);
+                                        if *budget == 0 {
+                                            *landing = &__after[__i + 1..];
+                                            *pending = true;
+                                            return Outcome::Output;
+                                        }
+                                    }
+                                    __i += 1;
+                                }
+                            }
+                            #rt::ir_walk::Step::Finished => {
+                                if !(#accept_check) {
+                                    return Outcome::Refused;
+                                }
+                                #finish_pop
+                            }
+                            #rt::ir_walk::Step::Refused => {
+                                return Outcome::Refused;
+                            }
+                        }
+                    }
+                },
+            });
+        }
+
         let start_follow_init = if self.takes_follow[start as usize] {
             let mut eof_bits = vec![0u64; self.ir.mask_words];
             eof_bits[(self.ir.eof_col as usize) / 64] |= 1u64 << ((self.ir.eof_col as usize) % 64);
@@ -3961,6 +4392,35 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let empty_ts = TokenStream2::new();
         let push_start = make_push_nt(start, start_follow_init, &empty_ts, &empty_ts)?;
         let eof_pat = self.kind_pat(self.ir.eof_col);
+        let (sw_field, sw_init_new, sw_clear, sw_reset_input, sw_destr) = if self.has_subwalks() {
+            (
+                quote! {
+                    sub_build: Build<'i, 's, S>,
+                    sub_stack: ::std::vec::Vec<u32>,
+                },
+                quote! {
+                    sub_build: Build::new(input, &[]),
+                    sub_stack: ::std::vec::Vec::with_capacity(64),
+                },
+                quote! {
+                    self.sub_build.clear();
+                    self.sub_stack.clear();
+                },
+                quote! {
+                    self.sub_build.input = input;
+                },
+                quote! { sub_build, sub_stack, },
+            )
+        } else {
+            (
+                TokenStream2::new(),
+                TokenStream2::new(),
+                TokenStream2::new(),
+                TokenStream2::new(),
+                TokenStream2::new(),
+            )
+        };
+
         let td_field = need_td.then(|| quote! {
             cur_tail_deep: u32,
             tail_deep_stack: ::std::vec::Vec<u32>,
@@ -4016,6 +4476,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 frames: ::std::vec::Vec<SessFrame<'i, S>>,
                 pending_ret: ::core::option::Option<(SessVal<'i, S>, u32)>,
                 #td_field
+                #sw_field
                 pos: usize,
                 kinds: ::std::vec::Vec<u8>,
                 eof: bool,
@@ -4036,6 +4497,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         frames: ::std::vec::Vec::new(),
                         pending_ret: ::core::option::Option::None,
                         #td_init
+                        #sw_init_new
                         pos: 0,
                         kinds: ::std::vec::Vec::new(),
                         eof: false,
@@ -4055,6 +4517,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         frames: ::std::vec::Vec::new(),
                         pending_ret: ::core::option::Option::None,
                         #td_init
+                        #sw_init_new
                         pos: 0,
                         kinds: ::std::vec::Vec::new(),
                         eof: false,
@@ -4074,6 +4537,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         frames: ::std::vec::Vec::new(),
                         pending_ret: ::core::option::Option::None,
                         #td_init
+                        #sw_init_new
                         pos: 0,
                         kinds: ::std::vec::Vec::new(),
                         eof: false,
@@ -4090,6 +4554,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     self.frames.clear();
                     self.pending_ret = ::core::option::Option::None;
                     #td_clear
+                    #sw_clear
                     self.pos = 0;
                     self.kinds.clear();
                     self.eof = false;
@@ -4102,12 +4567,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
 
                 fn reset(&mut self, input: &'i Text, spans: &'s [(u32, u32)]) {
                     self.input = input;
+                    #sw_reset_input
                     self.spans = Spans::Given(spans);
                     self.clear();
                 }
 
                 fn reset_scan(&mut self, input: &'i Text) {
                     self.input = input;
+                    #sw_reset_input
                     match &mut self.spans {
                         Spans::Grown(spans) => spans.clear(),
                         Spans::Given(_) => self.spans = Spans::Grown(::std::vec::Vec::new()),
@@ -4146,7 +4613,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 fn run(&mut self, src: Src<'_>, state: &mut S) -> Outcome {
                     #helpers
                     #span_of
-                    let Self { input, spans, frames, pending_ret, #td_destr pos, kinds, eof, root, first, pending, told, budget, committed } = self;
+                    let Self { input, spans, frames, pending_ret, #td_destr #sw_destr pos, kinds, eof, root, first, pending, told, budget, committed } = self;
                     'walk: loop {
                         match frames.last_mut() {
                             ::core::option::Option::None => {
@@ -4471,7 +4938,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     }
                     top.next_sym += 1;
                 }
-                Op::CallAcyclic { nt, .. } | Op::CallMachine { nt, .. } => {
+                Op::CallAcyclic { .. }
+                | Op::CallMachine { .. }
+                | Op::CallLrSubwalk { .. } => {
+                    let nt = match op {
+                        Op::CallLrSubwalk { subwalk, .. } => self.ir.subwalk_metas[subwalk as usize].entry_nt,
+                        Op::CallAcyclic { nt, .. } | Op::CallMachine { nt, .. } => nt,
+                        _ => unreachable!(),
+                    };
                     let top = active.last_mut().expect("active");
                     if !self.is_silent_nt(nt) {
                         let ty = self.nt_ret_ty(nt);
@@ -4595,7 +5069,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     }
                     top.next_sym += 1;
                 }
-                Op::CallAcyclic { nt, .. } | Op::CallMachine { nt, .. } => {
+                Op::CallAcyclic { .. }
+                | Op::CallMachine { .. }
+                | Op::CallLrSubwalk { .. } => {
+                    let nt = match op {
+                        Op::CallLrSubwalk { subwalk, .. } => self.ir.subwalk_metas[subwalk as usize].entry_nt,
+                        Op::CallAcyclic { nt, .. } | Op::CallMachine { nt, .. } => nt,
+                        _ => unreachable!(),
+                    };
                     let top = active.last_mut().expect("active");
                     if !self.is_silent_nt(nt) {
                         let ty = self.nt_ret_ty(nt);
@@ -4943,7 +5424,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         });
                         dot += 1;
                     }
-                    Op::CallAcyclic { nt, follow, .. } | Op::CallMachine { nt, follow, .. } => {
+                    Op::CallAcyclic { follow, .. }
+                    | Op::CallMachine { follow, .. }
+                    | Op::CallLrSubwalk { follow, .. } => {
+                        let nt = match op {
+                            Op::CallLrSubwalk { subwalk, .. } => self.ir.subwalk_metas[subwalk as usize].entry_nt,
+                            Op::CallAcyclic { nt, .. } | Op::CallMachine { nt, .. } => nt,
+                            _ => unreachable!(),
+                        };
                         let recv_st = st_id + 1;
                         let next_st = st_id + 2;
                         let fv = format_ident!("r{r}_v{dot}");
@@ -5333,7 +5821,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         });
                         dot += 1;
                     }
-                    Op::CallAcyclic { nt, follow, .. } | Op::CallMachine { nt, follow, .. } => {
+                    Op::CallAcyclic { follow, .. }
+                    | Op::CallMachine { follow, .. }
+                    | Op::CallLrSubwalk { follow, .. } => {
+                        let nt = match op {
+                            Op::CallLrSubwalk { subwalk, .. } => self.ir.subwalk_metas[subwalk as usize].entry_nt,
+                            Op::CallAcyclic { nt, .. } | Op::CallMachine { nt, .. } => nt,
+                            _ => unreachable!(),
+                        };
                         let recv_st = st_id + 1;
                         let next_st = st_id + 2;
                         let fv = format_ident!("r{r}_v{dot}");

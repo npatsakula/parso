@@ -37,8 +37,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use vstd::prelude::*;
 
-use crate::gplan::{ParsePlan, PlanSym};
-use crate::ir_walk::ParseIr;
+use crate::gplan::{Conflict, ParsePlan, PlanSym};
+use crate::ir_walk::{ParseIr, Step};
 use crate::lr::{Action, Col, Lr, LrSym, Nt, RuleId};
 
 verus! {
@@ -59,6 +59,9 @@ pub enum NtKind {
     /// A structural rule marked `silent`: emits no trait method or type, never
     /// bumps nesting depth, and is eligible for O(1) tail-jumping.
     Silent,
+    /// A precedence tier owned by another rule: emits no depth bump of its own
+    /// and is executed inside an [`SccKind::LrSubwalk`].
+    Tier,
 }
 
 /// How an SCC is executed.
@@ -117,12 +120,16 @@ pub struct NtPlan {
     /// The NT's single non-empty nullable production, if any. Dispatched only
     /// when `la` is in the caller's active follow set.
     pub nullable_rule: Option<u32>,
+    /// Index into `WalkIr::subwalk_metas` / `WalkIr::subwalks` when this NT is
+    /// an entry point of an [`SccKind::LrSubwalk`] SCC.
+    pub subwalk: Option<u32>,
 }
 
 /// Per-rule plan metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RulePlan {
     pub lhs: u32,
+    pub rhs_start: u32,
     pub rhs_len: u16,
     pub schedule: ReduceSchedule,
     pub bumps_depth: bool,
@@ -130,6 +137,21 @@ pub struct RulePlan {
     pub ops_start: u32,
     pub ops_len: u32,
     pub max_slots: u16,
+}
+
+/// One symbol on a rule's right-hand side, stored flat in `WalkIr::rule_rhs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkSym {
+    Term(u32),
+    Nt(u32),
+}
+
+/// Metadata for a verified per-entry [`ParseIr`] subwalk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubwalkMeta {
+    pub entry_nt: u32,
+    pub first_mask: u32,
+    pub accept_mask: u32,
 }
 
 /// One instruction of the structured walk IR.
@@ -152,6 +174,9 @@ pub enum Op {
     CallAcyclic { nt: u32, follow: FollowRef, parent_slot: u16 },
     /// Enter a `Cyclic` SCC from outside the machine, saving continuation base.
     CallMachine { nt: u32, follow: FollowRef, parent_slot: u16 },
+    /// Invoke a verified per-entry LR(1) subwalk for an [`SccKind::LrSubwalk`]
+    /// SCC with strictly lower `topo_rank`.
+    CallLrSubwalk { subwalk: u32, follow: FollowRef, parent_slot: u16 },
     /// O(1) tail-jump to `nt` with no continuation frame push. Valid for
     /// `Silent` and `List` rules whose schedule does not lose lookahead checks.
     TailJump { nt: u32, follow: FollowRef },
@@ -189,6 +214,7 @@ pub enum WalkVerifyError {
     BadRule { rule: usize },
     BadOp { is_resume: bool, owner: usize, index: usize },
     BadFrame { frame: usize },
+    BadSubwalk { subwalk: usize },
 }
 
 pub(crate) open spec fn follow_mask_id(f: FollowRef) -> usize {
@@ -214,12 +240,14 @@ pub(crate) open spec fn op_ok(
     n_nts: int,
     n_rules: int,
     n_frames: int,
+    n_subwalks: int,
     mask_count: int,
     eof_col: int,
     max_slots: int,
     caller_topo_rank: int,
     nts: Seq<NtPlan>,
     rules: Seq<RulePlan>,
+    subwalks: Seq<SubwalkMeta>,
 ) -> bool {
     match op {
         Op::Begin { slot } => (slot as int) < max_slots,
@@ -248,6 +276,14 @@ pub(crate) open spec fn op_ok(
             (nt as int) < n_nts
                 && nts[nt as int].scc_kind is Cyclic
                 && (nts[nt as int].topo_rank as int) < caller_topo_rank
+                && (follow_mask_id(follow) as int) < mask_count
+                && (parent_slot as int) < max_slots
+        }
+        Op::CallLrSubwalk { subwalk, follow, parent_slot } => {
+            (subwalk as int) < n_subwalks
+                && (subwalks[subwalk as int].entry_nt as int) < n_nts
+                && nts[subwalks[subwalk as int].entry_nt as int].scc_kind is LrSubwalk
+                && (nts[subwalks[subwalk as int].entry_nt as int].topo_rank as int) < caller_topo_rank
                 && (follow_mask_id(follow) as int) < mask_count
                 && (parent_slot as int) < max_slots
         }
@@ -282,13 +318,16 @@ pub(crate) open spec fn wf_walk_ir(
     nts: Seq<NtPlan>,
     dispatch: Seq<DispatchEntry>,
     rules: Seq<RulePlan>,
+    rule_rhs: Seq<WalkSym>,
     ops: Seq<Op>,
     frames: Seq<FramePlan>,
     resume_ops: Seq<Op>,
+    subwalks: Seq<SubwalkMeta>,
 ) -> bool {
     let n_nts = nts.len() as int;
     let n_rules = rules.len() as int;
     let n_frames = frames.len() as int;
+    let n_subwalks = subwalks.len() as int;
     cols > 0
         && 0 <= eof_col < cols
         && mask_words > 0
@@ -297,6 +336,13 @@ pub(crate) open spec fn wf_walk_ir(
         && n_nts > 0
         && n_rules > 0
         && 0 <= start < n_nts
+        && (forall|sw: int| 0 <= sw < n_subwalks ==> {
+            let meta = #[trigger] subwalks[sw];
+            (meta.entry_nt as int) < n_nts
+                && nts[meta.entry_nt as int].scc_kind is LrSubwalk
+                && (meta.first_mask as int) < mask_count
+                && (meta.accept_mask as int) < mask_count
+        })
         && (forall|a: int| 0 <= a < n_nts ==> {
             let nt = #[trigger] nts[a];
             let d0 = nt.dispatch_start as int;
@@ -328,12 +374,25 @@ pub(crate) open spec fn wf_walk_ir(
                         && nt.nullable_rule is None,
                     None => true,
                 }
+                && match nt.subwalk {
+                    Some(sw) => (sw as int) < n_subwalks
+                        && (subwalks[sw as int].entry_nt as int) == a
+                        && nt.scc_kind is LrSubwalk,
+                    None => !(a == start && nt.scc_kind is LrSubwalk),
+                }
         })
         && (forall|r: int| 1 <= r < n_rules ==> {
             let rule = #[trigger] rules[r];
+            let rs0 = rule.rhs_start as int;
+            let rslen = rule.rhs_len as int;
             let o0 = rule.ops_start as int;
             let olen = rule.ops_len as int;
             (rule.lhs as int) < n_nts
+                && 0 <= rs0 && rs0 + rslen <= rule_rhs.len() as int
+                && (forall|i: int| 0 <= i < rslen ==> match #[trigger] rule_rhs[rs0 + i] {
+                    WalkSym::Term(c) => (c as int) < eof_col,
+                    WalkSym::Nt(b) => (b as int) < n_nts,
+                })
                 && 0 <= o0 && o0 + olen <= ops.len() as int
                 && match rule.schedule {
                     ReduceSchedule::Lazy(m) => (m as int) < mask_count,
@@ -344,12 +403,14 @@ pub(crate) open spec fn wf_walk_ir(
                     n_nts,
                     n_rules,
                     n_frames,
+                    n_subwalks,
                     mask_count,
                     eof_col,
                     rule.max_slots as int,
                     nts[rule.lhs as int].topo_rank as int,
                     nts,
                     rules,
+                    subwalks,
                 ))
         })
         && (forall|f: int| 0 <= f < n_frames ==> {
@@ -366,12 +427,14 @@ pub(crate) open spec fn wf_walk_ir(
                     n_nts,
                     n_rules,
                     n_frames,
+                    n_subwalks,
                     mask_count,
                     eof_col,
                     fr.max_slots as int,
                     fr.owner_topo_rank as int,
                     nts,
                     rules,
+                    subwalks,
                 ))
         })
 }
@@ -428,28 +491,33 @@ fn check_op(
     n_nts: usize,
     n_rules: usize,
     n_frames: usize,
+    n_subwalks: usize,
     mask_count: usize,
     eof_col: usize,
     max_slots: usize,
     caller_topo_rank: u32,
     nts: &[NtPlan],
     rules: &[RulePlan],
+    subwalks: &[SubwalkMeta],
 ) -> (res: bool)
     requires
         n_nts == nts@.len(),
         n_rules == rules@.len(),
+        n_subwalks == subwalks@.len(),
     ensures
         res == op_ok(
             op,
             n_nts as int,
             n_rules as int,
             n_frames as int,
+            n_subwalks as int,
             mask_count as int,
             eof_col as int,
             max_slots as int,
             caller_topo_rank as int,
             nts@,
             rules@,
+            subwalks@,
         ),
     no_unwind
 {
@@ -483,6 +551,14 @@ fn check_op(
                 && follow_mask_idx(follow) < mask_count
                 && (parent_slot as usize) < max_slots
         }
+        Op::CallLrSubwalk { subwalk, follow, parent_slot } => {
+            (subwalk as usize) < n_subwalks
+                && (subwalks[subwalk as usize].entry_nt as usize) < n_nts
+                && matches!(nts[subwalks[subwalk as usize].entry_nt as usize].scc_kind, SccKind::LrSubwalk)
+                && nts[subwalks[subwalk as usize].entry_nt as usize].topo_rank < caller_topo_rank
+                && follow_mask_idx(follow) < mask_count
+                && (parent_slot as usize) < max_slots
+        }
         Op::TailJump { nt, follow } => {
             (nt as usize) < n_nts && follow_mask_idx(follow) < mask_count
         }
@@ -504,8 +580,8 @@ fn check_op(
     }
 }
 
-/// Validates all shapes, indices, follow masks, slot bounds, and acyclic call
-/// rank ordering of a [`WalkIr`].
+/// Validates all shapes, indices, follow masks, slot bounds, rule RHS slices,
+/// subwalk entries, and acyclic call rank ordering of a [`WalkIr`].
 #[allow(unused_variables)]
 pub(crate) fn verify_walk_ir(
     cols: usize,
@@ -517,9 +593,11 @@ pub(crate) fn verify_walk_ir(
     nts: &[NtPlan],
     dispatch: &[DispatchEntry],
     rules: &[RulePlan],
+    rule_rhs: &[WalkSym],
     ops: &[Op],
     frames: &[FramePlan],
     resume_ops: &[Op],
+    subwalks: &[SubwalkMeta],
 ) -> (res: Result<(), WalkVerifyError>)
     ensures
         res is Ok ==> wf_walk_ir(
@@ -532,9 +610,11 @@ pub(crate) fn verify_walk_ir(
             nts@,
             dispatch@,
             rules@,
+            rule_rhs@,
             ops@,
             frames@,
             resume_ops@,
+            subwalks@,
         ),
     no_unwind
 {
@@ -552,8 +632,34 @@ pub(crate) fn verify_walk_ir(
     let n_nts = nts.len();
     let n_rules = rules.len();
     let n_frames = frames.len();
+    let n_subwalks = subwalks.len();
     if n_nts == 0 || n_rules == 0 || start >= n_nts {
         return Err(WalkVerifyError::BadBounds);
+    }
+
+    let mut sw: usize = 0;
+    while sw < n_subwalks
+        invariant
+            0 <= sw <= n_subwalks == subwalks@.len(),
+            n_nts == nts@.len(),
+            forall|k: int| 0 <= k < sw ==> {
+                let meta = #[trigger] subwalks@[k];
+                (meta.entry_nt as int) < n_nts as int
+                    && nts@[meta.entry_nt as int].scc_kind is LrSubwalk
+                    && (meta.first_mask as int) < mask_count as int
+                    && (meta.accept_mask as int) < mask_count as int
+            },
+        decreases n_subwalks - sw,
+    {
+        let meta = subwalks[sw];
+        if (meta.entry_nt as usize) >= n_nts
+            || !matches!(nts[meta.entry_nt as usize].scc_kind, SccKind::LrSubwalk)
+            || (meta.first_mask as usize) >= mask_count
+            || (meta.accept_mask as usize) >= mask_count
+        {
+            return Err(WalkVerifyError::BadSubwalk { subwalk: sw });
+        }
+        sw += 1;
     }
 
     let mut a: usize = 0;
@@ -561,6 +667,7 @@ pub(crate) fn verify_walk_ir(
         invariant
             0 <= a <= n_nts == nts@.len(),
             n_rules == rules@.len(),
+            n_subwalks == subwalks@.len(),
             forall|k: int| 0 <= k < a ==> {
                 let nt = #[trigger] nts@[k];
                 let d0 = nt.dispatch_start as int;
@@ -591,6 +698,12 @@ pub(crate) fn verify_walk_ir(
                             && nt.empty_rule is None
                             && nt.nullable_rule is None,
                         None => true,
+                    }
+                    && match nt.subwalk {
+                        Some(sw_id) => (sw_id as int) < n_subwalks as int
+                            && (subwalks@[sw_id as int].entry_nt as int) == k
+                            && nt.scc_kind is LrSubwalk,
+                        None => !(k == start as int && nt.scc_kind is LrSubwalk),
                     }
             },
         decreases n_nts - a,
@@ -654,6 +767,21 @@ pub(crate) fn verify_walk_ir(
                 return Err(WalkVerifyError::BadNt { nt: a });
             }
         }
+        match nt.subwalk {
+            Some(sw_id) => {
+                if (sw_id as usize) >= n_subwalks
+                    || (subwalks[sw_id as usize].entry_nt as usize) != a
+                    || !matches!(nt.scc_kind, SccKind::LrSubwalk)
+                {
+                    return Err(WalkVerifyError::BadNt { nt: a });
+                }
+            }
+            None => {
+                if a == start && matches!(nt.scc_kind, SccKind::LrSubwalk) {
+                    return Err(WalkVerifyError::BadNt { nt: a });
+                }
+            }
+        }
         a += 1;
     }
 
@@ -663,11 +791,19 @@ pub(crate) fn verify_walk_ir(
             1 <= r <= n_rules == rules@.len(),
             n_nts == nts@.len(),
             n_frames == frames@.len(),
+            n_subwalks == subwalks@.len(),
             forall|k: int| 1 <= k < r ==> {
                 let rule = #[trigger] rules@[k];
+                let rs0 = rule.rhs_start as int;
+                let rslen = rule.rhs_len as int;
                 let o0 = rule.ops_start as int;
                 let olen = rule.ops_len as int;
                 (rule.lhs as int) < n_nts as int
+                    && 0 <= rs0 && rs0 + rslen <= rule_rhs@.len() as int
+                    && (forall|i: int| 0 <= i < rslen ==> match #[trigger] rule_rhs@[rs0 + i] {
+                        WalkSym::Term(c) => (c as int) < eof_col as int,
+                        WalkSym::Nt(b) => (b as int) < n_nts as int,
+                    })
                     && 0 <= o0 && o0 + olen <= ops@.len() as int
                     && match rule.schedule {
                         ReduceSchedule::Lazy(m) => (m as int) < mask_count as int,
@@ -678,12 +814,14 @@ pub(crate) fn verify_walk_ir(
                         n_nts as int,
                         n_rules as int,
                         n_frames as int,
+                        n_subwalks as int,
                         mask_count as int,
                         eof_col as int,
                         rule.max_slots as int,
                         nts@[rule.lhs as int].topo_rank as int,
                         nts@,
                         rules@,
+                        subwalks@,
                     ))
             },
         decreases n_rules - r,
@@ -691,6 +829,39 @@ pub(crate) fn verify_walk_ir(
         let rule = rules[r];
         if (rule.lhs as usize) >= n_nts {
             return Err(WalkVerifyError::BadRule { rule: r });
+        }
+        let rs0 = rule.rhs_start as usize;
+        let rslen = rule.rhs_len as usize;
+        let rsend = match rs0.checked_add(rslen) {
+            Some(v) if v <= rule_rhs.len() => v,
+            _ => return Err(WalkVerifyError::BadRule { rule: r }),
+        };
+        let mut ri: usize = 0;
+        while ri < rslen
+            invariant
+                0 <= ri <= rslen,
+                rs0 == rule.rhs_start as usize,
+                rsend == rs0 + rslen,
+                rsend <= rule_rhs@.len(),
+                forall|j: int| 0 <= j < ri ==> match #[trigger] rule_rhs@[rs0 + j] {
+                    WalkSym::Term(c) => (c as int) < eof_col as int,
+                    WalkSym::Nt(b) => (b as int) < n_nts as int,
+                },
+            decreases rslen - ri,
+        {
+            match rule_rhs[rs0 + ri] {
+                WalkSym::Term(c) => {
+                    if (c as usize) >= eof_col {
+                        return Err(WalkVerifyError::BadRule { rule: r });
+                    }
+                }
+                WalkSym::Nt(b) => {
+                    if (b as usize) >= n_nts {
+                        return Err(WalkVerifyError::BadRule { rule: r });
+                    }
+                }
+            }
+            ri += 1;
         }
         let o0 = rule.ops_start as usize;
         let olen = rule.ops_len as usize;
@@ -714,6 +885,7 @@ pub(crate) fn verify_walk_ir(
                 r < n_rules == rules@.len(),
                 n_nts == nts@.len(),
                 n_frames == frames@.len(),
+                n_subwalks == subwalks@.len(),
                 (rule.lhs as int) < n_nts as int,
                 caller_rank == nts@[rule.lhs as int].topo_rank,
                 forall|j: int| 0 <= j < i ==> op_ok(
@@ -721,12 +893,14 @@ pub(crate) fn verify_walk_ir(
                     n_nts as int,
                     n_rules as int,
                     n_frames as int,
+                    n_subwalks as int,
                     mask_count as int,
                     eof_col as int,
                     rule.max_slots as int,
                     nts@[rule.lhs as int].topo_rank as int,
                     nts@,
                     rules@,
+                    subwalks@,
                 ),
             decreases olen - i,
         {
@@ -735,12 +909,14 @@ pub(crate) fn verify_walk_ir(
                 n_nts,
                 n_rules,
                 n_frames,
+                n_subwalks,
                 mask_count,
                 eof_col,
                 rule.max_slots as usize,
                 caller_rank,
                 nts,
                 rules,
+                subwalks,
             ) {
                 return Err(WalkVerifyError::BadOp { is_resume: false, owner: r, index: i });
             }
@@ -755,6 +931,7 @@ pub(crate) fn verify_walk_ir(
             0 <= f <= n_frames == frames@.len(),
             n_nts == nts@.len(),
             n_rules == rules@.len(),
+            n_subwalks == subwalks@.len(),
             forall|k: int| 0 <= k < f ==> {
                 let fr = #[trigger] frames@[k];
                 let r0 = fr.resume_ops_start as int;
@@ -769,12 +946,14 @@ pub(crate) fn verify_walk_ir(
                         n_nts as int,
                         n_rules as int,
                         n_frames as int,
+                        n_subwalks as int,
                         mask_count as int,
                         eof_col as int,
                         fr.max_slots as int,
                         fr.owner_topo_rank as int,
                         nts@,
                         rules@,
+                        subwalks@,
                     ))
             },
         decreases n_frames - f,
@@ -803,17 +982,20 @@ pub(crate) fn verify_walk_ir(
                 f < n_frames == frames@.len(),
                 n_nts == nts@.len(),
                 n_rules == rules@.len(),
+                n_subwalks == subwalks@.len(),
                 forall|j: int| 0 <= j < i ==> op_ok(
                     #[trigger] resume_ops@[r0 + j],
                     n_nts as int,
                     n_rules as int,
                     n_frames as int,
+                    n_subwalks as int,
                     mask_count as int,
                     eof_col as int,
                     fr.max_slots as int,
                     fr.owner_topo_rank as int,
                     nts@,
                     rules@,
+                    subwalks@,
                 ),
             decreases rlen - i,
         {
@@ -822,12 +1004,14 @@ pub(crate) fn verify_walk_ir(
                 n_nts,
                 n_rules,
                 n_frames,
+                n_subwalks,
                 mask_count,
                 eof_col,
                 fr.max_slots as usize,
                 fr.owner_topo_rank,
                 nts,
                 rules,
+                subwalks,
             ) {
                 return Err(WalkVerifyError::BadOp { is_resume: true, owner: f, index: i });
             }
@@ -856,6 +1040,7 @@ impl WalkVerifyError {
                 format!("walk IR: invalid op {index} in {kind} {owner}")
             }
             WalkVerifyError::BadFrame { frame } => format!("walk IR: invalid frame {frame}"),
+            WalkVerifyError::BadSubwalk { subwalk } => format!("walk IR: invalid subwalk {subwalk}"),
         }
     }
 }
@@ -880,12 +1065,14 @@ pub struct WalkIr {
     pub nts: Vec<NtPlan>,
     pub dispatch: Vec<DispatchEntry>,
     pub rules: Vec<RulePlan>,
+    pub rule_rhs: Vec<WalkSym>,
     pub ops: Vec<Op>,
     pub frames: Vec<FramePlan>,
     pub resume_ops: Vec<Op>,
     pub frame_slots_start: Vec<u32>,
     pub frame_slots: Vec<FrameSlot>,
-    pub lr_fallback: Option<ParseIr>,
+    pub subwalk_metas: Vec<SubwalkMeta>,
+    pub subwalks: Vec<ParseIr>,
 }
 
 /// Event emitted by [`WalkIr::interp`] when a production closes.
@@ -994,12 +1181,38 @@ impl WalkIr {
         let _ = empty_mask;
         let schedules = compute_schedules(plan, lr, nt_kinds, &rule_syms, &mut mask_pool);
 
-        // An SCC is predictive iff all its NTs are predictive and all its rules
+        // Local predictivity: conflicts and tiers stay inside their own SCC
+        // instead of propagating upward through callers, so predictive outer
+        // grammars can delegate non-LL(1) / tiered SCCs to `LrSubwalk`.
+        let mut local_clean = vec![true; n_nts];
+        for c in plan.conflicts() {
+            let nt = match *c {
+                Conflict::FirstFirst { nt, .. }
+                | Conflict::FirstFollow { nt, .. }
+                | Conflict::LeftRecursive { nt } => nt,
+            };
+            local_clean[nt as usize] = false;
+        }
+        for a in 0..n_nts {
+            if nt_kinds[a] == NtKind::Tier {
+                local_clean[a] = false;
+            }
+        }
+        for r in 1..n_rules {
+            if rule_syms[r]
+                .iter()
+                .any(|s| matches!(*s, PlanSym::Nt(b) if nt_kinds[b as usize] == NtKind::Tier))
+            {
+                local_clean[plan.rule_lhs(r as u32) as usize] = false;
+            }
+        }
+
+        // An SCC is predictive iff all its NTs are locally clean and all its rules
         // have a valid uniform LR(1) schedule.
         let mut scc_predictive = vec![true; scc_count];
         for s in 0..scc_count {
             for &a in &scc_members[s] {
-                if !plan.predictive(a as u32) {
+                if !local_clean[a] {
                     scc_predictive[s] = false;
                 }
                 for &r in &rules_of[a] {
@@ -1021,11 +1234,9 @@ impl WalkIr {
 
         // Classify each SCC.
         let mut scc_kind = vec![SccKind::LrSubwalk; scc_count];
-        let mut has_lr_subwalk = false;
         for s in 0..scc_count {
             if !scc_predictive[s] {
                 scc_kind[s] = SccKind::LrSubwalk;
-                has_lr_subwalk = true;
                 continue;
             }
             if scc_members[s].len() == 1 {
@@ -1061,6 +1272,52 @@ impl WalkIr {
             } else {
                 scc_kind[s] = SccKind::Cyclic;
             }
+        }
+
+        // Collect entry NTs and their cross-SCC external accept lookaheads
+        // for every `LrSubwalk` SCC (excluding internal recursive follow tokens
+        // so e.g. `"+"` inside `expr -> expr "+" term` never conflicts with Accept).
+        let mut subwalk_entries: BTreeSet<u32> = BTreeSet::new();
+        let mut ext_follow: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n_nts];
+        if scc_kind[scc_of[plan.start() as usize]] == SccKind::LrSubwalk {
+            subwalk_entries.insert(plan.start());
+            ext_follow[plan.start() as usize].insert(eof_col);
+        }
+        for r in 1..n_rules {
+            let lhs = plan.rule_lhs(r as u32);
+            if scc_kind[scc_of[lhs as usize]] == SccKind::LrSubwalk {
+                continue;
+            }
+            let syms = &rule_syms[r];
+            for (d, sym) in syms.iter().enumerate() {
+                if let PlanSym::Nt(b) = *sym
+                    && scc_kind[scc_of[b as usize]] == SccKind::LrSubwalk
+                {
+                    subwalk_entries.insert(b);
+                    let (rest_first, rest_null) = seq_first(&syms[d + 1..], first, nullable);
+                    ext_follow[b as usize].extend(rest_first);
+                    if rest_null {
+                        ext_follow[b as usize].extend(follow[lhs as usize].iter().copied());
+                    }
+                }
+            }
+        }
+        let mut subwalk_of: Vec<Option<u32>> = vec![None; n_nts];
+        let mut subwalk_metas: Vec<SubwalkMeta> = Vec::with_capacity(subwalk_entries.len());
+        let mut subwalks: Vec<ParseIr> = Vec::with_capacity(subwalk_entries.len());
+        for entry_nt in subwalk_entries {
+            let accept_set = &ext_follow[entry_nt as usize];
+            let pir = lr.subwalk_ir(entry_nt, accept_set)?;
+            let first_mask = mask_pool.intern(&first[entry_nt as usize]);
+            let accept_mask = mask_pool.intern(accept_set);
+            let sw_id = subwalk_metas.len() as u32;
+            subwalk_metas.push(SubwalkMeta {
+                entry_nt,
+                first_mask,
+                accept_mask,
+            });
+            subwalks.push(pir);
+            subwalk_of[entry_nt as usize] = Some(sw_id);
         }
 
         // Build NtPlan & Dispatch tables.
@@ -1112,19 +1369,22 @@ impl WalkIr {
                 scc_kind: scc_kind[scc_of[a]],
                 topo_rank: scc_rank[scc_of[a]],
                 nullable: nullable[a],
-                needs_follow: nullable[a],
+                needs_follow: nullable[a] || scc_kind[scc_of[a]] == SccKind::LrSubwalk,
                 single_prod,
                 dispatch_start: d_start,
                 dispatch_len: d_len,
                 empty_rule,
                 nullable_rule,
+                subwalk: subwalk_of[a],
             });
         }
 
-        // Build RulePlan metadata first (ops filled in below).
+        // Build RulePlan metadata and flat rule_rhs table (ops filled in below).
+        let mut rule_rhs: Vec<WalkSym> = Vec::new();
         let mut rule_plans: Vec<RulePlan> = Vec::with_capacity(n_rules);
         rule_plans.push(RulePlan {
             lhs: 0,
+            rhs_start: 0,
             rhs_len: 0,
             schedule: ReduceSchedule::Empty,
             bumps_depth: false,
@@ -1137,8 +1397,16 @@ impl WalkIr {
             let lhs = plan.rule_lhs(r as u32);
             let kind = nt_kinds[lhs as usize];
             let sched = schedules[r].unwrap_or(ReduceSchedule::Empty);
+            let rhs_start = u32::try_from(rule_rhs.len()).ok()?;
+            for sym in &rule_syms[r] {
+                rule_rhs.push(match *sym {
+                    PlanSym::Term(c) => WalkSym::Term(c),
+                    PlanSym::Nt(b) => WalkSym::Nt(b),
+                });
+            }
             rule_plans.push(RulePlan {
                 lhs,
+                rhs_start,
                 rhs_len: u16::try_from(rule_syms[r].len()).ok()?,
                 schedule: sched,
                 bumps_depth: kind == NtKind::Rule,
@@ -1149,9 +1417,9 @@ impl WalkIr {
             });
         }
 
-        // Precompute leaf & empty-only NT helpers.
+        // Precompute leaf & empty-only NT helpers (never fold LrSubwalk entries).
         let leaf_of = |b: u32| -> Option<(u32, u32, bool)> {
-            if rules_of[b as usize].len() != 1 {
+            if nts[b as usize].scc_kind == SccKind::LrSubwalk || rules_of[b as usize].len() != 1 {
                 return None;
             }
             let r = rules_of[b as usize][0];
@@ -1165,7 +1433,7 @@ impl WalkIr {
             Some((r, col, payload))
         };
         let empty_only_of = |b: u32| -> Option<u32> {
-            if rules_of[b as usize].len() != 1 {
+            if nts[b as usize].scc_kind == SccKind::LrSubwalk || rules_of[b as usize].len() != 1 {
                 return None;
             }
             let r = rules_of[b as usize][0];
@@ -1230,12 +1498,6 @@ impl WalkIr {
             ..
         } = builder;
 
-        let lr_fallback = if has_lr_subwalk {
-            ParseIr::of(lr)
-        } else {
-            None
-        };
-
         let ir = WalkIr {
             cols,
             eof_col,
@@ -1246,12 +1508,14 @@ impl WalkIr {
             nts,
             dispatch,
             rules: rule_plans,
+            rule_rhs,
             ops,
             frames,
             resume_ops,
             frame_slots_start,
             frame_slots,
-            lr_fallback,
+            subwalk_metas,
+            subwalks,
         };
         debug_assert_eq!(ir.verify(), Ok(()));
         Some(ir)
@@ -1265,7 +1529,8 @@ impl WalkIr {
         &self.frame_slots[start..start + len]
     }
 
-    /// Runs the Verus-verified validator over this IR's tables.
+    /// Runs the Verus-verified validator over this IR's tables and every
+    /// embedded [`ParseIr`] subwalk.
     pub fn verify(&self) -> Result<(), String> {
         verify_walk_ir(
             self.cols,
@@ -1277,11 +1542,29 @@ impl WalkIr {
             &self.nts,
             &self.dispatch,
             &self.rules,
+            &self.rule_rhs,
             &self.ops,
             &self.frames,
             &self.resume_ops,
+            &self.subwalk_metas,
         )
-        .map_err(WalkVerifyError::into_message)
+        .map_err(WalkVerifyError::into_message)?;
+        if self.subwalks.len() != self.subwalk_metas.len() {
+            return Err("walk IR: subwalk count mismatch".to_string());
+        }
+        for (idx, pir) in self.subwalks.iter().enumerate() {
+            pir.verify().map_err(|e| format!("walk IR: subwalk {idx} invalid: {e}"))?;
+            if pir.eof() != self.eof_col as usize {
+                return Err(format!("walk IR: subwalk {idx} eof mismatch"));
+            }
+            if pir.nonterminals() != self.nts.len() {
+                return Err(format!("walk IR: subwalk {idx} nonterminal count mismatch"));
+            }
+            if pir.rules() != self.rules.len() {
+                return Err(format!("walk IR: subwalk {idx} rule count mismatch"));
+            }
+        }
+        Ok(())
     }
 
     /// Reference interpreter executing this `WalkIr` over token `kinds`
@@ -1329,7 +1612,10 @@ impl WalkIr {
 
         let start = self.start;
         match self.nts[start as usize].scc_kind {
-            SccKind::LrSubwalk => return Err(WalkError::UnsupportedLrSubwalk),
+            SccKind::LrSubwalk => {
+                let sw = self.nts[start as usize].subwalk.ok_or(WalkError::InvalidIr)?;
+                let _ = st.run_lr_subwalk(sw, eof_follow)?;
+            }
             SccKind::Cyclic => {
                 let _ = st.run_machine(start, eof_follow)?;
             }
@@ -1507,7 +1793,10 @@ where
                         SccKind::Acyclic | SccKind::TailLoop | SccKind::CollectLoop => {
                             out.push(Op::CallAcyclic { nt: b, follow, parent_slot: slot });
                         }
-                        SccKind::LrSubwalk => {}
+                        SccKind::LrSubwalk => {
+                            let sw = self.nts[b as usize].subwalk.expect("LrSubwalk entry has subwalk");
+                            out.push(Op::CallLrSubwalk { subwalk: sw, follow, parent_slot: slot });
+                        }
                     }
                 }
             }
@@ -1545,7 +1834,10 @@ where
                         SccKind::Acyclic | SccKind::TailLoop | SccKind::CollectLoop => {
                             out.push(Op::CallAcyclic { nt: b, follow, parent_slot: 0 });
                         }
-                        SccKind::LrSubwalk => {}
+                        SccKind::LrSubwalk => {
+                            let sw = self.nts[b as usize].subwalk.expect("LrSubwalk entry has subwalk");
+                            out.push(Op::CallLrSubwalk { subwalk: sw, follow, parent_slot: 0 });
+                        }
                     }
                 }
             }
@@ -1599,7 +1891,10 @@ where
                         SccKind::Acyclic | SccKind::TailLoop | SccKind::CollectLoop => {
                             out.push(Op::CallAcyclic { nt: b, follow, parent_slot: 0 });
                         }
-                        SccKind::LrSubwalk => {}
+                        SccKind::LrSubwalk => {
+                            let sw = self.nts[b as usize].subwalk.expect("LrSubwalk entry has subwalk");
+                            out.push(Op::CallLrSubwalk { subwalk: sw, follow, parent_slot: 0 });
+                        }
                     }
                 }
             }
@@ -1658,7 +1953,10 @@ where
                             SccKind::Acyclic | SccKind::TailLoop | SccKind::CollectLoop => {
                                 out.push(Op::CallAcyclic { nt: b, follow, parent_slot: slot });
                             }
-                            SccKind::LrSubwalk => {}
+                            SccKind::LrSubwalk => {
+                                let sw = self.nts[b as usize].subwalk.expect("LrSubwalk entry has subwalk");
+                                out.push(Op::CallLrSubwalk { subwalk: sw, follow, parent_slot: slot });
+                            }
                         }
                         continue;
                     }
@@ -2316,6 +2614,104 @@ impl InterpState<'_> {
         res
     }
 
+    fn run_lr_subwalk(&mut self, subwalk: u32, follow: ActiveFollow) -> Result<u32, WalkError> {
+        self.enter_call();
+        let meta = self.ir.subwalk_metas[subwalk as usize];
+        let pir = &self.ir.subwalks[subwalk as usize];
+        let entry_nt = meta.entry_nt;
+        let can_start = mask_has(
+            &self.ir.masks,
+            self.ir.mask_words,
+            meta.first_mask as usize,
+            self.la as usize,
+        ) || (self.ir.nts[entry_nt as usize].nullable && self.follow_has(follow, self.la));
+        if !can_start {
+            self.leave_call();
+            return Err(WalkError::Syntax(self.pos));
+        }
+
+        let mut lr_stack: Vec<u32> = Vec::with_capacity(64);
+        lr_stack.push(pir.initial() as u32);
+        let mut nt_stacks: Vec<Vec<(u32, u32)>> = vec![Vec::new(); self.ir.nts.len()];
+
+        let apply_rule = |st: &mut Self, nt_stacks: &mut [Vec<(u32, u32)>], r: u16, end: u32| -> Result<(), WalkError> {
+            if r == 0 {
+                return Ok(());
+            }
+            let rp = &st.ir.rules[r as usize];
+            let rs0 = rp.rhs_start as usize;
+            let rslen = rp.rhs_len as usize;
+            let mut pos = end;
+            let mut deep0 = 0u32;
+            for i in (0..rslen).rev() {
+                match st.ir.rule_rhs[rs0 + i] {
+                    WalkSym::Term(_) => {
+                        pos = pos.saturating_sub(1);
+                    }
+                    WalkSym::Nt(b) => {
+                        let (began_b, deep_b) = nt_stacks[b as usize].pop().expect("child before parent");
+                        pos = began_b;
+                        deep0 = deep0.max(deep_b);
+                    }
+                }
+            }
+            let deep = st.close_rule(r as u32, pos, deep0)?;
+            nt_stacks[rp.lhs as usize].push((pos, deep));
+            Ok(())
+        };
+
+        let res = loop {
+            if self.la > self.ir.eof_col {
+                break Err(WalkError::Syntax(self.pos));
+            }
+            match pir.step(&mut lr_stack, self.la as usize) {
+                Step::Reduced { rule, landing } => {
+                    let end = self.pos as u32;
+                    if let Err(e) = apply_rule(self, &mut nt_stacks, rule.0, end) {
+                        break Err(e);
+                    }
+                    let mut failed = None;
+                    for &lr_r in landing {
+                        if let Err(e) = apply_rule(self, &mut nt_stacks, lr_r, end) {
+                            failed = Some(e);
+                            break;
+                        }
+                    }
+                    if let Some(e) = failed {
+                        break Err(e);
+                    }
+                }
+                Step::Shifted { landing } => {
+                    self.pos += 1;
+                    self.la = self.next_la();
+                    let end = self.pos as u32;
+                    let mut failed = None;
+                    for &lr_r in landing {
+                        if let Err(e) = apply_rule(self, &mut nt_stacks, lr_r, end) {
+                            failed = Some(e);
+                            break;
+                        }
+                    }
+                    if let Some(e) = failed {
+                        break Err(e);
+                    }
+                }
+                Step::Finished => {
+                    if !self.follow_has(follow, self.la) {
+                        break Err(WalkError::Syntax(self.pos));
+                    }
+                    let (_, deep) = nt_stacks[entry_nt as usize]
+                        .pop()
+                        .expect("subwalk entry reduced before finish");
+                    break Ok(deep);
+                }
+                Step::Refused => break Err(WalkError::Syntax(self.pos)),
+            }
+        };
+        self.leave_call();
+        res
+    }
+
     fn run_machine(&mut self, start_nt: u32, start_follow: ActiveFollow) -> Result<u32, WalkError> {
         self.enter_call();
         let base_conts = self.conts.len();
@@ -2529,6 +2925,11 @@ impl InterpState<'_> {
                 Op::CallMachine { nt, follow, parent_slot } => {
                     let f = self.eval_follow(follow, caller_follow);
                     let d = self.run_machine(nt, f)?;
+                    slots[parent_slot as usize].1 = slots[parent_slot as usize].1.max(d);
+                }
+                Op::CallLrSubwalk { subwalk, follow, parent_slot } => {
+                    let f = self.eval_follow(follow, caller_follow);
+                    let d = self.run_lr_subwalk(subwalk, f)?;
                     slots[parent_slot as usize].1 = slots[parent_slot as usize].1.max(d);
                 }
                 Op::TailJump { nt, follow } => {

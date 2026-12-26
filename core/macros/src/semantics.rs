@@ -183,9 +183,10 @@ struct FoldOut {
 }
 
 /// `pub mod semantics`, or why this grammar can't have one. Given the LR
-/// tables, a predictive grammar without tiers builds a verified [`WalkIr`]
-/// and emits the unified batch + pull backend ([`walk`]); otherwise it keeps
-/// the LR walk.
+/// tables, builds a verified [`WalkIr`] and emits the unified batch + pull
+/// backend ([`walk`]) whenever the start SCC is predictive (delegating any
+/// non-LL(1) or tiered child SCCs to embedded [`ParseIr`](parso_core::ir_walk::ParseIr)
+/// subwalks); otherwise keeps the LR walk. Returns `(tokens, used_walk)`.
 pub(super) fn semantics_mod(
     plan: &MacroPlan<'_>,
     start: u32,
@@ -197,13 +198,13 @@ pub(super) fn semantics_mod(
     lr: Option<&MacroLr<'_>>,
     output: &[(String, Span)],
     silents: &[(String, Span)],
-) -> Result<TokenStream2, syn::Error> {
+) -> Result<(TokenStream2, bool), syn::Error> {
     let mut model = Model::of(plan, start, spans, silents)?;
     let (types, methods) = model.trait_items()?;
     let fold = model.fold_actions(nesting, runtime)?;
     model.check_output(output)?;
-    let walk_out = match (model.class.iter().all(|&c| c != Class::Tier), lr) {
-        (true, Some(lr)) if plan.is_ll1() => {
+    let walk_out = match lr {
+        Some(lr) => {
             let nt_kinds: Vec<NtKind> = (0..model.n)
                 .map(|a| match model.class[a] {
                     Class::Rule | Class::Group => NtKind::Rule,
@@ -211,22 +212,23 @@ pub(super) fn semantics_mod(
                     Class::Opt => NtKind::Opt,
                     Class::Rep | Class::Sep | Class::Tail | Class::Trail => NtKind::List,
                     Class::Silent => NtKind::Silent,
-                    Class::Tier => unreachable!("tier checked above"),
+                    Class::Tier => NtKind::Tier,
                 })
                 .collect();
             let commits: Vec<bool> = (0..plan.rules())
                 .map(|r| r > 0 && model.is_commit(r as u32))
                 .collect();
             match WalkIr::build(plan, lr, &nt_kinds, Some(&commits)) {
-                Some(ir) if ir.nts.iter().all(|nt| nt.scc_kind != SccKind::LrSubwalk) => {
+                Some(ir) if ir.nts[ir.start as usize].scc_kind != SccKind::LrSubwalk => {
                     Some(walk::emit(&model, &ir, runtime, tokens, ignored, nesting)?)
                 }
                 _ => None,
             }
         }
-        _ => None,
+        None => None,
     };
-    Ok(model.entry_points(runtime, tokens, ignored, nesting, &types, &methods, &fold, walk_out.as_ref()))
+    let used_walk = walk_out.is_some();
+    Ok((model.entry_points(runtime, tokens, ignored, nesting, &types, &methods, &fold, walk_out.as_ref()), used_walk))
 }
 
 impl<'a, 'g> Model<'a, 'g> {
@@ -2215,6 +2217,27 @@ mod tests {
         });
         assert!(out.contains("lr : super :: Parser ,"), "{out}");
         assert!(!out.contains("SessFrame") && !out.contains("__parso_walk_batch"), "{out}");
+    }
+
+    #[test]
+    fn a_hybrid_grammar_with_tiered_subrule_emits_walk_and_subwalk() {
+        let out = descent(quote! {
+            p {
+                ws = [' '];
+                Num = ['0'..='9']+;
+                start prog;
+                semantics;
+                rule prog { "let" expr ";" = "stmt" }
+                rule expr {
+                    left { expr "+" Num = "add" }
+                    Num = "num",
+                }
+            }
+        });
+        assert!(out.contains("__parso_walk_batch"), "{out}");
+        assert!(out.contains("__PARSO_SUBWALK_0"), "{out}");
+        assert!(out.contains("SW0"), "{out}");
+        assert!(!out.contains("lr : super :: Parser ,"), "{out}");
     }
 
     #[test]

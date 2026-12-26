@@ -11627,6 +11627,197 @@ where
         merge_map
     }
 
+    /// Builds a minimal verified [`ParseIr`] rooted at `entry_nt` with
+    /// initial lookahead set `accept_cols`, preserving the grammar's original
+    /// 1-based rule numbering, terminal columns, and nonterminal indices.
+    pub(crate) fn subwalk_ir(&self, entry_nt: u32, accept_cols: &BTreeSet<u32>) -> Option<crate::ir_walk::ParseIr> {
+        let n_nts = self.node_of.len();
+        if (entry_nt as usize) >= n_nts || accept_cols.is_empty() {
+            return None;
+        }
+        // Fast path: if this subwalk matches the whole grammar's start and EOF.
+        if self.rules.first().is_some_and(|r| r.syms.as_slice() == [LrSym::Nt(entry_nt)])
+            && accept_cols.len() == 1
+            && accept_cols.contains(&self.eof_col)
+        {
+            let pir = crate::ir_walk::ParseIr::of(self)?;
+            pir.verify().ok()?;
+            return Some(pir);
+        }
+
+        let mut rules = self.rules.clone();
+        rules[0] = LrRule {
+            lhs: n_nts as u32,
+            key: None,
+            syms: vec![LrSym::Nt(entry_nt)],
+        };
+        let (nullable, first) = nullable_first(&rules[1..], n_nts);
+        let cols = self.cols;
+        let words = cols.div_ceil(64);
+        let rules_of: Vec<Vec<u32>> = {
+            let mut of = vec![Vec::new(); n_nts + 1];
+            for (r, rule) in rules.iter().enumerate() {
+                of[rule.lhs as usize].push(r as u32);
+            }
+            of
+        };
+        let after: Vec<Vec<(Set, bool)>> = rules
+            .iter()
+            .map(|rule| {
+                (0..rule.syms.len())
+                    .map(|dot| {
+                        let mut begins = vec![0u64; words];
+                        let mut nothing = true;
+                        for sym in &rule.syms[dot + 1..] {
+                            match sym {
+                                LrSym::Term(t) => {
+                                    begins[*t as usize / 64] |= 1 << (t % 64);
+                                    nothing = false;
+                                }
+                                LrSym::Nt(n) => {
+                                    for t in &first[*n as usize] {
+                                        begins[*t as usize / 64] |= 1 << (t % 64);
+                                    }
+                                    nothing = nullable[*n as usize];
+                                }
+                            }
+                            if !nothing {
+                                break;
+                            }
+                        }
+                        (begins, nothing)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut accept_set = vec![0u64; words];
+        for &c in accept_cols {
+            if c > self.eof_col {
+                return None;
+            }
+            accept_set[c as usize / 64] |= 1 << (c % 64);
+        }
+
+        let mut states: Vec<Kernel> = vec![vec![((0, 0), accept_set)]];
+        let mut state_idx: BTreeMap<Kernel, u32> = BTreeMap::from_iter([(states[0].clone(), 0u32)]);
+        let mut action_rows: Vec<Vec<Action>> = Vec::new();
+        let mut goto_rows: Vec<Vec<Option<u32>>> = Vec::new();
+        let mut begun: Vec<Set> = vec![vec![0u64; words]; rules.len()];
+        let mut is_begun = vec![false; rules.len()];
+        let mut cursor = 0usize;
+
+        while cursor < states.len() {
+            if states.len() > STATE_LIMIT || !crate::re::spend((states[cursor].len() * (words + 2) + cols + n_nts) as u64) {
+                return None;
+            }
+            let mut touched: Vec<u32> = Vec::new();
+            let mut work: Vec<(u32, u32, Set)> = states[cursor]
+                .iter()
+                .map(|&((r, dot), ref set)| (r, dot, set.clone()))
+                .collect();
+            while let Some((r, dot, set)) = work.pop() {
+                if !crate::re::spend(1) {
+                    return None;
+                }
+                let Some(LrSym::Nt(n)) = rules[r as usize].syms.get(dot as usize) else {
+                    continue;
+                };
+                let (begins, nothing) = &after[r as usize][dot as usize];
+                for &ri in &rules_of[*n as usize] {
+                    let into = &mut begun[ri as usize];
+                    let mut more = vec![0u64; words];
+                    let mut any = false;
+                    for w in 0..words {
+                        let give = begins[w] | if *nothing { set[w] } else { 0 };
+                        more[w] = give & !into[w];
+                        into[w] |= give;
+                        any |= more[w] != 0;
+                    }
+                    if !is_begun[ri as usize] {
+                        is_begun[ri as usize] = true;
+                        touched.push(ri);
+                    }
+                    if any {
+                        work.push((ri, 0, more));
+                    }
+                }
+            }
+
+            let mut row = vec![Action::Error; cols];
+            let mut grows = vec![None; n_nts];
+            let mut by_sym: BTreeMap<LrSym, Kernel> = BTreeMap::new();
+            let kernel = states[cursor].iter().map(|((r, dot), set)| (*r, *dot, set));
+            let brought = touched.iter().map(|&r| (r, 0, &begun[r as usize]));
+            for (r, dot, set) in kernel.chain(brought) {
+                match rules[r as usize].syms.get(dot as usize) {
+                    Some(sym) => by_sym.entry(sym.clone()).or_default().push(((r, dot + 1), set.clone())),
+                    None => {
+                        let action = if r == 0 { Action::Accept } else { Action::Reduce(r) };
+                        for la in (0..cols).filter(|la| set[la / 64] >> (la % 64) & 1 == 1) {
+                            let cell = &mut row[la];
+                            if *cell != Action::Error && *cell != action {
+                                return None;
+                            }
+                            *cell = action;
+                        }
+                    }
+                }
+            }
+            for r in touched {
+                begun[r as usize].fill(0);
+                is_begun[r as usize] = false;
+            }
+            for (sym, mut advanced) in by_sym {
+                advanced.sort_unstable();
+                let target = match state_idx.get(&advanced) {
+                    Some(&t) => t,
+                    None => {
+                        let t = states.len() as u32;
+                        states.push(advanced.clone());
+                        state_idx.insert(advanced, t);
+                        t
+                    }
+                };
+                match sym {
+                    LrSym::Term(t) => {
+                        let cell = &mut row[t as usize];
+                        if matches!(cell, Action::Error) {
+                            *cell = Action::Shift(target);
+                        } else if *cell != Action::Shift(target) {
+                            return None;
+                        }
+                    }
+                    LrSym::Nt(n) => {
+                        grows[n as usize] = Some(target);
+                    }
+                }
+            }
+            action_rows.push(row);
+            goto_rows.push(grows);
+            cursor += 1;
+        }
+
+        let cores: Vec<Vec<(u32, u32)>> = states
+            .iter()
+            .map(|kernel| kernel.iter().map(|(item, _)| *item).collect())
+            .collect();
+        let mut sub_lr = Lr {
+            terms: self.terms.clone(),
+            rules,
+            node_of: self.node_of.clone(),
+            cols,
+            eof_col: self.eof_col,
+            actions: action_rows.into_iter().flatten().collect(),
+            gotos: goto_rows.into_iter().flatten().collect(),
+            initial: 0,
+        };
+        sub_lr.merge(&cores);
+        let pir = crate::ir_walk::ParseIr::of(&sub_lr)?;
+        pir.verify().ok()?;
+        Some(pir)
+    }
+
     /// The tables with the reductions by unit rules taken out: a rule
     /// of one nonterminal and nothing else, of those `unit` says make
     /// nothing, a tier's step to the next. Where a state reached by a

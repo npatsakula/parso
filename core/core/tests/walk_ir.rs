@@ -508,3 +508,213 @@ proptest! {
         }
     }
 }
+
+/// Hybrid grammar: predictive outer (`doc -> stmt*`, cyclic `stmt` with `if`
+/// blocks) delegating left-recursive `expr` to a verified `LrSubwalk`.
+#[test]
+fn hybrid_predictive_outer_with_left_recursive_expr_subwalk() {
+    let g: G = Grammar::from_prods([
+        ("doc", "doc", Some("doc"), vec![nt("stmts")]),
+        ("stmts", "stmts", Some("nil"), vec![]),
+        ("stmts", "stmts", Some("cons"), vec![nt("stmt"), nt("stmts")]),
+        ("stmt", "stmt", Some("let"), vec![ex("let"), ex("x"), ex("="), nt("expr"), ex(";")]),
+        ("stmt", "stmt", Some("if"), vec![ex("if"), nt("expr"), ex("{"), nt("stmts"), ex("}")]),
+        ("expr", "expr", Some("add"), vec![nt("expr"), ex("+"), nt("term")]),
+        ("expr", "expr", Some("term"), vec![nt("term")]),
+        ("term", "term", Some("mul"), vec![nt("term"), ex("*"), nt("atom")]),
+        ("term", "term", Some("atom"), vec![nt("atom")]),
+        ("atom", "atom", Some("paren"), vec![ex("("), nt("expr"), ex(")")]),
+        ("atom", "atom", Some("num"), vec![ex("n")]),
+    ])
+    .unwrap();
+    let (plan, lr, nt_kinds, ir) = build_and_verify(&g, "doc", &["stmts"], &[]);
+    let nt_kind_of = |name: &str| {
+        let idx = plan.nonterminals().iter().position(|n| *n == name).unwrap();
+        ir.nts[idx].scc_kind
+    };
+    assert_eq!(nt_kind_of("doc"), SccKind::Acyclic);
+    assert_eq!(nt_kind_of("stmts"), SccKind::Cyclic);
+    assert_eq!(nt_kind_of("stmt"), SccKind::Cyclic);
+    assert_eq!(nt_kind_of("expr"), SccKind::LrSubwalk);
+    assert_eq!(nt_kind_of("term"), SccKind::LrSubwalk);
+    assert_eq!(nt_kind_of("atom"), SccKind::LrSubwalk);
+    assert_eq!(ir.subwalks.len(), 1);
+    let col_of = identity_col_of(&plan);
+
+    let cases: &[&[&str]] = &[
+        &[],
+        &["let", "x", "=", "n", ";"],
+        &["let", "x", "=", "n", "+", "n", "*", "(", "n", "+", "n", ")", ";"],
+        &["if", "n", "+", "n", "{", "let", "x", "=", "n", ";", "}"],
+        &["if", "n", "{", "if", "n", "*", "n", "{", "let", "x", "=", "n", "+", "n", ";", "}", "}"],
+        // Syntax errors inside and outside subwalk.
+        &["let", "x", "=", "+", ";"],
+        &["let", "x", "=", "n", "+", ";"],
+        &["let", "x", "=", "n", "n", ";"],
+        &["if", "n", "{", "let", "x", "=", "n"],
+        &["}"],
+    ];
+    let filter_non_list = |evs: &[WalkEvent]| -> Vec<WalkEvent> {
+        evs.iter()
+            .copied()
+            .filter(|e| nt_kinds[plan.rule_lhs(e.rule.0 as u32) as usize] != NtKind::List)
+            .collect()
+    };
+    for &toks in cases {
+        let input = cols_of(&plan, toks);
+        for limit in [None, Some(2), Some(5), Some(8), Some(20)] {
+            let (lr_events, lr_res) = lr_ref_fold(&lr, &plan, &nt_kinds, &input, limit);
+            let mut ir_events = Vec::new();
+            let ir_res = ir.interp(&input, &col_of, limit, &mut ir_events).map(|_| ());
+            assert_eq!(ir_res, lr_res, "toks={toks:?} limit={limit:?}");
+            if ir_res.is_ok() {
+                assert_eq!(filter_non_list(&ir_events), filter_non_list(&lr_events), "toks={toks:?} limit={limit:?}");
+            }
+        }
+    }
+
+    // O(1) frame count on 10,000 flat statements.
+    let run_flat = |n: usize| {
+        let mut toks = Vec::with_capacity(n * 5);
+        for _ in 0..n {
+            toks.extend_from_slice(&["let", "x", "=", "n", ";"]);
+        }
+        let input = cols_of(&plan, &toks);
+        let mut events = Vec::new();
+        ir.interp(&input, &col_of, None, &mut events).expect("flat hybrid succeeds")
+    };
+    let s100 = run_flat(100);
+    let s10k = run_flat(10_000);
+    assert_eq!(s10k.max_frames, s100.max_frames);
+    assert!(s10k.max_call_depth <= plan.nonterminals().len());
+
+    // Bounded call depth on deeply nested `if` blocks.
+    let depth = 1_000usize;
+    let mut deep_toks = Vec::with_capacity(depth * 4 + 5);
+    for _ in 0..depth {
+        deep_toks.extend_from_slice(&["if", "n", "{"]);
+    }
+    deep_toks.extend_from_slice(&["let", "x", "=", "n", ";"]);
+    for _ in 0..depth {
+        deep_toks.push("}");
+    }
+    let deep_input = cols_of(&plan, &deep_toks);
+    let mut events = Vec::new();
+    let deep_stats = ir.interp(&deep_input, &col_of, None, &mut events).expect("deep hybrid succeeds");
+    assert!(deep_stats.max_call_depth <= plan.nonterminals().len());
+}
+
+/// Multi-context nullable `LrSubwalk` must refuse invalid caller follow
+/// contexts BEFORE emitting any semantic events.
+#[test]
+fn hybrid_multi_context_nullable_subwalk_refuses_without_spurious_events() {
+    let g: G = Grammar::from_prods([
+        ("doc", "doc", Some("one"), vec![ex("1"), nt("e"), ex("p")]),
+        ("doc", "doc", Some("two"), vec![ex("2"), nt("e"), ex("q")]),
+        ("e", "e", Some("nil"), vec![]),
+        ("e", "e", Some("more"), vec![nt("e"), ex("x")]),
+    ])
+    .unwrap();
+    let (plan, lr, nt_kinds, ir) = build_and_verify(&g, "doc", &[], &[]);
+    let doc_idx = plan.nonterminals().iter().position(|n| *n == "doc").unwrap();
+    let e_idx = plan.nonterminals().iter().position(|n| *n == "e").unwrap();
+    assert_eq!(ir.nts[doc_idx].scc_kind, SccKind::Acyclic);
+    assert_eq!(ir.nts[e_idx].scc_kind, SccKind::LrSubwalk);
+    let col_of = identity_col_of(&plan);
+
+    // Invalid context: `"1 q"` refuses at pos 1 with ZERO events.
+    let bad = cols_of(&plan, &["1", "q"]);
+    let mut events = Vec::new();
+    assert_eq!(ir.interp(&bad, &col_of, None, &mut events), Err(WalkError::Syntax(1)));
+    assert!(events.is_empty(), "expected zero events on invalid follow, got {events:?}");
+
+    // `"1 x q"` refuses at pos 2.
+    let bad2 = cols_of(&plan, &["1", "x", "q"]);
+    events.clear();
+    assert_eq!(ir.interp(&bad2, &col_of, None, &mut events), Err(WalkError::Syntax(2)));
+
+    // Valid contexts match LR completely.
+    for toks in [
+        &["1", "p"][..],
+        &["1", "x", "x", "p"][..],
+        &["2", "q"][..],
+        &["2", "x", "q"][..],
+    ] {
+        let input = cols_of(&plan, toks);
+        let (lr_events, lr_res) = lr_ref_fold(&lr, &plan, &nt_kinds, &input, None);
+        events.clear();
+        let ir_res = ir.interp(&input, &col_of, None, &mut events).map(|_| ());
+        assert_eq!(ir_res, lr_res, "{toks:?}");
+        assert_eq!(events, lr_events, "{toks:?}");
+    }
+}
+
+/// A left-recursive root grammar runs directly via `WalkIr::interp` and
+/// matches the LR(1) reference fold on valid, syntax-error, and nesting cases.
+#[test]
+fn root_lr_subwalk_interp_agrees_with_lr() {
+    let g: G = Grammar::from_prods([
+        ("e", "e", Some("add"), vec![nt("e"), ex("+"), ex("n")]),
+        ("e", "e", Some("num"), vec![ex("n")]),
+    ])
+    .unwrap();
+    let (plan, lr, nt_kinds, ir) = build_and_verify(&g, "e", &[], &[]);
+    assert_eq!(ir.nts[ir.start as usize].scc_kind, SccKind::LrSubwalk);
+    assert_eq!(ir.subwalks.len(), 1);
+    let col_of = identity_col_of(&plan);
+
+    for toks in [&["n"][..], &["n", "+", "n", "+", "n"][..], &["n", "+"][..], &["+"][..]] {
+        let input = cols_of(&plan, toks);
+        for limit in [None, Some(1), Some(2), Some(5)] {
+            let (lr_events, lr_res) = lr_ref_fold(&lr, &plan, &nt_kinds, &input, limit);
+            let mut ir_events = Vec::new();
+            let ir_res = ir.interp(&input, &col_of, limit, &mut ir_events).map(|_| ());
+            assert_eq!(ir_res, lr_res, "{toks:?} limit={limit:?}");
+            if ir_res.is_ok() {
+                assert_eq!(ir_events, lr_events, "{toks:?} limit={limit:?}");
+            }
+        }
+    }
+}
+
+/// FIRST/FIRST conflict in a child NT stays isolated in an `LrSubwalk`.
+#[test]
+fn hybrid_first_first_conflict_subwalk() {
+    let g: G = Grammar::from_prods([
+        ("doc", "doc", Some("doc"), vec![nt("items")]),
+        ("items", "items", Some("nil"), vec![]),
+        ("items", "items", Some("cons"), vec![nt("item"), nt("items")]),
+        ("item", "item", Some("item"), vec![ex("a"), nt("sub"), ex(";")]),
+        ("sub", "sub", Some("xy"), vec![ex("x"), ex("y")]),
+        ("sub", "sub", Some("xz"), vec![ex("x"), ex("z")]),
+    ])
+    .unwrap();
+    let (plan, lr, nt_kinds, ir) = build_and_verify(&g, "doc", &[], &["items"]);
+    let sub_idx = plan.nonterminals().iter().position(|n| *n == "sub").unwrap();
+    let item_idx = plan.nonterminals().iter().position(|n| *n == "item").unwrap();
+    assert_eq!(ir.nts[item_idx].scc_kind, SccKind::Acyclic);
+    assert_eq!(ir.nts[sub_idx].scc_kind, SccKind::LrSubwalk);
+    let col_of = identity_col_of(&plan);
+
+    for toks in [
+        &[][..],
+        &["a", "x", "y", ";", "a", "x", "z", ";"][..],
+        &["a", "x", "x", ";"][..],
+        &["a", "y", ";"][..],
+    ] {
+        let input = cols_of(&plan, toks);
+        let (lr_events, lr_res) = lr_ref_fold(&lr, &plan, &nt_kinds, &input, None);
+        let mut ir_events = Vec::new();
+        let ir_res = ir.interp(&input, &col_of, None, &mut ir_events).map(|_| ());
+        assert_eq!(ir_res, lr_res, "{toks:?}");
+        if ir_res.is_ok() {
+            let filter_non_list = |evs: &[WalkEvent]| -> Vec<WalkEvent> {
+                evs.iter()
+                    .copied()
+                    .filter(|e| nt_kinds[plan.rule_lhs(e.rule.0 as u32) as usize] != NtKind::List)
+                    .collect()
+            };
+            assert_eq!(filter_non_list(&ir_events), filter_non_list(&lr_events), "{toks:?}");
+        }
+    }
+}
