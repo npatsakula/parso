@@ -11,8 +11,32 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use criterion::black_box;
 use criterion::criterion_group;
 use criterion::criterion_main;
+use criterion::profiler::Profiler;
 use criterion::Criterion;
 use criterion::Throughput;
+
+/// gperftools hook, active only under `--profile-time` (see
+/// benches/json.rs).
+struct Gperf;
+
+impl Profiler for Gperf {
+    fn start_profiling(&mut self, benchmark_id: &str, _dir: &std::path::Path) {
+        let name = benchmark_id.replace(['/', '\\', ' '], "_");
+        cpuprofiler::PROFILER
+            .lock()
+            .unwrap()
+            .start(format!("{name}.pb"))
+            .expect("profiler start");
+    }
+
+    fn stop_profiling(&mut self, _benchmark_id: &str, _dir: &std::path::Path) {
+        cpuprofiler::PROFILER
+            .lock()
+            .unwrap()
+            .stop()
+            .expect("profiler stop");
+    }
+}
 use parso::lex::Lexer;
 use parso::lexer;
 use parso::re::Re;
@@ -191,5 +215,9 @@ fn bench_dsl(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_dsl);
+criterion_group! {
+    name = benches;
+    config = Criterion::default().with_profiler(Gperf);
+    targets = bench_dsl
+}
 criterion_main!(benches);

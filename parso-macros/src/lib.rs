@@ -1042,26 +1042,47 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                 .iter()
                 .map(|a| a.map_or(0, |k| (k + 1) as u32))
                 .collect();
-            let run_count: Vec<u8> = m.runs.iter().map(|(_, n, _)| *n).collect();
+            // Per state: needle bytes, count, and whether bytes ≥ 0x80
+            // exit — string-body runs. (Compact continuation classes
+            // like digit bodies are deliberately not run states; see
+            // the measured note in parso-core's bytes.rs.)
+            let run_count: Vec<u8> =
+                m.runs.iter().map(|r| r.map_or(0, |run| run.n)).collect();
             let run_needles: Vec<TokenStream2> = m
                 .runs
                 .iter()
-                .map(|(ns, _, _)| quote! { [#(#ns),*] })
+                .map(|r| match r {
+                    Some(run) => {
+                        let needles = run.needles;
+                        quote! { [#(#needles),*] }
+                    }
+                    None => quote! { [0u8; 3] },
+                })
                 .collect();
-            let run_hi: Vec<bool> = m.runs.iter().map(|(_, _, h)| *h).collect();
+            let run_hi: Vec<bool> = m
+                .runs
+                .iter()
+                .map(|r| r.map_or(false, |run| run.high_exits))
+                .collect();
             let start = m.start;
+            let first_run = m.first_run;
             let run_state_code = if m.any_runs {
                 quote! {
-                    if __PARSO_M_RUN_COUNT[state as usize] != 0 {
-                        let ns = __PARSO_M_RUN_NEEDLES[state as usize];
+                    if state >= __PARSO_M_FIRST_RUN {
+                        // Run state: open classes (string bodies) — long
+                        // runs, straight to the SWAR chunks that contain
+                        // no exit byte. The gate is a register compare;
+                        // run states are a suffix of the state ids.
                         let cnt = __PARSO_M_RUN_COUNT[state as usize] as usize;
                         let hi = __PARSO_M_RUN_HI[state as usize];
+                        let ns = __PARSO_M_RUN_NEEDLES[state as usize];
                         let mut j = i;
                         'chunks: while j + 8 <= bytes.len() {
                             let mut buf = [0u8; 8];
                             buf.copy_from_slice(&bytes[j..j + 8]);
                             let v = u64::from_le_bytes(buf);
-                            let mut exit = hi && (v & 0x8080_8080_8080_8080) != 0;
+                            let mut exit = hi
+                                && (v & 0x8080_8080_8080_8080) != 0;
                             let mut k = 0;
                             while !exit && k < cnt {
                                 if __PARSO_HAS_ZERO(
@@ -1123,6 +1144,8 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                 const __PARSO_M_RUN_HI: [bool; #n_states] = [#(#run_hi),*];
                 #[allow(non_upper_case_globals)]
                 const __PARSO_M_START: u32 = #start;
+                #[allow(non_upper_case_globals)]
+                const __PARSO_M_FIRST_RUN: u32 = #first_run;
 
                 let mut state: u32 = __PARSO_M_START;
                 let mut best: ::core::option::Option<(usize, usize)> =

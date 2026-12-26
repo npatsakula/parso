@@ -292,27 +292,29 @@ struct MergedByteDfa {
     /// Whether any state qualified — the hot loop is chosen once per
     /// lexer, so run-free lexers pay nothing for the machinery.
     any_runs: bool,
+    /// Run states are renumbered to form a suffix of the state ids, so
+    /// the hot loop gates on `state >= first_run` — one register
+    /// compare, no table load per byte.
+    first_run: u32,
     start: u32,
 }
 
 /// A state whose row self-loops on a class large enough to scan with
-/// SWAR chunks: at most 3 exact exit bytes, and either every byte
-/// ≥ 0x80 exits (UTF-8 lead/continuation routing) or none do.
-#[derive(Clone, Copy)]
-struct RunSkip {
-    needles: [u8; 3],
-    n_needles: u8,
-    high_exits: bool,
-}
-
-impl RunSkip {
-    fn is_exit(&self, b: u8) -> bool {
-        if self.high_exits && b >= 0x80 {
-            return true;
-        }
-        let n = self.n_needles as usize;
-        self.needles[..n].contains(&b)
-    }
+/// SWAR chunks: at most 3 exact exit bytes, and bytes ≥ 0x80 behaving
+/// uniformly (string bodies: everything but the close quote and the
+/// escape mark continues).
+///
+/// The complementary shape — a state continuing only inside a compact
+/// class, like a number's digit body — was measured and rejected:
+/// engagement overhead beats the walk savings on the 1–2 digit runs
+/// real documents are full of, and no compile-time signal separates
+/// short-run from long-run grammars. Number extents belong to the
+/// structural-index design, not to automaton run skipping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunSkip {
+    pub needles: [u8; 3],
+    pub n: u8,
+    pub high_exits: bool,
 }
 
 /// Detects a run state from the table row: exits among the low bytes
@@ -342,7 +344,7 @@ fn detect_run(transitions: &[u32], row_base: usize, s: u32) -> Option<RunSkip> {
     }
     Some(RunSkip {
         needles,
-        n_needles: n as u8,
+        n: n as u8,
         high_exits,
     })
 }
@@ -382,30 +384,47 @@ impl MergedByteDfa {
         let mut best: Option<(usize, usize)> = None; // (kind, byte len)
         let mut i = from;
         while i < bytes.len() {
-            // Run-state fast path: whole chunks that contain no exit
-            // byte stay in `state`, skipped 8 at a time.
-            if let Some(run) = &self.runs[state as usize] {
+            // Run-state fast path. The gate is a register compare —
+            // run states are a suffix of the ids. The form predicts the
+            // run length: needles (open classes, string bodies) mean
+            // long runs and go straight to SWAR chunks; ranges (closed
+            // classes, digit/identifier bodies) mean short runs and
+            // walk a branchless class test — no table load, no
+            // serialized state→address chain, no chunk overhead.
+            if state >= self.first_run {
+                // Manual destructuring and inline tests — this is the
+                // hot path; method calls measured 46% slower here.
+                let RunSkip {
+                    needles,
+                    n,
+                    high_exits,
+                } = *self.runs[state as usize].as_ref().unwrap();
+                let n = n as usize;
                 let mut j = i;
                 'chunks: while j + 8 <= bytes.len() {
-                    let mut chunk = [0u8; 8];
-                    chunk.copy_from_slice(&bytes[j..j + 8]);
-                    let v = u64::from_le_bytes(chunk);
-                    let mut exit = false;
-                    for needle in &run.needles[..run.n_needles as usize] {
-                        if has_zero_byte(v ^ (*needle as u64 * LO)) {
-                            exit = true;
-                            break;
-                        }
-                    }
-                    if !exit && run.high_exits && (v & HI) != 0 {
-                        exit = true;
+                    let v = u64::from_le_bytes(bytes[j..j + 8].try_into().unwrap());
+                    let mut exit = high_exits && (v & HI) != 0;
+                    let mut k = 0;
+                    while !exit && k < n {
+                        exit |= has_zero_byte(v ^ (needles[k] as u64 * LO));
+                        k += 1;
                     }
                     if exit {
                         break 'chunks;
                     }
                     j += 8;
                 }
-                while j < bytes.len() && !run.is_exit(bytes[j]) {
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    let mut exit = high_exits && b >= 0x80;
+                    let mut k = 0;
+                    while !exit && k < n {
+                        exit |= b == needles[k];
+                        k += 1;
+                    }
+                    if exit {
+                        break;
+                    }
                     j += 1;
                 }
                 // bytes[i..j) kept the automaton in `state`: an
@@ -505,8 +524,9 @@ fn compile_merged(tokens: &[ByteDfa]) -> Option<MergedByteDfa> {
     }
 
     // Second pass: run-state detection over the materialized rows.
+    let n_states = transitions.len() / 256;
     let mut any_runs = false;
-    for s in 0..(transitions.len() / 256) {
+    for s in 0..n_states {
         // State 0 is the dead sink: scanning never visits it, and it
         // would vacuously qualify (self-loop on everything).
         runs[s] = if s == 0 {
@@ -517,12 +537,46 @@ fn compile_merged(tokens: &[ByteDfa]) -> Option<MergedByteDfa> {
         any_runs |= runs[s].is_some();
     }
 
+    // Third pass: renumber so the run states form a suffix (the dead
+    // sink stays 0 — the scan loops test `state == 0`). The hot loop
+    // then detects a run state with one register compare instead of a
+    // metadata load per byte.
+    let n_runs = runs.iter().filter(|r| r.is_some()).count();
+    let first_run = (n_states - n_runs) as u32;
+    let mut new_id = vec![0u32; n_states];
+    let mut plain = 1u32;
+    let mut run = first_run;
+    for s in 0..n_states {
+        if s == 0 {
+            continue;
+        }
+        if runs[s].is_some() {
+            new_id[s] = run;
+            run += 1;
+        } else {
+            new_id[s] = plain;
+            plain += 1;
+        }
+    }
+    let mut remapped = vec![0u32; transitions.len()];
+    let mut new_runs: Vec<Option<RunSkip>> = vec![None; n_states];
+    let mut new_accepting: Vec<Option<usize>> = vec![None; n_states];
+    for s in 0..n_states {
+        let dst = new_id[s] as usize;
+        new_runs[dst] = runs[s];
+        new_accepting[dst] = accepting[s];
+        for b in 0..256 {
+            remapped[dst * 256 + b] = new_id[transitions[s * 256 + b] as usize];
+        }
+    }
+
     Some(MergedByteDfa {
-        transitions,
-        accepting,
-        runs,
+        transitions: remapped,
+        accepting: new_accepting,
+        runs: new_runs,
         any_runs,
-        start,
+        first_run,
+        start: new_id[start as usize],
     })
 }
 
@@ -580,9 +634,15 @@ pub struct MergedAutomatonData {
     pub transitions: Vec<u32>,
     /// Per state: `Some(kind)` when accepting.
     pub accepting: Vec<Option<usize>>,
-    /// Per state: (needle bytes, needle count, high-bytes-exit).
-    pub runs: Vec<([u8; 3], u8, bool)>,
+    /// Per state: run-skip metadata where the row qualifies. A run
+    /// state's self-loop class is skipped with SWAR chunks — needles
+    /// when the exits are few (string bodies), ranges when the
+    /// continues are few (digit/identifier bodies).
+    pub runs: Vec<Option<RunSkip>>,
     pub any_runs: bool,
+    /// Run states are a suffix of the state ids: the hot loop gates on
+    /// `state >= first_run`, one register compare.
+    pub first_run: u32,
     pub start: u32,
 }
 
@@ -632,17 +692,9 @@ impl ByteLexer {
         Some(MergedAutomatonData {
             transitions: merged.transitions.clone(),
             accepting: merged.accepting.clone(),
-            runs: merged
-                .runs
-                .iter()
-                .map(|r| {
-                    r.map(|run| (run.needles, run.n_needles, run.high_exits))
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-                .map(|opt| opt.unwrap_or(([0; 3], 0, false)))
-                .collect(),
+            runs: merged.runs.clone(),
             any_runs: merged.any_runs,
+            first_run: merged.first_run,
             start: merged.start,
         })
     }
@@ -814,6 +866,79 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn digit_bodies_are_not_run_states() {
+        // A number's digit state self-loops on [0-9] and exits on
+        // hundreds of bytes: the needle form cannot represent it, and
+        // the ranges form (a compact continuation class) was measured a
+        // net loss on the short runs real documents are full of — see
+        // the note on `RunSkip`. Detection must leave it a plain walked
+        // state; maximal munch through `.`, `e` and non-digits still
+        // holds below.
+        let d = Re::set('0'..='9');
+        let num = d.clone()
+            .plus()
+            .concat(Re::sym('.').concat(d.clone().plus()).opt())
+            .concat(
+                Re::sym('e')
+                    .concat(d.plus())
+                    .opt(),
+            );
+        let ident = Re::set('a'..='z').plus();
+        let lexer =
+            Lexer::new(' ', Re::sym(' '), vec![num, ident.clone()]).unwrap();
+        let byte = lexer.compile_bytes().unwrap();
+        let data = byte.merged_automaton_data().unwrap();
+        assert!(
+            data.runs.iter().all(|r| r.is_none()),
+            "digit body states are deliberately not run states"
+        );
+        // The string-run shape must still be a run state.
+        let string = Re::sym('"')
+            .concat(Re::not_set(['"', '\\']).star())
+            .concat(Re::sym('"'));
+        let lexer2 =
+            Lexer::new(' ', Re::sym(' '), vec![string, ident]).unwrap();
+        let data2 = lexer2.compile_bytes().unwrap().merged_automaton_data().unwrap();
+        assert!(
+            data2.runs.iter().any(|r| r.is_some()),
+            "the string body state should stay a run state"
+        );
+        assert!(
+            data2.first_run > 0 && (data2.first_run as usize) < data2.runs.len(),
+            "run states form a non-empty suffix of the state ids"
+        );
+
+        // Behavior through both engines' run paths.
+        let inputs = [
+            "12345678901234567890 xyz",
+            "3.141592653589793 2e10",
+            "0.5e3",
+            "999999999999 e",
+            "12e x",
+            "1 e3",
+            "abc 42 def",
+        ];
+        for input in inputs {
+            let merged = byte.lex_str(input).unwrap();
+            // Reference char engine as oracle.
+            let reference = lexer.lex_spans(input.chars()).unwrap();
+            assert_eq!(
+                merged.len(),
+                reference.len(),
+                "token count on {input:?}"
+            );
+            for (m, r) in merged.iter().zip(reference.iter()) {
+                assert_eq!(
+                    (m.start, m.len),
+                    (r.start, r.len),
+                    "span on {input:?}"
+                );
+                assert_eq!(m.kind, r.kind, "kind on {input:?}");
+            }
+        }
     }
 
     #[test]

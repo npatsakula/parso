@@ -102,6 +102,7 @@ losing to the tables (505 vs 686) to beating them (942 vs 693 MiB/s).
 
 | experiment | measured | verdict |
 |---|---|---|
+| class runs in the automaton (ranges form) | json scan −8%, dsl −3%, strs −5% — but nums **+35%** emitted, **+90%** tables | reverted to needles-only after four designs (chunk-first, probe-then-chunk, unrolled scalar walk): a run state's engagement overhead beats the walk savings on the 1–2 digit runs real documents are full of, long runs win, and no compile-time signal separates the two — number extents belong to the structural index, not automaton run skipping; the retained sibling win is the run-state suffix renumbering with a register-compare gate (json scan −6.5% same-session) and manually inlined needle paths (tables +46% codegen loss fixed) |
 | arena AST | — | avoided: streaming removed its materialization case, depth limits cover drop safety |
 | lazy span cursor | 4.0 → 5.9 ms | reverted: batched scanning beats interleaved |
 | exact size hints (runtime engine) | +8% slower | reverted: geometric Vec growth already amortizes |

@@ -116,6 +116,7 @@ enum Engine<T> {
 
 pub use crate::bytes::ByteLexer;
 pub use crate::bytes::MergedAutomatonData;
+pub use crate::bytes::RunSkip;
 
 /// A reversible lexer over `T` symbols, built from a whitespace regex, the
 /// separator symbol used when printing, and token regexes.
