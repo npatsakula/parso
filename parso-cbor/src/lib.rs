@@ -29,7 +29,10 @@
 //! name, or under `#[parso(array)]` an array of them in order, and is read
 //! from either; an enum is a variant's name and what it holds. That is
 //! how `serde` has them, so a type that derives both ways reads what
-//! `ciborium` wrote and writes what it reads.
+//! `ciborium` wrote and writes what it reads. A struct's keys are
+//! written in the order of their encodings' bytes, sorted when the
+//! derive is expanded, which is CBOR's deterministic order (RFC 8949
+//! §4.2.1) and costs nothing; `serde` writes them in the fields' order.
 //!
 //! ```
 //! use parso_cbor::{ReadCbor, WriteCbor};
@@ -50,7 +53,9 @@
 //!
 //! let ada = Player { name: "ada", points: 9, team: Some(Team::Red) };
 //! let bytes = parso_cbor::write(&ada)?;
-//! assert_eq!(bytes, b"\xa3\x64name\x63ada\x63pts\x09\x64team\x63Red");
+//! // The fields in the order of their keys' bytes, CBOR's deterministic
+//! // one: `pts`, three bytes, before `name` and `team`, four.
+//! assert_eq!(bytes, b"\xa3\x63pts\x09\x64name\x63ada\x64team\x63Red");
 //! assert_eq!(parso_cbor::read::<Player>(&bytes)?, ada);
 //! # Ok::<(), parso_cbor::Error>(())
 //! ```
@@ -69,8 +74,29 @@
 //! is any form: a wider count, a container that says none, a string in
 //! chunks, which a `String` or a `Cow` joins and a `&str` can't be.
 //!
+//! The core deterministic encoding (RFC 8949 §4.2.1), for bytes to be
+//! signed or hashed, is a separate entry, so `write` and `read` cost
+//! what they cost: [`write_canonical`] writes a value with every map's
+//! keys in the order of their bytes, a `HashMap`'s and a `Value`'s
+//! too, and [`read_canonical`] refuses input that is not in it, at the
+//! byte that is not; [`canonical`] makes any item's bytes so.
+//!
+//! ```
+//! use std::collections::BTreeMap;
+//!
+//! // `Ord` puts "aa" first; its encoding, `62 61 61`, is after `61 62`.
+//! let m = BTreeMap::from([("aa", 1u8), ("b", 2)]);
+//! let bytes = parso_cbor::write_canonical(&m)?;
+//! assert_eq!(bytes, b"\xa2\x61b\x02\x62aa\x01");
+//! assert_eq!(parso_cbor::read_canonical::<BTreeMap<&str, u8>>(&bytes)?, m);
+//! assert!(parso_cbor::read_canonical::<BTreeMap<&str, u8>>(&parso_cbor::write(&m)?).is_err());
+//! # Ok::<(), parso_cbor::Error>(())
+//! ```
+//!
 //! A tag before a value is passed over, so a time under tag 1 reads as
-//! its number; [`Tagged`] reads and writes the tag with it.
+//! its number; [`Tagged`] reads and writes the tag with it, [`Required`]
+//! is a value that must stand under one tag, and [`Embedded`] an item
+//! encoded in a byte string under tag 24.
 //!
 //! ```
 //! use parso_cbor::Tagged;
@@ -95,8 +121,9 @@
 //! Not here: a tuple or an enum's variant that says no count, which is
 //! refused; big numbers, tags 2 and 3, which are a tag and bytes like
 //! any other; a simple value written in two bytes that one would hold,
-//! which is read as it stands; the order of a map's keys, which is the
-//! writer's.
+//! which is read as it stands (and refused by [`read_canonical`]); the
+//! length-first order of RFC 7049 §3.9 (RFC 8949 §4.2.3), which some
+//! protocols ask for in place of the bytewise one.
 #![forbid(unsafe_code)]
 
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
@@ -105,7 +132,8 @@ pub use parso_core::format::{Format, Limits, Key, Read, Write};
 pub use read::{read, read_prefix, read_prefix_with, read_with};
 pub use parso_core::stream::{Buffered, Prefix};
 pub use reader::{Items, Reader, Record, Token};
-pub use value::{Tagged, Value};
+pub use canonical::{canonical, read_canonical, write_canonical};
+pub use value::{Embedded, Required, Tagged, Value};
 pub use write::{encoded_len, write, write_into, write_to};
 
 /// CBOR as a [`Format`]: a value is read from a [`Reader`] and written
@@ -156,6 +184,7 @@ pub mod __private {
     }
 }
 
+mod canonical;
 mod error;
 pub mod grammar;
 mod read;

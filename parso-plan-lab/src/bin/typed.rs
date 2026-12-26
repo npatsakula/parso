@@ -356,7 +356,10 @@ where
     let control = cib_reads::<T>(bytes);
     assert!(!control || ours == cib::<T>(bytes), "{name}: the readers disagree");
     let written = parso_cbor::write(&ours).unwrap();
-    assert!(written == cib_written(&ours, 0), "{name}: the writers disagree");
+    // A struct's keys in the order of their bytes, `ciborium`'s in the
+    // fields' order: alike once both are made deterministic.
+    let deterministic = |b: &[u8]| parso_cbor::canonical(b).unwrap();
+    assert!(deterministic(&written) == deterministic(&cib_written(&ours, 0)), "{name}: the writers disagree");
     let (n, tokens) = (bytes.len(), cbor_tokens(bytes));
     b.row(name, "scan", n, tokens, || { black_box(cbor_tokens(black_box(bytes))); });
     b.row(name, "walk", n, tokens, || { black_box(parso_cbor::read::<Skipped>(black_box(bytes)).unwrap()); });

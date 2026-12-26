@@ -42,7 +42,7 @@ Depend on `parso` with a format's feature (`json`, `toml`, `msgpack`,
 | `parso-json` | JSON, by derive or serde | `parso_json::read::<Point>(r#"{"x":1,"y":2}"#)?` |
 | `parso-toml` | TOML | `parso_toml::read::<Config>(text)?` |
 | `parso-msgpack` | MessagePack | `parso_msgpack::write(&point)?` |
-| `parso-cbor` | CBOR | `parso_cbor::read::<Point>(&bytes)?` |
+| `parso-cbor` | CBOR, its deterministic encoding (RFC 8949 §4.2.1) written and held to | `parso_cbor::read::<Point>(&bytes)?`, `parso_cbor::write_canonical(&map)?`, `parso_cbor::read_canonical::<Cose>(&bytes)?` |
 | `parso-bson` | BSON | `parso_bson::read::<Doc>(&bytes)?` |
 | `parso-der` | ASN.1 DER | `parso_der::read::<Certificate>(&der)?` |
 | `parso-protobuf` | the protobuf wire format, a message a struct, or the types of a `.proto` by `include_proto!` | `parso_protobuf::read::<Person>(&bytes)?` |

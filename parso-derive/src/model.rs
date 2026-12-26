@@ -100,6 +100,14 @@ impl Fmt {
         matches!(self, Fmt::Msgpack | Fmt::Cbor | Fmt::Proto)
     }
 
+    /// Whether a struct's keys are written in the order of their
+    /// encodings' bytes, fixed at expansion: CBOR's deterministic order
+    /// (RFC 8949 §4.2.1), what a map whose fields are known costs nothing
+    /// to be in.
+    pub fn sorts_keys(self) -> bool {
+        matches!(self, Fmt::Cbor)
+    }
+
     /// Whether unknown fields can be kept as their bytes and written back.
     pub fn keeps_rest(self) -> bool {
         matches!(self, Fmt::Json | Fmt::Msgpack | Fmt::Cbor | Fmt::Bson)

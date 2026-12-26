@@ -54,8 +54,10 @@ where
     let mp = parso::msgpack::write(ours).unwrap();
     assert_eq!(mp, rmp_serde::to_vec_named(theirs).unwrap(), "MessagePack");
     assert_eq!(&parso::msgpack::read::<T>(&mp).unwrap(), ours, "MessagePack back");
+    // CBOR: a struct's keys in the order of their bytes (RFC 8949
+    // §4.2.1), serde's in the fields'; made deterministic, alike.
     let cb = parso::cbor::write(ours).unwrap();
-    assert_eq!(cb, cbor(theirs), "CBOR");
+    assert_eq!(parso::cbor::canonical(&cb).unwrap(), parso::cbor::canonical(&cbor(theirs)).unwrap(), "CBOR");
     assert_eq!(&parso::cbor::read::<T>(&cb).unwrap(), ours, "CBOR back");
     let bs = parso::bson::write(ours).unwrap();
     assert_eq!(bs, bson::serialize_to_vec(theirs).unwrap(), "BSON");
@@ -459,6 +461,8 @@ fn raw_spanned_and_with_raw() {
     let cb = cbor(&e);
     let got: Envelope = parso::cbor::read(&cb).unwrap();
     assert_eq!(got.body.as_bytes(), cbor(&e.body));
-    assert_eq!(parso::cbor::write(&got).unwrap(), cb);
+    // The keys in the order of their bytes; the raw body as it was.
+    assert_eq!(parso::cbor::canonical(&parso::cbor::write(&got).unwrap()).unwrap(), parso::cbor::canonical(&cb).unwrap());
+    assert!(parso::cbor::write(&got).unwrap().windows(cbor(&e.body).len()).any(|w| w == cbor(&e.body)));
 }
 

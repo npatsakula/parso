@@ -2,7 +2,7 @@
 //! a map of its fields by name, as `serde` has it, an enum a variant's
 //! name and what it holds, and each crate reads what the other wrote.
 
-use parso_cbor::{read, write, Cbor, Read, ReadCbor, Write, WriteCbor};
+use parso_cbor::{canonical, read, read_canonical, write, write_canonical, Cbor, Read, ReadCbor, Write, WriteCbor};
 use proptest::prelude::*;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -139,9 +139,15 @@ proptest! {
 
     #[test]
     fn a_struct_is_the_map_ciborium_writes(rec in record(), open in proptest::collection::vec(any::<bool>(), 1..30)) {
+        // The same pairs, ours in the order of their keys' bytes (RFC 8949
+        // §4.2.1), sorted at expansion, `ciborium`'s in the fields' order;
+        // made deterministic, the same bytes.
         let ours = write(&rec).expect("writes");
-        prop_assert_eq!(&ours, &theirs_written(&rec));
+        let theirs = theirs_written(&rec);
+        prop_assert_eq!(&canonical(&ours).expect("one item"), &canonical(&theirs).expect("one item"));
+        prop_assert_eq!(&write_canonical(&rec).expect("writes"), &canonical(&theirs).expect("one item"));
         prop_assert_eq!(&read::<Record>(&ours).expect("reads"), &rec);
+        prop_assert_eq!(&read::<Record>(&theirs).expect("reads"), &rec);
         prop_assert_eq!(&theirs_read::<Record>(&ours).expect("reads"), &rec);
         // With maps and arrays that say no count it is the same record,
         // but for a tuple and a variant, which say theirs.
@@ -157,8 +163,11 @@ proptest! {
 
     #[test]
     fn a_shape_is_what_ciborium_writes(shape in shape()) {
+        // A shape holds no map whose order is its own: written, it is
+        // deterministic already, `ciborium`'s bytes so made.
         let ours = write(&shape).expect("writes");
-        prop_assert_eq!(&ours, &theirs_written(&shape));
+        prop_assert_eq!(&ours, &canonical(&theirs_written(&shape)).expect("one item"));
+        prop_assert_eq!(&read_canonical::<Shape>(&ours).expect("reads"), &shape);
         prop_assert_eq!(&read::<Shape>(&ours).expect("reads"), &shape);
         prop_assert_eq!(&theirs_read::<Shape>(&ours).expect("reads"), &shape);
     }
@@ -363,4 +372,66 @@ fn write_alone_takes_the_read_attributes() {
     }
     let bytes = write(&OnlyWritten { name: "a".into() }).unwrap();
     assert_eq!(read::<Back>(&bytes).unwrap(), Back { name: "a".into() });
+}
+
+/// A COSE-style header: integer keys beside text ones, in the order of
+/// their encodings' bytes, fixed at expansion: `1`, `4`, `24` (`18 18`),
+/// `-1` (`20`), `"b"`, `"zz"`.
+#[derive(Debug, PartialEq, ReadCbor, WriteCbor)]
+struct Header {
+    zz: i32,
+    #[cbor(key = -1)]
+    crv: u8,
+    b: u8,
+    #[cbor(key = 24)]
+    big: u8,
+    #[cbor(key = 4)]
+    kid: Option<String>,
+    #[cbor(key = 1)]
+    alg: i8,
+}
+
+#[derive(Debug, PartialEq, ReadCbor, WriteCbor)]
+#[parso(tag = "t")]
+enum Msg {
+    Ping { id: u8 },
+    Data { zz: u8, a: u8 },
+}
+
+#[derive(Debug, PartialEq, ReadCbor, WriteCbor)]
+struct Inner {
+    a: u8,
+}
+
+#[derive(Debug, PartialEq, ReadCbor, WriteCbor)]
+struct Outer {
+    z: u8,
+    #[parso(flatten)]
+    inner: Inner,
+}
+
+#[test]
+fn a_struct_s_keys_are_in_the_order_of_their_bytes() {
+    let h = Header { zz: -2, crv: 1, b: 2, big: 3, kid: Some("k".into()), alg: -7 };
+    let bytes = write(&h).unwrap();
+    assert_eq!(bytes, b"\xa6\x01\x26\x04\x61k\x18\x18\x03\x20\x01\x61b\x02\x62zz\x21");
+    assert_eq!(read_canonical::<Header>(&bytes).unwrap(), h);
+    // A `None` left out keeps the rest in order.
+    let h = Header { kid: None, ..h };
+    assert_eq!(write(&h).unwrap(), b"\xa5\x01\x26\x18\x18\x03\x20\x01\x61b\x02\x62zz\x21");
+    // The internal tag's key among the fields'.
+    for (m, bytes) in [
+        (Msg::Ping { id: 1 }, &b"\xa2\x61t\x64Ping\x62id\x01"[..]),
+        (Msg::Data { zz: 1, a: 2 }, b"\xa3\x61a\x02\x61t\x64Data\x62zz\x01"),
+    ] {
+        assert_eq!(write(&m).unwrap(), bytes);
+        assert_eq!(read_canonical::<Msg>(bytes).unwrap(), m);
+    }
+    // A flattened struct's keys after the struct's own: deterministic by
+    // `write_canonical` alone.
+    let o = Outer { z: 1, inner: Inner { a: 2 } };
+    assert_eq!(write(&o).unwrap(), b"\xa2\x61z\x01\x61a\x02");
+    assert_eq!(write_canonical(&o).unwrap(), b"\xa2\x61a\x02\x61z\x01");
+    assert!(read_canonical::<Outer>(&write(&o).unwrap()).is_err());
+    assert_eq!(read_canonical::<Outer>(&write_canonical(&o).unwrap()).unwrap(), o);
 }

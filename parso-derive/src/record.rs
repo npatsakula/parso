@@ -7,7 +7,9 @@
 //! the values in order; it is read from either. A `None` is left out of
 //! a map unless the field is `keep_none`, and so is a field whose
 //! `skip_if` says so; the map's count is the fields written, counted
-//! before they are. An absent field is its `default`, `None` for an
+//! before they are; in CBOR the pairs are in the order of their keys'
+//! encodings' bytes, sorted at expansion (RFC 8949 §4.2.1), elsewhere in
+//! the fields' order. An absent field is its `default`, `None` for an
 //! `Option`, and otherwise an error; a key no field has is skipped,
 //! kept by a `rest` field, or under `deny_unknown` refused.
 //!
@@ -861,12 +863,27 @@ impl Gen<'_> {
     // ---- write ------------------------------------------------------
 
     /// The count of the keys a map of `fields` has and the statements
-    /// writing them, each field reached by `access`.
-    fn write_map(&self, fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2) -> (TokenStream2, TokenStream2) {
+    /// writing them, each field reached by `access`; `tag`, an internal
+    /// tag's key and the variant's name, one pair more. Where the format
+    /// sorts its keys ([`Fmt::sorts_keys`]) the pairs are in the order of
+    /// their keys' encodings' bytes, a `flatten`ed struct's and the
+    /// `rest` after them, whose keys are known only as they are written.
+    fn write_map(&self, fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2, tag: Option<(&str, &str)>) -> (TokenStream2, TokenStream2) {
         let krate = self.krate();
         let marker = self.f.marker();
         let mut count = vec![quote! { 0usize }];
-        let mut stmts = Vec::new();
+        // Each pair's statements, by its key's bytes where known.
+        let mut stmts: Vec<(Option<Vec<u8>>, TokenStream2)> = Vec::new();
+        if let Some((tag, vname)) = tag {
+            count.push(quote! { 1usize });
+            stmts.push((
+                Some(text_key(tag)),
+                quote! {
+                    #krate::grammar::put::str(out, #tag)?;
+                    #krate::grammar::put::str(out, #vname)?;
+                },
+            ));
+        }
         for f in fields {
             if f.skip {
                 continue;
@@ -875,18 +892,18 @@ impl Gen<'_> {
             if f.flatten {
                 let prefix = &f.prefix;
                 count.push(quote! { #krate::__private::WriteFields::<#marker>::count(#a) });
-                stmts.push(quote! {
+                stmts.push((None, quote! {
                     #krate::__private::WriteFields::<#marker>::write_fields(#a, out, &[__prefix, #prefix].concat())?;
-                });
+                }));
                 continue;
             }
             if f.rest {
                 count.push(quote! { (#a).len() });
-                stmts.push(quote! {
+                stmts.push((None, quote! {
                     for (_, __raw) in (#a).iter() {
                         #krate::__private::write_raw(out, __raw)?;
                     }
-                });
+                }));
                 continue;
             }
             let mut cond = Vec::new();
@@ -897,14 +914,30 @@ impl Gen<'_> {
                 cond.push(quote! { !#p(#a) });
             }
             let (key, value) = (self.write_key(f), self.write_value(f, &a));
+            // Under a prefix every key of the struct has it, which keeps
+            // their order: an encoding is its length, then its bytes.
+            let bytes = match f.key {
+                Some(n) => int_key(n),
+                None => text_key(&f.name),
+            };
             if cond.is_empty() {
                 count.push(quote! { 1usize });
-                stmts.push(quote! { #key #value });
+                stmts.push((Some(bytes), quote! { #key #value }));
             } else {
                 count.push(quote! { usize::from(#(#cond)&&*) });
-                stmts.push(quote! { if #(#cond)&&* { #key #value } });
+                stmts.push((Some(bytes), quote! { if #(#cond)&&* { #key #value } }));
             }
         }
+        if self.f.fmt.sorts_keys() {
+            // Stable: the unknown keys after the known, in their places.
+            stmts.sort_by(|a, b| match (&a.0, &b.0) {
+                (Some(a), Some(b)) => a.cmp(b),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
+        }
+        let stmts = stmts.into_iter().map(|(_, s)| s);
         (quote! { #(#count)+* }, quote! { #(#stmts)* })
     }
 
@@ -921,16 +954,15 @@ impl Gen<'_> {
     }
 
     /// A record written whole: as a map, or under `array` an array.
-    fn write_record(&self, fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2, extra: TokenStream2, extra_count: usize) -> TokenStream2 {
+    fn write_record(&self, fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2, tag: Option<(&str, &str)>) -> TokenStream2 {
         let krate = self.krate();
-        if self.c.array && extra_count == 0 {
+        if self.c.array && tag.is_none() {
             return self.write_array(fields, access);
         }
-        let (count, stmts) = self.write_map(fields, access);
+        let (count, stmts) = self.write_map(fields, access, tag);
         quote! {
             let __prefix = "";
-            #krate::grammar::put::map(out, #extra_count + #count)?;
-            #extra
+            #krate::grammar::put::map(out, #count)?;
             #stmts
         }
     }
@@ -954,7 +986,7 @@ impl Gen<'_> {
                     }
                 }
             }
-            Shape::Named(fields) => self.write_record(fields, access, quote! {}, 0),
+            Shape::Named(fields) => self.write_record(fields, access, None),
         }
     }
 
@@ -1001,7 +1033,7 @@ impl Gen<'_> {
                     match (one, shape) {
                         (Some(only), _) => self.write_value(only, &by_self(only)),
                         (None, Shape::Named(fields)) => {
-                            let (count, stmts) = self.write_map(fields, &by_self);
+                            let (count, stmts) = self.write_map(fields, &by_self, None);
                             fields_impl = quote! {
                                 impl #impl_generics #krate::__private::WriteFields<#marker> for #name #ty_generics #where_clause {
                                     #[inline]
@@ -1068,13 +1100,7 @@ impl Gen<'_> {
                         }
                     }
                 },
-                Tagging::Internal(tag) => {
-                    let extra = quote! {
-                        #krate::grammar::put::str(out, #tag)?;
-                        #krate::grammar::put::str(out, #vname)?;
-                    };
-                    self.write_record(v.shape.fields(), by_bind, extra, 1)
-                }
+                Tagging::Internal(tag) => self.write_record(v.shape.fields(), by_bind, Some((tag, vname))),
                 Tagging::Untagged => self.write_shape(&v.shape, by_bind),
             };
             quote! { #name::#vident #pat => { #body } }
@@ -1085,6 +1111,36 @@ impl Gen<'_> {
             }
         }
     }
+}
+
+/// A text key as CBOR encodes it, for the order of a struct's keys:
+/// its length's header, then its bytes (RFC 8949 §3.1).
+fn text_key(name: &str) -> Vec<u8> {
+    let mut out = head(0x60, name.len() as u64);
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+/// An integer key as CBOR encodes it.
+fn int_key(n: i64) -> Vec<u8> {
+    match n {
+        0.. => head(0x00, n as u64),
+        _ => head(0x20, !n as u64),
+    }
+}
+
+/// A major type's header for the argument `n`, in its fewest bytes.
+fn head(major: u8, n: u64) -> Vec<u8> {
+    let mut out = match n {
+        0..=0x17 => return vec![major | n as u8],
+        0x18..=0xFF => vec![major | 0x18],
+        0x100..=0xFFFF => vec![major | 0x19],
+        0x1_0000..=0xFFFF_FFFF => vec![major | 0x1A],
+        _ => vec![major | 0x1B],
+    };
+    let wide = n.to_be_bytes();
+    out.extend_from_slice(&wide[8 - (1usize << (out[0] & 0x1F) - 0x18)..]);
+    out
 }
 
 /// The `Read` derive of `format` for `input`, or the error it is refused with.
