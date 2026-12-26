@@ -37,27 +37,15 @@ lexer! {
     }
 }
 
-/// The generated scanner's kinds, mapped to the runtime regex order
-/// (K_STRING … K_NULL) that `Stream` matches on.
+/// The generated scanner's kinds, mapped through the emitted kind
+/// ABI (`kind_index` — the declaration-order indices, single-sourced
+/// from the DSL).
 pub fn scan(input: &str) -> Result<Vec<Spanned>, LexError> {
-    use jsontok::JsonTok;
     jsontok::lex(input).map(|spans| {
         spans
             .into_iter()
             .map(|(k, range)| Spanned {
-                kind: match k {
-                    JsonTok::Str => K_STRING,
-                    JsonTok::Num => K_NUMBER,
-                    JsonTok::LBrace => K_LBRACE,
-                    JsonTok::RBrace => K_RBRACE,
-                    JsonTok::LBracket => K_LBRACKET,
-                    JsonTok::RBracket => K_RBRACKET,
-                    JsonTok::Comma => K_COMMA,
-                    JsonTok::Colon => K_COLON,
-                    JsonTok::True => K_TRUE,
-                    JsonTok::False => K_FALSE,
-                    JsonTok::Null => K_NULL,
-                },
+                kind: k.kind_index() as usize,
                 start: range.start,
                 len: range.end - range.start,
             })
@@ -112,86 +100,23 @@ use parso_core::lex::LexCtorError;
 use parso_core::lex::LexError;
 use parso_core::lex::Lexer;
 use parso_core::lex::Spanned;
-use parso_core::re::Re;
 
-// Token kinds (indices into the lexer's regex list).
-const K_STRING: usize = 0;
-const K_NUMBER: usize = 1;
-const K_LBRACE: usize = 2;
-const K_RBRACE: usize = 3;
-const K_LBRACKET: usize = 4;
-const K_RBRACKET: usize = 5;
-const K_COMMA: usize = 6;
-const K_COLON: usize = 7;
-const K_TRUE: usize = 8;
-const K_FALSE: usize = 9;
-#[allow(dead_code)] // mapped by the catch-all arm
-const K_NULL: usize = 10;
+// Token kinds: the emitted ABI, aliased through typed.rs's consts
+// (patterns need const PATHS, and the cast lives in the const item)
+// — no hand numbers anywhere.
+use crate::typed::{
+    K_COLON, K_COMMA, K_FALSE, K_LBRACE, K_LBRACKET, K_NUMBER,
+    K_NULL, K_RBRACE, K_RBRACKET, K_STRING, K_TRUE,
+};
 
-fn sym(c: char) -> Re<char> {
-    Re::sym(c)
-}
-
-fn string(s: &str) -> Re<char> {
-    Re::string(s.chars())
-}
-
-/// The JSON token set, as one extended regular expression per token.
-pub fn regexes() -> Vec<Re<char>> {
-    let digit = Re::set('0'..='9');
-    let digits = digit.clone().plus();
-    let hex = Re::set(('0'..='9').chain('a'..='f').chain('A'..='F'));
-    // `"body"` where body is any char but `"`/`\`, a simple escape, or
-    // a `\uXXXX`.
-    let simple_escape = sym('\\').concat(Re::set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't']));
-    let unicode_escape = sym('\\')
-        .concat(sym('u'))
-        .concat(hex.clone())
-        .concat(hex.clone())
-        .concat(hex.clone())
-        .concat(hex);
-    let body = Re::not_set(['"', '\\'])
-        .union(simple_escape)
-        .union(unicode_escape)
-        .star();
-    let json_string = sym('"').concat(body).concat(sym('"'));
-    // -? (0 | [1-9][0-9]*) (\.[0-9]+)? ([eE][+-]?[0-9]+)?
-    let json_number = sym('-')
-        .opt()
-        .concat(sym('0').union(Re::set('1'..='9').concat(digit.clone().star())))
-        .concat(sym('.').concat(digits.clone()).opt())
-        .concat(
-            Re::set(['e', 'E'])
-                .concat(Re::set(['+', '-']).opt())
-                .concat(digits)
-                .opt(),
-        );
-    vec![
-        json_string,
-        json_number,
-        sym('{'),
-        sym('}'),
-        sym('['),
-        sym(']'),
-        sym(','),
-        sym(':'),
-        string("true"),
-        string("false"),
-        string("null"),
-    ]
-}
-
-/// The JSON whitespace: the four literal characters.
-pub fn whitespace() -> Re<char> {
-    Re::set([' ', '\t', '\n', '\r'])
-}
-
-/// Constructs the JSON lexer, running the six reversible-lexer checks.
-/// On success, lexing is deterministic and `lex`/`print` are inverses —
-/// for JSON this also *decides* that the token definitions are
-/// unambiguous and self-delimiting.
+/// Constructs the JSON lexer — the DSL's own emission, built from
+/// the same parsed rules the six reversible-lexer construction checks
+/// validated at expansion (the checks re-run, deterministically Ok).
+/// The rule list has ONE source: the `lexer!` invocation (the hand
+/// `Re<char>` mirror this delegate replaced was the sixth copy of
+/// the bridge's facts).
 pub fn lexer() -> Result<Lexer<char>, LexCtorError> {
-    Lexer::new(' ', whitespace(), regexes())
+    jsontok::lexer()
 }
 
 // The JSON grammar, written in the `grammar!` DSL: one node per
@@ -271,7 +196,7 @@ pub fn grammar() -> Grammar<char, &'static str, &'static str, &'static str, &'st
 
 /// A JSON token's payload: either a string's or a number's raw text.
 /// The variant is the payload *name* the CFG matches on
-/// (`str`/`num`), so string and number tokens route to different
+/// (`Str`/`Num`), so string and number tokens route to different
 /// grammar symbols even though both carry `&str` text.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonTok<'a> {
@@ -342,6 +267,11 @@ pub struct Json {
     byte_lexer: parso_core::lex::ByteLexer,
     grammar: Grammar<char, &'static str, &'static str, &'static str, &'static str>,
     lr: Option<parso_core::lr::Lr<char, &'static str, &'static str, &'static str>>,
+    /// The PROVED scanner↔parser bridge (C1): the kind↔terminal
+    /// bijection plus the derived print spellings — closed at
+    /// construction below, so a drifted mapping is a construction
+    /// failure, never a silent misparse.
+    bridge: parso_core::compat::Bridge<&'static str>,
     /// Nesting limit: the streaming recursion goes through serde
     /// visitors, so unbounded depth would overflow the stack — the
     /// same reason serde_json caps at 128.
@@ -368,12 +298,26 @@ impl Json {
         grammar
             .validate(&"value")
             .map_err(|e| Error::custom(format!("grammar failed: {e}")))?;
+        // The closure proof (C1): the DSL's declared mapping vs the
+        // runtime lexer's rules and the grammar's vocabulary —
+        // bijection both directions, spellings derived from the
+        // rules. A drifted mapping dies HERE.
+        let bridge = parso_core::compat::Bridge::new(
+            &grammar,
+            lexer.regexes(),
+            &json_grammar::TERMINALS,
+            &json_grammar::TERMINAL_KINDS,
+        )
+        .map_err(|e| {
+            Error::custom(format!("scanner↔parser bridge failed: {e}"))
+        })?;
         let lr = parso_core::lr::Lr::try_compile(&grammar, &"value");
         Ok(Json {
             lexer,
             byte_lexer,
             grammar,
             lr,
+            bridge,
             max_depth,
         })
     }
@@ -390,7 +334,7 @@ impl Json {
             .byte_lexer
             .lex_str(input)
             .map_err(Error::from_lex)?;
-        let tokens: Vec<Tok<char, JsonTok<'_>>> = map_tokens(input, &spans);
+        let tokens: Vec<Tok<char, JsonTok<'_>>> = self.map_tokens(input, &spans)?;
         let mut asts = match &self.lr {
             Some(lr) => match lr.parse(&convert, &tokens) {
                 Ok(ast) => vec![ast],
@@ -437,23 +381,51 @@ impl Json {
     }
 }
 
-fn map_tokens<'a>(input: &'a str, spans: &[Spanned]) -> Vec<Tok<char, JsonTok<'a>>> {
-    spans
-        .iter()
-        .map(|s| match s.kind {
-            K_STRING => Tok::Payload(JsonTok::Str(&input[s.start..s.start + s.len])),
-            K_NUMBER => Tok::Payload(JsonTok::Num(&input[s.start..s.start + s.len])),
-            K_LBRACE => Tok::Exact('{'),
-            K_RBRACE => Tok::Exact('}'),
-            K_LBRACKET => Tok::Exact('['),
-            K_RBRACKET => Tok::Exact(']'),
-            K_COMMA => Tok::Exact(','),
-            K_COLON => Tok::Exact(':'),
-            K_TRUE => Tok::Exact('t'),
-            K_FALSE => Tok::Exact('f'),
-            _ => Tok::Exact('n'),
-        })
-        .collect()
+impl Json {
+    /// Spans → grammar tokens, through the PROVED bridge: the
+    /// kind→terminal half is `self.bridge` (no hand-mapped chars, no
+    /// kind numbers, **no catch-all** — a kind outside the bridge is
+    /// a construction failure, caught at [`Json::new`]). The one
+    /// format-owned step left is the payload constructor: this
+    /// facade's own `JsonTok` (exhaustive over its variants, so a
+    /// new payload kind is a compile error here, not a silent
+    /// neighbor). Published for benchmarks and direct use.
+    pub fn map_tokens<'a>(
+        &self,
+        input: &'a str,
+        spans: &[Spanned],
+    ) -> Result<Vec<Tok<char, JsonTok<'a>>>, Error> {
+        use parso_core::compat::Term;
+        let mut out = Vec::with_capacity(spans.len());
+        for s in spans {
+            let term = self.bridge.term_of(s.kind).ok_or_else(|| {
+                Error::custom(format!(
+                    "token kind {} is outside the proved bridge",
+                    s.kind
+                ))
+            })?;
+            let t = match term {
+                Term::Exact(c) => Tok::Exact(*c),
+                Term::Payload(name) => match *name {
+                    "Str" => Tok::Payload(JsonTok::Str(
+                        &input[s.start..s.start + s.len],
+                    )),
+                    "Num" => Tok::Payload(JsonTok::Num(
+                        &input[s.start..s.start + s.len],
+                    )),
+                    other => {
+                        return Err(Error::custom(format!(
+                            "token kind {} (`{other}`) carries text \
+                             but this facade builds no payload for it",
+                            s.kind
+                        )))
+                    }
+                },
+            };
+            out.push(t);
+        }
+        Ok(out)
+    }
 }
 
 /// A typed facade over [`Json`]: build once for your type, parse many.
