@@ -31,7 +31,7 @@ use cranelift_module::{Linkage, Module};
 use parso_core::ir::{Automaton, CompiledScan, FAR_TAIL, LexIr, Search, Tables, Way};
 use parso_core::ir_walk::{Backend as _, Declined, Interp};
 use parso_core::modes::{ModedLexError, Transition};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::mem::offset_of;
 use std::sync::Arc;
 
@@ -101,11 +101,11 @@ const HI: u64 = 0x8080_8080_8080_8080;
 const CHAIN: usize = 4;
 /// A lexer of at most this many kinds has a jump by its mode's table at
 /// the end of each kind's code; one of more has one for a mode.
-const THREADED: usize = 48;
+const THREADED: usize = 36;
 /// A mode's whitespace of at most this many bytes has a block a byte.
 const SPACES: usize = 8;
 /// Constants of 64 bits kept in registers; the rest are loaded.
-const HELD: usize = 10;
+const HELD: usize = 6;
 const STATES: usize = 1 << 15;
 
 pub(crate) fn scan(ir: &Arc<LexIr>, ignored: &[bool], checked: bool) -> Result<Arc<dyn CompiledScan>, Declined> {
@@ -306,7 +306,9 @@ struct Gen<'a, 'f> {
     b: FunctionBuilder<'f>,
     ir: &'a LexIr,
     ignored: &'a [bool],
+    any_ignored: bool,
     threaded: bool,
+    pop_target: Vec<Option<usize>>,
     pool: Pool,
     held: HashMap<u64, Value>,
     flags: MemFlagsData,
@@ -357,13 +359,42 @@ fn kinds_of(a: &Automaton) -> usize {
     (1..a.states()).filter_map(|s| a.accepts(s)).max().map_or(0, |most| most + 1)
 }
 
+/// Widest ASCII span `(lo, hi, holes)` inside a `Search::Class` byte set
+/// with at most 4 holes and width >= 32 (matching `ir_arms.rs`'s SWAR span idea).
+fn span_of_class(set: &parso_core::lex::ByteSet) -> Option<(u8, u8, Vec<u8>)> {
+    let ranges: Vec<(u8, u8)> = set.ranges().into_iter().filter(|(_, hi)| *hi < 0x80).collect();
+    let mut best: Option<(u8, u8)> = None;
+    for (at, (lo, _)) in ranges.iter().enumerate() {
+        for (_, hi) in &ranges[at..] {
+            let holes = (*lo..=*hi).filter(|b| !set.contains(*b)).count();
+            if holes <= 4 && (hi - lo) as usize + 1 >= 32 && best.is_none_or(|(l, h)| hi - lo > h - l) {
+                best = Some((*lo, *hi));
+            }
+        }
+    }
+    best.map(|(lo, hi)| {
+        let holes = (lo..=hi).filter(|b| !set.contains(*b)).collect();
+        (lo, hi, holes)
+    })
+}
+
 /// The words a way reads.
 fn words_of(search: &Search<'_>) -> Vec<u64> {
-    match *search {
+    match search {
         Search::Needles { needles, n, below, .. } => {
-            std::iter::once(LO).chain(needles[..n].iter().map(|needle| *needle as u64 * LO)).chain((below > 0).then_some(below as u64 * LO)).collect()
+            std::iter::once(LO).chain(needles[..*n].iter().map(|needle| *needle as u64 * LO)).chain((*below > 0).then_some(*below as u64 * LO)).collect()
         }
-        Search::Range { lo, hi } if hi < 0x80 => vec![lo as u64 * LO, (0x7F - hi) as u64 * LO],
+        Search::Range { lo, hi } if *hi < 0x80 => vec![*lo as u64 * LO, (0x7F - *hi) as u64 * LO],
+        Search::Class(set) => match span_of_class(set) {
+            Some((lo, hi, holes)) => {
+                let mut words = vec![LO, lo as u64 * LO, (0x7F - hi) as u64 * LO];
+                for h in holes {
+                    words.push(h as u64 * LO);
+                }
+                words
+            }
+            None => Vec::new(),
+        },
         _ => Vec::new(),
     }
 }
@@ -377,6 +408,23 @@ impl<'a> Gen<'a, '_> {
     fn word(&mut self, at: Value) -> Value {
         let addr = self.b.ins().iadd(self.bytes, at);
         self.b.ins().load(types::I64, self.flags, addr, 0)
+    }
+
+    /// Extracts the byte at bit position `bit` (a multiple of 8 from `ctz`)
+    /// directly from the already-loaded 8-byte word `w`, avoiding a memory reload.
+    fn byte_from_word(&mut self, w: Value, bit: Value, at: Value) -> Value {
+        #[cfg(target_endian = "little")]
+        {
+            let _ = at;
+            let shift = self.b.ins().band_imm_u(bit, 0x38);
+            let shifted = self.b.ins().ushr(w, shift);
+            self.b.ins().band_imm_u(shifted, 0xFF)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let _ = (w, bit);
+            self.byte(at)
+        }
     }
 
     fn konst(&mut self, word: u64) -> Value {
@@ -428,15 +476,22 @@ impl<'a> Gen<'a, '_> {
             }
             self.b.ins().jump(most.block, &Self::args(most, c));
         } else {
-            let calls: Vec<_> = (0..256)
+            let min_b = (0..256).find(|&b| care[b] && to[b] != most).unwrap_or(0);
+            let max_b = (0..256).rfind(|&b| care[b] && to[b] != most).unwrap_or(min_b);
+            let calls: Vec<_> = (min_b..=max_b)
                 .map(|byte| {
                     let t = if care[byte] { to[byte] } else { most };
                     self.b.func.dfg.block_call(t.block, &Self::args(t, c))
                 })
                 .collect();
-            let default = self.b.func.dfg.block_call(self.broken, &[]);
+            let default = self.b.func.dfg.block_call(most.block, &Self::args(most, c));
             let table = self.b.create_jump_table(JumpTableData::new(default, &calls));
-            let index = self.b.ins().ireduce(types::I32, c);
+            let shifted = if min_b == 0 {
+                c
+            } else {
+                self.b.ins().iadd_imm_s(c, -(min_b as i64))
+            };
+            let index = self.b.ins().ireduce(types::I32, shifted);
             self.b.ins().br_table(index, table);
         }
     }
@@ -533,7 +588,7 @@ impl<'a> Gen<'a, '_> {
         let off = self.b.ins().ushr_imm_u(bit, 3);
         let at = self.b.ins().iadd(at, off);
         self.b.def_var(self.i, at);
-        let c = self.byte(at);
+        let c = self.byte_from_word(w, bit, at);
         self.b.ins().jump(self.modes[m].disp, &[BlockArg::Value(c)]);
 
         self.b.switch_to_block(tail);
@@ -653,8 +708,12 @@ impl<'a> Gen<'a, '_> {
             Transition::Pop => {
                 let sp = self.b.ins().iadd_imm_s(sp, -1);
                 self.b.def_var(self.sp, sp);
-                self.b.ins().jump(self.resume, &[]);
-                return;
+                if let Some(caller) = self.pop_target[m] {
+                    caller
+                } else {
+                    self.b.ins().jump(self.resume, &[]);
+                    return;
+                }
             }
         };
         match (c, self.threaded) {
@@ -693,7 +752,7 @@ impl<'a> Gen<'a, '_> {
             let off = g.b.ins().ushr_imm_u(bit, 3);
             let at = g.b.ins().iadd(at, off);
             g.b.def_var(g.i, at);
-            let c = g.byte(at);
+            let c = g.byte_from_word(w, bit, at);
             g.b.ins().jump(hit, &[BlockArg::Value(c)]);
             // The last bytes, one at a time.
             g.b.switch_to_block(tail);
@@ -808,11 +867,73 @@ impl<'a> Gen<'a, '_> {
                 let set = std::array::from_fn(|byte| (lo as usize..=hi as usize).contains(&byte));
                 self.by_table(&set, (tail, last, step), hit, miss);
             }
-            // A set of bytes: a byte at a time, by the table of those
-            // that keep the state.
+            // A set of bytes: SWAR-8 span when it holds a wide ASCII range
+            // with few holes (with exact table recheck for out-of-range bytes
+            // like `\t` or UTF-8), else byte-at-a-time by table.
             Search::Class(set) => {
-                let set = std::array::from_fn(|byte| set.contains(byte as u8));
-                self.by_table(&set, (tail, last, step), hit, miss);
+                let bools: [bool; 256] = std::array::from_fn(|byte| set.contains(byte as u8));
+                if let Some((lo, hi, holes)) = span_of_class(&set) {
+                    let table = self.pool.set(&bools);
+                    let table = self.b.ins().iadd_imm_s(self.tables, table as i64);
+                    let check = self.b.create_block();
+                    self.b.ins().jump(words, &[]);
+                    self.b.switch_to_block(words);
+                    let at = self.b.use_var(self.i);
+                    let end = self.b.ins().iadd_imm_s(at, 8);
+                    let fits = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end, self.len);
+                    self.b.ins().brif(fits, word, &[], tail, &[]);
+                    self.b.switch_to_block(word);
+                    let w = self.word(at);
+                    let below = self.konst(lo as u64 * LO);
+                    let above = self.konst((0x7F - hi) as u64 * LO);
+                    let under = self.b.ins().isub(w, below);
+                    let over = self.b.ins().iadd(w, above);
+                    let mut all = self.b.ins().bor(under, over);
+                    all = self.b.ins().bor(all, w);
+                    let lo_w = self.konst(LO);
+                    for h in holes {
+                        let spread = self.konst(h as u64 * LO);
+                        let x = self.b.ins().bxor(w, spread);
+                        let less = self.b.ins().isub(x, lo_w);
+                        let zero = self.b.ins().band_not(less, x);
+                        all = self.b.ins().bor(all, zero);
+                    }
+                    let hi_mask = self.b.ins().iconst(types::I64, HI as i64);
+                    let marks = self.b.ins().band(all, hi_mask);
+                    self.b.def_var(self.i, end);
+                    self.b.ins().brif(marks, found, &[], words, &[]);
+
+                    self.b.switch_to_block(found);
+                    let bit = self.b.ins().ctz(marks);
+                    let off = self.b.ins().ushr_imm_u(bit, 3);
+                    let hit_at = self.b.ins().iadd(at, off);
+                    self.b.def_var(self.i, hit_at);
+                    let c = self.byte_from_word(w, bit, hit_at);
+                    let addr = self.b.ins().iadd(table, c);
+                    let stays = self.b.ins().load(types::I8, self.flags, addr, 0);
+                    self.b.ins().brif(stays, check, &[], hit, &[BlockArg::Value(c)]);
+
+                    self.b.switch_to_block(check);
+                    let next = self.b.ins().iadd_imm_s(hit_at, 1);
+                    self.b.def_var(self.i, next);
+                    self.b.ins().jump(words, &[]);
+
+                    self.b.switch_to_block(tail);
+                    let at = self.b.use_var(self.i);
+                    let more = self.b.ins().icmp(IntCC::UnsignedLessThan, at, self.len);
+                    self.b.ins().brif(more, last, &[], miss, &[]);
+                    self.b.switch_to_block(last);
+                    let c = self.byte(at);
+                    let addr = self.b.ins().iadd(table, c);
+                    let stays = self.b.ins().load(types::I8, self.flags, addr, 0);
+                    self.b.ins().brif(stays, step, &[], hit, &[BlockArg::Value(c)]);
+                    self.b.switch_to_block(step);
+                    let next = self.b.ins().iadd_imm_s(at, 1);
+                    self.b.def_var(self.i, next);
+                    self.b.ins().jump(tail, &[]);
+                } else {
+                    self.by_table(&bools, (tail, last, step), hit, miss);
+                }
             }
         }
     }
@@ -1197,11 +1318,63 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
                 }
             })
             .collect();
+        let any_ignored = ignored.iter().any(|&b| b);
+        let mode_range = |src: usize| {
+            let start = ir.mode(src).first_kind();
+            let end = if src + 1 < ir.modes() {
+                ir.mode(src + 1).first_kind()
+            } else {
+                ir.kinds()
+            };
+            start..end
+        };
+        let mut return_modes: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); ir.modes()];
+        if ir.modes() > 0 {
+            return_modes[0].insert(usize::MAX);
+        }
+        for src in 0..ir.modes() {
+            for flat in mode_range(src) {
+                if let Transition::Push(dst) = ir.then(flat) {
+                    return_modes[dst].insert(src);
+                }
+            }
+        }
+        if ir.modes() > 1 {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for src in 0..ir.modes() {
+                    let callers: Vec<usize> = return_modes[src].iter().copied().collect();
+                    for flat in mode_range(src) {
+                        if let Transition::Goto(dst) = ir.then(flat) {
+                            for &c in &callers {
+                                if return_modes[dst].insert(c) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let pop_target: Vec<Option<usize>> = return_modes
+            .iter()
+            .map(|set| {
+                if set.len() == 1 {
+                    let only = *set.iter().next().unwrap();
+                    (only != usize::MAX).then_some(only)
+                } else {
+                    None
+                }
+            })
+            .collect();
         let mut g = Gen {
             b,
             ir,
             ignored,
+            any_ignored,
             threaded: ir.kinds() <= THREADED,
+            pop_target,
             pool,
             held,
             flags,
@@ -1261,9 +1434,17 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
         // token it did not finish.
         for (block, code, at) in [(done, DONE, i), (full, FULL, start), (stack_full, STACK_FULL, start), (refused, REFUSED, start), (popped, POPPED, start), (broken, BROKEN, start), (far, FAR, start)] {
             g.b.switch_to_block(block);
-            for (field, var) in [(POS, at), (COUNT, count_var), (SP, sp_var), (IGN_END, ign_end_var)] {
+            for (field, var) in [(POS, at), (COUNT, count_var)] {
                 let value = g.b.use_var(var);
                 g.b.ins().store(flags, value, frame, field);
+            }
+            if ir.modes() > 1 {
+                let value = g.b.use_var(sp_var);
+                g.b.ins().store(flags, value, frame, SP);
+            }
+            if g.any_ignored {
+                let value = g.b.use_var(ign_end_var);
+                g.b.ins().store(flags, value, frame, IGN_END);
             }
             let code = g.b.ins().iconst(types::I64, code);
             g.b.ins().return_(&[code]);

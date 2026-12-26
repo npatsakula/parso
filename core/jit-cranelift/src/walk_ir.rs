@@ -95,6 +95,111 @@ struct CompiledWalkIr {
 impl CompiledWalk for CompiledWalkIr {
     fn walk(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), usize> {
         let from = tape.len();
+        if !self.checked {
+            const INLINE_STACK: usize = 256;
+            const INLINE_REGS: usize = 32;
+            let mut stack_buf = [0u32; INLINE_STACK];
+            let mut heap_stack: Vec<u32> = Vec::new();
+            let mut stack_on_heap = false;
+            let mut stack_room = INLINE_STACK;
+            let mut regs_buf = [0u64; INLINE_REGS];
+            let mut heap_regs: Vec<u64> = if self.saved_regs > INLINE_REGS {
+                vec![0u64; self.saved_regs]
+            } else {
+                Vec::new()
+            };
+            let need_tape = kinds.len().saturating_mul(2).max(64);
+            if tape.capacity() - from < need_tape {
+                tape.reserve(need_tape);
+            }
+            let mut tape_room = tape.capacity() - from;
+            let mut pos = 0usize;
+            let mut sp = 0usize;
+            let mut tp = 0usize;
+            let mut resume = 0usize;
+            loop {
+                let written = tp;
+                let stack_ptr = if stack_on_heap {
+                    heap_stack.as_mut_ptr()
+                } else {
+                    stack_buf.as_mut_ptr()
+                };
+                let regs_ptr = if self.saved_regs > INLINE_REGS {
+                    heap_regs.as_mut_ptr()
+                } else {
+                    regs_buf.as_mut_ptr()
+                };
+                // SAFETY: `tape.capacity() - from >= tape_room` and `tape` is unaliased.
+                let tape_at = unsafe { tape.as_mut_ptr().add(from) };
+                let mut frame = WalkFrame {
+                    kinds: kinds.as_ptr(),
+                    count: kinds.len(),
+                    stack: stack_ptr,
+                    stack_room,
+                    tape: tape_at,
+                    tape_room,
+                    pos,
+                    sp,
+                    tp,
+                    need: 0,
+                    resume,
+                    regs: regs_ptr,
+                };
+                // SAFETY: `self._memory` keeps `self.code` alive and executable for
+                // the entire call. The generated function is a pure leaf whose
+                // every read and write is explicitly bounds-checked against
+                // `count`, `stack_room`, and `tape_room`, and `regs` holds at
+                // least `self.saved_regs` words.
+                let code = unsafe { (self.code)(&mut frame) };
+                assert!(code != BROKEN, "the compiled structured walk hit an internal invariant failure");
+                assert!(
+                    frame.tp >= written
+                        && frame.tp <= tape_room
+                        && frame.sp <= stack_room
+                        && frame.pos <= kinds.len(),
+                    "the compiled structured walk returned out-of-range cursors"
+                );
+                // SAFETY: `frame.tp` reductions were written within `tape_room`
+                // starting at `from`.
+                unsafe {
+                    tape.set_len(from + frame.tp);
+                }
+                match code {
+                    STACK_FULL => {
+                        pos = frame.pos;
+                        sp = frame.sp;
+                        tp = frame.tp;
+                        resume = frame.resume;
+                        assert!(resume != 0, "STACK_FULL without resume point");
+                        let need = sp.checked_add(frame.need.max(1)).expect("stack size overflow");
+                        let new_room = stack_room.saturating_mul(2).max(need);
+                        if !stack_on_heap {
+                            heap_stack = Vec::with_capacity(new_room);
+                            heap_stack.extend_from_slice(&stack_buf[..sp]);
+                            heap_stack.resize(new_room, 0);
+                            stack_on_heap = true;
+                        } else {
+                            heap_stack.resize(new_room, 0);
+                        }
+                        stack_room = new_room;
+                    }
+                    TAPE_FULL => {
+                        pos = frame.pos;
+                        sp = frame.sp;
+                        tp = frame.tp;
+                        resume = frame.resume;
+                        assert!(resume != 0, "TAPE_FULL without resume point");
+                        let need = tp.checked_add(frame.need.max(1)).expect("tape size overflow");
+                        let new_room = tape_room.saturating_mul(2).max(need);
+                        tape.reserve(new_room.saturating_sub(tp));
+                        tape_room = tape.capacity() - from;
+                    }
+                    DONE => return Ok(()),
+                    REFUSED => return Err(frame.pos),
+                    other => panic!("unexpected return code {other} from compiled structured walk"),
+                }
+            }
+        }
         let guard = Guard::of(self.checked);
         let canary = Reduction { rule: RuleId(CANARY as u16), end: CANARY };
         let mut stack_room = if self.checked {
@@ -546,6 +651,7 @@ impl EmitCx<'_> {
         b.ins().jump(done_blk, &[]);
 
         b.switch_to_block(eof_blk);
+        b.set_cold_block(eof_blk);
         let end_v = b.ins().iconst(types::I64, self.end_kind);
         b.def_var(self.la, end_v);
         b.ins().jump(done_blk, &[]);
@@ -842,6 +948,7 @@ impl EmitCx<'_> {
         b.ins().jump(join_blk, &[BlockArg::Value(hit)]);
 
         b.switch_to_block(eof_blk);
+        b.set_cold_block(eof_blk);
         let is_eof = b.ins().icmp_imm_u(IntCC::Equal, la, self.end_kind);
         let eof_word = mask_vals[self.eof_kind / 64];
         let eof_bit = b.ins().ushr_imm_u(eof_word, (self.eof_kind % 64) as i64);
