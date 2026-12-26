@@ -118,14 +118,42 @@ pub fn expand(input: TokenStream) -> TokenStream {
         }
     }
 
-    fn val_expr(ty: &syn::Type) -> TokenStream2 {
+    fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
+        // &'i str: the zero-copy borrow — clean content borrows the
+        // input, escapes are an honest error.
+        if let syn::Type::Reference(r) = ty
+            && matches!(&*r.elem, syn::Type::Path(pp)
+                if pp.path.segments.last().is_some_and(|s| s.ident == "str"))
+        {
+            return quote! {{
+                if cur.kind_at(p) != 0 {
+                    return ::core::result::Result::Err(
+                        cur.value_err(p, "expected a string"),
+                    );
+                }
+                let (vs, ve) = cur.pair_at(p);
+                p += 1;
+                if cur.text_range(vs, ve).as_bytes()
+                    .contains(&b'\\')
+                {
+                    return ::core::result::Result::Err(
+                        cur.value_err(
+                            p - 1,
+                            "string contains escapes and cannot borrow \
+                             — use Cow or String",
+                        ),
+                    );
+                }
+                cur.borrow_range(vs + 1, ve - 1)
+            }};
+        }
         let path = match ty {
             syn::Type::Path(p) => p.clone(),
             _ => {
                 // custom type: sync to the driver and delegate
                 return quote! {{
                     cur.set_pos(p);
-                    let val = <#ty as ::parso_json::ReadJson>::read(cur)?;
+                    let val = <#ty as ::parso_json::ReadJson<#life>>::read(cur)?;
                     p = cur.pos();
                     val
                 }};
@@ -191,7 +219,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
             }},
             "Option" => {
                 let inner = generic_arg(&seg);
-                let inner_expr = val_expr(inner);
+                let inner_expr = val_expr(life, inner);
                 quote! {{
                     if cur.kind_at(p) == 10 {
                         p += 1;
@@ -201,9 +229,37 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     }
                 }}
             }
+            "Cow" => quote! {{
+                if cur.kind_at(p) != 0 {
+                    return ::core::result::Result::Err(
+                        cur.value_err(p, "expected a string"),
+                    );
+                }
+                let (vs, ve) = cur.pair_at(p);
+                p += 1;
+                if cur.text_range(vs, ve).as_bytes()
+                    .contains(&b'\\')
+                {
+                    // borrow_range, not text_range: the escaped branch
+                    // must produce Cow<'i, str> (text_range's elided
+                    // &self borrow would tie the Cow to the cursor)
+                    match ::parso_json::unescape_value(
+                        cur.borrow_range(vs + 1, ve - 1),
+                    ) {
+                        ::core::result::Result::Ok(d) => d,
+                        ::core::result::Result::Err(e) => {
+                            return ::core::result::Result::Err(e)
+                        }
+                    }
+                } else {
+                    ::std::borrow::Cow::Borrowed(
+                        cur.borrow_range(vs + 1, ve - 1),
+                    )
+                }
+            }},
             "Vec" => {
                 let inner = generic_arg(&seg);
-                let elem = val_expr(inner);
+                let elem = val_expr(life, inner);
                 quote! {{
                     if cur.kind_at(p) != 4 {
                         return ::core::result::Result::Err(
@@ -236,12 +292,52 @@ pub fn expand(input: TokenStream) -> TokenStream {
             }
             _ => quote! {{
                 cur.set_pos(p);
-                let val = <#ty as ::parso_json::ReadJson>::read(cur)?;
+                let val = <#ty as ::parso_json::ReadJson<#life>>::read(cur)?;
                 p = cur.pos();
                 val
             }},
         }
     }
+
+    // The trait lifetime: the struct's own lifetime when it has
+    // exactly one (struct Book<'i> { name: &'i str }), a fresh 'i
+    // otherwise. Other params echo alongside.
+    let trait_life = match input
+        .generics
+        .lifetimes()
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [only] => only.lifetime.clone(),
+        _ => syn::Lifetime::new("'i", proc_macro2::Span::call_site()),
+    };
+    let mut generic_params = quote! { #trait_life };
+    for param in &input.generics.params {
+        let p = match param {
+            // lifetimes: the single-lifetime case is trait_life
+            // itself (echoing it again duplicates the param); more
+            // than one lifetime is unsupported v1
+            syn::GenericParam::Lifetime(_) => {
+                continue;
+            }
+            syn::GenericParam::Type(t) => {
+                let id = &t.ident;
+                let bounds = &t.bounds;
+                if bounds.is_empty() {
+                    quote! { #id }
+                } else {
+                    quote! { #id: #bounds }
+                }
+            }
+            syn::GenericParam::Const(c) => {
+                let id = &c.ident;
+                let ty = &c.ty;
+                quote! { const #id: #ty }
+            }
+        };
+        generic_params.extend(quote! { , #p });
+    }
+    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
 
     // ---- the fast arms ---------------------------------------------
 
@@ -250,7 +346,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
     for f in &fs {
         let acc = &f.ident;
         let n = &f.json_name;
-        let expr = val_expr(&f.ty);
+        let expr = val_expr(&trait_life, &f.ty);
         let bytes = n.as_bytes();
         let first = bytes[0];
         // u32: the key-signature arithmetic is over token offsets
@@ -358,12 +454,14 @@ pub fn expand(input: TokenStream) -> TokenStream {
         name.to_string().to_lowercase(),
     );
 
+
     let expanded = quote! {
         const _: () = {
-            impl ::parso_json::ReadJson for #name {
-                fn read<S: ::parso_json::JsonSource>(
-                    cur: &mut ::parso_json::JsonTyped<S>,
-                ) -> ::core::result::Result<#name, ::parso_json::Error> {
+            impl<#generic_params> ::parso_json::ReadJson<#trait_life>
+            for #name #ty_generics #where_clause {
+                fn read<S: ::parso_json::JsonSource<#trait_life>>(
+                    cur: &mut ::parso_json::JsonTyped<#trait_life, S>,
+                ) -> ::core::result::Result<#name #ty_generics, ::parso_json::Error> {
                     // The fast path: the walk IS this code — index
                     // arithmetic over the source's token array.
                     let mut p = cur.pos();
@@ -432,9 +530,9 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 }
             }
 
-            fn #slow_fn<S: ::parso_json::JsonSource>(
-                cur: &mut ::parso_json::JsonTyped<S>,
-            ) -> ::core::result::Result<#name, ::parso_json::Error> {
+            fn #slow_fn<#generic_params, S: ::parso_json::JsonSource<#trait_life>>(
+                cur: &mut ::parso_json::JsonTyped<#trait_life, S>,
+            ) -> ::core::result::Result<#name #ty_generics, ::parso_json::Error> {
                 // The exotic-key twin: escaped key spellings decode and
                 // dispatch through the driver — cold by construction.
                 #( #acc_decls )*

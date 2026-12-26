@@ -270,9 +270,11 @@ fn bench_json(c: &mut Criterion) {
         b.iter(|| parso_json::read_entries(black_box(&big)).unwrap())
     });
     // The native typed tier (docs/readjson.md): the same shape, no
-    // serde visitors anywhere in the read path.
+    // serde visitors anywhere in the read path. The cow variant is
+    // the borrowing tier — clean strings are slices of the input.
     {
         use parso_json::ReadJson;
+        use std::borrow::Cow;
         #[derive(ReadJson)]
         #[allow(non_camel_case_types, dead_code)]
         struct NativeEntry {
@@ -282,9 +284,25 @@ fn bench_json(c: &mut Criterion) {
             active: bool,
             score: f64,
         }
+        #[derive(ReadJson)]
+        #[allow(dead_code)]
+        struct NativeCow<'i> {
+            id: u64,
+            name: Cow<'i, str>,
+            tags: Vec<Cow<'i, str>>,
+            active: bool,
+            score: f64,
+        }
         g.bench_function("parso-native", |b| {
             b.iter(|| {
                 parso_json::read::<Vec<NativeEntry>>(black_box(&big))
+                    .unwrap()
+                    .len()
+            })
+        });
+        g.bench_function("parso-native-cow", |b| {
+            b.iter(|| {
+                parso_json::read::<Vec<NativeCow>>(black_box(&big))
                     .unwrap()
                     .len()
             })

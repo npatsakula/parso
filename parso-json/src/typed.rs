@@ -26,15 +26,20 @@ use std::borrow::Cow;
 pub const EOF_KIND: u8 = 11;
 
 /// One value at a time, and — for the derived lowering — everything
-/// the generated walk needs to be the parser.
-pub trait JsonSource {
+/// the generated walk needs to be the parser. `'i` is the INPUT
+/// lifetime: borrowing reads (`&'i str`, `Cow<'i, str>`) are sound
+/// exactly as long as the source's input — the residency contract,
+/// encoded in the types. The streaming driver's window gives a
+/// shorter `'i`, and a borrowing struct simply will not compile held
+/// across refills.
+pub trait JsonSource<'i> {
     fn next_token(&mut self) -> Result<Option<Spanned>, Error>;
     fn offset(&self) -> usize;
     fn text(&self, span: Spanned) -> &str;
     /// The raw protocol the lowering targets.
     fn pairs(&self) -> &[(u32, u32)];
     fn kinds(&self) -> &[u8];
-    fn input(&self) -> &str;
+    fn input(&self) -> &'i str;
     fn index(&self) -> usize;
     fn set_index(&mut self, i: usize);
     /// The path at `at`, reconstructed by walking the spans up to it
@@ -66,7 +71,7 @@ impl<'a> StructuralSource<'a> {
     }
 }
 
-impl JsonSource for StructuralSource<'_> {
+impl<'i, 'a: 'i> JsonSource<'i> for StructuralSource<'a> {
     #[inline]
     fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
         match self.spans.get(self.i) {
@@ -101,7 +106,7 @@ impl JsonSource for StructuralSource<'_> {
         &self.kinds
     }
     #[inline]
-    fn input(&self) -> &str {
+    fn input(&self) -> &'i str {
         self.input
     }
     #[inline]
@@ -200,7 +205,7 @@ impl<'a> BatchSource<'a> {
     }
 }
 
-impl JsonSource for BatchSource<'_> {
+impl<'i, 'a: 'i> JsonSource<'i> for BatchSource<'a> {
     fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
         match self.pairs.get(self.i) {
             Some(&(s, e)) => {
@@ -227,7 +232,7 @@ impl JsonSource for BatchSource<'_> {
     fn kinds(&self) -> &[u8] {
         &self.kinds
     }
-    fn input(&self) -> &str {
+    fn input(&self) -> &'i str {
         self.input
     }
     fn index(&self) -> usize {
@@ -246,8 +251,14 @@ impl JsonSource for BatchSource<'_> {
 
 /// A type that reads itself from one value position — hand readers
 /// use the driver machinery; the derive generates the walk itself.
-pub trait ReadJson: Sized {
-    fn read<S: JsonSource>(cur: &mut JsonTyped<S>) -> Result<Self, Error>;
+/// `'i` is the input lifetime: fields of `&'i str` / `Cow<'i, str>`
+/// borrow from the source's input (zero copy when the content is
+/// clean; escaped content owns through `Cow`, and `&'i str` rejects
+/// it — the xml tier lesson, one grammar over).
+pub trait ReadJson<'i>: Sized {
+    fn read<S: JsonSource<'i>>(
+        cur: &mut JsonTyped<'i, S>,
+    ) -> Result<Self, Error>;
 }
 
 // ---------------------------------------------------------------------
@@ -269,16 +280,25 @@ pub(crate) const K_NULL: usize = 10;
 /// ERROR index — the driver never mutates the source for errors (all
 /// error construction is `&self`; the index used for the path is the
 /// one passed in).
-pub struct JsonTyped<S> {
+pub struct JsonTyped<'i, S: JsonSource<'i>> {
     src: S,
     pending: Option<Spanned>,
     depth: u32,
     max_depth: u32,
+    /// The input-lifetime marker (borrowing reads flow through
+    /// `borrow_range`/`text_at`, both returning `&'i str`).
+    _marker: std::marker::PhantomData<&'i ()>,
 }
 
-impl<S: JsonSource> JsonTyped<S> {
+impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     pub fn new(src: S) -> Self {
-        JsonTyped { src, pending: None, depth: 0, max_depth: 128 }
+        JsonTyped {
+            src,
+            pending: None,
+            depth: 0,
+            max_depth: 128,
+            _marker: std::marker::PhantomData,
+        }
     }
 
     pub fn with_max_depth(mut self, max: u32) -> Self {
@@ -383,6 +403,19 @@ impl<S: JsonSource> JsonTyped<S> {
     #[inline]
     pub fn byte_at(&self, s: u32) -> u8 {
         self.src.input().as_bytes()[s as usize]
+    }
+
+    /// A range of the input, borrowed for `'i` — the zero-copy reads.
+    #[inline]
+    pub fn borrow_range(&self, s: u32, e: u32) -> &'i str {
+        &self.src.input()[s as usize..e as usize]
+    }
+
+    /// A token's text, borrowed for `'i` (the driver tier's borrowing
+    /// channel).
+    #[inline]
+    pub fn text_at(&self, span: Spanned) -> &'i str {
+        &self.src.input()[span.start..span.start + span.len]
     }
 
     /// Container depth bookkeeping for generated loops (a driver call
@@ -585,7 +618,7 @@ impl<S: JsonSource> JsonTyped<S> {
         }
     }
 
-    pub fn value<T: ReadJson>(&mut self) -> Result<T, Error> {
+    pub fn value<T: ReadJson<'i>>(&mut self) -> Result<T, Error> {
         T::read(self)
     }
 
@@ -675,8 +708,8 @@ pub fn unescape_value(raw: &str) -> Result<Cow<'_, str>, Error> {
 
 macro_rules! number_via_parse {
     ($($t:ty),*) => {$(
-        impl ReadJson for $t {
-            fn read<S: JsonSource>(cur: &mut JsonTyped<S>) -> Result<Self, Error> {
+        impl<'i> ReadJson<'i> for $t {
+            fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
                 let t = cur.pull_value()?;
                 if t.kind != K_NUMBER {
                     let found = cur.span_text(t);
@@ -702,8 +735,8 @@ macro_rules! number_via_parse {
 }
 number_via_parse!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
 
-impl ReadJson for f64 {
-    fn read<S: JsonSource>(cur: &mut JsonTyped<S>) -> Result<Self, Error> {
+impl<'i> ReadJson<'i> for f64 {
+    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if t.kind != K_NUMBER {
             let found = cur.span_text(t);
@@ -723,8 +756,8 @@ impl ReadJson for f64 {
     }
 }
 
-impl ReadJson for bool {
-    fn read<S: JsonSource>(cur: &mut JsonTyped<S>) -> Result<Self, Error> {
+impl<'i> ReadJson<'i> for bool {
+    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         match t.kind {
             K_TRUE => Ok(true),
@@ -734,8 +767,8 @@ impl ReadJson for bool {
     }
 }
 
-impl ReadJson for String {
-    fn read<S: JsonSource>(cur: &mut JsonTyped<S>) -> Result<Self, Error> {
+impl<'i> ReadJson<'i> for String {
+    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if t.kind != K_STRING {
             let found = cur.span_text(t);
@@ -756,8 +789,8 @@ impl ReadJson for String {
 
 /// `null` reads `None` at value positions (inside arrays); object
 /// fields are absent-tolerant and null-rejecting through the derive.
-impl<T: ReadJson> ReadJson for Option<T> {
-    fn read<S: JsonSource>(cur: &mut JsonTyped<S>) -> Result<Self, Error> {
+impl<'i, T: ReadJson<'i>> ReadJson<'i> for Option<T> {
+    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
         if cur.peek_kind()?.0 == K_NULL {
             cur.consume_peeked();
             return Ok(None);
@@ -767,8 +800,8 @@ impl<T: ReadJson> ReadJson for Option<T> {
 }
 
 /// Repeated elements.
-impl<T: ReadJson> ReadJson for Vec<T> {
-    fn read<S: JsonSource>(cur: &mut JsonTyped<S>) -> Result<Self, Error> {
+impl<'i, T: ReadJson<'i>> ReadJson<'i> for Vec<T> {
+    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
         if !cur.begin_array()? {
             return Ok(Vec::new());
         }
@@ -782,8 +815,57 @@ impl<T: ReadJson> ReadJson for Vec<T> {
     }
 }
 
+/// `&'i str`: the zero-copy read — borrowed when the content is
+/// clean, an honest error when it carries escapes (decoded escapes
+/// cannot borrow; `Cow` owns exactly those).
+impl<'i> ReadJson<'i> for &'i str {
+    fn read<S: JsonSource<'i>>(
+        cur: &mut JsonTyped<'i, S>,
+    ) -> Result<Self, Error> {
+        let t = cur.pull_value()?;
+        if t.kind != K_STRING {
+            let found = cur.span_text(t);
+            let msg = format!(
+                "expected a string, found `{}`",
+                found.escape_debug()
+            );
+            return Err(cur.error_here(msg));
+        }
+        let raw = cur.text_at(t);
+        if raw.as_bytes().contains(&b'\\') {
+            return Err(cur.error_here(
+                "string contains escapes and cannot borrow — use Cow or String",
+            ));
+        }
+        Ok(&raw[1..raw.len() - 1])
+    }
+}
+
+/// `Cow<'i, str>`: borrows when clean, owns exactly the escapes —
+/// tier-two borrowing, json's spelling of the xml lesson.
+impl<'i> ReadJson<'i> for Cow<'i, str> {
+    fn read<S: JsonSource<'i>>(
+        cur: &mut JsonTyped<'i, S>,
+    ) -> Result<Self, Error> {
+        let t = cur.pull_value()?;
+        if t.kind != K_STRING {
+            let found = cur.span_text(t);
+            let msg = format!(
+                "expected a string, found `{}`",
+                found.escape_debug()
+            );
+            return Err(cur.error_here(msg));
+        }
+        let raw = cur.text_at(t);
+        if !raw.as_bytes().contains(&b'\\') {
+            return Ok(Cow::Borrowed(&raw[1..raw.len() - 1]));
+        }
+        Ok(crate::unescape(&raw[1..raw.len() - 1])?)
+    }
+}
+
 /// Reads one json value of `T` and requires the input to end there.
-pub fn read<T: ReadJson>(input: &str) -> Result<T, Error> {
+pub fn read<'i, T: ReadJson<'i>>(input: &'i str) -> Result<T, Error> {
     let mut cur = JsonTyped::new(StructuralSource::new(input)?);
     let v = cur.value::<T>()?;
     if let Some(t) = cur.next_token()? {

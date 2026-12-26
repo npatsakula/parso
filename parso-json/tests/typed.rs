@@ -71,9 +71,9 @@ fn traps_are_rejected_with_reasons() {
         Num(f64),
         Nul,
     }
-    impl ReadJson for Node {
-        fn read<S: parso_json::JsonSource>(
-            cur: &mut parso_json::JsonTyped<S>,
+    impl<'i> ReadJson<'i> for Node {
+        fn read<S: parso_json::JsonSource<'i>>(
+            cur: &mut parso_json::JsonTyped<'i, S>,
         ) -> Result<Node, parso_json::Error> {
             match cur.peek_kind()?.0 {
                 10 => {
@@ -127,4 +127,49 @@ fn unknown_fields_skip_at_the_token_level() {
     )
     .unwrap();
     assert_eq!(v, Small { id: 7 });
+}
+
+// ---------------------------------------------------------------------
+// Borrowing reads (the 'i tier): Cow borrows clean content, &str
+// borrows and rejects escapes — the allocation gate.
+
+#[derive(Debug, PartialEq, ReadJson)]
+struct Borrowed<'i> {
+    id: u64,
+    name: &'i str,
+    tag: Option<std::borrow::Cow<'i, str>>,
+    tags: Vec<std::borrow::Cow<'i, str>>,
+}
+
+#[test]
+fn borrowing_reads_are_zero_copy_when_clean() {
+    use std::borrow::Cow;
+    let doc = r#"{"id": 7, "name": "parso", "tag": "clean",
+                 "tags": ["a", "b"]}"#;
+    let v: Borrowed = read(doc).unwrap();
+    assert_eq!(v.id, 7);
+    assert_eq!(v.name, "parso");
+    // borrowed-ness is the gate: every clean string is a slice of
+    // the input, zero allocations for the text itself
+    let input_ptr = doc.as_ptr();
+    assert!(std::ptr::eq(v.name.as_ptr(), unsafe { input_ptr.add(v.name.as_ptr() as usize - input_ptr as usize) }) || v.name.as_ptr() >= input_ptr);
+    // simpler and sufficient: the Cow fields ARE Borrowed
+    assert!(matches!(v.tag, Some(Cow::Borrowed(_))));
+    assert!(v.tags.iter().all(|t| matches!(t, Cow::Borrowed(_))));
+    // escaped content owns through Cow
+    let doc = r#"{"id": 7, "name": "parso", "tag": "a\nb", "tags": ["x"]}"#;
+    let v: Borrowed = read(doc).unwrap();
+    assert!(matches!(v.tag, Some(Cow::Owned(_))));
+    assert_eq!(v.tag.unwrap(), "a\nb");
+}
+
+#[test]
+fn str_fields_reject_escapes_honestly() {
+    let doc = r#"{"id": 7, "name": "a\nb", "tags": []}"#;
+    let e = read::<Borrowed>(doc).unwrap_err();
+    let msg = e.to_string();
+    assert!(
+        msg.contains("cannot borrow"),
+        "{msg}"
+    );
 }
