@@ -130,7 +130,11 @@ the IR's tables, for tests; the macro's own budget is 256, which every
 lexer of the repository is within. A lexer whose whitespace is no set
 of bytes, or with a mode past the cap of merged states, has no such
 code and is lexed by `IR` (BENCHMARKS.md, "The emitted scanners are
-printed from the IR").
+printed from the IR"). A counted byte lexer's headers are an IR too,
+`CountedLexer::headers_ir`, whose whitespace is none: printed the same
+way where a first byte doesn't settle a header, but for a prefix code
+with no way in it, which is walked by a table a byte made of the same
+automaton (docs/counted.md).
 
 It walks the grammar's tables by `parso_core::ir_walk::ParseIr`: a cell
 says a whole step, and a rule of one symbol that a state is left by

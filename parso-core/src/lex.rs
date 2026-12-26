@@ -352,11 +352,6 @@ pub fn escape_error(spec: &EscapeSpec, bytes: &[u8], offset: usize, j: usize) ->
 /// [`Probe`](crate::re::Probe); re-exported here for convenience.
 pub use crate::re::Probe;
 
-/// The merged-tables expected-set computation (see
-/// [`crate::bytes`]'s private module for why it lives there);
-/// re-exported because the emitted scanners call it through `lex`.
-pub use crate::bytes::stuck_error;
-
 /// A token as a span into the caller's input, zero-copy: `kind` is the
 /// token-regex index, `start`/`len` are in symbols from the start of
 /// input.

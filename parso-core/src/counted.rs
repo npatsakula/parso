@@ -515,39 +515,21 @@ impl CountedLexer {
         })
     }
 
-    /// The headers as one automaton, the tables `lexer!` writes out
-    /// where a first byte doesn't settle a header; what it accepts by
-    /// is the form. `None` if it exceeds the state limit.
-    pub fn automaton(&self) -> Option<crate::lex::MergedAutomatonData> {
-        let headers = self.forms.iter().map(|form| form.header.clone()).collect();
-        Lexer::new_unchecked(0, Re::Empty, headers).compile_bytes()?.merged_automaton_data()
-    }
-
-    /// The top form's header as an automaton, as [`CountedLexer::automaton`].
-    pub fn top_automaton(&self) -> Option<crate::lex::MergedAutomatonData> {
-        let top = self.top.as_ref()?;
-        Lexer::new_unchecked(0, Re::Empty, vec![top.header.clone()]).compile_bytes()?.merged_automaton_data()
-    }
-
-    /// The headers as an IR, the form the kind: what `lexer!` writes out
-    /// as a constant where their automaton is past what it writes as
-    /// tables of its own, the tokens' automata apart where it is past
-    /// the cap of states. `None` if a header has no automaton.
+    /// The headers as an IR, the form the kind: what `lexer!` prints as
+    /// code where a first byte doesn't settle a header, and walks by its
+    /// tables, the tokens' automata apart, where it is past the cap of
+    /// states. `None` if a header has no automaton.
     ///
-    /// Headers abut and the IR is asked for one at a place,
-    /// [`crate::ir::LexIr::next_span_at`], which passes no whitespace:
-    /// the whitespace it is made with is the separator's stand-in and
-    /// is never skipped, an IR having none for whitespace that is no
-    /// byte at all.
+    /// Headers abut: the IR's whitespace is none.
     pub fn headers_ir(&self) -> Option<crate::ir::LexIr> {
         let headers = self.forms.iter().map(|form| form.header.clone()).collect();
-        crate::ir::LexIr::of_raw(&Lexer::new_unchecked(0, Re::Sym(0), headers)).ok()
+        crate::ir::LexIr::of_raw(&Lexer::new_unchecked(0, Re::Empty, headers)).ok()
     }
 
     /// The top form's header as an IR, as [`CountedLexer::headers_ir`].
     pub fn top_ir(&self) -> Option<crate::ir::LexIr> {
         let top = self.top.as_ref()?;
-        crate::ir::LexIr::of_raw(&Lexer::new_unchecked(0, Re::Sym(0), vec![top.header.clone()])).ok()
+        crate::ir::LexIr::of_raw(&Lexer::new_unchecked(0, Re::Empty, vec![top.header.clone()])).ok()
     }
 
     /// Kind and what follows, by form: the forms without their headers.

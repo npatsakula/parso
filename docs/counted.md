@@ -229,9 +229,9 @@ their own names, the rest payloads whose text is the token's bytes.
 `let name = [^0x00]* 0x00;` names a part of a header, as in a char lexer:
 a later line says `name` where it would say the expression. A header whose
 first byte doesn't settle its length, BSON's tag and then a name up to a
-zero byte, is found by the headers' automaton, a table load a byte, so
-write what follows a header of a known width as a count and not as bytes
-of the header: `0x01 name bytes(8)` is the name's walk and one step, where
+zero byte, is found by the headers' automaton printed as code, so write
+what follows a header of a known width as a count and not as bytes of the
+header: `0x01 name bytes(8)` is the name's run and one step, where
 `0x01 name any{8}` is eight states more. On BSON's documents of numbers
 that was half the scan (BENCHMARKS.md).
 
@@ -258,11 +258,17 @@ Two facts of a lexer, neither of a format:
   decides it by derivatives, and then the scanner is one table of 256 rows,
   kind, header length and what follows, emitted as a static: a token is one
   lookup. Where a first byte doesn't settle, `ab` beside `ac`, a name up to
-  its zero byte, a varint, the scanner is the headers' automaton, and
-  `lexer!` writes its tables out too: that scanner is a type of no size and
+  its zero byte, a varint, the scanner is the headers' IR,
+  `CountedLexer::headers_ir`: its automaton printed as code as a text
+  lexer's is, a state a block and a run its way (docs/runtime.md), or,
+  for headers that are a prefix code with no run in them, DER's and
+  protobuf's, walked by a table a byte made of it, which was measured the
+  faster on protobuf's documents; the IR a constant beside it for the
+  error: that scanner is a type of no size and
   nothing is built at run time. An automaton past the state limit, or
-  more than 255 forms, is the headers' IR, `counted::ByIr`, a constant
-  the interpreter walks: nothing is built there either. `lexer()`, the
+  more than 255 forms, is the same IR, `counted::ByIr`, walked by its
+  tables: nothing is built there either. The headers abut, so the IR's
+  whitespace is none. `lexer()`, the
   reference the scanner is held to, is built and checked on each call.
 - **Most tokens open nothing and fill at most their own container.**
   `Cursor::next_plain` takes those, an end already owed and an empty

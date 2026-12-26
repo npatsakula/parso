@@ -4039,3 +4039,42 @@ Tried and not kept: the kinds of a row's punctuation as an arm each with its con
 `FINALS_BY_TABLE` past any row, `twitter.json` 1.29 cycles a byte for 1.22; tokens
 gathered sixty-four at a time in arrays on the stack and appended, `twitter.json` `scan`
 3,000 MB/s for 3,200, every document slower.
+
+## The counted lexers' headers printed from their IR (2026-11-16, M4 Max, parso-plan-lab)
+
+A counted byte lexer's headers, where a first byte doesn't settle them, were found by
+their automaton's tables written out by `fallback_code`, the walk of the old emitter
+that no text lexer used any more, or by a table a byte where the headers are a prefix
+code with no run (`brisk`). Now they are an IR, `CountedLexer::headers_ir`, whose
+whitespace is none (an IR may have whitespace that is no byte at all, where it was
+made with the byte zero as a stand-in), printed by `ir_arms.rs` as a text lexer's
+scanner is, the IR baked as a constant inside the function for the error and the
+states past the budget; a prefix code with no way in it is walked by a table a byte
+made of the IR's automaton, as it was. Which tier each format is in: MessagePack and
+CBOR a table by first byte, as they were; DER and protobuf the table a byte; HTTP and
+BSON printed.
+
+The measure: the lab bins, instructions a byte the least of the passes and cycles on
+a performance core, base and printed. HTTP, whose lines are runs the IR passes by its
+ways where the old walk read a byte a load: `browser` `scan` 9.36 to 5.43 instructions
+and 5.52 to 0.94 cycles, `head` 7.25 to 2.20 cycles; `api` `scan` 5.21 to 1.78 cycles,
+`head` 7.99 to 4.15; `responses` `scan` 3.92 to 1.48, `head` 7.22 to 3.58; httparse
+2.60, 1.17 and 2.01 beside them. BSON, whose names up to their zero byte are a run of the
+IR's way where the old walk had its own run states: `ab.py 2aafd4b . --bin typed --docs
+bson`, `scan` +62% to +132% on the eleven documents, `walk` +58% to +126%, `typed` +29%
+to +48%, `dom` +13% to +32%, the `bson` crate's rows and the writers inside their spreads
+but `update-center.bson` `bson-dom` +6.1%, which nothing here touches.
+
+What it costs, the expansions in bytes: BSON's grammar 696,875 to 646,986, HTTP's
+219,223 to 124,479, DER's 234,809 to 199,193, protobuf's 686,335 to 605,929, the IR's
+tables being of `u16` where the old ones were of `u32`. `fallback_code`, 258 lines of
+parso-macros, is deleted, and `CountedLexer::automaton` and `top_automaton` with it;
+`lex::stuck_error` is no longer public, no emitted code calling it.
+
+Tried and not kept: DER's and protobuf's headers printed as code. DER's certificates
+`scan` 2.73 to 2.55 cycles, `walk` 3.06 to 2.69, `typed` 4.67 to 4.45, with more
+instructions, 13.08 to 15.38; but `ab.py 2aafd4b . --bin protobuf --column -1`:
+`events.pb` `typed` -2.6% past a spread of 2.2% and `series.pb` `typed` -2.3% past
+1.3%, `prost`'s rows inside theirs; instructions of `events.pb` 55.8 to 58.0, of
+`tree.pb` 68.2 to 71.8. The table made of the IR reads both as before to the hundredth
+of an instruction, so such headers are walked by it and DER's gain is given up.

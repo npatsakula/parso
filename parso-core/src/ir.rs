@@ -1105,6 +1105,9 @@ impl ModeIr {
             (Some(ws), _) => (ws.iter().fold(ByteSet::empty(), |set, b| set.union(ByteSet::single(*b))), None),
             // A raw mode skips nothing.
             (None, None) => (ByteSet::empty(), None),
+            // Whitespace that is no bytes at all, a counted lexer's
+            // headers', which abut: nothing to skip.
+            (None, Some(_)) if !bytes.ws.accepting.iter().any(|accepts| *accepts) => (ByteSet::empty(), None),
             (None, Some(_)) => {
                 (ByteSet::empty(), Some(Automaton::of_one(&bytes.ws, alphabet).ok_or(NoIr::States)?))
             }

@@ -523,6 +523,81 @@ fn forms(parsed: &ByteLexerInput) -> Vec<(usize, &FormInput)> {
         .collect()
 }
 
+/// A header's function as the place the printed automaton is put: the
+/// form and the header's length returned where a header ends, the IR in
+/// the function, `IR`, for the error and the states past the budget.
+struct HeaderSite<'a> {
+    runtime: &'a TokenStream2,
+}
+
+impl crate::ir_arms::Site for HeaderSite<'_> {
+    fn accept(&self, kind: crate::ir_arms::Kind) -> TokenStream2 {
+        let kind = match kind {
+            crate::ir_arms::Kind::Is(kind) => {
+                let kind = kind as u8;
+                quote! { #kind }
+            }
+            crate::ir_arms::Kind::In(kind, _) | crate::ir_arms::Kind::Any(kind) => kind,
+        };
+        quote! { return ::core::result::Result::Ok(::core::option::Option::Some((#kind, i - start))); }
+    }
+
+    fn refuse(&self) -> TokenStream2 {
+        quote! { return ::core::result::Result::Err(IR.refusal(0, bytes, start)); }
+    }
+
+    fn resume(&self) -> TokenStream2 {
+        quote! { IR.resume(0, __from, bytes, i) }
+    }
+
+    fn runtime(&self) -> &TokenStream2 {
+        self.runtime
+    }
+
+    fn text(&self) -> bool {
+        false
+    }
+}
+
+/// Headers that are a prefix code with no way in them walked by a table
+/// a byte: a state that is not final is its row's place, a final one
+/// the number past the rows plus its kind, no state the last byte.
+/// Printed as code instead, DER's certificates were scanned 7% faster
+/// and protobuf's `events.pb` read 2.6% slower past its layouts' spread,
+/// so such headers are walked as they were (BENCHMARKS.md); `None` for
+/// headers that are not so.
+fn by_table(a: &parso_core::ir::Automaton) -> Option<TokenStream2> {
+    let (states, finals) = (a.states(), a.first_final());
+    let kinds = (finals..states).filter_map(|s| a.accepts(s)).max().map_or(0, |most| most + 1);
+    if a.start() >= finals || (1..states).any(|s| a.way(s).is_some()) || (1..finals).any(|s| a.accepts(s).is_some()) || finals - 1 + kinds >= 255 {
+        return None;
+    }
+    let (accept, dead) = ((finals - 1) as u8, u8::MAX);
+    let renamed = |to: usize| match to {
+        0 => dead,
+        to if to >= finals => accept + a.accepts(to).expect("a final state accepts") as u8,
+        to => (to - 1) as u8,
+    };
+    let entries: Vec<u8> = (1..finals).flat_map(|s| a.row(s).iter().map(move |&to| renamed(to as usize))).collect();
+    let (size, start) = (entries.len(), a.start() - 1);
+    Some(quote! {
+        static __PARSO_H: [u8; #size] = [#(#entries),*];
+        let mut state = #start;
+        while let ::core::option::Option::Some(&byte) = bytes.get(i) {
+            let entry = __PARSO_H[state * 256 + byte as usize];
+            i += 1;
+            if entry >= #accept {
+                if entry == #dead {
+                    break;
+                }
+                return ::core::result::Result::Ok(::core::option::Option::Some((entry - #accept, i - start)));
+            }
+            state = usize::from(entry);
+        }
+        ::core::result::Result::Err(IR.refusal(0, bytes, start))
+    })
+}
+
 fn then_tokens(then: Then, counted: &TokenStream2) -> TokenStream2 {
     let count = |c: Count| {
         let (times, plus) = (c.times, c.plus);
@@ -614,54 +689,28 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
     });
 
     // The scanner. Where a first byte settles each header, a table by
-    // that byte; where it doesn't, the headers' automaton, its tables
-    // written out here and walked a byte at a time; and past the state
-    // limit only, the engine, built on first use.
-    let walk = |automaton: parso_core::lex::MergedAutomatonData| {
-        crate::fallback_code(&Some(automaton), crate::Tail::Pull, runtime)
-    };
-    // The same walk for an automaton with no run in it, which is what
-    // headers are but for a name up to its closing byte: the headers
-    // being a prefix code, a state that accepts goes nowhere, so the
-    // walk stops at the first one, such a state is no row of the table
-    // but an entry of it that says the form, and an entry is a byte.
-    // `None` for an automaton that is not so; `slow` is what gives the
-    // error where no header is.
-    let brisk = |automaton: &parso_core::lex::MergedAutomatonData, slow: &Ident| -> Option<TokenStream2> {
-        let states = automaton.accepting.len();
-        let row = |state: usize| &automaton.transitions[state * 256..(state + 1) * 256];
-        let live: Vec<usize> = (1..states).filter(|&state| automaton.accepting[state].is_none()).collect();
-        let forms = automaton.accepting.iter().flatten().max().map_or(0, |most| most + 1);
-        let ends_there = (1..states).all(|state| automaton.accepting[state].is_none() || row(state).iter().all(|&to| to == 0));
-        if automaton.any_runs || !ends_there || live.len() + forms >= 256 || automaton.accepting[automaton.start as usize].is_some() {
-            return None;
+    // that byte; where it doesn't, the headers' IR: a prefix code with
+    // no way in it walked by a table a byte, else its automaton printed
+    // as code as a text lexer's is, `ir_arms`, the IR a constant inside
+    // the function for the error and the states past the budget; and
+    // past the cap of merged states, the IR walked by its tables.
+    let printed = |ir: &parso_core::ir::LexIr| -> Option<TokenStream2> {
+        let parso_core::ir::Tables::Merged(a) = ir.mode(0).tables() else { return None };
+        if let Err(why) = ir.verify() {
+            panic!("the headers' IR is not their automaton: {why}");
         }
-        // A live state is its row's place, a form the number past the
-        // rows, and no state at all the last byte there is.
-        let (accept, dead) = (live.len() as u8, u8::MAX);
-        let renamed = |to: u32| match (to, automaton.accepting[to as usize]) {
-            (0, _) => dead,
-            (_, Some(form)) => accept + form as u8,
-            (to, None) => live.iter().position(|&state| state == to as usize).expect("a live state") as u8,
+        if crate::dumping() {
+            eprintln!("headers: {}", crate::ir_arms::census(a, crate::ir_arms::CODED_STATES));
+        }
+        let code = match by_table(a) {
+            Some(code) => code,
+            None => crate::ir_arms::token(a, &HeaderSite { runtime }, crate::ir_arms::CODED_STATES)?,
         };
-        let entries: Vec<u8> = live.iter().flat_map(|&state| row(state).iter().map(|&to| renamed(to))).collect();
-        let (size, start) = (entries.len(), usize::from(renamed(automaton.start)));
+        let baked: TokenStream2 = ir.bake(&runtime.to_string()).parse().expect("an expression");
         Some(quote! {
-            static __PARSO_H: [u8; #size] = [#(#entries),*];
-            let mut state = #start;
+            static IR: #runtime::ir::LexIr = #baked;
             let mut i = start;
-            while let ::core::option::Option::Some(&byte) = bytes.get(i) {
-                let entry = __PARSO_H[state * 256 + byte as usize];
-                i += 1;
-                if entry >= #accept {
-                    if entry == #dead {
-                        break;
-                    }
-                    return ::core::result::Result::Ok(::core::option::Option::Some((entry - #accept, i - start)));
-                }
-                state = usize::from(entry);
-            }
-            #slow(bytes, start)
+            #code
         })
     };
     let found = quote! {
@@ -682,24 +731,15 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
     });
     let automaton = match first {
         Some(_) => None,
-        None => lexer.automaton().filter(|_| listed.len() <= 255),
+        None => lexer.headers_ir().filter(|_| listed.len() <= 255).as_ref().and_then(printed),
     };
-    let top_automaton = lexer.top_automaton();
-    let swar = [&automaton, &top_automaton].iter().any(|a| a.as_ref().is_some_and(|a| a.any_runs)).then(|| {
-        quote! {
-            #[inline]
-            fn __PARSO_HAS_ZERO(v: u64) -> bool {
-                v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080 != 0
-            }
-        }
-    });
     // The top form's header, if there is one: `None` where its automaton
     // is past the limit.
-    let top_code = match (top, top_automaton) {
+    let top_code = match (top, lexer.top_ir().as_ref().and_then(printed)) {
         (None, _) => Some(quote! {}),
         (Some(_), None) => None,
-        (Some((kind, form)), Some(automaton)) => {
-            let (walk, then) = (walk(automaton), then_tokens(form.then, &counted));
+        (Some((kind, form)), Some(walk)) => {
+            let then = then_tokens(form.then, &counted);
             Some(quote! {
                 #[inline]
                 fn top(&self, input: &[u8], at: usize) -> ::core::option::Option<#header> {
@@ -733,21 +773,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
         (first, automaton, Some(top_code)) if first.is_some() || automaton.is_some() => {
             let (tables, by) = match (first, automaton) {
                 (Some(first), _) => (first, quote! { #counted::Headers::header(&TABLE, input, at) }),
-                (None, Some(automaton)) => {
-                    let slow = format_ident!("header_at_stuck");
-                    let brisk = brisk(&automaton, &slow);
-                    let walk = walk(automaton);
-                    let walk = match brisk {
-                        Some(brisk) => quote! {
-                            #[cold]
-                            #[inline(never)]
-                            fn #slow(bytes: &[u8], start: usize) -> #found {
-                                #walk
-                            }
-                            #brisk
-                        },
-                        None => walk,
-                    };
+                (None, Some(walk)) => {
                     let form_count = listed.len();
                     let rows = listed.iter().map(|(kind, form)| {
                         let (kind, then) = (*kind as u8, then_tokens(form.then, &counted));
@@ -775,7 +801,6 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
             };
             quote! {
                 #tables
-                #swar
 
                 static SCANNER: Scanner = Scanner(());
 
@@ -1093,12 +1118,13 @@ mod tests {
         let out = expanded("bytes T { A = 0x30 extent(u8); B = 0x02 bytes(varint); end E; }");
         assert!(out.contains("static FORMS") && out.contains("const RICH : bool = true"), "{out}");
         assert!(!out.contains("LazyLock"), "{out}");
-        // Headers with no run in them are walked to the first state that
-        // accepts, by a table of bytes; the walk with the error in it is beside.
-        assert!(out.contains("static __PARSO_H : [u8 ;") && out.contains("fn header_at_stuck"), "{out}");
-        // A name up to its closing byte is a run, and walked as it was.
+        // Headers that are a prefix code with no way in them are walked
+        // by a table of bytes made of their IR, the IR beside it for the error.
+        assert!(out.contains("static __PARSO_H : [u8 ;") && out.contains("IR . refusal (0 , bytes , start)"), "{}", &out[..200]);
+        // A name up to its closing byte is a way of its state: the
+        // automaton printed as code, a state a block.
         let out = expanded("bytes T { A = 0x01 [^0x00]* 0x00 bytes(4); B = 0x02 [^0x00]* 0x00; }");
-        assert!(out.contains("static FORMS") && !out.contains("__PARSO_H :") && !out.contains("header_at_stuck"), "{out}");
+        assert!(out.contains("static FORMS") && out.contains("static IR : :: parso :: ir :: LexIr") && !out.contains("__PARSO_H :"), "{}", &out[..200]);
         // A first byte settles these, and the table says the same.
         let out = expanded("bytes T { A = 0x30 extent(u8); B = 0x02 bytes(u16le); end E; }");
         assert!(out.contains("Tabled < true >"), "{out}");

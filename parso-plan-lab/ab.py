@@ -9,7 +9,7 @@ layout's median over rounds. What a difference has to exceed is `spread`: how fa
 the base's own layouts stand apart.
 
 usage: ab.py BASE HEAD [--bin typed] [--layouts 4] [--rounds 3] [--passes 15]
-             [--docs REGEX] [--stages a,b] [--lab-from REV]
+             [--docs REGEX] [--stages a,b] [--lab-from REV] [--column 2]
 
 BASE and HEAD are git revisions; `.` is the working tree as it stands. A revision is
 checked out as a git worktree under target/plan-lab/ab/ and built there, so nothing
@@ -19,7 +19,8 @@ directory kept, so the next comparison against it only links. `--lab-from REV` b
 works while that lab still compiles against BASE's libraries.
 
 The binary is run as `BIN CORPORA PASSES` and must print `document stage MB/s` rows,
-which `typed` and `tree` do.
+which `typed` and `tree` do; `--column -1` takes the figure from a row's last field,
+for `protobuf` and `http`, which read their own documents.
 """
 import argparse, collections, os, random, re, shutil, statistics, subprocess, sys
 
@@ -79,14 +80,14 @@ def build(tree, name, binary, layouts):
     return bins
 
 
-def rows(binary, passes):
+def rows(binary, passes, column):
     out = subprocess.run([binary, CORPORA, str(passes)], capture_output=True, text=True, check=True).stdout
     got = {}
     for line in out.splitlines():
         f = line.split()
         if len(f) >= 3 and f[0] != "document":
             try:
-                got[(f[0], f[1])] = float(f[2])
+                got[(f[0], f[1])] = float(f[column])
             except ValueError:
                 pass
     return got
@@ -103,6 +104,10 @@ def main():
     p.add_argument("--docs", default="")
     p.add_argument("--stages", default="")
     p.add_argument("--lab-from")
+    # Where MB/s is in a row: the third field of `typed`'s and `tree`'s,
+    # the last of `protobuf`'s and `http`'s, which say instructions and
+    # cycles before it.
+    p.add_argument("--column", type=int, default=2)
     o = p.parse_args()
     os.makedirs(OUT, exist_ok=True)
     sides = []
@@ -120,7 +125,7 @@ def main():
         random.seed(9000 + r)
         random.shuffle(jobs)
         for s, k, b in jobs:
-            for row, v in rows(b, o.passes).items():
+            for row, v in rows(b, o.passes, o.column).items():
                 seen[row][(s, k)].append(v)
     stages = [s for s in o.stages.split(",") if s]
     (a, _), (b, _) = sides

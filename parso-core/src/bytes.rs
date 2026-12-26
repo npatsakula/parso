@@ -347,13 +347,9 @@ pub(crate) struct MergedByteDfa {
 /// structural-index design, not to automaton run skipping.
 ///
 /// What that measured was a run state's machinery engaged for a class. The
-/// emitted walk (`fallback_code` in parso-macros) does the plain thing
-/// for such a state and it is a gain: a step that leads a state to
-/// itself goes on in a loop that looks each byte up in that one row,
-/// no load waiting on the one before, a name's body at about a cycle a
-/// byte where the walk is four. It costs a compare a step, so it is
-/// emitted only for an automaton that has such a state. This engine's
-/// own walk is as it was.
+/// scanners printed from the IR pass such a state by its way, a loop over
+/// the bytes of its set (`parso_core::ir::Way::Loop`); this engine's own
+/// walk is as it was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunSkip {
     pub needles: [u8; 3],
@@ -402,8 +398,7 @@ pub(crate) fn detect_run(
 /// when lexing already failed), finds the last live state, and reports
 /// the bytes that could have continued it toward a match plus the
 /// killing byte. The single source of this computation: the runtime
-/// engine and the emitted inline-tables fallback both call here, so
-/// their errors are equal by construction.
+/// engine calls here.
 ///
 /// The expected set is the live row filtered by acceptance-
 /// reachability: a byte counts only when some continuation from it
@@ -411,7 +406,7 @@ pub(crate) fn detect_run(
 /// keeps dead detours "alive" — after `tru` the raw row would claim
 /// every lead byte `0xc2..=0xf4` continues, though no token starting
 /// with those bytes exists.
-pub fn stuck_error(
+pub(crate) fn stuck_error(
     transitions: &[u32],
     accepting: &[u32],
     start: u32,
