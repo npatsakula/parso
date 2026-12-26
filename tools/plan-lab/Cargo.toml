@@ -9,7 +9,9 @@ publish = false
 # `unsafe` that kperf needs stays here so the library crates keep
 # `forbid(unsafe_code)`.
 [dependencies]
-parso-json = { path = "../../parsers/json/parser" }
+# The `serde` feature: the typed bin's `write-ser` stage writes through
+# `Json::to_string`, the serde bridge.
+parso-json = { path = "../../parsers/json/parser", features = ["serde"] }
 parso-xml = { path = "../../parsers/xml/parser" }
 parso-msgpack = { path = "../../parsers/msgpack/parser" }
 # What MessagePack is held to and timed beside. The documents are the JSON

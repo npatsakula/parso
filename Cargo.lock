@@ -1314,6 +1314,7 @@ dependencies = [
  "mimalloc",
  "parso-core",
  "parso-format",
+ "parso-json",
  "parso-json-derive",
  "parso-macros",
  "parso-record",

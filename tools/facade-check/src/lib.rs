@@ -71,6 +71,30 @@ fn the_facade_alone_lexes_and_parses() {
 }
 
 #[test]
+fn serde_is_no_normal_dependency_of_parso_json() {
+    // S1: the serde bridge sits behind the `serde` feature, off by
+    // default, so a user who never asks for it builds no serde. The
+    // tree of normal edges says so; serde appears only under
+    // dev-dependencies, which `-e normal` walks none of.
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml");
+    let out = std::process::Command::new(cargo)
+        .args(["tree", "--manifest-path", manifest, "-p", "parso-json", "-e", "normal"])
+        .output()
+        .expect("`cargo tree` runs");
+    assert!(
+        out.status.success(),
+        "`cargo tree` failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tree = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !tree.contains("serde"),
+        "serde is a normal dependency of parso-json:\n{tree}"
+    );
+}
+
+#[test]
 fn a_skip_recognizer_resolves_through_the_facade() {
     use parso::source::KindSlice;
     let (good, bad) = ([vocab::K_Id, vocab::K_Plus, vocab::K_Id], [vocab::K_Id, vocab::K_Plus, vocab::K_Plus]);

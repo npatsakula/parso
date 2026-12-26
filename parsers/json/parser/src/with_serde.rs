@@ -1,6 +1,6 @@
 //! JSON for serde types.
 
-use crate::{Error, Reader, Value};
+use crate::{Error, Json, Reader, Value};
 use serde::{Deserialize, Serialize};
 
 mod de;
@@ -8,14 +8,6 @@ mod ser;
 
 #[cfg(test)]
 mod tests;
-
-/// JSON through serde: [`Json::parse`] reads any `Deserialize` type and
-/// [`Json::to_string`] writes any `Serialize` one; it is also the format
-/// that [`Read`](crate::Read) and [`Write`](crate::Write) are of. For types of your own without
-/// serde, derive [`ReadJson`](crate::ReadJson) and [`WriteJson`](crate::WriteJson)
-/// and call [`read`](crate::read()) and [`write`](crate::write()).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Json;
 
 impl Json {
     /// Deserializes any serde type from JSON, parso underneath: the

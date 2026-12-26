@@ -38,7 +38,8 @@
 //!   value; [`Value`] has `get`, `as_*` and indexing besides.
 //! * [`jsonc`] reads JSON with comments and trailing commas into the
 //!   same types.
-//! * [`Json`] reads and writes serde types.
+//! * [`Json`] is the serde bridge, its `parse` and `to_string` behind
+//!   the crate's `serde` feature, off by default.
 //! * [`Reader`] is the cursor a [`Read<'_, Json>`](crate::Read) written by hand reads from.
 //! * [`grammar`] is JSON's definition: the tokens and the rules, each a
 //!   macro call. Every reader above is derived from it when this crate
@@ -60,8 +61,16 @@ pub use pointer::{at, at_in, Pointer};
 pub use read::{read, read_with};
 pub use reader::Reader;
 pub use value::{NumText, Value};
-pub use with_serde::Json;
 pub use write::{pretty, write, write_into, write_pretty, write_to};
+
+/// JSON through serde: `Json::parse` reads any `Deserialize` type and
+/// `Json::to_string` writes any `Serialize` one (both behind the
+/// `serde` feature, off by default); it is also the format that
+/// [`Read`] and [`Write`] are of. For types of your own without serde,
+/// derive [`ReadJson`] and [`WriteJson`] and call [`read`] and
+/// [`write`](fn@write).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Json;
 
 /// JSON as a [`parso_format::Format`]: a value is read from a
 /// [`Reader`] and written into a `String`.
@@ -81,6 +90,7 @@ mod read;
 mod reader;
 mod string;
 mod value;
+#[cfg(feature = "serde")]
 mod with_serde;
 mod write;
 
