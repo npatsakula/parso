@@ -416,3 +416,16 @@ question is closed (`Inter`/`Complement` could not lower to Thompson
 NFA without exporting our own DFAs anyway, and there is nothing to
 gain); R7's SIMD budget stands — the headroom is the class run, the
 lever is the Teddy-8 nibble kernel, not a generic engine.
+
+### The ws-skip helper anti-result (R3, 2026-10-30, idle machine)
+
+Extracting the whitespace-skip block `lex_str` and `next_span` share
+into one `#[inline] fn skip_ws(&self, ..)` cost **+23.4% on xml/lex**
+(5.39 vs 4.39 ms, p = 0.00, quiet 32-core machine) — with the helper
+reverted the same session reads +0.35% (p = 0.30, no change). The
+loop's codegen is layout-sensitive enough that a one-match extraction
+reorders it; same family as the `next_span` −25% note and the 46%
+method-call note in `scan_at_runs`. The duplication is deliberate and
+commented at both sites. (Two earlier A/B attempts against this
+verdict ran while a concurrent session benched — their numbers were
+garbage; only the idle pairs count.)

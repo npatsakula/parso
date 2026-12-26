@@ -374,6 +374,7 @@ pub fn stuck_error(
 ) -> LexError {
     let mut state = start;
     let mut i = from;
+    let acc = |s: u32| accepting[s as usize] != 0;
     while i < bytes.len() {
         let next = transitions[state as usize * 256 + bytes[i] as usize];
         // Stop at dead *or unproductive* transitions: a UTF-8 decoder
@@ -381,35 +382,53 @@ pub fn stuck_error(
         // character kills every component), and reporting from inside
         // such a detour would blame the second byte of a character no
         // token could ever start.
-        if next == 0 || !reaches(transitions, accepting, next) {
+        if next == 0 || !reaches(transitions, acc, next) {
             break;
         }
         state = next;
         i += 1;
     }
-    let mut set = ByteSet::empty();
-    let row = state as usize * 256;
-    for b in 0..=255u8 {
-        let next = transitions[row + b as usize];
-        if next != 0 && reaches(transitions, accepting, next) {
-            set = set.union(ByteSet::single(b));
-        }
-    }
     LexError {
         offset: from,
-        expected: Expected::Bytes(set),
+        expected: Expected::Bytes(live_row(transitions, &acc, state)),
         found: bytes.get(i).copied(),
     }
 }
 
+/// The live, productive transitions of one state's row as a byte set —
+/// the expected-set contribution of standing at `state`. Shared by the
+/// merged-tables walk and the per-token lockstep mirror.
+fn live_row<F: Fn(u32) -> bool>(
+    transitions: &[u32],
+    is_accepting: &F,
+    state: u32,
+) -> ByteSet {
+    let mut set = ByteSet::empty();
+    let row = state as usize * 256;
+    for b in 0..=255u8 {
+        let next = transitions[row + b as usize];
+        if next != 0 && reaches(transitions, is_accepting, next) {
+            set = set.union(ByteSet::single(b));
+        }
+    }
+    set
+}
+
 /// Whether any accepting state is reachable from `from` by non-dead
-/// transitions (live-row filtering; cold path). `accepting` uses the
-/// merged-tables tag format: nonzero = accepting.
-fn reaches(transitions: &[u32], accepting: &[u32], from: u32) -> bool {
-    if accepting[from as usize] != 0 {
+/// transitions (live-row filtering; cold path). The tag accessor is
+/// generic — the merged tables use `u32` kind+1 tags, single component
+/// DFAs bool tags; the state count comes from the transition table's
+/// width (states are row-major `[state][byte]`).
+fn reaches<F: Fn(u32) -> bool>(
+    transitions: &[u32],
+    is_accepting: F,
+    from: u32,
+) -> bool {
+    let n_states = transitions.len() / 256;
+    if is_accepting(from) {
         return true;
     }
-    let mut seen = vec![false; accepting.len()];
+    let mut seen = vec![false; n_states];
     seen[from as usize] = true;
     let mut stack = vec![from];
     while let Some(s) = stack.pop() {
@@ -417,7 +436,7 @@ fn reaches(transitions: &[u32], accepting: &[u32], from: u32) -> bool {
         for b in 0..=255u8 {
             let next = transitions[row + b as usize];
             if next != 0 && !seen[next as usize] {
-                if accepting[next as usize] != 0 {
+                if is_accepting(next) {
                     return true;
                 }
                 seen[next as usize] = true;
@@ -430,26 +449,7 @@ fn reaches(transitions: &[u32], accepting: &[u32], from: u32) -> bool {
 
 /// The same reachability over one component DFA's bool tags.
 fn dfa_reaches(dfa: &ByteDfa, from: u32) -> bool {
-    if dfa.accepting[from as usize] {
-        return true;
-    }
-    let mut seen = vec![false; dfa.accepting.len()];
-    seen[from as usize] = true;
-    let mut stack = vec![from];
-    while let Some(s) = stack.pop() {
-        let row = s as usize * 256;
-        for b in 0..=255u8 {
-            let next = dfa.transitions[row + b as usize];
-            if next != 0 && !seen[next as usize] {
-                if dfa.accepting[next as usize] {
-                    return true;
-                }
-                seen[next as usize] = true;
-                stack.push(next);
-            }
-        }
-    }
-    false
+    reaches(&dfa.transitions, |s| dfa.accepting[s as usize], from)
 }
 
 /// The per-token-scan mirror of [`stuck_error`] for lexers whose merged
@@ -467,13 +467,11 @@ fn stuck_error_tokens(tokens: &[ByteDfa], bytes: &[u8], from: usize) -> LexError
             if s == 0 {
                 continue;
             }
-            let row = s as usize * 256;
-            for b in 0..=255u8 {
-                let next = dfa.transitions[row + b as usize];
-                if next != 0 && dfa_reaches(dfa, next) {
-                    set = set.union(ByteSet::single(b));
-                }
-            }
+            set = set.union(live_row(
+                &dfa.transitions,
+                &|st: u32| dfa.accepting[st as usize],
+                s,
+            ));
         }
         match bytes.get(i) {
             None => {
@@ -614,7 +612,11 @@ impl MergedByteDfa {
                     return best;
                 }
                 i = j;
-                // Fall through: step the exit byte normally.
+                // Fall through: step the exit byte normally. The step
+                // below is `scan_at_plain`'s loop body, spelled out —
+                // extracting it measured 46 percent slower here (the
+                // run-state comment above); the duplication is the
+                // price of the fast path.
             }
             state = self.transitions[state as usize * 256 + bytes[i] as usize];
             if state == 0 {
@@ -891,6 +893,12 @@ impl ByteLexer {
         let mut out = Vec::with_capacity(bytes.len() / 8 + 1);
         let mut states: Vec<u32> = Vec::with_capacity(self.tokens.len());
         loop {
+            // The ws block below duplicates `next_span`'s verbatim:
+            // a shared `#[inline] fn skip_ws` measured **+23.4%** on
+            // xml lex (5.39 vs 4.39 ms, idle machine, p = 0.00) —
+            // this loop's codegen is layout-sensitive enough that
+            // even a one-match extraction costs; recorded as an
+            // anti-result next to the `next_span` −25% note.
             pos = match &self.ws_bytes {
                 Some(ws) => skip_ws_run(bytes, pos, ws),
                 None => {
@@ -937,6 +945,8 @@ impl ByteLexer {
     ) -> Result<Option<Spanned>, LexError> {
         let bytes = input.as_bytes();
         // 1. Skip whitespace: run skip when structurally possible.
+        // (Duplicated from `lex_str` deliberately — see the +23.4%
+        // anti-result note there.)
         *pos = match &self.ws_bytes {
             Some(ws) => skip_ws_run(bytes, *pos, ws),
             None => {
