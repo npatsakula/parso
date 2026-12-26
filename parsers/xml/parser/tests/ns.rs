@@ -92,9 +92,12 @@ fn an_element_in_another_namespace_is_not_the_field() {
                <o:entry xmlns:o='urn:other' id='9'><o:title/></o:entry></feed>";
     let e = read::<Feed>(doc, "feed").unwrap_err();
     assert!(e.to_string().contains("<title>"), "{e}");
-    // The root in no namespace, or in another, is not a feed.
-    assert!(read::<Feed>("<feed><title>t</title></feed>", "feed").is_err());
-    assert!(read::<Feed>("<feed xmlns='urn:x'><title>t</title></feed>", "feed").is_err());
+    // The root in no namespace, or in another, is not a feed, and the
+    // error says each namespace: `<feed>` is not said to differ from `<feed>`.
+    let e = read::<Feed>("<feed><title>t</title></feed>", "feed").unwrap_err();
+    assert!(e.to_string().contains("expected <feed> in `http://www.w3.org/2005/Atom`, found <feed> in no namespace"), "{e}");
+    let e = read::<Feed>("<x:feed xmlns:x='urn:x'><title>t</title></x:feed>", "feed").unwrap_err();
+    assert!(e.to_string().contains("found <x:feed> in `urn:x`"), "{e}");
     // A declaration of a closed sibling is out of scope at the next.
     let doc = "<a:feed xmlns:a='http://www.w3.org/2005/Atom'><a:title>t</a:title>\
                <b:entry xmlns:b='http://www.w3.org/2005/Atom' id='1'><b:title>a</b:title></b:entry>\

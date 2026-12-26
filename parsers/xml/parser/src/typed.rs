@@ -412,6 +412,22 @@ pub fn tag_in<'p, T: ReadXml>(head: &ElementHead<'_>, place: &'p str, parent: Op
     })
 }
 
+/// What was wanted and what stood, where `head` is not the `want`ed
+/// element of `T`: of the same local name in another namespace, each
+/// said with its namespace, so `<entry>` is not said to differ from
+/// `<entry>`.
+#[cold]
+fn not_wanted<T: ReadXml>(head: &ElementHead<'_>, want: &str, or: &str) -> ErrorKind {
+    let found = match (T::NS, tag_of::<T>(head.local_name(), want)) {
+        (Some(ns), Some(_)) => {
+            let theirs = head.namespace().map_or("no namespace".to_string(), |n| format!("`{n}`"));
+            return wanted(format!("<{want}> in `{ns}`{or}"), Found::Named(format!("<{}> in {theirs}", head.name).into()));
+        }
+        _ => format!("<{}>", head.name),
+    };
+    wanted(format!("<{want}>{or}"), Found::Named(found.into()))
+}
+
 #[cold]
 fn untracked(ns: &str) -> Error {
     Error::custom(format!(
@@ -572,8 +588,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
             Err(e) => return Err(anchor(path, at, e)),
         };
         let Some(want) = routed else {
-            return Err(err_at(path, at,
-                wanted(format!("<{want}>"), Found::Named(format!("<{name}>").into()))));
+            return Err(err_at(path, at, not_wanted::<T>(&head, want, "")));
         };
         path.push(PathSeg { tag: want, index: None, at });
         let state = match T::head(&head) {
@@ -685,7 +700,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
                         Err(e) => return Err(anchor(path, at, e)),
                     };
                     let Some(tag) = routed else {
-                        return Err(err_at(path, at, wanted(format!("<{tag}> or the end tag"), Found::Named(format!("<{name}>").into()))));
+                        return Err(err_at(path, at, not_wanted::<T>(&head, tag, " or the end tag")));
                     };
                     path.push(PathSeg {
                         tag,
