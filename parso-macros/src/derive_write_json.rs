@@ -21,7 +21,12 @@
 //! `{"Pair":[-1,"x"]}`, struct `{"Rect":{"w":3,"h":4}}` — every
 //! name through the shared escaper. The field/object emitters are
 //! factored (D1): structs and struct variants share them verbatim.
+//! `#[tag = "key"]` switches to the internally tagged form: the tag
+//! pair first, then the fields (`{"type":"Rect","w":3,"h":4}`) —
+//! the tag rides the same object body as one more leading field
+//! block, so the braces and comma discipline stay in one place.
 
+use crate::derive_read_json::parse_tag;
 use crate::names::{convert_case, parse_rename_all};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -264,14 +269,29 @@ pub fn expand(input: TokenStream) -> TokenStream {
     }
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
 
-    // `#[untagged]` is a CONTAINER attribute (serde's placement).
+    // `#[untagged]` is a CONTAINER attribute (serde's placement);
+    // so is `#[tag = "…"]` (internally tagged), parsed by the read
+    // side's one spelling of the gate.
     let untagged = input
         .attrs
         .iter()
         .any(|a| a.path().is_ident("untagged"));
+    let tag = match parse_tag(&input.attrs) {
+        Ok(t) => t,
+        Err(e) => return e.to_compile_error().into(),
+    };
     let body: TokenStream2 = match &input.data {
         Data::Struct(s) => match &s.fields {
             Fields::Named(f) => {
+                if tag.is_some() {
+                    return syn::Error::new(
+                        name.span(),
+                        "#[tag = \"...\"] is an enum container \
+                         attribute (internally tagged enums)",
+                    )
+                    .to_compile_error()
+                    .into();
+                }
                 let case = match parse_rename_all(&input.attrs) {
                     Ok(c) => c,
                     Err(e) => return e.to_compile_error().into(),
@@ -313,6 +333,8 @@ pub fn expand(input: TokenStream) -> TokenStream {
         Data::Enum(e) => {
             let built = if untagged {
                 untagged_body(name, e)
+            } else if let Some(tag) = &tag {
+                tagged_write_body(name, e, &input.attrs, tag)
             } else {
                 enum_body(name, e, &input.attrs)
             };
@@ -394,6 +416,116 @@ fn untagged_body(
             }
         }
     }
+    Ok(quote! {
+        match self {
+            #( #arms )*
+        }
+    })
+}
+
+/// The internally tagged write (`#[tag = "key"]`): the tag pair
+/// first, then the variant's fields — the tag is synthesized as one
+/// more LEADING field block, so the braces, the `first` flag, and
+/// the comma discipline all stay in `object_body` (one spelling).
+/// Unit variants write exactly `{"type":"Unit"}`; empty struct
+/// variants the same. Newtype/tuple variants error — the read
+/// side's gate, one attribute meaning one shape on both derives.
+fn tagged_write_body(
+    name: &Ident,
+    e: &syn::DataEnum,
+    enum_attrs: &[syn::Attribute],
+    tag: &str,
+) -> Result<TokenStream2, syn::Error> {
+    if e.variants.is_empty() {
+        return Err(syn::Error::new(
+            name.span(),
+            "WriteJson derives on enums with at least one variant",
+        ));
+    }
+    let case = parse_rename_all(enum_attrs)?;
+    let vars: Vec<Var> = e
+        .variants
+        .iter()
+        .map(|v| parse_variant(v, case))
+        .collect::<Result<_, _>>()?;
+    let mut seen = std::collections::BTreeSet::new();
+    for v in &vars {
+        if !seen.insert(v.json_name.clone()) {
+            return Err(syn::Error::new(
+                v.ident.span(),
+                format!("duplicate variant name `{}`", v.json_name),
+            ));
+        }
+    }
+    for v in &vars {
+        if !matches!(v.kind, VarKind::Unit | VarKind::Struct(_)) {
+            return Err(syn::Error::new(
+                v.ident.span(),
+                "internally tagged enums (`#[tag]`) take UNIT and \
+                 STRUCT variants only — a newtype/tuple payload \
+                 cannot merge into the tag object",
+            ));
+        }
+        if let VarKind::Struct(fields) = &v.kind {
+            for f in fields {
+                if f.1 == tag {
+                    return Err(syn::Error::new(
+                        f.0.span(),
+                        format!(
+                            "the tag key `{tag}` collides with a field \
+                             of variant `{v}` — the write would emit \
+                             the key twice",
+                            v = v.ident,
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    let arms = vars.iter().map(|v| {
+        let vident = &v.ident;
+        let path = quote! { #name::#vident };
+        let vname = &v.json_name;
+        // the leading tag pair — a field block's comma discipline
+        // over a string "value"
+        let tag_block = quote! {{
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            ::parso_json::write_json_string(#tag, out);
+            out.push(':');
+            ::parso_json::write_json_string(#vname, out);
+        }};
+        match &v.kind {
+            VarKind::Unit => {
+                let inner = object_body(vec![tag_block]);
+                quote! { #path => { #inner } }
+            }
+            VarKind::Struct(fields) => {
+                let pats = fields.iter().map(|f| {
+                    let id = &f.0;
+                    quote! { #id }
+                });
+                let pat = quote! { { #( #pats ),* } };
+                let mut blocks = vec![tag_block];
+                for f in fields {
+                    let id = &f.0;
+                    blocks.push(field_block(
+                        &f.1,
+                        quote! { #id },
+                        quote! { #id },
+                        &f.2,
+                        f.3,
+                        f.4.as_ref(),
+                    ));
+                }
+                let inner = object_body(blocks);
+                quote! { #path #pat => { #inner } }
+            }
+            _ => unreachable!("gated above"),
+        }
+    });
     Ok(quote! {
         match self {
             #( #arms )*

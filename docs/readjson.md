@@ -186,6 +186,48 @@ write side can be outright ambiguous). A future binary-format
 derive simply does not offer the arm.
 
 
+## Internally tagged enums (`#[tag = "key"]`)
+
+The object carries the variant name AT a key: `{"type":"Rect","w":3,
+"h":4}`, serde's most common enum mode, on both derives. The read is
+two passes over one walk: a checkpoint; a scan pass that finds the
+tag key anywhere in the object (non-tag values skipped at the token
+level — the same lenience unknown fields get everywhere; a second
+tag key is `duplicate field`, none is `missing field`, serde's
+phrases; an unknown name errors at the tag value's span); a rewind
+(exact by the streaming contract's own invariant — the untagged
+rung's recording); then the chosen variant's own `object_walk` with
+the tag key in the walk's skip set — the tag is never a field and
+never an unknown-field error, even under `#[deny_unknown]`. serde
+buffers the whole object into a `Content` tree to do this; the walk
+scans twice and allocates nothing. The scan pass is
+frame-honest like the walk (D4): the object pushes a frame and every
+key names it by its raw content — exactly what the batch source's
+reconstruction reads — so the maintained and reconstructed paths
+agree on the scan's own traps (the duplicate-tag error carries
+`.type` from both sources; pinned by the fused differential). The write emits the tag pair
+first, then the fields (unit variants are exactly `{"type":"Point"}`)
+— the tag rides `object_body` as one more leading field block, so
+the braces and comma discipline stay in one place.
+
+Construction gates (rejection is the API, per the untagged lesson):
+
+- **unit and struct variants only** — a newtype/tuple payload cannot
+  merge into the tag object (its type is opaque to this macro, the
+  same cross-derive opacity the untagged gate records); rejected
+  with the reason, never silently reshaped;
+- **a field or alias colliding with the tag key** errors — the tag
+  would be skipped where the field expects its value, and the write
+  would emit the key twice;
+- empty tag keys and the `#[untagged]`+`#[tag]` combination error
+  where they parse; duplicate variant spellings hit the standing
+  duplicate-name gate.
+
+One recorded divergence: extras next to a unit variant's tag
+(`{"type":"Point","extra":1}`) are unknown fields like everywhere
+(lenient skip, strict error) — serde errors `invalid type: map`.
+
+
 ## Attributes
 
 | attribute | on | semantics | check |
@@ -196,6 +238,7 @@ derive simply does not offer the arm.
 | `#[default]` / `#[default = "path"]` | field | absent field routes to `Default::default()` or the path's fn | law-safe: write always emits, so `read(write(v))` unaffected |
 | `#[deny_unknown]` | container | unknown keys are errors, not token-level skips | the cold path errors with `unknown field \`x\`` |
 | `#[untagged]`, `#[allow_undecided]` | enum | see the untagged sections | the ambiguity gate |
+| `#[tag = "…"]` | enum | internally tagged: the key names the variant inside the object; read = scan + rewind + the variant's own walk, write = tag first | unit/struct variants only; field/alias colliding with the key errors; duplicate/missing tags are serde's phrases |
 
 Explicit `#[field]` always wins over `rename_all`; both derives
 compute names identically, so the section law holds by construction.

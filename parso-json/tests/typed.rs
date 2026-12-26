@@ -475,6 +475,20 @@ mod write_roundtrip_props {
         Debug,
         PartialEq,
     )]
+    #[tag = "kind"]
+    enum Marked {
+        Dot,
+        Box { w: i64, h: i64 },
+        Ring { r: f64 },
+    }
+
+    #[derive(
+        parso_json::ReadJson,
+        parso_json::WriteJson,
+        Clone,
+        Debug,
+        PartialEq,
+    )]
     struct Round {
         id: u64,
         name: String,
@@ -483,13 +497,15 @@ mod write_roundtrip_props {
         score: f64,
         note: Option<String>,
         shape: Shape,
+        mark: Marked,
     }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
 
         /// The section law over generated records: escapes, empty
-        /// strings, missing Options, floats of every magnitude.
+        /// strings, missing Options, floats of every magnitude — and
+        /// the tagged tier's scan+rewind read over its own writes.
         #[test]
         fn read_write_section_law(
             id in 0u64..,
@@ -512,6 +528,13 @@ mod write_roundtrip_props {
                     .prop_map(|cs| cs.into_iter().collect::<String>()))
                     .prop_map(|(a, b)| Shape::Pair(a, b)),
             ],
+            mark in prop_oneof![
+                Just(Marked::Dot),
+                (any::<i64>(), any::<i64>()).prop_map(|(w, h)| {
+                    Marked::Box { w, h }
+                }),
+                proptest::num::f64::NORMAL.prop_map(|r| Marked::Ring { r }),
+            ],
         ) {
             let v = Round {
                 id,
@@ -521,6 +544,7 @@ mod write_roundtrip_props {
                 score,
                 note: note.clone(),
                 shape,
+                mark,
             };
             let doc = parso_json::write(&v).unwrap();
             let back = parso_json::read::<Round>(&doc)
@@ -994,5 +1018,313 @@ fn rename_all_aliases_defaults_and_strict_mode() {
     assert_eq!(
         parso_json::read::<Lenient>(r#"{"a":1,"b":2}"#).unwrap(),
         Lenient { a: 1 }
+    );
+}
+
+// ---------------------------------------------------------------------
+// #[tag = "…"] internally tagged enums: the tag key names the
+// variant inside the object (serde's most common enum mode). Read =
+// one checkpoint, a scan pass that finds the tag (values skipped at
+// the token level), a rewind, then the variant's own object walk
+// with the tag key in the skip set; write = the tag pair first,
+// then the fields. The serde twin (which buffers a Content tree to
+// do this) is the oracle for VALUES and BYTES; duplicate/missing
+// tag phrases are serde's; unit-variant extras are the recorded
+// house divergence (unknown-field lenience, like everywhere).
+#[test]
+fn internally_tagged_enums() {
+    use serde::{Deserialize as SerdeDe, Serialize as SerdeSer};
+
+    #[derive(
+        parso_json::ReadJson,
+        parso_json::WriteJson,
+        SerdeDe,
+        SerdeSer,
+        Clone,
+        Debug,
+        PartialEq,
+    )]
+    #[tag = "type"]
+    #[serde(tag = "type")]
+    enum Figure {
+        Rect { w: i64, h: i64 },
+        Circle { r: f64 },
+        Point,
+    }
+
+    // canonical forms: byte-equal to the serde oracle, round-trip
+    let docs = [
+        (
+            Figure::Rect { w: 3, h: 4 },
+            r#"{"type":"Rect","w":3,"h":4}"#,
+        ),
+        (Figure::Circle { r: 2.5 }, r#"{"type":"Circle","r":2.5}"#),
+        (Figure::Point, r#"{"type":"Point"}"#),
+    ];
+    for (v, doc) in &docs {
+        let ours = parso_json::write(v).unwrap();
+        assert_eq!(&ours, doc);
+        assert_eq!(
+            ours,
+            serde_json::to_string(v).unwrap(),
+            "byte-equal to the serde oracle"
+        );
+        assert_eq!(parso_json::read::<Figure>(doc).unwrap(), *v);
+        assert_eq!(
+            serde_json::from_str::<Figure>(doc).unwrap(),
+            *v,
+            "value parity with the oracle"
+        );
+    }
+
+    // the tag may sit anywhere — fields before it are read on the
+    // second pass
+    let mid = r#"{"w":3,"type":"Rect","h":4}"#;
+    assert_eq!(
+        parso_json::read::<Figure>(mid).unwrap(),
+        Figure::Rect { w: 3, h: 4 }
+    );
+
+    // nested in a struct, composed with Vec, through BOTH sources —
+    // the fused source is the rewind pin (a lazy cursor re-scanning
+    // the object from its start must reproduce the stream)
+    #[derive(
+        parso_json::ReadJson,
+        parso_json::WriteJson,
+        Clone,
+        Debug,
+        PartialEq,
+    )]
+    struct Drawing {
+        name: String,
+        items: Vec<Figure>,
+    }
+    let doc = r#"{"name":"d","items":[
+        {"type":"Rect","w":1,"h":2},
+        {"w":9,"type":"Rect","h":9},
+        {"type":"Point"},
+        {"type":"Circle","r":0.5}
+    ]}"#;
+    let d = parso_json::read::<Drawing>(doc).unwrap();
+    assert_eq!(
+        d.items,
+        vec![
+            Figure::Rect { w: 1, h: 2 },
+            Figure::Rect { w: 9, h: 9 },
+            Figure::Point,
+            Figure::Circle { r: 0.5 },
+        ]
+    );
+    let mut cur = parso_json::JsonTyped::new(
+        parso_json::FusedSource::new(doc).unwrap(),
+    );
+    let fused: Drawing = cur.value().unwrap();
+    assert_eq!(fused, d, "the fused source rewinds exactly");
+    // section law over the composed write
+    let back = parso_json::write(&d).unwrap();
+    assert_eq!(parso_json::read::<Drawing>(&back).unwrap(), d);
+
+    // Option<Figure> composition: absent-tolerant, null-rejecting
+    #[derive(
+        parso_json::ReadJson,
+        parso_json::WriteJson,
+        Clone,
+        Debug,
+        PartialEq,
+    )]
+    struct Maybe {
+        f: Option<Figure>,
+    }
+    assert_eq!(
+        parso_json::read::<Maybe>(r#"{"f":{"type":"Point"}}"#)
+            .unwrap(),
+        Maybe { f: Some(Figure::Point) }
+    );
+    assert_eq!(
+        parso_json::read::<Maybe>(r#"{}"#).unwrap(),
+        Maybe { f: None }
+    );
+    let err = parso_json::read::<Maybe>(r#"{"f":null}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("null where a value was expected"),
+        "{err}"
+    );
+
+    // variant casing + explicit rename ride the same names as the
+    // externally tagged tier
+    #[derive(
+        parso_json::ReadJson,
+        parso_json::WriteJson,
+        Clone,
+        Debug,
+        PartialEq,
+    )]
+    #[tag = "kind"]
+    #[rename_all = "kebab-case"]
+    // (underscore-only segmentation: `key_press` → key-press)
+    #[allow(non_camel_case_types)]
+    enum Ev {
+        Key_press { code: u8 },
+        Release,
+    }
+    let e = Ev::Key_press { code: 7 };
+    assert_eq!(
+        parso_json::write(&e).unwrap(),
+        r#"{"kind":"key-press","code":7}"#
+    );
+    assert_eq!(
+        parso_json::read::<Ev>(r#"{"kind":"key-press","code":7}"#)
+            .unwrap(),
+        e
+    );
+    assert_eq!(
+        parso_json::write(&Ev::Release).unwrap(),
+        r#"{"kind":"release"}"#
+    );
+
+    // the quartet inside struct variants: alias reads, canonical
+    // write; default fills
+    #[derive(
+        parso_json::ReadJson,
+        parso_json::WriteJson,
+        Clone,
+        Debug,
+        PartialEq,
+    )]
+    #[tag = "t"]
+    enum Cfg {
+        Old {
+            #[alias = "legacy"]
+            v: u8,
+            #[default]
+            pad: u8,
+        },
+    }
+    assert_eq!(
+        parso_json::read::<Cfg>(r#"{"t":"Old","legacy":5}"#).unwrap(),
+        Cfg::Old { v: 5, pad: 0 }
+    );
+    assert_eq!(
+        parso_json::write(&Cfg::Old { v: 5, pad: 0 }).unwrap(),
+        r#"{"t":"Old","v":5,"pad":0}"#
+    );
+
+    // strict mode: the tag key never errors, everything else does
+    #[derive(parso_json::ReadJson, Debug, PartialEq)]
+    #[deny_unknown]
+    #[tag = "t"]
+    enum Strict {
+        A { x: u8 },
+    }
+    assert_eq!(
+        parso_json::read::<Strict>(r#"{"t":"A","x":1}"#).unwrap(),
+        Strict::A { x: 1 }
+    );
+    let err = parso_json::read::<Strict>(r#"{"t":"A","x":1,"y":2}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown field `y`"), "{err}");
+    let err =
+        parso_json::read::<Strict>(r#"{"t":"A"}"#).unwrap_err().to_string();
+    assert!(err.contains("missing field `x`"), "{err}");
+
+    // escaped spellings: the tag key and the variant name both
+    // dispatch through the decoded cold paths
+assert_eq!(
+        parso_json::read::<Figure>(
+            r#"{"\u0074ype":"Rect","w":3,"h":4}"#
+        )
+        .unwrap(),
+        Figure::Rect { w: 3, h: 4 }
+    );
+    assert_eq!(
+        parso_json::read::<Figure>(
+            r#"{"type":"\u0052ect","w":3,"h":4}"#
+        )
+        .unwrap(),
+        Figure::Rect { w: 3, h: 4 }
+    );
+
+    // unit variants: extras are unknown fields like everywhere
+    // (recorded divergence — serde errors "invalid type: map" here;
+    // ours keeps the unknown-field lenience rule)
+    assert_eq!(
+        parso_json::read::<Figure>(r#"{"type":"Point","extra":1}"#)
+            .unwrap(),
+        Figure::Point
+    );
+
+    // the traps, phrases pinned
+    let err = parso_json::read::<Figure>(
+        r#"{"type":"Rect","w":3,"h":4,"type":"Circle"}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("duplicate field `type`"), "{err}");
+    let err = parso_json::read::<Figure>(r#"{"w":3}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("missing field `type`"), "{err}");
+    let err = parso_json::read::<Figure>(r#"{"type":"Tri"}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown variant `Tri`"), "{err}");
+    assert!(err.contains("`Rect`, `Circle`, `Point`"), "{err}");
+    let err = parso_json::read::<Figure>(r#"{"type":3}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("expected a variant name"), "{err}");
+    let err = parso_json::read::<Figure>(r#""Rect""#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("expected '{'"), "{err}");
+    let err = parso_json::read::<Figure>(r#"{"type":"Rect",}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("expected a string key"), "{err}");
+    // the scan pass validates structure exactly like the walk
+    let err = parso_json::read::<Figure>(r#"{"w":"Rect"}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("missing field `type`"), "{err}");
+    // the traps hold through the fused source too (the lazy cursor
+    // surfaces the same sticky/rewind state) — strings equal, except
+    // the trailing-comma row: there the error fires AFTER the `}`
+    // token was pulled, so the batch's index-one-past reconstruction
+    // has already popped the object while the maintained frame still
+    // holds it — a preexisting source-mechanics divergence (the
+    // object walk's own trailing-comma trap has the same shape);
+    // verdicts still agree
+    for doc in [
+        r#"{"type":"Rect","w":3,"h":4,"type":"Circle"}"#,
+        r#"{"w":3}"#,
+        r#"{"type":"Tri"}"#,
+        r#"{"type":3}"#,
+        r#""Rect""#,
+        r#"{"type":"Rect","w":3,"h":4,"type":"Circle","r":1}"#,
+    ] {
+        let structural = parso_json::read::<Figure>(doc)
+            .unwrap_err()
+            .to_string();
+        let mut cur = parso_json::JsonTyped::new(
+            parso_json::FusedSource::new(doc).unwrap(),
+        );
+        let fused: Result<Figure, _> = cur.value();
+        assert_eq!(fused.unwrap_err().to_string(), structural, "{doc}");
+    }
+    let structural = parso_json::read::<Figure>(r#"{"type":"Rect",}"#)
+        .unwrap_err()
+        .to_string();
+    let mut cur = parso_json::JsonTyped::new(
+        parso_json::FusedSource::new(r#"{"type":"Rect",}"#).unwrap(),
+    );
+    let fused: Result<Figure, _> = cur.value();
+    assert!(
+        fused.unwrap_err().to_string().starts_with(
+            &structural.split(" (path").next().unwrap().to_string()
+        ),
+        "verdict parity on the trailing comma"
     );
 }

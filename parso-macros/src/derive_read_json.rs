@@ -20,8 +20,20 @@
 //! would otherwise recurse with no depth increment (a stack overflow
 //! before any guard), and the frame keeps the maintained path
 //! agreeing with the batch's reconstructed one (`.shape.Rect.w`).
+//!
+//! Enums (`#[tag = "key"]`, internally tagged): the object carries
+//! the variant name AT a key. One checkpoint, a scan pass that
+//! finds the tag (values skipped at the token level, duplicate and
+//! missing tags rejected with serde's phrases), a rewind, then the
+//! variant's own object walk with the tag key in the skip set —
+//! the walk has ONE spelling; the tag is never a field and never
+//! an unknown-field error. Unit and struct variants only: a
+//! newtype/tuple payload cannot merge into the tag object (the
+//! cross-derive opacity the untagged gate records), so those are
+//! derive-time errors, never silent.
 
 use crate::names::{convert_case, parse_rename_all};
+use syn::spanned::Spanned as _;
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
@@ -77,12 +89,15 @@ fn sig_arms(
 /// escaped cold path, unknown-key skip, duplicate/missing checks),
 /// `}`, and `Ok(#ctor)`. Shared verbatim by structs and struct
 /// variants — the subtlest emitted code in the crate has one
-/// spelling.
+/// spelling. `skip_keys` (empty everywhere except the internally
+/// tagged enum) names keys that are neither fields nor unknown:
+/// they skip even under `#[deny_unknown]` — the tag key rides this.
 fn object_walk(
     life: &syn::Lifetime,
     ctor: TokenStream2,
     fs: &[Field],
     deny_unknown: bool,
+    skip_keys: &[String],
 ) -> TokenStream2 {
     // Optional fields accumulate their INNER type (the Option the
     // user wrote is the accumulator's own — `Option<T>` fields read
@@ -144,6 +159,56 @@ fn object_walk(
         .collect::<Vec<_>>()
         .concat();
     let (arms, decoded_arms) = sig_arms(entries);
+    // skip-keys: fast-path condition over the raw content bounds and
+    // cold-path arms over the decoded spellings. Empty everywhere
+    // except tagged enums — structs splice nothing (their emission
+    // is unchanged).
+    let skip_cond: Option<TokenStream2> = {
+        let mut cond = None;
+        for sk in skip_keys {
+            let c = quote! { cur.key_content_is(ks, ke, #sk) };
+            cond = Some(match cond {
+                None => c,
+                Some(prev) => quote! { #prev || #c },
+            });
+        }
+        cond
+    };
+    let skip_decoded: Vec<_> = skip_keys
+        .iter()
+        .map(|sk| quote! { #sk => { cur.skip_value()?; } })
+        .collect();
+    // the plain-key tail: skip-keys first (even in strict mode),
+    // then deny-or-skip — one chain built whole so the struct case
+    // (no skip keys) splices nothing
+    let unknown_tail = match skip_cond {
+        None => quote! {
+            else if #deny_unknown {
+                return ::core::result::Result::Err(
+                    cur.error_here(::std::format!(
+                        "unknown field `{}`",
+                        raw,
+                    )),
+                );
+            } else {
+                cur.skip_value()?;
+            }
+        },
+        Some(c) => quote! {
+            else if #c {
+                cur.skip_value()?;
+            } else if #deny_unknown {
+                return ::core::result::Result::Err(
+                    cur.error_here(::std::format!(
+                        "unknown field `{}`",
+                        raw,
+                    )),
+                );
+            } else {
+                cur.skip_value()?;
+            }
+        },
+    };
     let assemble: Vec<_> = fs
         .iter()
         .map(|f| {
@@ -200,6 +265,7 @@ fn object_walk(
                                     .into_owned();
                             match key.as_str() {
                                 #( #decoded_arms )*
+                                #( #skip_decoded )*
                                 _ => {
                                     if #deny_unknown {
                                         return ::core::result::Result::Err(
@@ -214,16 +280,7 @@ fn object_walk(
                                     cur.skip_value()?
                                 }
                             }
-                        } else if #deny_unknown {
-                            return ::core::result::Result::Err(
-                                cur.error_here(::std::format!(
-                                    "unknown field `{}`",
-                                    raw,
-                                )),
-                            );
-                        } else {
-                            cur.skip_value()?;
-                        }
+                        } #unknown_tail
                     }
                 }
                 let s = cur.pull_raw();
@@ -291,14 +348,29 @@ pub fn expand(input: TokenStream) -> TokenStream {
     }
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
 
-    // `#[untagged]` is a CONTAINER attribute (serde's placement).
+    // `#[untagged]` is a CONTAINER attribute (serde's placement);
+    // so is `#[tag = "…"]` (internally tagged) — the two are mutual
+    // exclusions, checked where they parse.
     let untagged = input
         .attrs
         .iter()
         .any(|a| a.path().is_ident("untagged"));
+    let tag = match parse_tag(&input.attrs) {
+        Ok(t) => t,
+        Err(e) => return e.to_compile_error().into(),
+    };
     let (read_body, slow_body) = match &input.data {
         Data::Struct(s) => match &s.fields {
             Fields::Named(f) => {
+                if tag.is_some() {
+                    return syn::Error::new(
+                        name.span(),
+                        "#[tag = \"...\"] is an enum container \
+                         attribute (internally tagged enums)",
+                    )
+                    .to_compile_error()
+                    .into();
+                }
                 let case = match parse_rename_all(&input.attrs) {
                     Ok(c) => c,
                     Err(e) => return e.to_compile_error().into(),
@@ -334,6 +406,8 @@ pub fn expand(input: TokenStream) -> TokenStream {
         Data::Enum(e) => {
             let built = if untagged {
                 untagged_body(&trait_life, name, e, &input.attrs)
+            } else if let Some(tag) = &tag {
+                tagged_body(&trait_life, name, e, &input.attrs, tag)
             } else {
                 enum_body(&trait_life, name, e, &input.attrs)
             };
@@ -395,7 +469,7 @@ fn struct_bodies(
     fs: &[Field],
     deny_unknown: bool,
 ) -> TokenStream2 {
-    object_walk(life, quote! { #name }, fs, deny_unknown)
+    object_walk(life, quote! { #name }, fs, deny_unknown, &[])
 }
 
 fn parse_field(
@@ -866,6 +940,55 @@ fn has_deny_unknown(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|a| a.path().is_ident("deny_unknown"))
 }
 
+/// `#[tag = "key"]` — the internally tagged mode's CONTAINER
+/// attribute (serde's placement). Malformed and empty keys error;
+/// `#[untagged]` alongside is a contradiction. Shared by both
+/// derives (one spelling of the gate).
+pub(crate) fn parse_tag(
+    attrs: &[syn::Attribute],
+) -> Result<Option<String>, syn::Error> {
+    let mut tag = None;
+    for a in attrs {
+        if !a.path().is_ident("tag") {
+            continue;
+        }
+        let value = match &a.meta {
+            syn::Meta::NameValue(syn::MetaNameValue {
+                value:
+                    syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(s),
+                        ..
+                    }),
+                ..
+            }) => s.value(),
+            _ => {
+                return Err(syn::Error::new(
+                    a.span(),
+                    "expected #[tag = \"...\"] naming the key that \
+                     carries the variant name",
+                ));
+            }
+        };
+        if value.is_empty() {
+            return Err(syn::Error::new(
+                a.span(),
+                "the tag key cannot be empty",
+            ));
+        }
+        tag = Some(value);
+    }
+    if tag.is_some() && attrs.iter().any(|a| a.path().is_ident("untagged"))
+    {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "an enum cannot be both #[untagged] and #[tag = \"...\"] — \
+             untagged dispatches on the payload's shape, #[tag] on a \
+             tag key",
+        ));
+    }
+    Ok(tag)
+}
+
 // ---- the enum lowering ----------------------------------------------
 
 enum VarKind {
@@ -1147,6 +1270,7 @@ fn enum_body(
                         path,
                         fields,
                         has_deny_unknown(enum_attrs),
+                        &[],
                     );
                     quote! {{
                         cur.f_key(#vname);
@@ -1218,6 +1342,267 @@ fn enum_body(
             _ => {
                 return ::core::result::Result::Err(
                     cur.tok_err(t, "expected an enum"),
+                );
+            }
+        }
+    })
+}
+
+/// `#[tag = "key"]` — the internally tagged read. One checkpoint; a
+/// scan pass finds the tag (non-tag values skipped at the token
+/// level — the same lenience unknown fields get everywhere; a
+/// second tag key is `duplicate field`, none is `missing field`,
+/// serde's phrases; an unknown name errors at the tag value's
+/// span); a rewind (exact by the streaming contract's own
+/// invariant — the untagged rung's recording); then the variant's
+/// own `object_walk` with the tag key in the skip set: never a
+/// field, never an unknown-field error. serde buffers the whole
+/// object into a `Content` tree to do this; the walk scans twice
+/// and allocates nothing.
+fn tagged_body(
+    life: &syn::Lifetime,
+    name: &Ident,
+    e: &syn::DataEnum,
+    enum_attrs: &[syn::Attribute],
+    tag: &str,
+) -> Result<TokenStream2, syn::Error> {
+    if e.variants.is_empty() {
+        return Err(syn::Error::new(
+            name.span(),
+            "ReadJson derives on enums with at least one variant",
+        ));
+    }
+    let case = parse_rename_all(enum_attrs)?;
+    let vars: Vec<Var> = e
+        .variants
+        .iter()
+        .map(|v| parse_variant(v, case))
+        .collect::<Result<_, _>>()?;
+    let mut seen = std::collections::BTreeSet::new();
+    for v in &vars {
+        if !seen.insert(v.json_name.clone()) {
+            return Err(syn::Error::new(
+                v.ident.span(),
+                format!("duplicate variant name `{}`", v.json_name),
+            ));
+        }
+    }
+    // a newtype/tuple payload cannot merge into the tag object (the
+    // cross-derive opacity the untagged gate records) — rejected,
+    // never silently reshaped
+    for v in &vars {
+        if !matches!(v.kind, VarKind::Unit | VarKind::Struct(_)) {
+            return Err(syn::Error::new(
+                v.ident.span(),
+                "internally tagged enums (`#[tag]`) take UNIT and \
+                 STRUCT variants only — a newtype/tuple payload \
+                 cannot merge into the tag object (its type is \
+                 opaque here; wrap its fields in a struct variant)",
+            ));
+        }
+    }
+    // the tag key is not a field: a collision would skip the
+    // field's value on read and emit the key twice on write
+    for v in &vars {
+        if let VarKind::Struct(fields) = &v.kind {
+            for f in fields {
+                let collides = f.json_name == tag
+                    || f.aliases.iter().any(|a| a == tag);
+                if collides {
+                    return Err(syn::Error::new(
+                        f.ident.span(),
+                        format!(
+                            "the tag key `{tag}` collides with a field \
+                             of variant `{v}` — the tag would be \
+                             skipped where the field expects its \
+                             value, and the write would emit the key \
+                             twice; rename the field or the tag",
+                            v = v.ident,
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    let expected: String = vars
+        .iter()
+        .map(|v| format!("`{}`", v.json_name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let deny = has_deny_unknown(enum_attrs);
+    let tag_first = tag.as_bytes()[0];
+    let tag_len = tag.len() as u32;
+
+    // pass 1's validation dispatch: record the matched name (the
+    // sig machinery over the tag VALUE's content bounds)
+    let validate_entries: Vec<_> = vars
+        .iter()
+        .map(|v| {
+            (
+                v.json_name.clone(),
+                quote! {
+                    __tag = ::core::option::Option::Some(__vname);
+                },
+            )
+        })
+        .collect();
+    let (validate_arms, validate_decoded) = sig_arms(validate_entries);
+
+    // pass 2: the variant's own walk, the tag key skipped
+    let walk_arms: Vec<_> = vars
+        .iter()
+        .map(|v| {
+            let vident = &v.ident;
+            let path = quote! { #name::#vident };
+            let vname = &v.json_name;
+            let fields: &[Field] = match &v.kind {
+                VarKind::Unit => &[],
+                VarKind::Struct(fs) => fs.as_slice(),
+                _ => unreachable!("gated above"),
+            };
+            let walk =
+                object_walk(life, path, fields, deny, &[tag.to_owned()]);
+            quote! { #vname => { #walk } }
+        })
+        .collect();
+
+    Ok(quote! {
+        let __mark = cur.checkpoint();
+        // ---- pass 1: find the tag (values skipped at the token
+        // level; nothing is materialized) ----
+        let t = cur.pull_raw();
+        if t.kind != 2 {
+            return ::core::result::Result::Err(
+                cur.tok_err(t, "expected '{'"),
+            );
+        }
+        // frame-honest like the walk (D4): the maintained path must
+        // agree with the batch's reconstructed one — the object
+        // pushes a frame, every key names it, by its RAW content
+        // (exactly what reconstruction reads)
+        cur.f_enter("")?;
+        let mut __tag: ::core::option::Option<::std::string::String> =
+            ::core::option::Option::None;
+        let mut t = cur.pull_raw();
+        if t.kind != 3 {
+            'scan: loop {
+                if t.kind != 0 {
+                    return ::core::result::Result::Err(
+                        cur.tok_err(t, "expected a string key"),
+                    );
+                }
+                let ks = t.start + 1;
+                let ke = t.start + t.len - 1;
+                {
+                    let __rk = cur.borrow_range(ks, ke);
+                    cur.f_key_dyn(__rk);
+                }
+                let c = cur.pull_raw();
+                if c.kind != 7 {
+                    return ::core::result::Result::Err(
+                        cur.tok_err(c, "expected ':'"),
+                    );
+                }
+                let __hit = (cur.byte_at(ks), ke - ks)
+                    == (#tag_first, #tag_len)
+                    && cur.key_content_is(ks, ke, #tag)
+                    || {
+                        let raw = cur.borrow_range(ks, ke);
+                        raw.as_bytes().contains(&b'\\')
+                            && &*::parso_json::unescape_value(raw)?
+                                == #tag
+                    };
+                if __hit {
+                    if __tag.is_some() {
+                        return ::core::result::Result::Err(
+                            cur.error_here(concat!(
+                                "duplicate field `", #tag, "`",
+                            )),
+                        );
+                    }
+                    let v = cur.pull_raw();
+                    if v.kind != 0 {
+                        return ::core::result::Result::Err(
+                            cur.tok_err(v, "expected a variant name"),
+                        );
+                    }
+                    let ks = v.start + 1;
+                    let ke = v.start + v.len - 1;
+                    let raw = cur.borrow_range(ks, ke);
+                    let __vname = if raw.as_bytes().contains(&b'\\') {
+                        ::parso_json::unescape_value(raw)?.into_owned()
+                    } else {
+                        raw.to_owned()
+                    };
+                    match (cur.byte_at(ks), ke - ks) {
+                        #( #validate_arms )*
+                        _ => {
+                            match __vname.as_str() {
+                                #( #validate_decoded )*
+                                _ => {
+                                    return ::core::result::Result::Err(
+                                        cur.err_span(
+                                            v,
+                                            ::std::format!(
+                                                "unknown variant `{}`, \
+                                                 expected one of {}",
+                                                __vname, #expected,
+                                            ),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    cur.skip_value()?;
+                }
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {
+                        t = cur.pull_raw();
+                        if t.kind == 3 {
+                            return ::core::result::Result::Err(
+                                cur.tok_err(
+                                    t, "expected a string key",
+                                ),
+                            );
+                        }
+                        continue 'scan;
+                    }
+                    3 => break 'scan,
+                    _ => {
+                        return ::core::result::Result::Err(
+                            cur.tok_err(s, "expected ',' or '}'"),
+                        )
+                    }
+                }
+            }
+        }
+        let __name = match __tag {
+            ::core::option::Option::Some(n) => n,
+            ::core::option::Option::None => {
+                cur.f_exit();
+                return ::core::result::Result::Err(
+                    cur.error_here(concat!(
+                        "missing field `", #tag, "`",
+                    )),
+                );
+            }
+        };
+        cur.f_exit();
+        // ---- pass 2: the variant's own walk over the same bytes ----
+        cur.rewind(__mark);
+        match __name.as_str() {
+            #( #walk_arms )*
+            _ => {
+                // pass 1 validated the name; this is unreachable —
+                // total without panicking in user code
+                return ::core::result::Result::Err(
+                    cur.error_here(::std::format!(
+                        "unknown variant `{}`, expected one of {}",
+                        __name, #expected,
+                    )),
                 );
             }
         }
@@ -1723,5 +2108,163 @@ mod rename_gate_tests {
             .to_string();
         assert!(err.contains("unknown rename_all"), "{err}");
         assert!(err.contains("camelCase"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod tag_gate_tests {
+    use super::{parse_tag, tagged_body};
+    use quote::quote;
+    use syn::parse_quote;
+
+    /// Runs the tagged lowering directly (the bridge-locked pattern;
+    /// `#[tag]` rides on the attrs, so it reaches the body).
+    fn lower(src: proc_macro2::TokenStream) -> String {
+        let input: syn::DeriveInput = syn::parse2(src).unwrap();
+        let name = input.ident.clone();
+        let life = syn::Lifetime::new(
+            "'i",
+            proc_macro2::Span::call_site(),
+        );
+        let tag = parse_tag(&input.attrs)
+            .unwrap()
+            .expect("tests carry a tag");
+        let syn::Data::Enum(e) = &input.data else {
+            panic!("test inputs are enums");
+        };
+        tagged_body(&life, &name, e, &input.attrs, &tag)
+            .map(|t| t.to_string())
+            .unwrap_or_else(|err| format!("error: {}", err))
+    }
+
+    #[test]
+    fn unit_and_struct_variants_lower() {
+        let out = lower(quote! {
+            #[tag = "type"]
+            enum Shape {
+                Point,
+                Rect { w: i64, h: i64 },
+            }
+        });
+        assert!(!out.starts_with("error:"), "got: {out}");
+    }
+
+    #[test]
+    fn newtype_variants_error() {
+        // a newtype payload cannot merge into the tag object — the
+        // cross-derive opacity; rejected, never silently reshaped
+        let out = lower(quote! {
+            #[tag = "type"]
+            enum E {
+                N(u64),
+            }
+        });
+        assert!(
+            out.contains("UNIT and STRUCT variants only")
+                && out.contains("opaque here"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn tuple_variants_error() {
+        let out = lower(quote! {
+            #[tag = "type"]
+            enum E {
+                T(u64, u64),
+            }
+        });
+        assert!(
+            out.contains("UNIT and STRUCT variants only"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn field_colliding_with_the_tag_errors() {
+        // the tag would be skipped where the field expects its
+        // value, and the write would emit the key twice
+        let out = lower(quote! {
+            #[tag = "kind"]
+            enum E {
+                V { kind: u64 },
+            }
+        });
+        assert!(
+            out.contains("collides") && out.contains("`kind`"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn alias_colliding_with_the_tag_errors() {
+        let out = lower(quote! {
+            #[tag = "type"]
+            enum E {
+                V {
+                    #[alias = "type"]
+                    kind: u64,
+                },
+            }
+        });
+        assert!(out.contains("collides"), "got: {out}");
+    }
+
+    #[test]
+    fn duplicate_tag_spellings_error() {
+        let out = lower(quote! {
+            #[tag = "type"]
+            enum E {
+                #[field = "same"]
+                A,
+                #[field = "same"]
+                B,
+            }
+        });
+        assert!(out.contains("duplicate variant name"), "got: {out}");
+    }
+
+    #[test]
+    fn the_tag_attribute_itself_gates() {
+        // untagged + tag is a contradiction
+        let input: syn::DeriveInput = syn::parse2(quote! {
+            #[untagged]
+            #[tag = "type"]
+            enum E {
+                A(u64),
+            }
+        })
+        .unwrap();
+        let err = parse_tag(&input.attrs).unwrap_err().to_string();
+        assert!(
+            err.contains("cannot be both"),
+            "got: {err}"
+        );
+        // empty keys cannot match anything
+        let input: syn::DeriveInput = syn::parse2(quote! {
+            #[tag = ""]
+            enum E {
+                A,
+            }
+        })
+        .unwrap();
+        let err = parse_tag(&input.attrs).unwrap_err().to_string();
+        assert!(err.contains("cannot be empty"), "got: {err}");
+        // bare #[tag] is a malformed name-value
+        let input: syn::DeriveInput = syn::parse2(quote! {
+            #[tag]
+            enum E {
+                A,
+            }
+        })
+        .unwrap();
+        assert!(parse_tag(&input.attrs).is_err());
+        // and no tag parses to None
+        let input: syn::DeriveInput = parse_quote! {
+            enum E {
+                A,
+            }
+        };
+        assert!(parse_tag(&input.attrs).unwrap().is_none());
     }
 }

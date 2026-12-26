@@ -56,7 +56,7 @@ pub fn derive_read_xml(input: TokenStream) -> TokenStream {
 /// `#[derive(ReadJson)]` — docs/readjson.md: key-dispatch, token-level
 /// skips, duplicates rejected, absent ≠ null (attribute syntax in
 /// `derive_read_json.rs`).
-#[proc_macro_derive(ReadJson, attributes(field, untagged, allow_undecided, rename_all, deny_unknown, default, alias))]
+#[proc_macro_derive(ReadJson, attributes(field, untagged, allow_undecided, rename_all, deny_unknown, default, alias, tag))]
 pub fn derive_read_json(input: TokenStream) -> TokenStream {
     derive_read_json::expand(input)
 }
@@ -65,7 +65,7 @@ pub fn derive_read_json(input: TokenStream) -> TokenStream {
 /// ReadJson lowering — direct text emission over the shared helpers,
 /// no serde dispatch, no tree (attribute syntax in
 /// `derive_write_json.rs`; shares `#[field]` renames with ReadJson).
-#[proc_macro_derive(WriteJson, attributes(field, untagged, allow_undecided, rename_all))]
+#[proc_macro_derive(WriteJson, attributes(field, untagged, allow_undecided, rename_all, tag))]
 pub fn derive_write_json(input: TokenStream) -> TokenStream {
     derive_write_json::expand(input)
 }

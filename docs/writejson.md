@@ -89,6 +89,18 @@ spelling, no drift); `Option` fields inside struct variants write
 absent like struct fields, `Option<T>` inside payloads writes
 `null` at value positions.
 
+## Internally tagged enums (`#[tag = "key"]`)
+
+The write twin of the read mode: the tag pair first, then the
+variant's fields — `{"type":"Rect","w":3,"h":4}`, a unit variant
+exactly `{"type":"Point"}`. The tag is synthesized as one more
+LEADING field block, so the braces, the `first` flag, and the comma
+discipline all stay in `object_body` (one spelling — the read
+side's skip-set and this leading block are the whole mode). Unit
+and struct variants only, the same gate as the read side; the tag
+key colliding with a field errors there before it could emit the
+key twice here.
+
 ## Non-goals (recorded)
 
 Maps and char stay on the serde path (this tier mirrors
