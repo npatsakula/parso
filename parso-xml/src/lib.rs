@@ -110,7 +110,7 @@ pub use dom::{Document, Element, Node, dom};
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use events::{Attr, Event, Events, events};
 pub use stream::{DEFAULT_MAX_WINDOW, EventStep, ReaderEvents, StreamEvents};
-pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, NS_DEPTH, ReadXml, Typed, XML_NAMESPACE, each, read, read_with};
+pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed, XML_NAMESPACE, each, read, read_with};
 pub use parso_core::format::Limits;
 // The derive and the trait share the name (serde's pattern: they
 // live in different namespaces and resolve by use site).
@@ -123,7 +123,7 @@ use grammar::{print_tokens, xmllex};
 /// to the scanner. Not an API.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::typed::{tag_in, tag_of};
+    pub use crate::typed::{NsFound, NsWalk, tag_in, tag_of};
 }
 
 /// The XML reader: [`Xml::events`] walks a document as events,

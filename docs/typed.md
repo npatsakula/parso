@@ -157,17 +157,21 @@ not have it.)
    as written, as before. The driver keeps the declarations of the open
    elements, each at its depth, dropping a closed element's at the
    next start tag — where it is to: the document element's type or a
-   type it holds, at any depth to `NS_DEPTH` (16) levels of types,
-   says a namespace (`ReadXml::NAMESPACED`, known at compile time), or
-   the reader asks, `Typed::new(src).namespaces()`. The derive counts
-   `NAMESPACED` by a ladder of hidden constants, `__NS_0` the type's
-   own `NS` and each rung above it or its fields' types' rung below,
-   `NAMESPACED` the top: a type that holds itself, or two that hold
-   each other (a plist's `dict` and `array`), read a lower rung of
-   themselves, so there is no cycle of constants, and a namespace is
-   found however the types nest, to that depth. A namespaced type
-   deeper than that below types that say none, or behind a
-   hand-written impl that does not say so, read where no scope is
+   type it holds, at any depth, says a namespace
+   (`ReadXml::namespaced()`), or the reader asks,
+   `Typed::new(src).namespaces()`. The derive answers `namespaced` by a
+   walk of the graph of its fields' types, each derived type entered
+   once, so a type that holds itself, or two that hold each other (a
+   plist's `dict` and `array`), end it: run at the first read of the
+   type as the document element and kept in a `static` of the type
+   (whose address is its identity in the walk), a relaxed load after. It
+   is not a constant: a constant computed from its fields' types' is a
+   cycle where two types hold each other, a bounded ladder of them
+   (7f1014b, sixteen levels) grew every derive by two thirds, and a graph
+   of `static`s walked at compile time needs a raw pointer to get past
+   the check of a constant that refers to a `static`, which
+   `forbid(unsafe_code)` refuses. A namespaced type behind a hand-written
+   impl that does not say so, read where no scope is
    kept, is an error that says to ask, not a silent mismatch. Kept always, at every start tag, it cost
    1–2.5% more instructions on rpm_primary.xml and sample_rss.xml typed
    rows over five layouts of the code tried, which no reader of a

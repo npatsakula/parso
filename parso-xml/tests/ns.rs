@@ -191,8 +191,8 @@ fn a_namespace_deeper_than_the_root_keeps_the_scope() {
     assert_eq!(page.drawing.shape, vec![Shape::Dot]);
     let page = Typed::new(xml.events(doc)).namespaces().element::<Page>("page").unwrap();
     assert_eq!(page.drawing.shape, vec![Shape::Dot]);
-    const { assert!(<Page as ReadXml>::NAMESPACED && <Drawing as ReadXml>::NAMESPACED && <Feed as ReadXml>::NAMESPACED) };
-    const { assert!(!<Link as ReadXml>::NAMESPACED) };
+    assert!(<Page as ReadXml>::namespaced() && <Drawing as ReadXml>::namespaced() && <Feed as ReadXml>::namespaced());
+    assert!(!<Link as ReadXml>::namespaced());
 }
 
 /// A type that holds itself, and two that hold each other, over a
@@ -241,8 +241,8 @@ struct Plain {
 
 #[test]
 fn recursive_types_find_a_namespace_below_them() {
-    const { assert!(<Div as ReadXml>::NAMESPACED && <Article as ReadXml>::NAMESPACED && <Section as ReadXml>::NAMESPACED && <Node as ReadXml>::NAMESPACED) };
-    const { assert!(!<Plain as ReadXml>::NAMESPACED) };
+    assert!(<Div as ReadXml>::namespaced() && <Article as ReadXml>::namespaced() && <Section as ReadXml>::namespaced() && <Node as ReadXml>::namespaced());
+    assert!(!<Plain as ReadXml>::namespaced());
     let doc = "<div xmlns:p='urn:pic'><div><div><p:pic w='3'/></div></div><pic w='9'/></div>";
     let d = parso_xml::read::<Div>(doc, "div").unwrap();
     assert_eq!(d.div[0].div[0].pic, Some(Pic { w: 3 }));
@@ -270,23 +270,59 @@ macro_rules! chain {
         }
     };
 }
-chain!(L16; L0 > L1, L1 > L2, L2 > L3, L3 > L4, L4 > L5, L5 > L6, L6 > L7, L7 > L8, L8 > L9, L9 > L10,
-    L10 > L11, L11 > L12, L12 > L13, L13 > L14, L14 > L15, L15 > L16,);
+chain!(L40; L0 > L1, L1 > L2, L2 > L3, L3 > L4, L4 > L5, L5 > L6, L6 > L7, L7 > L8, L8 > L9, L9 > L10,
+    L10 > L11, L11 > L12, L12 > L13, L13 > L14, L14 > L15, L15 > L16, L16 > L17, L17 > L18, L18 > L19,
+    L19 > L20, L20 > L21, L21 > L22, L22 > L23, L23 > L24, L24 > L25, L25 > L26, L26 > L27, L27 > L28,
+    L28 > L29, L29 > L30, L30 > L31, L31 > L32, L32 > L33, L33 > L34, L34 > L35, L35 > L36, L36 > L37,
+    L37 > L38, L38 > L39, L39 > L40,);
 
-/// `NS_DEPTH` levels are found unasked; one more is refused, saying to ask,
-/// and read where asked.
+/// A namespace forty levels of types down is found unasked: there is no
+/// depth past which it is not.
 #[test]
-fn a_namespace_past_the_ladder_asks_for_the_scope() {
-    const { assert!(<L1 as ReadXml>::NAMESPACED && !<L0 as ReadXml>::NAMESPACED && parso_xml::NS_DEPTH == 16) };
-    let open: String = (1..=15).map(|i| format!("<L{i}>")).collect();
-    let close: String = (1..=15).rev().map(|i| format!("</L{i}>")).collect();
-    let inner = format!("{open}<L16 xmlns='urn:last' v='7'/>{close}");
-    let l1 = parso_xml::read::<L1>(&inner, "L1").unwrap();
-    assert_eq!(l1.L2.L3.L4.L5.L6.L7.L8.L9.L10.L11.L12.L13.L14.L15.L16, L16 { v: 7 });
-    let doc = format!("<L0>{inner}</L0>");
+fn a_namespace_at_any_depth_keeps_the_scope() {
+    assert!(<L0 as ReadXml>::namespaced() && <L39 as ReadXml>::namespaced());
+    let open: String = (0..=39).map(|i| format!("<L{i}>")).collect();
+    let close: String = (0..=39).rev().map(|i| format!("</L{i}>")).collect();
+    let doc = format!("{open}<L40 xmlns='urn:last' v='7'/>{close}");
+    let l0 = parso_xml::read::<L0>(&doc, "L0").unwrap();
+    assert_eq!(l0.L1.L2.L3.L4.L5.L6.L7.L8.L9.L10.L11.L12.L13.L14.L15.L16.L17.L18.L19.L20.L21.L22.L23.L24.L25
+        .L26.L27.L28.L29.L30.L31.L32.L33.L34.L35.L36.L37.L38.L39.L40, L40 { v: 7 });
+    let l0 = Typed::new(Xml::new().events_reader(doc.as_bytes()).with_window(5)).element::<L0>("L0").unwrap();
+    assert_eq!(l0.L1.L2.L3.L4.L5.L6.L7.L8.L9.L10.L11.L12.L13.L14.L15.L16.L17.L18.L19.L20.L21.L22.L23.L24.L25
+        .L26.L27.L28.L29.L30.L31.L32.L33.L34.L35.L36.L37.L38.L39.L40, L40 { v: 7 });
+}
+
+/// A hand-written reader that holds a namespaced type and does not say so
+/// in its `namespaced`: refused, saying to ask, and read where asked.
+struct Album(Vec<Pic>);
+
+impl ReadXml for Album {
+    type State = ();
+    fn head(_: &parso_xml::ElementHead<'_>) -> Result<(), parso_xml::Error> {
+        Ok(())
+    }
+    fn body<S: parso_xml::EventSource>(cur: &mut Typed<S>, _: (), closed: bool) -> Result<Album, parso_xml::Error> {
+        if closed {
+            return Ok(Album(Vec::new()));
+        }
+        cur.elements("pic").map(Album)
+    }
+}
+
+/// A derived type over it: what the hand-written impl does not say is not
+/// known above it either.
+#[derive(ReadXml)]
+struct Shelf {
+    album: Album,
+}
+
+#[test]
+fn a_hand_written_reader_that_does_not_say_asks_for_the_scope() {
+    assert!(!<Album as ReadXml>::namespaced() && !<Shelf as ReadXml>::namespaced());
+    let doc = "<shelf xmlns:p='urn:pic'><album><p:pic w='4'/></album></shelf>";
     let xml = Xml::new();
-    let e = Typed::new(xml.events(&doc)).element::<L0>("L0").unwrap_err();
+    let e = Typed::new(xml.events(doc)).element::<Shelf>("shelf").err().unwrap();
     assert!(e.to_string().contains("Typed::namespaces"), "{e}");
-    let l0 = Typed::new(xml.events(&doc)).namespaces().element::<L0>("L0").unwrap();
-    assert_eq!(l0.L1.L2.L3.L4.L5.L6.L7.L8.L9.L10.L11.L12.L13.L14.L15.L16, L16 { v: 7 });
+    let shelf = Typed::new(xml.events(doc)).namespaces().element::<Shelf>("shelf").unwrap();
+    assert_eq!(shelf.album.0, vec![Pic { w: 4 }]);
 }

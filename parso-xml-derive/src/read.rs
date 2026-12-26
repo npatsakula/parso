@@ -349,9 +349,10 @@ fn expand_struct(
     };
 
     let ns_const = ns_const(ns);
-    let namespaced = ladder(name, children.iter().map(|c| &c.ty));
+    let (ns_node, namespaced) = ns_walk(ns, children.iter().map(|c| &c.ty));
     Ok(quote! {
         const _: () = {
+            #ns_node
             #[doc(hidden)]
             #[allow(non_camel_case_types)]
             pub struct #state_name {
@@ -406,11 +407,13 @@ fn expand_struct(
     })
 }
 
-/// `NAMESPACED` and its ladder (`ReadXml::NAMESPACED`), spelled out by
-/// `parso_xml::__ns_ladder!`: rung 0 the type's own `NS`, each rung above
-/// it or its fields' types' rung below, `NAMESPACED` the top. Each field
-/// type is named once.
-fn ladder<'t>(name: &Ident, types: impl Iterator<Item = &'t syn::Type>) -> TokenStream2 {
+/// `namespaced` and the walk it is found by (`ReadXml::namespaced`): a
+/// `static` keeping the answer, which is also the type's identity in the
+/// walk, and `__ns_walk`, the type's own namespace or its fields' types'
+/// walks, each type once. Returns the `static` (beside the impl) and the
+/// impl's two functions; nothing where the type says a namespace or holds
+/// no type, the trait's defaults (`NS.is_some()`) being the answer.
+fn ns_walk<'t>(ns: &Option<String>, types: impl Iterator<Item = &'t syn::Type>) -> (TokenStream2, TokenStream2) {
     let mut seen: Vec<String> = Vec::new();
     let types: Vec<&syn::Type> = types
         .filter(|t| {
@@ -420,7 +423,20 @@ fn ladder<'t>(name: &Ident, types: impl Iterator<Item = &'t syn::Type>) -> Token
             new
         })
         .collect();
-    quote! { ::parso_xml::__ns_ladder!(#name; #( #types ),*); }
+    if ns.is_some() || types.is_empty() {
+        return (quote! {}, quote! {});
+    }
+    let found = quote! { static __NS: ::parso_xml::__private::NsFound = ::parso_xml::__private::NsFound::new(); };
+    let fns = quote! {
+        #[inline]
+        fn namespaced() -> bool {
+            __NS.get(<Self as ::parso_xml::ReadXml>::__ns_walk)
+        }
+        fn __ns_walk(walk: &mut ::parso_xml::__private::NsWalk) -> bool {
+            walk.enter(&__NS).unwrap_or_else(|| false #( || <#types as ::parso_xml::ReadXml>::__ns_walk(walk) )*)
+        }
+    };
+    (found, fns)
 }
 
 fn expand_enum(name: &Ident, data: &syn::DataEnum, ns: &Option<String>) -> syn::Result<TokenStream2> {
@@ -469,7 +485,7 @@ fn expand_enum(name: &Ident, data: &syn::DataEnum, ns: &Option<String>) -> syn::
         None => quote! { #s, },
     });
     let ns_const = ns_const(ns);
-    let namespaced = ladder(name, variants.iter().filter_map(|v| v.ty.as_ref()));
+    let (ns_node, namespaced) = ns_walk(ns, variants.iter().filter_map(|v| v.ty.as_ref()));
     let heads: Vec<TokenStream2> = variants.iter().zip(&slot).map(|(v, s)| {
         let tag = &v.tag;
         match &v.ty {
@@ -499,6 +515,7 @@ fn expand_enum(name: &Ident, data: &syn::DataEnum, ns: &Option<String>) -> syn::
 
     Ok(quote! {
         const _: () = {
+            #ns_node
             #[doc(hidden)]
             #[allow(non_camel_case_types)]
             pub enum #state_name {
@@ -586,10 +603,16 @@ mod tests {
         for part in [
             "const NS : :: core :: option :: Option < & 'static str > = :: core :: option :: Option :: Some (\"urn:a\") ;",
             ":: parso_xml :: __private :: tag_in :: < B > (head , \"b\" , < A as :: parso_xml :: ReadXml > :: NS) . map_err",
-            ":: parso_xml :: __ns_ladder ! (A ; B) ;",
         ] {
             assert!(s.contains(part), "{part}\n{s}");
         }
+        // A type in a namespace is namespaced by the trait's default; one in
+        // none walks its fields' types, each once.
+        assert!(!s.contains("__ns_walk"), "{s}");
+        let s = expand("struct A { b: B, c: Vec<B>, d: Option<C> }").unwrap();
+        let part = "walk . enter (& __NS) . unwrap_or_else (|| false || < B as :: parso_xml :: ReadXml > :: __ns_walk (walk) \
+                    || < C as :: parso_xml :: ReadXml > :: __ns_walk (walk))";
+        assert!(s.contains(part), "{part}\n{s}");
         let s = expand("#[xml(ns = \"urn:a\")] enum E { B(u8) }").unwrap();
         assert!(s.contains("match head . local_name ()"), "{s}");
     }
