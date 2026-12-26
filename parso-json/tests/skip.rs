@@ -1,67 +1,15 @@
-//! `skip_value` is the grammar's recognizer for `value`, emitted by `grammar!`. Over a
-//! batch it reads the kinds alone, otherwise it pulls. Its result, position and error must
-//! be the same both ways on every sequence, well formed or not, so each case here runs on
-//! the same tokens with the batch hidden. And it must be the grammar: what it passes over
-//! is a value by the LR tables, and a document that is a value is passed over whole.
+//! `skip_value` is the grammar's recognizer for `value`, emitted by `grammar!`, reading
+//! the scan's kinds alone. It must be the grammar: what it passes over is a value by the
+//! LR tables, and a document that is a value is passed over whole.
 
-use parso_core::source::Tok;
-use parso_core::lex::Spanned;
-use parso_json::{BatchSource, Error, JsonSource, JsonTyped, StructuralSource, TokSource};
+use parso_json::JsonTyped;
 use proptest::prelude::*;
-
-/// The structural source with its batch hidden, which leaves only the token loop.
-struct PullOnly<'a>(StructuralSource<'a>);
-
-impl<'i, 'a: 'i> TokSource<'i, Error> for PullOnly<'a> {
-    fn next_tok(&mut self) -> Tok {
-        self.0.next_tok()
-    }
-    fn offset(&self) -> usize {
-        self.0.offset()
-    }
-    fn text(&self, span: Spanned) -> &str {
-        self.0.text(span)
-    }
-    fn pairs(&self) -> &[(u32, u32)] {
-        &[]
-    }
-    fn kinds(&self) -> &[u8] {
-        &[]
-    }
-    fn input(&self) -> &'i str {
-        self.0.input()
-    }
-    fn index(&self) -> usize {
-        self.0.index()
-    }
-    fn set_index(&mut self, i: usize) {
-        self.0.set_index(i)
-    }
-    fn path_here(&self, at: usize) -> Vec<(String, Option<usize>)> {
-        self.0.path_here(at)
-    }
-}
-
-/// Skips repeatedly from the document's start and records what each skip left.
-fn trace<'i, S: JsonSource<'i>>(src: S) -> Vec<(Result<(), String>, usize, usize)> {
-    let mut cur = JsonTyped::new(src);
-    let mut out = Vec::new();
-    for _ in 0..4 {
-        let r = cur.skip_value().map_err(|e| e.to_string());
-        let stop = r.is_err();
-        out.push((r, cur.pos(), cur.error_here("here").to_string().len()));
-        if stop {
-            break;
-        }
-    }
-    out
-}
 
 /// The skip against the LR tables on the same kinds.
 fn is_the_grammar(doc: &str) {
     let kinds = parso_json::scan_structural(doc).unwrap().kinds;
     let is_value = |k: &[u8]| parso_json::json_grammar::parse_kinds(k, &mut Vec::new()).is_ok();
-    let mut cur = JsonTyped::new(StructuralSource::new(doc).unwrap());
+    let mut cur = JsonTyped::new(doc).unwrap();
     match cur.skip_value() {
         Ok(()) => assert!(is_value(&kinds[..cur.pos()]), "skipped {} tokens of {doc:?}", cur.pos()),
         // A value is never the proper prefix of another, so a refusal means the
@@ -73,18 +21,14 @@ fn is_the_grammar(doc: &str) {
         }
     }
     if is_value(&kinds) {
-        let mut cur = JsonTyped::new(StructuralSource::new(doc).unwrap());
+        let mut cur = JsonTyped::new(doc).unwrap();
         assert!(cur.skip_value().is_ok() && cur.pos() == kinds.len(), "{doc:?} is a value");
     }
 }
 
 fn agree(doc: &str) {
-    let Ok(batch) = StructuralSource::new(doc) else { return };
-    is_the_grammar(doc);
-    let pull = trace(PullOnly(StructuralSource::new(doc).unwrap()));
-    assert_eq!(trace(batch), pull, "structural on {doc:?}");
-    if let Ok(lazy) = BatchSource::new(doc) {
-        assert_eq!(trace(lazy), pull, "batch on {doc:?}");
+    if parso_json::scan_structural(doc).is_ok() {
+        is_the_grammar(doc);
     }
 }
 

@@ -158,7 +158,6 @@ fn object_walk(
                         cur.error_here(m),
                     );
                 }
-                cur.f_key(#n);
                 #store
             };
             let mut es = vec![(n.clone(), body.clone())];
@@ -258,7 +257,7 @@ fn object_walk(
             );
         };
         let members = #open.enter();
-        cur.f_enter("")?;
+        cur.enter()?;
         #( #acc_decls )*
         let t = #st::pull(cur);
         let done = match members.choose(t.kind()) {
@@ -324,7 +323,7 @@ fn object_walk(
         };
         // What the walk returns is handed back for the `Root` that only
         // the whole object yields, so it can't stop before the `}`.
-        cur.f_exit();
+        cur.exit();
         ::core::result::Result::Ok(done.give(#assemble_ctor))
     }
 }
@@ -375,7 +374,6 @@ fn fixed_array(
             }
         });
         parts.push(quote! {
-            cur.f_bump();
             let #bind = #expr;
             let rest = before.delegated().enter();
         });
@@ -399,7 +397,7 @@ fn fixed_array(
                 );
             };
             let elements = #open.enter();
-            cur.f_enter("")?;
+            cur.enter()?;
             #( #parts )*
             let e = #st::pull(cur);
             let ::core::result::Result::Ok(#closing) = #at_end else {
@@ -408,7 +406,7 @@ fn fixed_array(
                 );
             };
             let done = #closed;
-            cur.f_exit();
+            cur.exit();
             done.give(#ctor)
         }
     }
@@ -573,8 +571,8 @@ pub fn expand(input: TokenStream) -> TokenStream {
     let slow = match slow_body {
         Some(b) => quote! {
             #[allow(dead_code)]
-            fn #slow_fn<#generic_params, S: ::parso_json::JsonSource<#trait_life>>(
-                cur: &mut ::parso_json::JsonTyped<#trait_life, S>,
+            fn #slow_fn<#generic_params>(
+                cur: &mut ::parso_json::JsonTyped<#trait_life>,
             ) -> ::core::result::Result<#name #ty_generics, ::parso_json::Error> {
                 #b
             }
@@ -586,8 +584,8 @@ pub fn expand(input: TokenStream) -> TokenStream {
         const _: () = {
             impl<#generic_params> ::parso_json::ReadJson<#trait_life>
             for #name #ty_generics #where_clause {
-                fn read<S: ::parso_json::JsonSource<#trait_life>>(
-                    cur: &mut ::parso_json::JsonTyped<#trait_life, S>,
+                fn read(
+                    cur: &mut ::parso_json::JsonTyped<#trait_life>,
                 ) -> ::core::result::Result<#name #ty_generics, ::parso_json::Error> {
                     #read_body
                 }
@@ -1315,7 +1313,6 @@ fn enum_body(
                 VarKind::Newtype(ty) => {
                     let expr = val_expr(life, ty);
                     quote! {{
-                        cur.f_key(#vname);
                         #path(#expr)
                     }}
                 }
@@ -1333,7 +1330,6 @@ fn enum_body(
                     };
                     let read = fixed_array(&binds, &elems, &short, quote! { #path(#( #binds ),*) });
                     quote! {{
-                        cur.f_key(#vname);
                         #read
                     }}
                 }
@@ -1348,7 +1344,6 @@ fn enum_body(
                         &[],
                     );
                     quote! {{
-                        cur.f_key(#vname);
                         #walk?
                     }}
                 }
@@ -1380,7 +1375,7 @@ fn enum_body(
                 );
             }
         };
-        cur.f_enter("")?;
+        cur.enter()?;
         let v = match (cur.byte_at(ks), ke - ks) {
             #( #object_arms )*
             _ => {
@@ -1414,7 +1409,7 @@ fn enum_body(
             );
         };
         #closed;
-        cur.f_exit();
+        cur.exit();
         ::core::result::Result::Ok(v)
     };
 
@@ -1577,7 +1572,7 @@ fn tagged_body(
         // agree with the batch's reconstructed one — the object
         // pushes a frame, every key names it, by its RAW content
         // (exactly what reconstruction reads)
-        cur.f_enter("")?;
+        cur.enter()?;
         let mut __tag: ::core::option::Option<::std::string::String> =
             ::core::option::Option::None;
         let t = #st::pull(cur);
@@ -1592,10 +1587,6 @@ fn tagged_body(
                 let (t, colon) = #key;
                 let ks = t.start + 1;
                 let ke = t.start + t.len - 1;
-                {
-                    let __rk = cur.borrow_range(ks, ke);
-                    cur.f_key_dyn(__rk);
-                }
                 let value = #colon;
                 let __hit = (cur.byte_at(ks), ke - ks)
                     == (#tag_first, #tag_len)
@@ -1670,7 +1661,7 @@ fn tagged_body(
         let __name = match __tag {
             ::core::option::Option::Some(n) => n,
             ::core::option::Option::None => {
-                cur.f_exit();
+                cur.exit();
                 return ::core::result::Result::Err(
                     cur.error_here(concat!(
                         "missing field `", #tag, "`",
@@ -1678,7 +1669,7 @@ fn tagged_body(
                 );
             }
         };
-        cur.f_exit();
+        cur.exit();
         // ---- pass 2: the variant's own walk over the same bytes ----
         cur.rewind(__mark);
         match __name.as_str() {
@@ -1872,7 +1863,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
                     );
                 };
                 let elements = #open.enter();
-                cur.f_enter("")?;
+                cur.enter()?;
                 let mut out = ::std::vec::Vec::new();
                 // The first element is looked at and not pulled, its own
                 // reader being the one to take it, and to refuse a token no
@@ -1882,7 +1873,6 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
                     #st::Choice_elements::cons(first) => {
                         let mut before = first;
                         loop {
-                            cur.f_bump();
                             out.push(#elem);
                             let s = #st::pull(cur);
                             match before.delegated().enter().choose(s.kind()) {
@@ -1897,7 +1887,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
                         }
                     }
                 };
-                cur.f_exit();
+                cur.exit();
                 done.give(out)
             }}
         }

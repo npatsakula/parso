@@ -478,23 +478,6 @@ fn bench_json_random(c: &mut Criterion) {
                 .len()
         })
     });
-    g.bench_function("fused-native", |b| {
-        b.iter(|| {
-            let mut cur = parso_json::JsonTyped::new(
-                parso_json::FusedSource::new(black_box(&records)).unwrap(),
-            );
-            cur.value::<Vec<Entry>>().unwrap().len()
-        })
-    });
-    #[cfg(feature = "simd")]
-    g.bench_function("mask-native", |b| {
-        b.iter(|| {
-            let mut cur = parso_json::JsonTyped::new(
-                parso_json::MaskSource::new(black_box(&records)).unwrap(),
-            );
-            cur.value::<Vec<Entry>>().unwrap().len()
-        })
-    });
     g.finish();
 
     let json = Json::new();
@@ -624,68 +607,6 @@ fn bench_json(c: &mut Criterion) {
                     .len()
             })
         });
-        // The fused tier's receipts: the token stream alone (the
-        // compiled pull scanner vs the batch structural pass) and the
-        // whole read over the fused source (the walk rides the same
-        // pulls — rung (b) made `scan_one` compiled).
-        g.bench_function("fused-tokens", |b| {
-            b.iter(|| {
-                use parso_json::TokSource;
-                let mut s =
-                    parso_json::FusedSource::new(black_box(&big)).unwrap();
-                let mut n = 0usize;
-                loop {
-                    let t = s.next_tok();
-                    if t.is_end() {
-                        break;
-                    }
-                    n += t.len as usize;
-                }
-                n
-            })
-        });
-        {
-            use parso_json::ReadJson;
-            #[derive(ReadJson)]
-            #[allow(non_camel_case_types, dead_code)]
-            struct FusedEntry {
-                id: u64,
-                name: String,
-                tags: Vec<String>,
-                active: bool,
-                score: f64,
-            }
-            g.bench_function("fused-native", |b| {
-                b.iter(|| {
-                    let mut cur = parso_json::JsonTyped::new(
-                        parso_json::FusedSource::new(black_box(&big))
-                            .unwrap(),
-                    );
-                    cur.value::<Vec<FusedEntry>>().unwrap().len()
-                })
-            });
-            #[cfg(feature = "simd")]
-            {
-                #[derive(ReadJson)]
-                #[allow(non_camel_case_types, dead_code)]
-                struct MaskEntry {
-                    id: u64,
-                    name: String,
-                    tags: Vec<String>,
-                    active: bool,
-                    score: f64,
-                }
-                g.bench_function("mask-native", |b| {
-                    b.iter(|| {
-                        let mut cur = parso_json::JsonTyped::new(
-                            parso_json::MaskSource::new(black_box(&big))
-                                .unwrap(),
-                        );
-                        cur.value::<Vec<MaskEntry>>().unwrap().len()
-                    })
-                });
-            }
-        }
     }
     g.bench_function("parso-parse", |b| {
         b.iter(|| json.parse::<Vec<Entry>>(black_box(&big)).unwrap())
@@ -749,14 +670,6 @@ fn bench_json(c: &mut Criterion) {
         parso_json::scan(&big).unwrap().len(),
         "the structural pass must produce one position per token"
     );
-    #[cfg(feature = "simd")]
-    g.bench_function("mask-tokens", |b| {
-        b.iter(|| {
-            parso_json::MaskSource::new(black_box(&big))
-                .unwrap()
-                .count()
-        })
-    });
     g.bench_function("structural", |b| {
         b.iter(|| parso_json::scan_structural(black_box(&big)).unwrap())
     });

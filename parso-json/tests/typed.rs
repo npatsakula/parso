@@ -6,7 +6,6 @@
 use parso_json::read;
 // the trait methods ride the core protocol now — the defining trait
 // must be in scope for calls on the concrete sources
-use parso_json::TokSource;
 use parso_json::{Json, ReadJson};
 use serde::Deserialize;
 
@@ -82,8 +81,8 @@ fn traps_are_rejected_with_reasons() {
         Nul,
     }
     impl<'i> ReadJson<'i> for Node {
-        fn read<S: parso_json::JsonSource<'i>>(
-            cur: &mut parso_json::JsonTyped<'i, S>,
+        fn read(
+            cur: &mut parso_json::JsonTyped<'i>,
         ) -> Result<Node, parso_json::Error> {
             // A hand reader asks the grammar which production it is looking at.
             use parso_json::json_grammar::{Prod, choose_value};
@@ -184,224 +183,6 @@ fn str_fields_reject_escapes_honestly() {
         msg.contains("cannot borrow"),
         "{msg}"
     );
-}
-
-// ---------------------------------------------------------------------
-// The simd differential (feature-gated): the data-driven source vs
-// the emitted scanner — spans and kinds equal on valid documents,
-// verdicts equal on traps, BECAUSE both derive from the same token
-// automata (the bridge verifies with the facts' DFAs; the scanner IS
-// them). No grammar is re-described on either side.
-#[cfg(feature = "simd")]
-mod mask {
-    use parso_json::{JsonSource, MaskSource, StructuralSource};
-
-    fn stream<S: JsonSource<'static>>(
-        mut s: S,
-    ) -> Result<Vec<(u8, u32, u32)>, parso_json::Error> {
-        let mut out = Vec::new();
-        loop {
-            let t = s.next_tok();
-            if t.is_end() {
-                if let Some(e) = s.take_sticky() {
-                    return Err(e);
-                }
-                return Ok(out);
-            }
-            out.push((t.kind, t.start, t.start + t.len));
-        }
-    }
-
-    #[test]
-    fn mask_source_matches_the_scanner() {
-        // The lazy mask source vs the compiled batch, stream-level:
-        // spans and kinds equal on the corpus, full error equality on
-        // every trap EXCEPT string bodies (the contract — see below).
-        let corpus = [
-            r#"{"id": 1, "name": "a", "tags": ["x", "y"], "active": true, "score": 1.5}"#,
-            r#"[1, -2.5e3, "a\u00e9b", true, null, {"nested": [1, {"deep": false}]}]"#,
-            r#""top-level scalar""#,
-            "42",
-            "[]",
-            "{}",
-            r#"[[],{},[{}]]"#,
-            r#""\u00e0""#,
-            r#"[0, -0, 0.0, 1e-3, 1E+3]"#,
-            // escaped quotes: the parity math skips them
-            r#"{"a": "x \"y\" z", "b": "tail\\"}"#,
-        ];
-        for doc in corpus {
-            let a = stream(StructuralSource::new(doc).unwrap());
-            let b = stream(MaskSource::new(doc).unwrap());
-            assert_eq!(a.unwrap(), b.unwrap(), "{doc}");
-        }
-
-        // Traps the contract keeps at scan-time: values ride the
-        // compiled core, so verdicts AND error text match exactly.
-        // (Lex-level traps — `{"id": }` is a WALK-level rejection and
-        // streams fine on both.)
-        let traps = [
-            r#"{ "id": 1. }"#,
-            r#"{ "id": 1e }"#,
-            r#"{"a": tru}"#,
-            r#""unterminated"#,
-            "1.",
-            "1e",
-            "@",
-        ];
-        for doc in traps {
-            // The batch source lexes at CONSTRUCTION — its errors and
-            // the mask stream's must agree.
-            let a = StructuralSource::new(doc).and_then(stream);
-            let b = MaskSource::new(doc).and_then(stream);
-            match (a, b) {
-                (Err(x), Err(y)) => {
-                    assert_eq!(x.to_string(), y.to_string(), "{doc}");
-                }
-                r => panic!("divergence on {doc}: {r:?}"),
-            }
-        }
-
-        // `01` is a WALK-level rejection on both paths (the mask's
-        // value munch is the compiled core's — maximal munch parity).
-        for doc in [r#"{ "id": 01 }"#, r#"[01]"#] {
-            let a = StructuralSource::new(doc).and_then(stream).unwrap();
-            let b = MaskSource::new(doc).and_then(stream).unwrap();
-            assert_eq!(a, b, "{doc}");
-        }
-    }
-
-    #[test]
-    fn mask_source_contract_string_bodies_validate_at_read() {
-        // THE CONTRACT (feature `simd`, documented on MaskSource):
-        // string bodies are validated when read, not when scanned.
-        // - an invalid escape in a READ field: still an error (the
-        //   read's own unescape message family, not the scanner's);
-        // - an invalid escape in a SKIPPED field: parses fine —
-        //   simdjson's unread-fields-are-unvalidated, explicit.
-        #[derive(parso_json::ReadJson, Debug, PartialEq)]
-        struct A {
-            a: String,
-        }
-        #[derive(parso_json::ReadJson, Debug, PartialEq)]
-        struct B {
-            b: String,
-        }
-
-        // read field, invalid escape: both sources reject...
-        let doc = r#"{ "a": "\q" }"#;
-        let batch = parso_json::read::<A>(doc).unwrap_err().to_string();
-        let mut cur = parso_json::JsonTyped::new(
-            MaskSource::new(doc).unwrap(),
-        );
-        let mask = cur.value::<A>().unwrap_err().to_string();
-        assert!(batch.starts_with("syntax error at byte 7"), "{batch}");
-        assert_ne!(batch, mask, "the message families differ by contract");
-        assert!(mask.contains("escape") || mask.contains('\\'), "{mask}");
-
-        // skipped field, invalid escape: the contract's payoff side.
-        let doc = r#"{ "a": "ok", "b": "\q" }"#;
-        assert!(
-            parso_json::read::<A>(doc).is_err(),
-            "the batch validates every string"
-        );
-        let mut cur =
-            parso_json::JsonTyped::new(MaskSource::new(doc).unwrap());
-        let mask = cur.value::<A>();
-        assert_eq!(
-            mask.unwrap(),
-            A { a: "ok".into() },
-            "the mask source never walks the skipped body"
-        );
-        let _ = B { b: String::new() };
-    }
-}
-
-// ---------------------------------------------------------------------
-// The fused cursor's differential (docs/fused-walk.md rung 1): the
-// pull token stream must equal the emitted scanner's — spans, kinds,
-// verdicts — because both derive from the same automata. Since rung
-// (b) the fused path rides the COMPILED pull form (the same plan the
-// batch `lex` walks), so this is the compiled-pull-vs-compiled-batch
-// differential — and the traps pin full error equality (offset +
-// rendered text), the pull form carrying the batch's error guarantee.
-#[test]
-fn fused_cursor_matches_the_scanner() {
-    use parso_json::{FusedSource, JsonSource, StructuralSource};
-
-    fn stream_scanner(doc: &str) -> Result<Vec<(u8, u32, u32)>, parso_json::Error> {
-        let mut s = StructuralSource::new(doc)?;
-        let mut out = Vec::new();
-        loop {
-            let t = s.next_tok();
-            if t.is_end() {
-                if let Some(e) = s.take_sticky() {
-                    return Err(e);
-                }
-                return Ok(out);
-            }
-            out.push((t.kind, t.start, t.start + t.len));
-        }
-    }
-    fn stream_fused(doc: &str) -> Result<Vec<(u8, u32, u32)>, parso_json::Error> {
-        let mut s = FusedSource::new(doc)?;
-        let mut out = Vec::new();
-        loop {
-            let t = s.next_tok();
-            if t.is_end() {
-                if let Some(e) = s.take_sticky() {
-                    return Err(e);
-                }
-                return Ok(out);
-            }
-            out.push((t.kind, t.start, t.start + t.len));
-        }
-    }
-
-    let corpus = [
-        r#"{"id": 1, "name": "a", "tags": ["x", "y"], "active": true, "score": 1.5}"#,
-        r#"[1, -2.5e3, "a\tb", true, null, {"nested": [1, {"deep": false}]}]"#,
-        r#""top""#,
-        "42",
-        "[]",
-        "{}",
-        r#"[[],{},[{}]]"#,
-        r#""😀""#,
-        r#"[0, -0, 0.0, 1e-3, 1E+3]"#,
-        r#"{ "id": 01 }"#, // walk-level rejection on both (two Num tokens)
-    ];
-    for doc in corpus {
-        assert_eq!(
-            stream_scanner(doc).unwrap(),
-            stream_fused(doc).unwrap(),
-            "{doc}"
-        );
-    }
-
-    // traps: full error equality — the compiled pull form reports the
-    // engine's own LexError through the same mapping the batch paths
-    // use, so text and offset must match token for token.
-    let traps = [
-        r#"{"id": }"#,
-        r#"{ "id": 1. }"#,
-        r#"{ "id": 1e }"#,
-        r#"{"a": tru}"#,
-        r#""unterminated"#,
-        r#"{ "a": "\q" }"#,
-        "@",
-    ];
-    for doc in traps {
-        let a = stream_scanner(doc);
-        let b = stream_fused(doc);
-        match (&a, &b) {
-            (Ok(x), Ok(y)) => assert_eq!(x, y, "{doc}"),
-            (Err(x), Err(y)) => {
-                assert_eq!(x.offset(), y.offset(), "offset on {doc}");
-                assert_eq!(x.to_string(), y.to_string(), "text on {doc}");
-            }
-            _ => panic!("verdict divergence on {doc}: {a:?} vs {b:?}"),
-        }
-    }
 }
 
 // ---------------------------------------------------------------------
@@ -892,12 +673,6 @@ fn untagged_enums_read_write_and_rewind() {
             v,
             "section on {doc}"
         );
-        // the fused source: same values, same verdicts
-        let mut cur = parso_json::JsonTyped::new(
-            parso_json::FusedSource::new(doc).unwrap(),
-        );
-        let fused: Event = cur.value().unwrap();
-        assert_eq!(fused.payload, want, "fused on {doc}");
     }
 
     // declaration order wins: Int before Text
@@ -1127,11 +902,6 @@ fn internally_tagged_enums() {
             Figure::Circle { r: 0.5 },
         ]
     );
-    let mut cur = parso_json::JsonTyped::new(
-        parso_json::FusedSource::new(doc).unwrap(),
-    );
-    let fused: Drawing = cur.value().unwrap();
-    assert_eq!(fused, d, "the fused source rewinds exactly");
     // section law over the composed write
     let back = parso_json::write(&d).unwrap();
     assert_eq!(parso_json::read::<Drawing>(&back).unwrap(), d);
@@ -1298,14 +1068,6 @@ assert_eq!(
         .unwrap_err()
         .to_string();
     assert!(err.contains("missing field `type`"), "{err}");
-    // the traps hold through the fused source too (the lazy cursor
-    // surfaces the same sticky/rewind state) — strings equal, except
-    // the trailing-comma row: there the error fires AFTER the `}`
-    // token was pulled, so the batch's index-one-past reconstruction
-    // has already popped the object while the maintained frame still
-    // holds it — a preexisting source-mechanics divergence (the
-    // object walk's own trailing-comma trap has the same shape);
-    // verdicts still agree
     for doc in [
         r#"{"type":"Rect","w":3,"h":4,"type":"Circle"}"#,
         r#"{"w":3}"#,
@@ -1313,29 +1075,10 @@ assert_eq!(
         r#"{"type":3}"#,
         r#""Rect""#,
         r#"{"type":"Rect","w":3,"h":4,"type":"Circle","r":1}"#,
+        r#"{"type":"Rect",}"#,
     ] {
-        let structural = parso_json::read::<Figure>(doc)
-            .unwrap_err()
-            .to_string();
-        let mut cur = parso_json::JsonTyped::new(
-            parso_json::FusedSource::new(doc).unwrap(),
-        );
-        let fused: Result<Figure, _> = cur.value();
-        assert_eq!(fused.unwrap_err().to_string(), structural, "{doc}");
+        assert!(parso_json::read::<Figure>(doc).is_err(), "{doc}");
     }
-    let structural = parso_json::read::<Figure>(r#"{"type":"Rect",}"#)
-        .unwrap_err()
-        .to_string();
-    let mut cur = parso_json::JsonTyped::new(
-        parso_json::FusedSource::new(r#"{"type":"Rect",}"#).unwrap(),
-    );
-    let fused: Result<Figure, _> = cur.value();
-    assert!(
-        fused.unwrap_err().to_string().starts_with(
-            &structural.split(" (path").next().unwrap().to_string()
-        ),
-        "verdict parity on the trailing comma"
-    );
 }
 
 #[derive(Debug, PartialEq, ReadJson, Deserialize)]
@@ -1508,9 +1251,9 @@ fn a_struct_is_only_read_out_of_json() {
 /// its comma, and a comma needs its key.
 #[test]
 fn the_driver_tier_reads_only_json() {
-    use parso_json::{JsonTyped, StructuralSource};
+    use parso_json::JsonTyped;
     fn keys(doc: &str) -> Result<Vec<String>, parso_json::Error> {
-        let mut cur = JsonTyped::new(StructuralSource::new(doc)?);
+        let mut cur = JsonTyped::new(doc)?;
         let mut out = Vec::new();
         if cur.begin_object()? {
             while let Some(k) = cur.next_key()? {

@@ -58,26 +58,11 @@ use std::hash::BuildHasher;
 // ---------------------------------------------------------------------
 // The source: raw protocol + pulls.
 
-// The pull protocol lives in parso-core now — one source trait, every
-// format's pull tier over it (json's four sources today, xml's token
-// tier next); json re-exports the token record and binds the error
-// parameter.
 pub use parso_core::source::{Tok, TokSource, TK_END};
-
-/// The json binding of the pull protocol: [`TokSource`] with the
-/// crate's own error at its one touchpoint (`take_sticky`). A local
-/// alias trait, blanket-implemented over the binding — bounds and
-/// impls must name a trait, and `type` aliases cannot serve there —
-/// carrying the historical name the derives emit
-/// (`::parso_json::JsonSource<'i>`); the protocol itself is
-/// format-blind.
-pub trait JsonSource<'i>: TokSource<'i, Error> {}
-
-impl<'i, S: TokSource<'i, Error>> JsonSource<'i> for S {}
 
 /// The structural source: the simdjson-style stage 1 — spans and
 /// kinds (`read_entries`' substrate).
-pub struct StructuralSource<'a> {
+pub(crate) struct StructuralSource<'a> {
     input: &'a str,
     spans: Vec<(u32, u32)>,
     kinds: Vec<u8>,
@@ -85,7 +70,7 @@ pub struct StructuralSource<'a> {
 }
 
 impl<'a> StructuralSource<'a> {
-    pub fn new(input: &'a str) -> Result<Self, Error> {
+    pub(crate) fn new(input: &'a str) -> Result<Self, Error> {
         let s = crate::scan_structural(input).map_err(Error::from_lex)?;
         Ok(StructuralSource {
             input,
@@ -209,65 +194,6 @@ pub(crate) fn reconstruct_path(
     segs
 }
 
-/// The lex-batch source (the escape hatch when a reader wants the
-/// full validated batch).
-pub struct BatchSource<'a> {
-    input: &'a str,
-    pairs: Vec<(u32, u32)>,
-    kinds: Vec<u8>,
-    i: usize,
-}
-
-impl<'a> BatchSource<'a> {
-    pub fn new(input: &'a str) -> Result<Self, Error> {
-        let spans = crate::scan(input).map_err(Error::from_lex)?;
-        let mut pairs = Vec::with_capacity(spans.len());
-        let mut kinds = Vec::with_capacity(spans.len());
-        for s in spans {
-            pairs.push((s.start as u32, (s.start + s.len) as u32));
-            kinds.push(s.kind as u8);
-        }
-        Ok(BatchSource { input, pairs, kinds, i: 0 })
-    }
-}
-
-impl<'i, 'a: 'i> TokSource<'i, Error> for BatchSource<'a> {
-    fn next_tok(&mut self) -> Tok {
-        match self.pairs.get(self.i) {
-            Some(&(s, e)) => {
-                let kind = self.kinds[self.i];
-                self.i += 1;
-                Tok { kind, start: s, len: e - s }
-            }
-            None => Tok { kind: TK_END, start: 0, len: 0 },
-        }
-    }
-    fn offset(&self) -> usize {
-        self.pairs.get(self.i).map_or(self.input.len(), |&(s, _)| s as usize)
-    }
-    fn text(&self, span: Spanned) -> &str {
-        &self.input[span.start..span.start + span.len]
-    }
-    fn pairs(&self) -> &[(u32, u32)] {
-        &self.pairs
-    }
-    fn kinds(&self) -> &[u8] {
-        &self.kinds
-    }
-    fn input(&self) -> &'i str {
-        self.input
-    }
-    fn index(&self) -> usize {
-        self.i
-    }
-    fn set_index(&mut self, i: usize) {
-        self.i = i;
-    }
-    fn path_here(&self, at: usize) -> Vec<(String, Option<usize>)> {
-        reconstruct_path(&self.pairs, &self.kinds, at, self.input)
-    }
-}
-
 // ---------------------------------------------------------------------
 // The reader trait.
 
@@ -278,8 +204,8 @@ impl<'i, 'a: 'i> TokSource<'i, Error> for BatchSource<'a> {
 /// clean; escaped content owns through `Cow`, and `&'i str` rejects
 /// it — the xml tier lesson, one grammar over).
 pub trait ReadJson<'i>: Sized {
-    fn read<S: JsonSource<'i>>(
-        cur: &mut JsonTyped<'i, S>,
+    fn read(
+        cur: &mut JsonTyped<'i>,
     ) -> Result<Self, Error>;
 }
 
@@ -439,8 +365,8 @@ impl<T: WriteJson> WriteJson for Vec<T> {
 // side carries the same arity messages as the derive's inline arm,
 // and like it asks the grammar what each separator decides.
 impl<'i> ReadJson<'i> for () {
-    fn read<S: JsonSource<'i>>(
-        cur: &mut JsonTyped<'i, S>,
+    fn read(
+        cur: &mut JsonTyped<'i>,
     ) -> Result<Self, Error> {
         let v = st::pull(cur);
         let Ok(st::Choice_value::array(open)) = st::begin_value().choose(v.kind()) else {
@@ -463,15 +389,15 @@ impl WriteJson for () {
 }
 
 #[cold]
-fn tuple_short<'i, S: JsonSource<'i>>(cur: &JsonTyped<'i, S>, have: usize, want: usize) -> Error {
+fn tuple_short<'i>(cur: &JsonTyped<'i>, have: usize, want: usize) -> Error {
     cur.error_here(format!("invalid length {have}, expected {want} elements for a tuple"))
 }
 
 macro_rules! tuple_json {
     ($n:literal; $T0:ident $e0:ident 0 $(, $T:ident $e:ident $i:tt)*) => {
         impl<'i, $T0: ReadJson<'i> $(, $T: ReadJson<'i>)*> ReadJson<'i> for ($T0, $($T,)*) {
-            fn read<S: JsonSource<'i>>(
-                cur: &mut JsonTyped<'i, S>,
+            fn read(
+                cur: &mut JsonTyped<'i>,
             ) -> Result<Self, Error> {
                 let v = st::pull(cur);
                 {
@@ -479,7 +405,7 @@ macro_rules! tuple_json {
                         return Err(cur.tok_err(v.tok(), "expected '['"));
                     };
                     let elements = accept!(cur, open, v).enter();
-                    cur.f_enter("")?;
+                    cur.enter()?;
                     // The first element is looked at and not pulled, another
                     // reader being the one to take it, and to refuse a token
                     // no value starts with.
@@ -487,7 +413,6 @@ macro_rules! tuple_json {
                         st::Choice_elements::cons(before) => before,
                         st::Choice_elements::nil(_) => return Err(tuple_short(cur, 0, $n)),
                     };
-                    cur.f_bump();
                     let $e0 = <$T0 as ReadJson>::read(cur)?;
                     let rest = before.delegated().enter();
                     $(
@@ -500,7 +425,6 @@ macro_rules! tuple_json {
                         if matches!(g::choose_elements(cur.peek_raw().kind), Some(Prod::nil)) {
                             return Err(tuple_short(cur, $i, $n));
                         }
-                        cur.f_bump();
                         let $e = <$T as ReadJson>::read(cur)?;
                         let rest = before.delegated().enter();
                     )*
@@ -509,7 +433,7 @@ macro_rules! tuple_json {
                         return Err(cur.tok_err(e.tok(), "expected ']'"));
                     };
                     let done = accept!(cur, close, e);
-                    cur.f_exit();
+                    cur.exit();
                     Ok(done.give(($e0, $($e,)*)))
                 }
             }
@@ -552,8 +476,8 @@ impl<T: WriteJson + ?Sized> WriteJson for Box<T> {
 /// ERROR index — the driver never mutates the source for errors (all
 /// error construction is `&self`; the index used for the path is the
 /// one passed in).
-pub struct JsonTyped<'i, S: JsonSource<'i>> {
-    src: S,
+pub struct JsonTyped<'i> {
+    src: StructuralSource<'i>,
     pending: Option<Tok>,
     depth: u32,
     max_depth: u32,
@@ -569,17 +493,19 @@ pub struct JsonTyped<'i, S: JsonSource<'i>> {
     _marker: std::marker::PhantomData<&'i ()>,
 }
 
-impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
-    pub fn new(src: S) -> Self {
-        JsonTyped {
-            src,
+impl<'i> JsonTyped<'i> {
+    /// A reader over `input`, scanned whole here: a byte no token
+    /// begins with is this call's error.
+    pub fn new(input: &'i str) -> Result<Self, Error> {
+        Ok(JsonTyped {
+            src: StructuralSource::new(input)?,
             pending: None,
             depth: 0,
             max_depth: 128,
             skip_stack: Vec::new(),
             first_key: false,
             _marker: std::marker::PhantomData,
-        }
+        })
     }
 
     pub fn with_max_depth(mut self, max: u32) -> Self {
@@ -752,22 +678,12 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
         }
     }
 
-    /// The recorded failure, if the last raw pull hit a stuck byte
-    /// (idempotent — the source keeps it; errors surface once).
-    #[inline]
-    pub fn sticky(&mut self) -> Option<Error> {
-        self.src.take_sticky()
-    }
-
     /// The mismatch/end error for a raw-pulled token: the lexer's own
     /// error when the pull stuck, the EOF message at end of input,
     /// otherwise `what, found `<tok>`` — message-identical to the
     /// `Result` tier, pinned by the traps.
     pub fn tok_err(&mut self, t: Tok, what: &str) -> Error {
         if t.is_end() {
-            if let Some(e) = self.src.take_sticky() {
-                return e;
-            }
             return self.error_here("expected a value, found end of input");
         }
         let found = self.text_i(t);
@@ -809,18 +725,15 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     /// position, the walk's depth, and the maintained path stack's
     /// length — everything a failed variant try may have advanced.
     #[inline]
-    pub fn checkpoint(&self) -> (usize, u32, usize) {
-        (self.pos(), self.depth, self.src.frame_mark())
+    pub fn checkpoint(&self) -> (usize, u32) {
+        (self.pos(), self.depth)
     }
 
-    /// Rewinds to a [`Self::checkpoint`]: position, depth, frames,
-    /// and any sticky failure from the aborted try.
+    /// Rewinds to a [`Self::checkpoint`]: position and depth.
     #[inline]
-    pub fn rewind(&mut self, mark: (usize, u32, usize)) {
+    pub fn rewind(&mut self, mark: (usize, u32)) {
         self.set_pos(mark.0);
         self.depth = mark.1;
-        self.src.frame_truncate(mark.2);
-        self.src.clear_sticky();
     }
 
     /// The driver tier's pull, over the same protocol.
@@ -828,9 +741,6 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     fn pull_opt(&mut self) -> Result<Option<Spanned>, Error> {
         let t = self.pull_raw();
         if t.is_end() {
-            if let Some(e) = self.src.take_sticky() {
-                return Err(e);
-            }
             return Ok(None);
         }
         Ok(Some(Spanned {
@@ -848,9 +758,6 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     /// own where the scan stuck, the end of input said as such.
     fn not(&mut self, t: Tok, what: &str) -> Error {
         if t.is_end() {
-            if let Some(e) = self.src.take_sticky() {
-                return e;
-            }
             return self.error_here(format!("expected {what}, found end of input"));
         }
         self.found(Spanned { kind: t.kind as usize, start: t.start as usize, len: t.len as usize }, what)
@@ -858,7 +765,7 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
 
     /// [`Self::not`] where the end of input has words of its own.
     fn not_or_end(&mut self, t: Tok, what: &str, at_end: &str) -> Error {
-        if t.is_end() && self.src.take_sticky().is_none() {
+        if t.is_end() {
             return self.error_here(at_end);
         }
         self.not(t, what)
@@ -1014,9 +921,6 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     pub fn peek_kind(&mut self) -> Result<(usize, Spanned), Error> {
         let t = self.peek_raw();
         if t.is_end() {
-            if let Some(e) = self.src.take_sticky() {
-                return Err(e);
-            }
             return Err(self.value_eof_err());
         }
         Ok((t.kind as usize, Spanned {
@@ -1039,35 +943,6 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
         self.pull_value()
     }
 
-    /// Frame hooks (depth here, path frames on the source).
-    #[inline]
-    pub fn f_enter(&mut self, key: &'static str) -> Result<(), Error> {
-        self.depth += 1;
-        if self.depth > self.max_depth {
-            return Err(self.error_here("nesting limit exceeded"));
-        }
-        self.src.push_frame(key);
-        Ok(())
-    }
-    #[inline]
-    pub fn f_exit(&mut self) {
-        self.depth -= 1;
-        self.src.pop_frame();
-    }
-    #[inline]
-    pub fn f_key(&mut self, key: &'static str) {
-        self.src.set_frame_key(key);
-    }
-    /// [`Self::f_key`] for runtime keys (the DOM's object keys).
-    #[inline]
-    pub fn f_key_dyn(&mut self, key: &str) {
-        self.src.set_frame_key_dyn(key);
-    }
-    #[inline]
-    pub fn f_bump(&mut self) {
-        self.src.bump_frame();
-    }
-
     /// An error at a pulled token's position (the raw-tier channel:
     /// the offset is the token's start; the path from the source).
     #[inline]
@@ -1085,24 +960,16 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
 
     /// Skips one value: the grammar's own recognizer for `value`, emitted
     /// by `grammar!` from the parse plan, so a value nobody reads is held
-    /// to the same syntax as one somebody does. Over a batch it reads the
-    /// kinds alone.
+    /// to the same syntax as one somebody does. It reads the kinds alone.
     pub fn skip_value(&mut self) -> Result<(), Error> {
         use crate::json_grammar::{skip_value, skip_value_expected};
-        let failed = if self.pending.is_none()
-            && let Some((_, kinds)) = self.src.raw()
-        {
-            let mut s = parso_core::source::KindSlice { kinds, at: self.src.index() };
-            let r = skip_value(&mut s, &mut self.skip_stack);
-            let at = s.at;
-            self.src.set_index(at);
-            r
-        } else {
-            let mut stack = std::mem::take(&mut self.skip_stack);
-            let r = skip_value(self, &mut stack);
-            self.skip_stack = stack;
-            r
-        };
+        // A peeked token is given back: the recognizer reads kinds from
+        // where the reader stands.
+        let at = self.pos();
+        self.pending = None;
+        let mut s = parso_core::source::KindSlice { kinds: &self.src.kinds, at };
+        let failed = skip_value(&mut s, &mut self.skip_stack);
+        self.src.i = s.at;
         match failed {
             Ok(()) => Ok(()),
             Err(state) => {
@@ -1114,7 +981,7 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     }
 }
 
-impl<'i, S: JsonSource<'i>> parso_core::source::Kinds for JsonTyped<'i, S> {
+impl<'i> parso_core::source::Kinds for JsonTyped<'i> {
     #[inline(always)]
     fn peek_kind(&mut self) -> u8 {
         self.peek_raw().kind
@@ -1126,7 +993,7 @@ impl<'i, S: JsonSource<'i>> parso_core::source::Kinds for JsonTyped<'i, S> {
     }
 }
 
-impl<'i, S: JsonSource<'i>> parso_core::source::Toks for JsonTyped<'i, S> {
+impl<'i> parso_core::source::Toks for JsonTyped<'i> {
     #[inline(always)]
     fn take(&mut self) -> Tok {
         self.pull_raw()
@@ -1146,7 +1013,7 @@ pub fn unescape_value(raw: &str) -> Result<Cow<'_, str>, Error> {
 macro_rules! number_via_parse {
     ($($t:ty),*) => {$(
         impl<'i> ReadJson<'i> for $t {
-            fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
+            fn read(cur: &mut JsonTyped<'i>) -> Result<Self, Error> {
                 let t = cur.pull_value()?;
                 if g::choose_value(t.kind as u8) != Some(Prod::number) {
                     let found = cur.span_text(t);
@@ -1173,7 +1040,7 @@ macro_rules! number_via_parse {
 number_via_parse!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
 
 impl<'i> ReadJson<'i> for f64 {
-    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
+    fn read(cur: &mut JsonTyped<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::number) {
             let found = cur.span_text(t);
@@ -1194,7 +1061,7 @@ impl<'i> ReadJson<'i> for f64 {
 }
 
 impl<'i> ReadJson<'i> for bool {
-    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
+    fn read(cur: &mut JsonTyped<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         match g::choose_value(t.kind as u8) {
             Some(Prod::r#true) => Ok(true),
@@ -1205,7 +1072,7 @@ impl<'i> ReadJson<'i> for bool {
 }
 
 impl<'i> ReadJson<'i> for String {
-    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
+    fn read(cur: &mut JsonTyped<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::string) {
             let found = cur.span_text(t);
@@ -1227,7 +1094,7 @@ impl<'i> ReadJson<'i> for String {
 /// `null` reads `None` at value positions (inside arrays); object
 /// fields are absent-tolerant and null-rejecting through the derive.
 impl<'i, T: ReadJson<'i>> ReadJson<'i> for Option<T> {
-    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
+    fn read(cur: &mut JsonTyped<'i>) -> Result<Self, Error> {
         if g::choose_value(cur.peek_kind()?.0 as u8) == Some(Prod::null) {
             cur.consume_peeked();
             return Ok(None);
@@ -1238,7 +1105,7 @@ impl<'i, T: ReadJson<'i>> ReadJson<'i> for Option<T> {
 
 /// Repeated elements.
 impl<'i, T: ReadJson<'i>> ReadJson<'i> for Vec<T> {
-    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
+    fn read(cur: &mut JsonTyped<'i>) -> Result<Self, Error> {
         if !cur.begin_array()? {
             return Ok(Vec::new());
         }
@@ -1255,8 +1122,8 @@ impl<'i, T: ReadJson<'i>> ReadJson<'i> for Vec<T> {
 /// One object into a map. A repeated key is an error, the same as a repeated field in
 /// a derived struct, where `serde_json` keeps the last one. `insert` hands a repeated
 /// key back.
-fn read_map<'i, S: JsonSource<'i>, V: ReadJson<'i>>(
-    cur: &mut JsonTyped<'i, S>,
+fn read_map<'i, V: ReadJson<'i>>(
+    cur: &mut JsonTyped<'i>,
     mut insert: impl FnMut(String, V) -> Option<String>,
 ) -> Result<(), Error> {
     if !cur.begin_object()? {
@@ -1277,7 +1144,7 @@ fn read_map<'i, S: JsonSource<'i>, V: ReadJson<'i>>(
 }
 
 impl<'i, V: ReadJson<'i>> ReadJson<'i> for BTreeMap<String, V> {
-    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
+    fn read(cur: &mut JsonTyped<'i>) -> Result<Self, Error> {
         use std::collections::btree_map::Entry;
         let mut out = BTreeMap::new();
         read_map(cur, |k, v| match out.entry(k) {
@@ -1292,7 +1159,7 @@ impl<'i, V: ReadJson<'i>> ReadJson<'i> for BTreeMap<String, V> {
 }
 
 impl<'i, V: ReadJson<'i>, H: BuildHasher + Default> ReadJson<'i> for HashMap<String, V, H> {
-    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
+    fn read(cur: &mut JsonTyped<'i>) -> Result<Self, Error> {
         use std::collections::hash_map::Entry;
         let mut out = HashMap::default();
         read_map(cur, |k, v| match out.entry(k) {
@@ -1309,8 +1176,8 @@ impl<'i, V: ReadJson<'i>, H: BuildHasher + Default> ReadJson<'i> for HashMap<Str
 /// Recursive types need indirection; `Box` is transparent (serde
 /// treats it the same way).
 impl<'i, T: ReadJson<'i> + ?Sized> ReadJson<'i> for Box<T> {
-    fn read<S: JsonSource<'i>>(
-        cur: &mut JsonTyped<'i, S>,
+    fn read(
+        cur: &mut JsonTyped<'i>,
     ) -> Result<Self, Error> {
         Ok(Box::new(T::read(cur)?))
     }
@@ -1320,8 +1187,8 @@ impl<'i, T: ReadJson<'i> + ?Sized> ReadJson<'i> for Box<T> {
 /// clean, an honest error when it carries escapes (decoded escapes
 /// cannot borrow; `Cow` owns exactly those).
 impl<'i> ReadJson<'i> for &'i str {
-    fn read<S: JsonSource<'i>>(
-        cur: &mut JsonTyped<'i, S>,
+    fn read(
+        cur: &mut JsonTyped<'i>,
     ) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::string) {
@@ -1345,8 +1212,8 @@ impl<'i> ReadJson<'i> for &'i str {
 /// `Cow<'i, str>`: borrows when clean, owns exactly the escapes —
 /// tier-two borrowing, json's spelling of the xml lesson.
 impl<'i> ReadJson<'i> for Cow<'i, str> {
-    fn read<S: JsonSource<'i>>(
-        cur: &mut JsonTyped<'i, S>,
+    fn read(
+        cur: &mut JsonTyped<'i>,
     ) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::string) {
@@ -1373,7 +1240,7 @@ pub fn read<'i, T: ReadJson<'i>>(input: &'i str) -> Result<T, Error> {
     // the pull-mode walk (the fused tier over baked statics measures
     // 5.2 ms — per-byte table walks are interpretation speed however
     // the tables are stored; compiled emission is rung (b)).
-    let mut cur = JsonTyped::new(StructuralSource::new(input)?);
+    let mut cur = JsonTyped::new(input)?;
     let v = cur.value::<T>()?;
     if let Some(t) = cur.next_token()? {
         return Err(Error::syntax(

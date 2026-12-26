@@ -16,7 +16,6 @@
 //! them.
 
 pub use ast::{JsonGrammar, JsonTok};
-pub use fused::{FusedCursor, FusedSource};
 use parso_core::cfg::Grammar;
 use parso_core::lex::LexError;
 use parso_core::lex::Lexer;
@@ -26,10 +25,8 @@ use parso_macros::lexer;
 pub use parso_macros::{ReadJson, WriteJson};
 use serde::Deserialize;
 use serde::Serialize;
-#[cfg(feature = "simd")]
-pub use simd_source::MaskSource;
 pub use typed::{
-    BatchSource, JsonSource, JsonTyped, ReadJson, StructuralSource, TokSource, WriteJson,
+    JsonTyped, ReadJson, TokSource, WriteJson,
     read, unescape_value, write,
 };
 pub use value::{NumText, Value};
@@ -44,11 +41,8 @@ mod reference;
 mod serializer_tests;
 
 mod ast;
-mod fused;
 mod serde_de;
 mod serde_ser;
-#[cfg(feature = "simd")]
-mod simd_source;
 mod typed;
 
 #[doc(hidden)]
@@ -264,7 +258,7 @@ impl Json {
     pub fn parse<'de, T: Deserialize<'de>>(&self, input: &'de str) -> Result<T, Error> {
         // The native DOM first (the pinned read tier — every byte
         // decision there), then the pure adapter (no JSON knowledge).
-        let mut cur = JsonTyped::new(StructuralSource::new(input)?).with_max_depth(self.max_depth);
+        let mut cur = JsonTyped::new(input)?.with_max_depth(self.max_depth);
         let dom = cur.value::<crate::value::Value>()?;
         if !cur.peek_raw().is_end() {
             return Err(Error::syntax(

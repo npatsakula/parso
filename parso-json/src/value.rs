@@ -22,7 +22,7 @@
 use crate::json_grammar::spelling as sp;
 use std::borrow::Cow;
 
-use crate::typed::{JsonSource, JsonTyped, ReadJson, WriteJson};
+use crate::typed::{JsonTyped, ReadJson, WriteJson};
 use crate::Error;
 
 /// A number's token text, **validated by construction** — the enum's
@@ -134,8 +134,8 @@ macro_rules! step {
 /// is made for; the one look ahead is for an array's first value, which
 /// another call reads.
 impl<'i> ReadJson<'i> for Value<'i> {
-    fn read<S: JsonSource<'i>>(
-        cur: &mut JsonTyped<'i, S>,
+    fn read(
+        cur: &mut JsonTyped<'i>,
     ) -> Result<Value<'i>, Error> {
         use crate::json_grammar::steps::*;
         let t = pull(cur);
@@ -160,7 +160,7 @@ impl<'i> ReadJson<'i> for Value<'i> {
             }
             Choice_value::array(at) => {
                 let at = step!(cur, at, t);
-                cur.f_enter("")?;
+                cur.enter()?;
                 let mut out = Vec::new();
                 // Empty or not is one compare; a token no value starts
                 // with is the first element's read to refuse.
@@ -172,7 +172,6 @@ impl<'i> ReadJson<'i> for Value<'i> {
                         // where the list starts and where a comma leaves it.
                         let mut before = first;
                         loop {
-                            cur.f_bump();
                             out.push(Value::read(cur)?);
                             let s = pull(cur);
                             match step!(cur, choose before.delegated().enter(), s) {
@@ -182,12 +181,12 @@ impl<'i> ReadJson<'i> for Value<'i> {
                         }
                     }
                 };
-                cur.f_exit();
+                cur.exit();
                 done.give(Value::Arr(out))
             }
             Choice_value::object(at) => {
                 let at = step!(cur, at, t);
-                cur.f_enter("")?;
+                cur.enter()?;
                 let mut out = Vec::new();
                 let t = pull(cur);
                 let done = match step!(cur, choose at.enter(), t) {
@@ -204,7 +203,6 @@ impl<'i> ReadJson<'i> for Value<'i> {
                                 Cow::Borrowed(raw)
                             };
                             let at = step!(cur, at, pull(cur));
-                            cur.f_key_dyn(&key);
                             let v = Value::read(cur)?;
                             out.push((key, v));
                             let s = pull(cur);
@@ -218,7 +216,7 @@ impl<'i> ReadJson<'i> for Value<'i> {
                         }
                     }
                 };
-                cur.f_exit();
+                cur.exit();
                 done.give(Value::Obj(out))
             }
         })

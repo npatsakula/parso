@@ -3,7 +3,7 @@
 //! that skips everything. Nanoseconds a float, best of the passes.
 //!
 //! usage: floatparts CORPORA [PASSES]
-use parso_json::{JsonSource, JsonTyped, ReadJson};
+use parso_json::{JsonTyped, ReadJson};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -12,7 +12,7 @@ use std::time::Instant;
 struct Kept(#[allow(dead_code)] f64);
 impl<'i> ReadJson<'i> for Kept {
     #[inline]
-    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, parso_json::Error> {
+    fn read(cur: &mut JsonTyped<'i>) -> Result<Self, parso_json::Error> {
         let t = cur.pull_value()?;
         if parso_json::json_grammar::choose_value(t.kind as u8) != Some(parso_json::json_grammar::Prod::number) {
             return Err(cur.error_here("expected a number"));
@@ -24,13 +24,13 @@ impl<'i> ReadJson<'i> for Kept {
 struct Conv(#[allow(dead_code)] f64);
 impl<'i> ReadJson<'i> for Conv {
     #[inline]
-    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, parso_json::Error> {
+    fn read(cur: &mut JsonTyped<'i>) -> Result<Self, parso_json::Error> {
         f64::read(cur).map(Conv)
     }
 }
 struct Skipped;
 impl<'i> ReadJson<'i> for Skipped {
-    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, parso_json::Error> {
+    fn read(cur: &mut JsonTyped<'i>) -> Result<Self, parso_json::Error> {
         cur.skip_value()?;
         Ok(Skipped)
     }
