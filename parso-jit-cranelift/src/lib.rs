@@ -14,9 +14,11 @@
 //! ```
 //!
 //! It compiles for aarch64 macOS and declines elsewhere, the handle
-//! then lexing and walking by the interpreter. A lexer whose whitespace
-//! is no set of bytes, or with a mode past the cap of merged states, is
-//! declined, and its handle lexes by the interpreter and walks by code.
+//! then lexing and walking by the interpreter. A lexer with a token or
+//! whitespace that may be no bytes, or of more states than are compiled,
+//! is declined, and its handle lexes by the interpreter and walks by
+//! code; whitespace that is an automaton and a mode past the cap of
+//! merged states, a token's automaton apart, are compiled.
 //! A process of the hardened runtime, which maps code another way, is
 //! not served. With `PARSO_JIT_DUMP` a file's name, what is compiled is
 //! listed there with its size.

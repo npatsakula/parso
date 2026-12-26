@@ -4159,3 +4159,24 @@ the tape's room read from the frame at each use; the frame read at its uses, few
 spills and 17% more instructions on JSON; and the walk resumed by a table of states
 with the state passed to it, the jump by table to a thousand blocks with arguments
 costing Nix 0.9 s to compile, where it now jumps to where a state reads its token.
+
+## Whitespace of comments, and a mode past the cap, compiled (2026-11-17, M4 Max, parso-plan-lab)
+
+The Cranelift back end declined a lexer whose whitespace is an automaton (`ModeIr::gap`,
+a comment or a space past ASCII) and one with a mode past the cap of merged states
+(`Tables::Apart`, an automaton a token); the handle lexed such by the interpreter. Now
+both are compiled. Whitespace is a unit of its own, its states blocks as a token's: a
+byte that may begin it goes there before a token is asked, its longest match is
+skipped and the next byte asked again, and where it has none the token is lexed from
+where it began, as `LexIr::lex_str` does. A mode of tokens apart has each token's
+automaton as blocks, run in turn from the token's start, the end each reaches kept by
+a `select` and the later kind of two as long taken. What is still declined: a token or
+whitespace of no bytes, which no lexer's checks let through, and more than 32,768
+states in all. A throwaway lab bin, `CompiledScan::scan` a byte, instructions the least
+of 7 and cycles on a performance core, interpreter and compiled: whitespace of spaces,
+a no-break space, `/* */` and `//` comments, over a text of comments, names, numbers and
+operators, 23.99 to 6.79 instructions and 3.58 to 1.21 cycles; a mode past the cap,
+the five tokens of parso-core's `a_mode_past_the_cap_is_an_automaton_a_token`, 63.53 to
+18.06 and 19.15 to 3.38. The lexers of the corpora, whose whitespace is a set of bytes,
+are as they were, `accel PASSES jit` lex instructions level to the hundredth on JSON
+and nixpkgs and within 0.04 on XML; compile times level.

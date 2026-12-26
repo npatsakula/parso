@@ -12,6 +12,16 @@
 //! compares, the bytes its way has passed asked nothing. A kind's place
 //! in the grammar, whether it is ignored and what it does to the modes
 //! are known as it is compiled.
+//!
+//! Whitespace that is no set of bytes, a comment or a space past ASCII,
+//! is an automaton of its own, its states blocks as a token's are: a
+//! byte that begins it goes there before a token is asked, its longest
+//! match skipped and asked again, and where it has none the token is
+//! lexed from where it began. A mode past the cap of merged states, an
+//! automaton a token, has each token's states as blocks, run in turn
+//! from the token's start, the longest kept and the later of two as
+//! long. What is declined is a token or whitespace of no bytes, and
+//! more states in all than `STATES`, which the interpreter lexes.
 
 use crate::{Memory, define, module};
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -92,16 +102,16 @@ pub(crate) fn scan(ir: &LexIr, ignored: &[bool], checked: bool) -> Result<Arc<dy
     let mut states = 0;
     for m in 0..ir.modes() {
         let mode = ir.mode(m);
-        if mode.gap().is_some() {
-            return Err(Declined(format!("mode {m}'s whitespace is an automaton, which is not compiled")));
-        }
-        let Tables::Merged(a) = mode.tables() else {
-            return Err(Declined(format!("mode {m} is past the cap of merged states, which is not compiled")));
-        };
-        if a.accepts(a.start()).is_some() {
+        if mode.tables().all().iter().any(|a| a.accepts(a.start()).is_some()) {
             return Err(Declined(format!("mode {m} has a token of no bytes")));
         }
-        states += a.states();
+        if let Some(gap) = mode.gap() {
+            if gap.accepts(gap.start()).is_some() {
+                return Err(Declined(format!("mode {m}'s whitespace may be no bytes")));
+            }
+            states += gap.states();
+        }
+        states += mode.tables().all().iter().map(Automaton::states).sum::<usize>();
     }
     if states > STATES {
         return Err(Declined(format!("{states} states are more than are compiled")));
@@ -253,21 +263,49 @@ struct To {
     shown: bool,
 }
 
+/// What an automaton run as blocks is of: a mode's tokens merged, its
+/// whitespace, or one of the tokens of a mode past the cap of merged
+/// states.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    Tokens,
+    Gap,
+    One(usize),
+}
+
+/// An automaton's blocks.
+struct Unit {
+    mode: usize,
+    of: Of,
+    /// A state, `i` past the byte that led to it.
+    enter: Vec<Block>,
+    /// A kind's run ending at `i`; and one byte before it, shown the
+    /// byte there, which is read already.
+    tok: Vec<Block>,
+    tokc: Vec<Block>,
+    /// No state follows: the last that accepted, or none.
+    dead: Block,
+}
+
 struct ModeBlocks {
     /// The next token looked for at `i`.
     top: Block,
     /// The same with the byte at `i` read.
     disp: Block,
-    /// A state, `i` past the byte that led to it.
-    enter: Vec<Block>,
-    /// A kind's token ending at `i`; and one byte before it, shown the
-    /// byte there, which is read already.
-    tok: Vec<Block>,
-    tokc: Vec<Block>,
+    /// A token looked for, its first byte at `i` read, where the
+    /// whitespace's automaton found none there.
+    tdisp: Block,
     /// A byte of whitespace, `i` past it.
     ws: Vec<Option<Block>>,
-    /// No state follows: the last that accepted, or none.
-    dead: Block,
+    /// The unit of the tokens merged, or of each token apart.
+    tokens: Vec<usize>,
+    /// The unit of whitespace that is an automaton.
+    gap: Option<usize>,
+    /// Of tokens apart: each token's run begun at `start`, and after the
+    /// last the longest of them, a later kind's where two are as long;
+    /// and a kind's token ending at `i`.
+    begin: Vec<Block>,
+    emit: Vec<Block>,
 }
 
 struct Gen<'a, 'f> {
@@ -292,6 +330,9 @@ struct Gen<'a, 'f> {
     sp: Variable,
     best_kind: Variable,
     best_end: Variable,
+    /// Of tokens apart: the longest so far.
+    ap_kind: Variable,
+    ap_end: Variable,
     ign_end: Variable,
     done: Block,
     full: Block,
@@ -302,13 +343,22 @@ struct Gen<'a, 'f> {
     /// The mode on top of the stack gone to.
     resume: Block,
     modes: Vec<ModeBlocks>,
+    units: Vec<Unit>,
 }
 
-fn automaton(ir: &LexIr, m: usize) -> &Automaton {
-    match ir.mode(m).tables() {
-        Tables::Merged(a) => a,
-        Tables::Apart(_) => unreachable!("declined before"),
+/// The automaton a unit is of.
+fn automaton_of(ir: &LexIr, mode: usize, of: Of) -> &Automaton {
+    match (of, ir.mode(mode).tables()) {
+        (Of::Gap, _) => ir.mode(mode).gap().expect("a unit of whitespace is of an automaton"),
+        (Of::Tokens, Tables::Merged(a)) => a,
+        (Of::One(kind), Tables::Apart(all)) => &all[kind],
+        _ => unreachable!("a unit is of its mode's tables"),
     }
+}
+
+/// The kinds an automaton ends.
+fn kinds_of(a: &Automaton) -> usize {
+    (1..a.states()).filter_map(|s| a.accepts(s)).max().map_or(0, |most| most + 1)
 }
 
 /// How a way is passed in code.
@@ -427,6 +477,10 @@ impl<'a> Gen<'a, '_> {
         }
     }
 
+    fn aut(&self, u: usize) -> &'a Automaton {
+        automaton_of(self.ir, self.units[u].mode, self.units[u].of)
+    }
+
     /// The token that starts with `c`, the byte at `i`, or the
     /// whitespace it is.
     fn dispatch(&mut self, m: usize, c: Value) {
@@ -434,24 +488,37 @@ impl<'a> Gen<'a, '_> {
         self.b.def_var(self.start, at);
         let next = self.b.ins().iadd_imm_s(at, 1);
         self.b.def_var(self.i, next);
-        let a = automaton(self.ir, m);
-        let to: [To; 256] = std::array::from_fn(|byte| match self.modes[m].ws[byte] {
-            Some(block) => To { block, shown: false },
-            None => self.led(m, a.start(), byte),
+        let gap = self.modes[m].gap.map(|g| (g, self.aut(g)));
+        let to: [To; 256] = std::array::from_fn(|byte| match (self.modes[m].ws[byte], gap) {
+            (Some(block), _) => To { block, shown: false },
+            // Whitespace is asked first, a token where it finds none.
+            (None, Some((g, a))) if a.row(a.start())[byte] != 0 => self.led(g, a.start(), byte),
+            (None, _) => self.first(m, byte),
         });
         self.fan(c, &to, &[true; 256]);
     }
 
-    /// Where `byte` leads state `s`, `i` being past it.
-    fn led(&self, m: usize, s: usize, byte: usize) -> To {
-        let (a, blocks) = (automaton(self.ir, m), &self.modes[m]);
+    /// A token of mode `m` that starts with `byte`, `i` past it.
+    fn first(&self, m: usize, byte: usize) -> To {
+        match self.modes[m].begin.first() {
+            Some(begin) => To { block: *begin, shown: false },
+            None => {
+                let u = self.modes[m].tokens[0];
+                self.led(u, self.aut(u).start(), byte)
+            }
+        }
+    }
+
+    /// Where `byte` leads state `s` of unit `u`, `i` being past it.
+    fn led(&self, u: usize, s: usize, byte: usize) -> To {
+        let (a, unit) = (self.aut(u), &self.units[u]);
         let block = match a.row(s)[byte] as usize {
             0 => match a.accepts(s) {
-                Some(kind) => return To { block: blocks.tokc[kind], shown: true },
-                None => blocks.dead,
+                Some(kind) => return To { block: unit.tokc[kind], shown: true },
+                None => unit.dead,
             },
-            t if t >= a.first_final() => a.accepts(t).map_or(self.broken, |kind| blocks.tok[kind]),
-            t => blocks.enter[t],
+            t if t >= a.first_final() => a.accepts(t).map_or(self.broken, |kind| unit.tok[kind]),
+            t => unit.enter[t],
         };
         To { block, shown: false }
     }
@@ -776,10 +843,10 @@ impl<'a> Gen<'a, '_> {
         })
     }
 
-    /// State `s` of mode `m`, entered with `i` past the byte that led
+    /// State `s` of unit `u`, entered with `i` past the byte that led
     /// to it.
-    fn state(&mut self, m: usize, s: usize) {
-        let a = automaton(self.ir, m);
+    fn state(&mut self, u: usize, s: usize) {
+        let a = self.aut(u);
         let row = a.row(s);
         // A token that ends here is remembered only where a state that
         // ends none can follow.
@@ -813,8 +880,8 @@ impl<'a> Gen<'a, '_> {
         let more = self.b.ins().icmp(IntCC::UnsignedLessThan, at, self.len);
         // At the end: the token that ends here, or the last that did.
         let ended = match a.accepts(s) {
-            Some(kind) => self.modes[m].tok[kind],
-            None => self.modes[m].dead,
+            Some(kind) => self.units[u].tok[kind],
+            None => self.units[u].dead,
         };
         self.b.ins().brif(more, read, &[], ended, &[]);
         self.b.switch_to_block(read);
@@ -826,18 +893,142 @@ impl<'a> Gen<'a, '_> {
         let at = self.b.use_var(self.i);
         let next = self.b.ins().iadd_imm_s(at, 1);
         self.b.def_var(self.i, next);
-        let to: [To; 256] = std::array::from_fn(|byte| self.led(m, s, byte));
+        let to: [To; 256] = std::array::from_fn(|byte| self.led(u, s, byte));
         let passed = Self::passed(way);
         self.fan(c, &to, &std::array::from_fn(|byte| !passed[byte]));
     }
 
+    /// The byte at `start` read again, below the input's length.
+    fn reread(&mut self) -> Value {
+        let ok = self.b.create_block();
+        let from = self.b.use_var(self.start);
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, from, self.len);
+        self.b.ins().brif(inside, ok, &[], self.broken, &[]);
+        self.b.switch_to_block(ok);
+        self.byte(from)
+    }
+
+    /// Of tokens apart, kind `kind`'s token ended at `end`: the longest
+    /// so far if it is no shorter, and then the next kind's run.
+    fn record(&mut self, m: usize, kind: usize, end: Value) {
+        let most = self.b.use_var(self.ap_end);
+        let longer = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, end, most);
+        let most = self.b.ins().select(longer, end, most);
+        self.b.def_var(self.ap_end, most);
+        let (was, now) = (self.b.use_var(self.ap_kind), self.b.ins().iconst(types::I64, kind as i64));
+        let longest = self.b.ins().select(longer, now, was);
+        self.b.def_var(self.ap_kind, longest);
+        self.b.ins().jump(self.modes[m].begin[kind + 1], &[]);
+    }
+
+    /// The ends of unit `u`'s runs and its states.
+    fn unit(&mut self, u: usize) {
+        let (a, m, of) = (self.aut(u), self.units[u].mode, self.units[u].of);
+        let kinds = self.units[u].tok.len();
+        for kind in 0..kinds {
+            let (tok, tokc) = (self.units[u].tok[kind], self.units[u].tokc[kind]);
+            // Come to with a byte shown only from a state that ends this
+            // kind and goes on.
+            let shown = (1..a.first_final()).any(|s| a.accepts(s) == Some(kind));
+            self.b.switch_to_block(tok);
+            match of {
+                Of::Tokens => self.token(m, kind, None),
+                // Whitespace passed: what follows it is looked for.
+                Of::Gap => {
+                    self.b.ins().jump(self.modes[m].top, &[]);
+                }
+                Of::One(k) => {
+                    let end = self.b.use_var(self.i);
+                    self.record(m, k, end);
+                }
+            }
+            self.b.switch_to_block(tokc);
+            let c = self.b.block_params(tokc)[0];
+            match (of, shown) {
+                (_, false) => {
+                    self.b.ins().jump(self.broken, &[]);
+                }
+                (Of::Tokens, true) => self.token(m, kind, Some(c)),
+                (Of::Gap, true) => {
+                    let past = self.b.use_var(self.i);
+                    let at = self.b.ins().iadd_imm_s(past, -1);
+                    self.b.def_var(self.i, at);
+                    self.b.ins().jump(self.modes[m].disp, &[BlockArg::Value(c)]);
+                }
+                (Of::One(k), true) => {
+                    let past = self.b.use_var(self.i);
+                    let end = self.b.ins().iadd_imm_s(past, -1);
+                    self.record(m, k, end);
+                }
+            }
+        }
+
+        // The last run that ended, if one did since this one started.
+        self.b.switch_to_block(self.units[u].dead);
+        let (back, none, end, from) = (self.b.create_block(), self.b.create_block(), self.b.use_var(self.best_end), self.b.use_var(self.start));
+        let some = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, from);
+        self.b.ins().brif(some, back, &[], none, &[]);
+        self.b.switch_to_block(back);
+        match of {
+            Of::Tokens => {
+                self.b.def_var(self.i, end);
+                let kind = self.b.use_var(self.best_kind);
+                let calls: Vec<_> = (0..kinds).map(|kind| self.b.func.dfg.block_call(self.units[u].tok[kind], &[])).collect();
+                let default = self.b.func.dfg.block_call(self.broken, &[]);
+                let table = self.b.create_jump_table(JumpTableData::new(default, &calls));
+                let index = self.b.ins().ireduce(types::I32, kind);
+                self.b.ins().br_table(index, table);
+            }
+            Of::Gap => {
+                self.b.def_var(self.i, end);
+                self.b.ins().jump(self.modes[m].top, &[]);
+            }
+            Of::One(k) => self.record(m, k, end),
+        }
+        self.b.switch_to_block(none);
+        match of {
+            Of::Tokens => {
+                self.b.ins().jump(self.refused, &[]);
+            }
+            // No whitespace here: a token.
+            Of::Gap => {
+                let c = self.reread();
+                let from = self.b.use_var(self.start);
+                self.b.def_var(self.i, from);
+                self.b.ins().jump(self.modes[m].tdisp, &[BlockArg::Value(c)]);
+            }
+            Of::One(k) => {
+                self.b.ins().jump(self.modes[m].begin[k + 1], &[]);
+            }
+        }
+
+        for s in 0..a.first_final().min(a.states()) {
+            self.b.switch_to_block(self.units[u].enter[s]);
+            match s {
+                // The dead state is no block's target.
+                0 => {
+                    self.b.ins().jump(self.broken, &[]);
+                }
+                _ => self.state(u, s),
+            }
+        }
+    }
+
     fn mode(&mut self, m: usize) {
-        let a = automaton(self.ir, m);
         self.b.switch_to_block(self.modes[m].top);
         self.top(m);
         self.b.switch_to_block(self.modes[m].disp);
         let c = self.b.block_params(self.modes[m].disp)[0];
         self.dispatch(m, c);
+        // A token alone, the whitespace's automaton having found none.
+        self.b.switch_to_block(self.modes[m].tdisp);
+        let c = self.b.block_params(self.modes[m].tdisp)[0];
+        let at = self.b.use_var(self.i);
+        self.b.def_var(self.start, at);
+        let next = self.b.ins().iadd_imm_s(at, 1);
+        self.b.def_var(self.i, next);
+        let to: [To; 256] = std::array::from_fn(|byte| self.first(m, byte));
+        self.fan(c, &to, &[true; 256]);
 
         let ws = self.ir.mode(m).whitespace();
         let mut shared = None;
@@ -852,43 +1043,47 @@ impl<'a> Gen<'a, '_> {
             }
         }
 
-        let kinds = self.modes[m].tok.len();
-        for kind in 0..kinds {
-            self.b.switch_to_block(self.modes[m].tok[kind]);
-            self.token(m, kind, None);
-            let shown = self.modes[m].tokc[kind];
-            self.b.switch_to_block(shown);
-            // Come to only from a state that ends this kind and goes on.
-            if (1..a.first_final()).any(|s| a.accepts(s) == Some(kind)) {
-                let c = self.b.block_params(shown)[0];
-                self.token(m, kind, Some(c));
-            } else {
-                self.b.ins().jump(self.broken, &[]);
-            }
+        for u in self.modes[m].tokens.clone().into_iter().chain(self.modes[m].gap) {
+            self.unit(u);
         }
 
-        // The last token that ended, if one did since this one started.
-        self.b.switch_to_block(self.modes[m].dead);
-        let (back, end, from) = (self.b.create_block(), self.b.use_var(self.best_end), self.b.use_var(self.start));
-        let some = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, from);
-        self.b.ins().brif(some, back, &[], self.refused, &[]);
-        self.b.switch_to_block(back);
-        self.b.def_var(self.i, end);
-        let kind = self.b.use_var(self.best_kind);
-        let calls: Vec<_> = (0..kinds).map(|kind| self.b.func.dfg.block_call(self.modes[m].tok[kind], &[])).collect();
-        let default = self.b.func.dfg.block_call(self.broken, &[]);
-        let table = self.b.create_jump_table(JumpTableData::new(default, &calls));
-        let index = self.b.ins().ireduce(types::I32, kind);
-        self.b.ins().br_table(index, table);
-
-        for s in 0..a.first_final().min(a.states()) {
-            self.b.switch_to_block(self.modes[m].enter[s]);
-            match s {
-                // The dead state is no block's target.
-                0 => {
-                    self.b.ins().jump(self.broken, &[]);
-                }
-                _ => self.state(m, s),
+        // Tokens apart: each kind's run from `start`, then the longest.
+        let kinds = self.modes[m].emit.len();
+        for k in 0..kinds {
+            self.b.switch_to_block(self.modes[m].begin[k]);
+            if k == 0 {
+                let from = self.b.use_var(self.start);
+                self.b.def_var(self.ap_end, from);
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.b.def_var(self.ap_kind, zero);
+            }
+            let from = self.b.use_var(self.start);
+            self.b.def_var(self.best_end, from);
+            let c = self.reread();
+            let from = self.b.use_var(self.start);
+            let next = self.b.ins().iadd_imm_s(from, 1);
+            self.b.def_var(self.i, next);
+            let u = self.modes[m].tokens[k];
+            let start = self.aut(u).start();
+            let to: [To; 256] = std::array::from_fn(|byte| self.led(u, start, byte));
+            self.fan(c, &to, &[true; 256]);
+        }
+        if kinds > 0 {
+            self.b.switch_to_block(self.modes[m].begin[kinds]);
+            let (some, most, from) = (self.b.create_block(), self.b.use_var(self.ap_end), self.b.use_var(self.start));
+            let any = self.b.ins().icmp(IntCC::UnsignedGreaterThan, most, from);
+            self.b.ins().brif(any, some, &[], self.refused, &[]);
+            self.b.switch_to_block(some);
+            self.b.def_var(self.i, most);
+            let kind = self.b.use_var(self.ap_kind);
+            let calls: Vec<_> = (0..kinds).map(|kind| self.b.func.dfg.block_call(self.modes[m].emit[kind], &[])).collect();
+            let default = self.b.func.dfg.block_call(self.broken, &[]);
+            let table = self.b.create_jump_table(JumpTableData::new(default, &calls));
+            let index = self.b.ins().ireduce(types::I32, kind);
+            self.b.ins().br_table(index, table);
+            for kind in 0..kinds {
+                self.b.switch_to_block(self.modes[m].emit[kind]);
+                self.token(m, kind, None);
             }
         }
     }
@@ -917,9 +1112,9 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
         let mut pool = Pool::default();
         let mut wanted: Vec<u64> = Vec::new();
         for m in 0..ir.modes() {
-            let (a, ws) = (automaton(ir, m), ir.mode(m).whitespace());
+            let (mode, ws) = (ir.mode(m), ir.mode(m).whitespace());
             let spaces = (0..256u64).filter(|byte| ws[*byte as usize]).map(|byte| byte * LO);
-            let ways = (1..a.first_final()).filter_map(|s| a.way(s)).flat_map(words_of);
+            let ways = mode.tables().all().iter().chain(mode.gap()).flat_map(|a| (1..a.first_final()).filter_map(|s| a.way(s))).flat_map(words_of);
             for word in spaces.filter(|_| ws.iter().filter(|is| **is).count() <= SPACES).chain(ways) {
                 if !wanted.contains(&word) {
                     wanted.push(word);
@@ -934,32 +1129,54 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
                 (*word, b.ins().load(types::I64, flags, tables, at))
             })
             .collect();
-        let [i, start, count_var, sp_var, best_kind, best_end, ign_end_var] = [(); 7].map(|()| b.declare_var(types::I64));
+        let [i, start, count_var, sp_var, best_kind, best_end, ap_kind, ap_end, ign_end_var] = [(); 9].map(|()| b.declare_var(types::I64));
         let zero = b.ins().iconst(types::I64, 0);
-        for (var, value) in [(i, pos), (start, pos), (count_var, count), (sp_var, sp), (best_kind, zero), (best_end, zero), (ign_end_var, ign_end)] {
+        for (var, value) in [(i, pos), (start, pos), (count_var, count), (sp_var, sp), (best_kind, zero), (best_end, zero), (ap_kind, zero), (ap_end, zero), (ign_end_var, ign_end)] {
             b.def_var(var, value);
         }
         let [done, full, stack_full, refused, popped, broken, resume] = [(); 7].map(|()| b.create_block());
+        let mut units: Vec<Unit> = Vec::new();
+        let mut unit = |b: &mut FunctionBuilder, mode: usize, of: Of| {
+            let a = automaton_of(ir, mode, of);
+            let tokc: Vec<Block> = (0..kinds_of(a)).map(|_| b.create_block()).collect();
+            for block in &tokc {
+                b.append_block_param(*block, types::I64);
+            }
+            units.push(Unit {
+                mode,
+                of,
+                enter: (0..a.first_final().min(a.states())).map(|_| b.create_block()).collect(),
+                tok: (0..kinds_of(a)).map(|_| b.create_block()).collect(),
+                tokc,
+                dead: b.create_block(),
+            });
+            units.len() - 1
+        };
         let modes: Vec<ModeBlocks> = (0..ir.modes())
             .map(|m| {
-                let (a, ws) = (automaton(ir, m), ir.mode(m).whitespace());
-                let kinds = (1..a.states()).filter_map(|s| a.accepts(s)).max().map_or(0, |most| most + 1);
-                let disp = b.create_block();
-                b.append_block_param(disp, types::I64);
-                let tokc: Vec<Block> = (0..kinds).map(|_| b.create_block()).collect();
-                for block in &tokc {
-                    b.append_block_param(*block, types::I64);
-                }
+                let mode = ir.mode(m);
+                let ws = mode.whitespace();
+                let [disp, tdisp] = [(); 2].map(|()| {
+                    let block = b.create_block();
+                    b.append_block_param(block, types::I64);
+                    block
+                });
+                let (tokens, apart): (Vec<usize>, usize) = match mode.tables() {
+                    Tables::Merged(_) => (vec![unit(&mut b, m, Of::Tokens)], 0),
+                    Tables::Apart(all) => ((0..all.len()).map(|k| unit(&mut b, m, Of::One(k))).collect(), all.len()),
+                };
+                let gap = mode.gap().map(|_| unit(&mut b, m, Of::Gap));
                 // Whitespace of many bytes is one block.
                 let many = (ws.iter().filter(|is| **is).count() > SPACES).then(|| b.create_block());
                 ModeBlocks {
                     top: b.create_block(),
                     disp,
-                    enter: (0..a.first_final().min(a.states())).map(|_| b.create_block()).collect(),
-                    tok: (0..kinds).map(|_| b.create_block()).collect(),
-                    tokc,
+                    tdisp,
                     ws: (0..256).map(|byte| ws[byte].then(|| many.unwrap_or_else(|| b.create_block()))).collect(),
-                    dead: b.create_block(),
+                    tokens,
+                    gap,
+                    begin: (0..apart + usize::from(apart > 0)).map(|_| b.create_block()).collect(),
+                    emit: (0..apart).map(|_| b.create_block()).collect(),
                 }
             })
             .collect();
@@ -985,6 +1202,8 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
             sp: sp_var,
             best_kind,
             best_end,
+            ap_kind,
+            ap_end,
             ign_end: ign_end_var,
             done,
             full,
@@ -994,6 +1213,7 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
             broken,
             resume,
             modes,
+            units,
         };
         g.b.ins().jump(resume, &[]);
         // `resume`: the mode on top of the stack, read inside the stack

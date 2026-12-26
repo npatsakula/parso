@@ -189,11 +189,16 @@ touched; `Cranelift::checked()` runs Cranelift's verifier, keeps words
 past each buffer and holds every walk to the interpreter's, a panic
 where they differ. It compiles for aarch64 macOS. Elsewhere, and for
 tables it will not take, it declines: the handle walks by the
-interpreter and `Handle::declined` says why. A lexer whose whitespace
-is no set of bytes, or with a mode past the cap of merged states, is
-declined the same way, its handle lexing by the interpreter and walking
-by code. A lexer over bytes that counts is no IR's and is the engine's
-under either. A handle extended keeps its back end, and its scan and
+interpreter and `Handle::declined` says why. Whitespace that is no set
+of bytes, a comment or a space past ASCII, is compiled as an automaton
+of its own, and a mode past the cap of merged states as each token's
+automaton run in turn, the longest kept. A lexer with a token or
+whitespace that may be no bytes, which no lexer of parso's checks
+lets through and only an IR made by hand has, or of more than 32,768
+states in all, is declined the same way, its handle lexing by the
+interpreter and walking by code: the code is a block a state, and past
+that it is the compile that costs, not the lexing. A lexer over bytes
+that counts is no IR's and is the engine's under either. A handle extended keeps its back end, and its scan and
 walk are compiled again.
 
 A refused input is not lexed again: the scan stops at the token it
@@ -214,9 +219,14 @@ is from its frame.
   `parso_core::cfg` takes.
 - The Rust the macros emit printed from the IRs: a later rung of the
   plan.
-- The compiled walk in a process of the hardened runtime, which wants
-  code mapped with `MAP_JIT` and Cranelift's JIT maps it without; and
-  on machines other than aarch64 macOS, where it has not been run.
+- The compiled scan and walk in a process of the hardened runtime,
+  which wants code mapped with `MAP_JIT` and Cranelift's JIT maps it
+  without.
+- Machines other than aarch64 macOS. x86_64 is next, Cranelift
+  emitting it as well, but the code has its compares, its words read
+  past a string's body and its jumps by table measured and held to the
+  interpreter on this machine only, and none is written for a machine
+  it is not run on.
 - An IR of a lexer over bytes that counts, or of one whose whitespace
   is no set of ASCII: those are run by the engines of `parso_core`,
   which scan a token by the same automaton and keep their own loops

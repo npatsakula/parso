@@ -166,16 +166,182 @@ fn a_handle_parses_as_it_did() {
     }
 }
 
-/// Whitespace that is no set of bytes is not compiled: the handle says
-/// so and lexes by the interpreter.
+/// The three scans of an IR: the interpreter's, compiled, and checked.
+fn scans(ir: &parso_core::ir::LexIr) -> [Arc<dyn parso_core::ir::CompiledScan>; 3] {
+    use parso_core::ir_walk::{Backend, Interp};
+    let ignored = vec![false; ir.kinds()];
+    [Interp.scan(ir, &ignored), Cranelift::new().scan(ir, &ignored), Cranelift::checked().scan(ir, &ignored)].map(Result::unwrap)
+}
+
+/// The three scans lex `input` alike; whether it was taken.
+fn scanned_alike(scans: &[Arc<dyn parso_core::ir::CompiledScan>; 3], input: &str) -> bool {
+    let run = |scan: &Arc<dyn parso_core::ir::CompiledScan>| {
+        let (mut kinds, mut spans) = (Vec::new(), Vec::new());
+        scan.scan(input, &mut kinds, &mut spans).map(|end| (kinds, spans, end))
+    };
+    let want = run(&scans[0]);
+    assert_eq!(run(&scans[1]), want, "{input:?}");
+    assert_eq!(run(&scans[2]), want, "{input:?}");
+    want.is_ok()
+}
+
+/// Whitespace that is no set of bytes: spaces, a space of two bytes, and
+/// comments of `/* */` and `//`, skipped by the gap's own automaton,
+/// longest first; a comment left open is the interpreter's error, or
+/// tokens where the tokens take it.
+#[test]
+fn whitespace_of_comments_is_skipped_as_the_interpreter_skips_it() {
+    use parso_core::lex::Lexer;
+    use parso_core::re::Re;
+    let s = |x: &str| Re::string(x.chars());
+    let block = s("/*").concat(Re::not_set(['*']).union(Re::sym('*').plus().concat(Re::not_set(['*', '/']))).star()).concat(Re::sym('*').plus()).concat(Re::sym('/'));
+    let line = s("//").concat(Re::not_set(['\n']).star());
+    let ws = Re::union_all([Re::set([' ', '\n', '\u{a0}']), block, line]);
+    let tokens = vec![Re::set('a'..='z').plus(), Re::set('0'..='9').plus(), Re::sym('*'), s("**"), Re::sym('-')];
+    let ir = parso_core::ir::LexIr::of_text(&Lexer::new(' ', ws, tokens).unwrap()).unwrap();
+    assert!(ir.dump().contains("ws an automaton"), "{}", ir.dump());
+    let scans = scans(&ir);
+    let pieces = ["a", "1", " ", "\n", "/", "*", "\u{a0}", "/*x*/", "//", "é", "**/"];
+    let (mut taken, mut refused) = (0, 0);
+    for len in 0..=6u32 {
+        for mut code in 0..pieces.len().pow(len) {
+            let input: String = (0..len)
+                .map(|_| {
+                    let piece = pieces[code % pieces.len()];
+                    code /= pieces.len();
+                    piece
+                })
+                .collect();
+            match scanned_alike(&scans, &input) {
+                true => taken += 1,
+                false => refused += 1,
+            }
+        }
+    }
+    assert!(taken > 300_000 && refused > 100_000, "{taken} {refused}");
+    let long = [
+        format!("a /* {} */ b // {}\n c", "a comment ** of / some * length é ".repeat(300), "x".repeat(5000)),
+        format!("a{}b", "\u{a0} \n".repeat(3000)),
+        format!("a /* {}", "open ** / ".repeat(400)),
+        "a /* */* b".to_string(),
+        "a /** / */ b ***/".to_string(),
+        "1 //".to_string(),
+    ];
+    for input in &long {
+        scanned_alike(&scans, input);
+        for at in (0..=input.len()).step_by(7).filter(|at| input.is_char_boundary(*at)) {
+            scanned_alike(&scans, &input[..at]);
+            scanned_alike(&scans, &input[at..]);
+        }
+    }
+    for input in ["a /* b", "a /* b *", "/*/", "é"] {
+        assert!(!scanned_alike(&scans, input), "{input:?}");
+    }
+    assert!(scanned_alike(&scans, "a /* b */ 1 // c"));
+}
+
+/// The same through a handle: whitespace of a space of two bytes in a
+/// mode pushed, which a handle's lexer may have.
+#[test]
+fn whitespace_of_two_bytes_in_a_mode_is_skipped_alike() {
+    let text = r#"two {
+    ws    = [' ' '\n'];
+    Id    = ['a'..='z']+;
+    Open  = '(' => push inner;
+    mode inner {
+        ws    = [' ' '\u{a0}' '\u{2003}'];
+        Word  = ['a'..='z' '-']+;
+        Close = ')' => pop;
+    }
+    start doc;
+    rule doc { = "none", doc item = "more" }
+    rule item { Id = "id", Open words Close = "group" }
+    rule words { = "none", words Word = "word" }
+}"#;
+    let handles = handles(text);
+    let pieces = ["a", " ", "\n", "(", ")", "-", "\u{a0}", "\u{2003}", "é", "\u{a0}\u{a0}"];
+    for len in 0..=6u32 {
+        for mut code in 0..pieces.len().pow(len) {
+            let input: String = (0..len)
+                .map(|_| {
+                    let piece = pieces[code % pieces.len()];
+                    code /= pieces.len();
+                    piece
+                })
+                .collect();
+            alike(&handles, &input);
+        }
+    }
+    assert!(alike(&handles, &format!("a ({} b) c", "w\u{a0}\u{2003} ".repeat(3000))));
+}
+
+/// A mode whose tokens merged are past the cap of states, an automaton
+/// a token in the IR, `Tables::Apart`: each walked from the token's
+/// start, the longest taken and the later of two as long.
+#[test]
+fn a_mode_past_the_cap_is_compiled_a_token_at_a_time() {
+    // An `a` thirteen from the end: 2^13 states to know it by.
+    let late = format!("['a' 'b']* 'a' {}", "['a' 'b'] ".repeat(12));
+    let text = format!(
+        r#"late {{
+    ws    = ' ';
+    Late  = {late};
+    Num   = ['0'..='9']+;
+    Str   = '"' [^'"']* '"';
+    Shl   = "<<";
+    Lt    = '<';
+    start doc;
+    rule doc {{ = "none", doc item = "more" }}
+    rule item {{ Late = "late", Num = "num", Str = "str", Shl = "shl", Lt = "lt" }}
+}}"#
+    );
+    let tokens = &text[..text.find("    start").unwrap()];
+    let ir = text::lexer(&format!("{tokens}}}")).unwrap().lower().unwrap().ir().unwrap().unwrap();
+    assert!(ir.dump().contains("past the cap of states"));
+    let handles = handles(&text);
+    let long = format!("{} 12 <<< \"é\" {} ab", "ab".repeat(20), "b".repeat(13));
+    for input in [long.as_str(), "abbbbbbbbbbbb 7", "abbbbbbbbbbbbb", "bbbbbbbbbbbbb", "ab", "12 \"open", "<<<<", "12x", "", "  ", "?", "aaaaaaaaaaaaaa b"] {
+        alike(&handles, input);
+    }
+    let pieces = ["a", "b", "abbbbbbbbbbbb", "1", " ", "<", "\"", "x", "ab"];
+    for len in 0..=5u32 {
+        for mut code in 0..pieces.len().pow(len) {
+            let input: String = (0..len)
+                .map(|_| {
+                    let piece = pieces[code % pieces.len()];
+                    code /= pieces.len();
+                    piece
+                })
+                .collect();
+            alike(&handles, &input);
+        }
+    }
+}
+
+/// What is not compiled is declined, the handle lexing by the
+/// interpreter: whitespace that may be no bytes, and a mode of more
+/// states than the code is made of.
 #[test]
 fn a_lexer_it_does_not_compile_is_declined() {
-    let text = "t { ws = [' ' '\u{a0}']; Id = ['a'..='z']+; start doc; rule doc { = \"none\", doc Id = \"more\" } }";
-    let parser = text::parser(text).unwrap();
-    let (interp, jit) = (Handle::build(&parser).unwrap(), Handle::build_with(&parser, Arc::new(Cranelift::checked())).unwrap());
-    assert_eq!(jit.declined(), Some("mode 0's whitespace is an automaton, which is not compiled"));
-    for input in ["a b\u{a0}c", "a 1", ""] {
-        assert_eq!(lexed(&jit, input), lexed(&interp, input));
+    use parso_core::ir::LexIr;
+    use parso_core::ir_walk::Backend;
+    use parso_core::lex::Lexer;
+    use parso_core::re::Re;
+    // Five tokens, each a letter thirteen from the end of a run of two
+    // letters, 2^13 states each to know it by: more than the code is
+    // made of, all of them.
+    let late = |x: char, y: char| (0..12).fold(Re::set([x, y]).star().concat(Re::sym(x)), |re, _| re.concat(Re::set([x, y])));
+    let tokens = vec![late('a', 'b'), late('c', 'd'), late('e', 'f'), late('g', 'h'), late('i', 'j')];
+    let ir = LexIr::of_text(&Lexer::new(' ', Re::sym(' '), tokens).unwrap()).unwrap();
+    let declined = Cranelift::checked().scan(&ir, &[false; 5]).err().map(|why| why.0);
+    assert!(declined.as_ref().is_some_and(|why| why.ends_with("states are more than are compiled")), "{declined:?}");
+    match Lexer::new(' ', Re::sym(' ').star(), vec![Re::set('a'..='z').plus()]) {
+        Ok(lexer) => {
+            let ir = LexIr::of_text(&lexer).unwrap();
+            assert_eq!(Cranelift::checked().scan(&ir, &[false]).err().map(|why| why.0).as_deref(), Some("mode 0's whitespace may be no bytes"));
+        }
+        // No lexer has it, only an IR made by hand.
+        Err(_) => {}
     }
 }
 
