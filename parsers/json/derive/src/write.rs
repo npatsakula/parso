@@ -242,7 +242,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
         .into()
 }
 
-fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStream2> {
+pub(crate) fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStream2> {
     let name = &c.ident;
     let (impl_generics, ty_generics, _) = c.input.generics.split_for_impl();
     let write_trait = quote! { #krate::Write<#krate::Json> };

@@ -2670,6 +2670,163 @@ mod tag_gate_tests {
     }
 }
 
+/// What every fixture's `ReadJson` and `WriteJson` derive expands to,
+/// as a digest each, held to a file beside this one: the pin an
+/// emission is refactored under. An expansion that is meant to change
+/// is blessed, `PARSO_BLESS=1`, and the file's diff says which did.
+/// Run with `-- --ignored` (the proc-macro entry is bridge-locked
+/// outside an invocation, so the container walk runs directly).
+#[cfg(test)]
+mod digest_tests {
+    use super::expand_container;
+    use parso_derive::model::{self, Fmt};
+    use quote::quote;
+
+    /// FNV-1a, 64 bits: a digest with no dependency, as the macros'
+    /// digest test has it.
+    fn digest(text: &str) -> u64 {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+    }
+
+    /// One fixture of every shape the attributes say, the smallest type
+    /// that says it — the record derive's own set, `bytes` out (JSON has
+    /// no byte string) and an `index` of a `tag`'s value in (bare, JSON
+    /// refuses: a variant's `index` is the value of its `tag`).
+    fn fixtures() -> Vec<(&'static str, proc_macro2::TokenStream)> {
+        vec![
+            (
+                "struct",
+                quote! {
+                    #[parso(rename_all = "camelCase", deny_unknown)]
+                    struct S {
+                        #[parso(default = 8080)] a: u16,
+                        #[parso(name = "bee", alias = "b")] b: u16,
+                        c: Option<String>,
+                        #[parso(skip_if = is_zero)] e: u32,
+                        #[parso(skip)] f: bool,
+                        g: u64,
+                    }
+                },
+            ),
+            ("newtype", quote! { struct N(u64); }),
+            ("unit", quote! { struct U; }),
+            ("tuple", quote! { struct T(u8, bool, #[parso(skip)] u16); }),
+            ("array", quote! { #[parso(array)] struct A { a: u8, b: u16 } }),
+            ("default", quote! { #[parso(default)] struct D { a: u8, b: u16 } }),
+            (
+                "flatten",
+                quote! {
+                    struct S {
+                        a: u8,
+                        #[parso(flatten)] inner: Inner,
+                        #[parso(flatten, prefix = "p_")] more: Inner,
+                    }
+                },
+            ),
+            (
+                "rest",
+                quote! {
+                    struct S {
+                        a: u8,
+                        #[parso(keep_none)] c: Option<String>,
+                        #[parso(required)] d: Option<u8>,
+                        #[parso(rest)] rest: Rest,
+                    }
+                },
+            ),
+            ("external", quote! { enum E { A, B, N(u64), T(u8, bool), V { x: u8 } } }),
+            (
+                "tag",
+                quote! {
+                    #[parso(tag = "type", tag_alias = "kind")]
+                    enum E {
+                        A { a: u8 },
+                        N(u64),
+                        #[parso(default)] D,
+                        V { x: u16, #[parso(flatten)] inner: Inner },
+                    }
+                },
+            ),
+            (
+                "adjacent",
+                quote! { #[parso(tag = "t", content = "c", content_alias = "cc")] enum E { A, N(u64), V { x: u8 } } },
+            ),
+            (
+                "adjacent index",
+                quote! { #[parso(tag = "t", content = "c")] enum E { #[parso(index = 1)] A, #[parso(index = 2)] N(u8) } },
+            ),
+            (
+                "untagged",
+                quote! { #[parso(untagged)] enum E { N(u64), S(String), Nothing, V { x: u8, y: u16 } } },
+            ),
+            ("other", quote! { enum E { A, B, #[parso(other)] Other(String) } }),
+            ("index", quote! { #[parso(tag = "t")] enum E { #[parso(index = 1)] A, #[parso(index = 2)] N(u8) } }),
+            ("repr", quote! { #[parso(repr)] enum E { A, B, C } }),
+            ("from", quote! { #[parso(from = Under, into = Wide)] struct S(Under); }),
+            (
+                "conversions",
+                quote! {
+                    struct C {
+                        #[parso(with = w)] a: u32,
+                        #[parso(from = u8)] b: u16,
+                        #[parso(try_from = i64)] c: i8,
+                        #[parso(into = Wide)] d: u32,
+                    }
+                },
+            ),
+            (
+                "validate",
+                quote! { #[parso(validate = check, expecting = "a thing")] struct V { #[parso(validate = field_check)] a: u8 } },
+            ),
+            (
+                "generic",
+                quote! { #[parso(bound = "T: Clone")] struct G<T> where T: Copy { a: T, b: Vec<T>, c: Option<T> } },
+            ),
+        ]
+    }
+
+    /// One derive's expansion: the container parsed and walked, the
+    /// crate resolved as the walk resolves it.
+    fn expanded(src: proc_macro2::TokenStream, read: bool) -> String {
+        let input: syn::DeriveInput = syn::parse2(src).unwrap();
+        let c = model::parse(&input, Fmt::Json, &[])
+            .unwrap_or_else(|e| panic!("a fixture is refused: {e}"))
+            .directed(read);
+        let krate = c.krate("parso-json", "json");
+        let out = match read {
+            true => expand_container(&krate, &c),
+            false => crate::write::expand_container(&krate, &c),
+        };
+        out.unwrap_or_else(|e| e.to_compile_error()).to_string()
+    }
+
+    #[test]
+    #[ignore]
+    fn expansion_digests() {
+        use std::fmt::Write as _;
+        let mut lines = String::new();
+        for (name, src) in fixtures() {
+            for read in [true, false] {
+                let out = expanded(src.clone(), read);
+                writeln!(lines, "{name} {} {} bytes {:016x}", read, out.len(), digest(&out)).unwrap();
+            }
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("expansion_digests.txt");
+        if std::env::var_os("PARSO_BLESS").is_some() {
+            std::fs::write(&path, &lines).unwrap();
+        }
+        let kept = std::fs::read_to_string(&path).unwrap_or_default();
+        let differ: Vec<&str> = lines.lines().filter(|l| !kept.lines().any(|k| k == *l)).collect();
+        assert!(
+            differ.is_empty() && lines.lines().count() == kept.lines().count(),
+            "{} of {} expansions are not what expansion_digests.txt has; the first:\n{}",
+            differ.len(),
+            lines.lines().count(),
+            differ.iter().take(4).copied().collect::<Vec<_>>().join("\n"),
+        );
+    }
+}
+
 /// The keys' checks of the struct variants that have a flattened
 /// field, and the tag's assert of a variant of one value, over
 /// `expand_container` (the proc-macro entry is bridge-locked outside
