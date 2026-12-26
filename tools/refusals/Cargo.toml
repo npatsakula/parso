@@ -15,5 +15,5 @@ publish = false
 members = ["inner", "outer"]
 
 [dependencies]
-parso = { path = "../..", features = ["macros", "der", "protobuf", "json", "toml", "msgpack", "cbor", "xml", "bson"] }
+parso = { path = "../..", features = ["macros", "der", "protobuf", "json", "toml", "msgpack", "cbor", "xml", "bson", "serde"] }
 inner = { path = "inner" }

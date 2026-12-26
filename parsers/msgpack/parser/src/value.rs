@@ -5,6 +5,10 @@ use crate::grammar::put;
 use crate::read::{float, integer_inline, Int};
 use crate::{Error, Format, Msgpack, Read, Reader, Write};
 use parso_format::nest;
+#[cfg(feature = "serde")]
+use parso_format::serde::{Content, Dynamic};
+#[cfg(feature = "serde")]
+use std::borrow::Cow;
 
 /// Any MessagePack value. Strings, bytes and extension data borrow
 /// from the input.
@@ -164,5 +168,64 @@ impl Value<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// MessagePack for serde: the DOM is [`Content`] and back, an ext
+/// refused — it has no serde form.
+#[cfg(feature = "serde")]
+impl Dynamic for Msgpack {
+    type Value<'i> = Value<'i>;
+
+    fn at(cur: &Reader<'_>) -> usize {
+        cur.pos()
+    }
+
+    fn content<'i>(v: Self::Value<'i>) -> Result<Content<'i>, Error> {
+        let of = <Self as Dynamic>::content;
+        Ok(match v {
+            Value::Nil => Content::Null,
+            Value::Bool(b) => Content::Bool(b),
+            Value::Int(n) => Content::Int(n.to_i128()),
+            Value::F32(f) => Content::Float(f64::from(f)),
+            Value::F64(f) => Content::Float(f),
+            Value::Str(s) => Content::Text(Cow::Borrowed(s)),
+            Value::Bin(b) => Content::Bytes(Cow::Borrowed(b)),
+            Value::Array(items) => Content::Seq(items.into_iter().map(of).collect::<Result<_, _>>()?),
+            Value::Map(pairs) => {
+                let mut out = Vec::with_capacity(pairs.len());
+                for (k, v) in pairs {
+                    out.push((of(k)?, of(v)?));
+                }
+                Content::Map(out)
+            }
+            Value::Ext(_, _) => return Err(Error::custom("MessagePack ext has no serde form")),
+        })
+    }
+
+    fn value<'a>(c: &'a Content<'a>) -> Result<Self::Value<'a>, Error> {
+        let of = <Self as Dynamic>::value;
+        Ok(match c {
+            Content::Null => Value::Nil,
+            Content::Bool(b) => Value::Bool(*b),
+            Content::Int(n) => Value::Int(Integer::try_from(*n).map_err(|_| Error::custom(format!("{n} is past what a MessagePack integer holds")))?),
+            Content::Float(f) => Value::F64(*f),
+            Content::Text(s) => Value::Str(match s {
+                Cow::Borrowed(b) => b,
+                Cow::Owned(o) => o.as_str(),
+            }),
+            Content::Bytes(b) => Value::Bin(match b {
+                Cow::Borrowed(b) => b,
+                Cow::Owned(o) => o.as_slice(),
+            }),
+            Content::Seq(items) => Value::Array(items.iter().map(of).collect::<Result<_, _>>()?),
+            Content::Map(pairs) => {
+                let mut out = Vec::with_capacity(pairs.len());
+                for (k, v) in pairs {
+                    out.push((of(k)?, of(v)?));
+                }
+                Value::Map(out)
+            }
+        })
     }
 }

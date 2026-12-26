@@ -13,6 +13,9 @@ parso-json = { path = "../../json/parser", version = "0.1.0", optional = true }
 
 [features]
 extjson = ["dep:parso-json"]
+# The serde bridge: `Dynamic` for BSON in `value.rs`, which `Serde`
+# reads and writes any serde type through.
+serde = ["parso-format/serde"]
 
 [dev-dependencies]
 proptest = "1"

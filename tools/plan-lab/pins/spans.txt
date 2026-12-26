@@ -38,8 +38,9 @@ refuse_derive_shared.rs:113:13-113:15 a `Vec` field's adapter is one of a `Vec`:
 refuse_derive_shared.rs:11:13-11:17 `nmae` is no attribute of a field here (did you mean `name`?); it may be one of: default, from, try_from, into, name, alias, skip, skip_read, skip_write, skip_if, keep_none, required, as, validate, flatten, prefix, key, rest
 refuse_derive_shared.rs:120:13-120:15 `as` takes a type: `as = …`
 refuse_derive_shared.rs:128:18-128:38 `std::vec::Vec<parso::parso_format::Text<ByFromStr>>` is no adapter that reads a `u32` as Json
-refuse_derive_shared.rs:145:14-145:22 mismatched types
-refuse_derive_shared.rs:145:24-145:33 mismatched types
+refuse_derive_shared.rs:136:18-136:23 the trait bound `Plain: serde::Deserialize<'de>` is not satisfied
+refuse_derive_shared.rs:156:14-156:22 mismatched types
+refuse_derive_shared.rs:156:24-156:33 mismatched types
 refuse_derive_shared.rs:18:13-18:22 TOML has no null to write a `None` as
 refuse_derive_shared.rs:25:8-25:27 TOML has no null to tell `Some(None)` from a field left out
 refuse_derive_shared.rs:31:13-31:21 a `None` written as null (`keep_none`, `required`) is read back as `Some(None)` of an `Option<Option<_>>`

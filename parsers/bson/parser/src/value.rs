@@ -6,6 +6,8 @@ use crate::grammar::bson::grammar::Prod;
 use crate::grammar::{self, fixed, put};
 use crate::read::text;
 use crate::{Bson, Error, Read, Reader, Write, Writer};
+#[cfg(feature = "serde")]
+use parso_format::serde::{Content, Dynamic};
 use std::borrow::Cow;
 
 /// Twelve bytes that name a document.
@@ -303,5 +305,88 @@ impl Write<Bson> for Value<'_> {
             Value::MaxKey => put::max_key(out),
             Value::MinKey => put::min_key(out),
         }
+    }
+}
+
+/// BSON for serde: the DOM is [`Content`] and back, the kinds BSON
+/// alone has refused — they have no serde form — and bytes the generic
+/// binary (subtype 0), the subtype they came with not kept.
+#[cfg(feature = "serde")]
+impl Dynamic for Bson {
+    type Value<'i> = Value<'i>;
+
+    fn at(cur: &Reader<'_>) -> usize {
+        cur.pos()
+    }
+
+    fn content<'i>(v: Self::Value<'i>) -> Result<Content<'i>, Error> {
+        let of = <Self as Dynamic>::content;
+        Ok(match v {
+            Value::Double(f) => Content::Float(f),
+            Value::String(s) => Content::Text(s),
+            Value::Document(elements) => {
+                let mut out = Vec::with_capacity(elements.len());
+                for (k, v) in elements {
+                    out.push((Content::Text(k), of(v)?));
+                }
+                Content::Map(out)
+            }
+            Value::Array(items) => Content::Seq(items.into_iter().map(of).collect::<Result<_, _>>()?),
+            Value::Binary(b) => Content::Bytes(b.bytes),
+            Value::Undefined | Value::Null => Content::Null,
+            Value::Boolean(b) => Content::Bool(b),
+            Value::Int32(n) => Content::Int(i128::from(n)),
+            Value::Int64(n) => Content::Int(i128::from(n)),
+            Value::ObjectId(_) => return Err(Error::custom("a BSON object id has no serde form")),
+            Value::DateTime(_) => return Err(Error::custom("a BSON date has no serde form")),
+            Value::Regex(_) => return Err(Error::custom("a BSON regular expression has no serde form")),
+            Value::DbPointer(_, _) => return Err(Error::custom("a BSON pointer has no serde form")),
+            Value::JavaScript(_) => return Err(Error::custom("BSON code has no serde form")),
+            Value::Symbol(_) => return Err(Error::custom("a BSON symbol has no serde form")),
+            Value::JavaScriptWithScope(_) => {
+                return Err(Error::custom("BSON code with a scope has no serde form"))
+            }
+            Value::Timestamp(_) => return Err(Error::custom("a BSON timestamp has no serde form")),
+            Value::Decimal128(_) => return Err(Error::custom("a BSON decimal has no serde form")),
+            Value::MaxKey => return Err(Error::custom("BSON's max key has no serde form")),
+            Value::MinKey => return Err(Error::custom("BSON's min key has no serde form")),
+        })
+    }
+
+    fn value<'a>(c: &'a Content<'a>) -> Result<Self::Value<'a>, Error> {
+        let of = <Self as Dynamic>::value;
+        Ok(match c {
+            Content::Null => Value::Null,
+            Content::Bool(b) => Value::Boolean(*b),
+            // the narrowest integer that holds it, as the format writes one
+            Content::Int(n) => match i32::try_from(*n) {
+                Ok(n) => Value::Int32(n),
+                Err(_) => match i64::try_from(*n) {
+                    Ok(n) => Value::Int64(n),
+                    Err(_) => return Err(Error::custom(format!("{n} is past what a BSON integer holds"))),
+                },
+            },
+            Content::Float(f) => Value::Double(*f),
+            Content::Text(s) => Value::String(s.clone()),
+            Content::Bytes(b) => Value::Binary(Binary { subtype: 0, bytes: b.clone() }),
+            Content::Seq(items) => Value::Array(items.iter().map(of).collect::<Result<_, _>>()?),
+            Content::Map(elements) => {
+                let mut out = Vec::with_capacity(elements.len());
+                for (k, v) in elements {
+                    out.push((key(k)?, of(v)?));
+                }
+                Value::Document(out)
+            }
+        })
+    }
+}
+
+/// A document's key: text, or an integer's digits.
+#[cfg(feature = "serde")]
+fn key(k: &Content<'_>) -> Result<Cow<'static, str>, Error> {
+    match k {
+        Content::Text(t) => Ok(Cow::Owned(t.to_string())),
+        Content::Int(n) => Ok(Cow::Owned(n.to_string())),
+        _ => Err(Error::custom("a document key is text, or an integer's digits")),
     }
 }

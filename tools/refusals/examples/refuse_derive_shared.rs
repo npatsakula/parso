@@ -1,7 +1,7 @@
 // The shared attributes, refused where they say what cannot be done:
 // each item is one refusal, said at the key.
 use parso::cbor::ReadCbor;
-use parso::json::{ByFromStr, ReadJson, Text};
+use parso::json::{ByFromStr, ReadJson, Serde, Text};
 use parso::msgpack::ReadMsgpack;
 use parso::toml::WriteToml;
 
@@ -128,6 +128,17 @@ struct AsWrong {
     #[parso(as = Vec<Text<ByFromStr>>)]
     a: u32,
 }
+
+// A field of a type serde does not deserialize: the `Serde` adapter's
+// own refusal, E0277 at the field.
+#[derive(ReadJson)]
+struct SerdeOfNone {
+    #[parso(as = Serde)]
+    a: Plain,
+}
+
+/// A type of no serde impl, for the row above.
+struct Plain;
 
 // A `Vec` in scope that is not std's, spelt as std's one segment: a
 // derive cannot tell it from std's by its spelling, so it inlines

@@ -21,3 +21,12 @@ rmp-serde = "1"
 ciborium = "0.2"
 bson = { version = "3", features = ["serde"] }
 proptest = "1"
+
+[features]
+# The serde bridge (`Serde`): the facade's own `serde` feature, off for
+# this crate's other tests and on for tests/serde.rs alone.
+serde = ["parso/serde"]
+
+[[test]]
+name = "serde"
+required-features = ["serde"]

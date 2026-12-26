@@ -89,10 +89,18 @@ tokio = ["parso-core/tokio"]
 # walk of a handle's tables while a program runs. The one crate with
 # `unsafe`, and Cranelift with it; nothing has them without this.
 jit = ["dep:parso-jit-cranelift"]
-# `parso::json::Json::parse` and `to_string`, the serde bridge for
-# types of other crates the derive cannot reach: off by default, so
-# serde is not built unless it is asked for (it needs `json` too).
-serde = ["parso-format/serde", "parso-json?/serde"]
+# `Serde`, `Content` and the DOM bridge for any serde type, in the five
+# formats that have a DOM (`Json::parse` and `to_string` beside them):
+# off by default, so serde is not built unless it is asked for (it
+# needs the format features too).
+serde = [
+    "parso-format/serde",
+    "parso-json?/serde",
+    "parso-msgpack?/serde",
+    "parso-cbor?/serde",
+    "parso-bson?/serde",
+    "parso-toml?/serde",
+]
 
 [dev-dependencies]
 proptest = "1"

@@ -6,10 +6,13 @@ description = "The format runtime every format's crate builds on: Read, Write, F
 
 [dependencies]
 parso-core = { path = "../core", version = "0.1.0" }
+# The serde bridge (`serde::serde`), off by default.
+serde = { version = "1", optional = true }
 
 [features]
 # `serde::de::Error` for `Error` is implemented in `parso-core`, which
-# owns the type; this is the feature a format's crate and the facade
-# forward to it, so the serde bridge has one name wherever it is asked
-# for.
-serde = ["parso-core/serde"]
+# owns the type; the bridge itself — `Content`, `Dynamic`, `Serde` — is
+# `serde::serde` here. This is the feature a format's crate and the
+# facade forward to it, so the serde bridge has one name wherever it is
+# asked for.
+serde = ["dep:serde", "parso-core/serde"]

@@ -5,6 +5,8 @@ use crate::grammar::{argument, put};
 use crate::read::{float, integer};
 use crate::{Cbor, Error, Format, Read, Reader, Write};
 use parso_format::nest;
+#[cfg(feature = "serde")]
+use parso_format::serde::{Content, Dynamic};
 use std::borrow::Cow;
 
 /// Any CBOR value. Strings and bytes borrow from the input where they
@@ -270,5 +272,59 @@ impl Write<Cbor> for std::time::SystemTime {
         let text = parso_format::time::system_time_text(*self).map_err(Error::custom)?;
         put::tag(out, 0);
         put::str(out, &text)
+    }
+}
+
+/// CBOR for serde: the DOM is [`Content`] and back — a tag what it
+/// holds, `undefined` a null — a simple value refused: it has no serde
+/// form.
+#[cfg(feature = "serde")]
+impl Dynamic for Cbor {
+    type Value<'i> = Value<'i>;
+
+    fn at(cur: &Reader<'_>) -> usize {
+        cur.pos()
+    }
+
+    fn content<'i>(v: Self::Value<'i>) -> Result<Content<'i>, Error> {
+        let of = <Self as Dynamic>::content;
+        Ok(match v {
+            Value::Null | Value::Undefined => Content::Null,
+            Value::Bool(b) => Content::Bool(b),
+            Value::Int(n) => Content::Int(n),
+            Value::Float(f) => Content::Float(f),
+            Value::Text(s) => Content::Text(s),
+            Value::Bytes(b) => Content::Bytes(b),
+            Value::Array(items) => Content::Seq(items.into_iter().map(of).collect::<Result<_, _>>()?),
+            Value::Map(pairs) => {
+                let mut out = Vec::with_capacity(pairs.len());
+                for (k, v) in pairs {
+                    out.push((of(k)?, of(v)?));
+                }
+                Content::Map(out)
+            }
+            Value::Tag(_, held) => of(*held)?,
+            Value::Simple(_) => return Err(Error::custom("a CBOR simple value has no serde form")),
+        })
+    }
+
+    fn value<'a>(c: &'a Content<'a>) -> Result<Self::Value<'a>, Error> {
+        let of = <Self as Dynamic>::value;
+        Ok(match c {
+            Content::Null => Value::Null,
+            Content::Bool(b) => Value::Bool(*b),
+            Content::Int(n) => Value::Int(*n),
+            Content::Float(f) => Value::Float(*f),
+            Content::Text(s) => Value::Text(s.clone()),
+            Content::Bytes(b) => Value::Bytes(b.clone()),
+            Content::Seq(items) => Value::Array(items.iter().map(of).collect::<Result<_, _>>()?),
+            Content::Map(pairs) => {
+                let mut out = Vec::with_capacity(pairs.len());
+                for (k, v) in pairs {
+                    out.push((of(k)?, of(v)?));
+                }
+                Value::Map(out)
+            }
+        })
     }
 }

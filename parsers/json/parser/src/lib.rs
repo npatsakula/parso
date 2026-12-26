@@ -56,6 +56,8 @@ pub use inline::Inline;
 pub use input::{lines, read_from, read_slice, values, Lines, Values};
 pub use parso_format::{Format, Limits, Raw, Read, Spanned, WithRaw, Write};
 pub use parso_format::{As, ByFromStr, Got, Parsed, ReadAs, Text, TextAdapter, TextAt, WriteAs};
+#[cfg(feature = "serde")]
+pub use parso_format::serde::{Content, Dynamic, Serde, from_content, to_content};
 pub use parso_json_derive::{ReadJson, WriteJson};
 pub use pointer::{at, at_in, Pointer};
 pub use read::{read, read_with};

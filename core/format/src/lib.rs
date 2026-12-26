@@ -28,6 +28,8 @@ pub mod adapt;
 pub mod base64;
 pub mod escape;
 pub mod lang;
+#[cfg(feature = "serde")]
+pub mod serde;
 pub mod time;
 mod via;
 
@@ -859,7 +861,7 @@ pub trait Format {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not read as {F}",
     label = "this type has no `Read<'_, {F}>`",
-    note = "derive it, `#[derive(Read{F})]`, or implement `Read<'_, {F}>` by hand"
+    note = "derive it, `#[derive(Read{F})]`, implement `Read<'_, {F}>` by hand, or read it as another type with `as = Serde` (any serde type) or `as = Parsed` (any `FromStr` and `Display`)"
 )]
 pub trait Read<'i, F: Format>: Sized {
     /// The kinds of value it is read from, [`kind`]'s bits: what an

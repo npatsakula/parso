@@ -2,6 +2,8 @@
 
 use crate::document::What;
 use crate::{Datetime, Error, Read, Reader, Toml, Write, Writer};
+#[cfg(feature = "serde")]
+use parso_format::serde::{Content, Dynamic};
 use std::borrow::Cow;
 
 /// Any TOML value. A string borrows from the document it was read from.
@@ -64,5 +66,69 @@ impl Write<Toml> for Value<'_> {
                 })
             }
         }
+    }
+}
+
+/// TOML for serde: the DOM is [`Content`] and back — a datetime its
+/// text, RFC 3339 where it carries an offset, the format's own words
+/// where it does not — null and bytes refused: TOML has neither.
+#[cfg(feature = "serde")]
+impl Dynamic for Toml {
+    type Value<'t> = Value<'t>;
+
+    fn at(cur: &Reader<'_>) -> usize {
+        cur.pos()
+    }
+
+    fn content<'t>(v: Self::Value<'t>) -> Result<Content<'t>, Error> {
+        let of = <Self as Dynamic>::content;
+        Ok(match v {
+            Value::String(s) => Content::Text(s),
+            Value::Integer(n) => Content::Int(i128::from(n)),
+            Value::Float(f) => Content::Float(f),
+            Value::Boolean(b) => Content::Bool(b),
+            Value::Datetime(datetime) => Content::Text(Cow::Owned(datetime.to_string())),
+            Value::Array(items) => Content::Seq(items.into_iter().map(of).collect::<Result<_, _>>()?),
+            Value::Table(table) => {
+                let mut out = Vec::with_capacity(table.len());
+                for (k, v) in table {
+                    out.push((Content::Text(k), of(v)?));
+                }
+                Content::Map(out)
+            }
+        })
+    }
+
+    fn value<'a>(c: &'a Content<'a>) -> Result<Self::Value<'a>, Error> {
+        let of = <Self as Dynamic>::value;
+        Ok(match c {
+            Content::Null => return Err(Error::custom("TOML has no null")),
+            Content::Bool(b) => Value::Boolean(*b),
+            Content::Int(n) => match i64::try_from(*n) {
+                Ok(n) => Value::Integer(n),
+                Err(_) => return Err(Error::custom(format!("{n} is past what a TOML integer holds"))),
+            },
+            Content::Float(f) => Value::Float(*f),
+            Content::Text(s) => Value::String(s.clone()),
+            Content::Bytes(_) => return Err(Error::custom("TOML has no bytes")),
+            Content::Seq(items) => Value::Array(items.iter().map(of).collect::<Result<_, _>>()?),
+            Content::Map(table) => {
+                let mut out = Vec::with_capacity(table.len());
+                for (k, v) in table {
+                    out.push((key(k)?, of(v)?));
+                }
+                Value::Table(out)
+            }
+        })
+    }
+}
+
+/// A table's key: text, or an integer's digits.
+#[cfg(feature = "serde")]
+fn key(k: &Content<'_>) -> Result<Cow<'static, str>, Error> {
+    match k {
+        Content::Text(t) => Ok(Cow::Owned(t.to_string())),
+        Content::Int(n) => Ok(Cow::Owned(n.to_string())),
+        _ => Err(Error::custom("a table key is text, or an integer's digits")),
     }
 }

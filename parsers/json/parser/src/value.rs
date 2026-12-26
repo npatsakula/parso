@@ -23,6 +23,8 @@ use crate::number::{parse_f64, write_f64};
 use crate::string::{unescape, write_json_string};
 use crate::write::room_unknown;
 use crate::{Error, Json, Read, Reader, Write};
+#[cfg(feature = "serde")]
+use parso_format::serde::{Content, Dynamic};
 
 /// A number's token text, **validated by construction** — the enum's
 /// public surface cannot hold garbage. [`NumText::new`] runs the
@@ -419,5 +421,97 @@ impl Write<Json> for Value<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// JSON for serde: the DOM is [`Content`] and back, bytes refused —
+/// JSON has none — and an object's key text, or an integer's digits.
+#[cfg(feature = "serde")]
+impl Dynamic for Json {
+    type Value<'i> = Value<'i>;
+
+    fn at(cur: &Reader<'_>) -> usize {
+        // the reader's `pos` is a token count; the byte is where the
+        // next token starts
+        cur.byte_pos() as usize
+    }
+
+    fn content<'i>(v: Self::Value<'i>) -> Result<Content<'i>, Error> {
+        let of = <Self as Dynamic>::content;
+        Ok(match v {
+            Value::Null => Content::Null,
+            Value::Bool(b) => Content::Bool(b),
+            Value::Number(t) => number(t)?,
+            Value::String(s) => Content::Text(s),
+            Value::Array(items) => Content::Seq(items.into_iter().map(of).collect::<Result<_, _>>()?),
+            Value::Object(entries) => {
+                let mut out = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    out.push((Content::Text(k), of(v)?));
+                }
+                Content::Map(out)
+            }
+        })
+    }
+
+    fn value<'a>(c: &'a Content<'a>) -> Result<Self::Value<'a>, Error> {
+        let of = <Self as Dynamic>::value;
+        Ok(match c {
+            Content::Null => Value::Null,
+            Content::Bool(b) => Value::Bool(*b),
+            Content::Int(n) => Value::Number(
+                NumText::new(&n.to_string()).expect("an integer's decimal text is a number token"),
+            ),
+            Content::Float(f) => {
+                let mut out = String::new();
+                // write_f64's output is grammar-valid by construction
+                write_f64(&mut out, *f)?;
+                Value::Number(NumText::from_scanner(Cow::Owned(out)))
+            }
+            Content::Text(s) => Value::String(s.clone()),
+            Content::Bytes(_) => return Err(Error::custom("bytes are not JSON")),
+            Content::Seq(items) => Value::Array(items.iter().map(of).collect::<Result<_, _>>()?),
+            Content::Map(entries) => {
+                let mut out = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    out.push((key(k)?, of(v)?));
+                }
+                Value::Object(out)
+            }
+        })
+    }
+}
+
+/// A number's token text as [`Content`]: the ladder of the serde
+/// bridge — `u64`, `i64`, `i128`, then `f64` — negative zero a float
+/// (serde_json's rule: `Number(-0.0)`).
+#[cfg(feature = "serde")]
+fn number(t: NumText<'_>) -> Result<Content<'static>, Error> {
+    let t = t.as_str();
+    if let Ok(x) = t.parse::<u64>() {
+        Ok(Content::Int(i128::from(x)))
+    } else if let Ok(x) = t.parse::<i64>() {
+        if x == 0 && t.starts_with('-') {
+            Ok(Content::Float(-0.0))
+        } else {
+            Ok(Content::Int(i128::from(x)))
+        }
+    } else if let Ok(x) = t.parse::<i128>() {
+        Ok(Content::Int(x))
+    } else {
+        match parse_f64(t) {
+            Some(x) => Ok(Content::Float(x)),
+            None => Err(Error::custom(format!("{t} is out of range of f64"))),
+        }
+    }
+}
+
+/// An object's key: text, or an integer's digits.
+#[cfg(feature = "serde")]
+fn key(k: &Content<'_>) -> Result<Cow<'static, str>, Error> {
+    match k {
+        Content::Text(t) => Ok(Cow::Owned(t.to_string())),
+        Content::Int(n) => Ok(Cow::Owned(n.to_string())),
+        _ => Err(Error::custom("an object key is text, or an integer's digits")),
     }
 }

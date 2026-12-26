@@ -1281,6 +1281,7 @@ name = "parso-format"
 version = "0.1.0"
 dependencies = [
  "parso-core",
+ "serde",
 ]
 
 [[package]]
