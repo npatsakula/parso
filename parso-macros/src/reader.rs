@@ -88,7 +88,7 @@ pub(super) fn reader(
         let next = takes.then(|| quote! {
             #[doc = #next_doc]
             #[inline(always)]
-            pub fn #next(&mut self, what: &str) -> ::core::result::Result<(Prod, Token), E> {
+            pub fn #next(&mut self, what: &str) -> ::core::result::Result<(Prod, Token), #syntax_error> {
                 let token = self.0.lexer().token();
                 match #choose(self.0.lexer().kind()) {
                     ::core::option::Option::Some(prod) => {
@@ -118,7 +118,7 @@ pub(super) fn reader(
         let over = format_ident!("__skip_{}_ahead", rule);
         quote! {
             #[doc = #doc]
-            pub fn #skip(&mut self) -> ::core::result::Result<(), E> {
+            pub fn #skip(&mut self) -> ::core::result::Result<(), #syntax_error> {
                 match self.0.recognize(#over) {
                     ::core::result::Result::Ok(()) => ::core::result::Result::Ok(()),
                     ::core::result::Result::Err(_) => ::core::result::Result::Err(self.refused(#words)),
@@ -145,8 +145,8 @@ pub(super) fn reader(
     let doc = format!(
         "A cursor over one input of `{grammar}`, for a reader written by hand: the tokens \
          one at a time, and for the rules the grammar has `choose` and `skip` for, what \
-         the next token begins and a way past what nobody reads. `E` is the error a read \
-         returns, anything an [`Error`]({}) turns into.\n\n\
+         the next token begins and a way past what nobody reads; a read is refused with \
+         an [`Error`]({}).\n\n\
          It derefs to the cursor every grammar has, `parso::read::Reader`, with `pos`, \
          `next`, `peek`, `text`, `is_done` and `error_here`, and `lexer` for what the lexer has of its own.{}",
         "::parso::Error",
@@ -184,20 +184,20 @@ pub(super) fn reader(
         pub type Token = <read_lexed::Ahead<'static> as #read::Lookahead<'static>>::Token;
 
         #[doc = #doc]
-        pub struct Reader<'i, E = #syntax_error>(#read::Reader<'i, read_lexed::Ahead<'i>, E>);
+        pub struct Reader<'i>(#read::Reader<'i, read_lexed::Ahead<'i>>);
 
         /// A copy of the cursor where its lexer can be copied: a place
         /// to come back to.
-        impl<'i, E> ::core::clone::Clone for Reader<'i, E>
+        impl<'i> ::core::clone::Clone for Reader<'i>
         where
-            #read::Reader<'i, read_lexed::Ahead<'i>, E>: ::core::clone::Clone,
+            #read::Reader<'i, read_lexed::Ahead<'i>>: ::core::clone::Clone,
         {
             fn clone(&self) -> Self {
                 Reader(::core::clone::Clone::clone(&self.0))
             }
         }
 
-        impl<'i, E: ::core::convert::From<#syntax_error>> Reader<'i, E> {
+        impl<'i> Reader<'i> {
             /// A cursor at the start of `input`.
             pub fn new(input: &'i read_lexed::Text) -> Self {
                 Reader(#read::Reader::over(read_lexed::ahead(input)))
@@ -206,7 +206,7 @@ pub(super) fn reader(
             /// The error for a token taken that is not `what`:
             /// `expected <what>, found <the token>`, at the token.
             #[cold]
-            pub fn unexpected(&self, token: Token, what: &str) -> E {
+            pub fn unexpected(&self, token: Token, what: &str) -> #syntax_error {
                 self.0.unexpected(token, what, kind_words(<read_lexed::Ahead<'i> as #read::Lookahead<'i>>::kind_of(token)))
             }
 
@@ -214,7 +214,7 @@ pub(super) fn reader(
             /// kind than a typed read wants: `expected <what>, found
             /// <the token>`, a [`parso::ErrorKind::Type`](::parso::ErrorKind::Type).
             #[cold]
-            pub fn mismatch(&self, token: Token, what: &str) -> E {
+            pub fn mismatch(&self, token: Token, what: &str) -> #syntax_error {
                 self.0.mismatch(token, what, kind_words(<read_lexed::Ahead<'i> as #read::Lookahead<'i>>::kind_of(token)))
             }
 
@@ -222,14 +222,14 @@ pub(super) fn reader(
             /// lexer's error where it failed there, and the end of the
             /// input said as such.
             #[cold]
-            pub fn refused(&self, what: &str) -> E {
+            pub fn refused(&self, what: &str) -> #syntax_error {
                 self.0.refused(what, kind_words(self.0.lexer().kind()))
             }
 
             /// [`Reader::refused`] of a typed read: the next token, not
             /// taken, is a value of another kind than `what`.
             #[cold]
-            pub fn mistyped(&self, what: &str) -> E {
+            pub fn mistyped(&self, what: &str) -> #syntax_error {
                 self.0.mistyped(what, kind_words(self.0.lexer().kind()))
             }
 
@@ -237,7 +237,7 @@ pub(super) fn reader(
             /// lexer's `K_*`. Any other is an error, `expected <what>,
             /// found <the token>`, and is not taken.
             #[inline]
-            pub fn expect(&mut self, kind: u8, what: &str) -> ::core::result::Result<Token, E> {
+            pub fn expect(&mut self, kind: u8, what: &str) -> ::core::result::Result<Token, #syntax_error> {
                 let token = self.0.lexer().token();
                 if self.0.lexer().kind() != kind || kind == #runtime::source::TK_END {
                     return ::core::result::Result::Err(self.refused(what));
@@ -251,8 +251,8 @@ pub(super) fn reader(
             #(#skips)*
         }
 
-        impl<'i, E> ::core::ops::Deref for Reader<'i, E> {
-            type Target = #read::Reader<'i, read_lexed::Ahead<'i>, E>;
+        impl<'i> ::core::ops::Deref for Reader<'i> {
+            type Target = #read::Reader<'i, read_lexed::Ahead<'i>>;
 
             #[inline(always)]
             fn deref(&self) -> &Self::Target {
@@ -260,7 +260,7 @@ pub(super) fn reader(
             }
         }
 
-        impl<'i, E> ::core::ops::DerefMut for Reader<'i, E> {
+        impl<'i> ::core::ops::DerefMut for Reader<'i> {
             #[inline(always)]
             fn deref_mut(&mut self) -> &mut Self::Target {
                 &mut self.0

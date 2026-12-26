@@ -80,7 +80,7 @@ pub struct Attr<'a> {
 /// more than the batch does. Construct via [`Xml::events`].
 pub struct Events<'a> {
     input: &'a str,
-    cur: Reader<'a, Batch<'a>, Error>,
+    cur: Reader<'a, Batch<'a>>,
     /// Open elements: (name, byte offset of the `<`).
     stack: Vec<(&'a str, usize, syntax::Open)>,
     seen_root: bool,

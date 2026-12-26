@@ -62,7 +62,6 @@ pub use write::{pretty, write, write_into, write_pretty, write_to};
 impl parso_core::format::Format for Json {
     type Reader<'i> = Reader<'i>;
     type Writer = String;
-    type Error = Error;
     type WriteError = Error;
 }
 

@@ -130,7 +130,6 @@ impl Format for Toml {
     const LIMITS: Limits = Limits { depth: MAX_DEPTH };
     type Reader<'t> = Reader<'t>;
     type Writer = Writer;
-    type Error = Error;
     type WriteError = Error;
 }
 

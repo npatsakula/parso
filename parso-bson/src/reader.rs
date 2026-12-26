@@ -28,7 +28,7 @@ pub use parso_core::counted::Token;
 /// and `skip_element` among what it has.
 #[derive(Clone)]
 pub struct Reader<'i> {
-    cur: crate::grammar::bson::Reader<'i, Error>,
+    cur: crate::grammar::bson::Reader<'i>,
     /// What a projection lets a read see, [`crate::project`]; `None`
     /// for every other read, which then costs a test of it where a
     /// container opens, and nothing per element: a container a
@@ -37,7 +37,7 @@ pub struct Reader<'i> {
 }
 
 impl<'i> std::ops::Deref for Reader<'i> {
-    type Target = crate::grammar::bson::Reader<'i, Error>;
+    type Target = crate::grammar::bson::Reader<'i>;
 
     #[inline(always)]
     fn deref(&self) -> &Self::Target {

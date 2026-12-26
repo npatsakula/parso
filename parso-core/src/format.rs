@@ -76,10 +76,10 @@ pub trait Fields<'i, F: Format>: Sized {
     /// Reads the value at the cursor into the field `key` names, if one
     /// does, and says whether one did; the cursor is left alone where
     /// none did. A repeated key is an error, at `at`, where the key stands.
-    fn offer(slots: &mut Self::Slots, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, F::Error>;
+    fn offer(slots: &mut Self::Slots, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, crate::error::Error>;
     /// The struct from its fields, at the end of the map: an absent
     /// field its default or an error at `at`, named after `prefix`.
-    fn finish(slots: Self::Slots, cur: &mut F::Reader<'i>, at: usize, prefix: &str) -> Result<Self, F::Error>;
+    fn finish(slots: Self::Slots, cur: &mut F::Reader<'i>, at: usize, prefix: &str) -> Result<Self, crate::error::Error>;
     /// The names of the fields, after `prefix`: for "did you mean".
     fn names(prefix: &str, out: &mut Vec<String>);
     /// The keys it reads, by which the struct it is flattened into
@@ -487,10 +487,10 @@ pub mod sink {
     /// The bytes `write` makes, written into `sink` whole: what a
     /// format's `write_to` is. An error of the sink is an
     /// [`ErrorKind::Io`](crate::error::ErrorKind::Io).
-    pub fn to_io<E: From<Error>>(sink: &mut impl io::Write, write: impl FnOnce(&mut Vec<u8>) -> Result<(), E>) -> Result<(), E> {
+    pub fn to_io(sink: &mut impl io::Write, write: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>) -> Result<(), Error> {
         scratch(|buf| {
             write(buf)?;
-            sink.write_all(buf).map_err(|e| E::from(Error::io(e)))
+            sink.write_all(buf).map_err(Error::io)
         })
     }
 
@@ -537,8 +537,6 @@ pub trait Format {
     type Reader<'i>;
     /// What a value is written into.
     type Writer;
-    /// What a read is refused with.
-    type Error;
     /// What a write is refused with: the format's error, or
     /// [`std::convert::Infallible`] where every value can be written.
     type WriteError;
@@ -558,7 +556,7 @@ pub trait Read<'i, F: Format>: Sized {
     /// value ahead. Any kind unless the type says.
     const KINDS: u16 = kind::ANY;
 
-    fn read(cur: &mut F::Reader<'i>) -> Result<Self, F::Error>;
+    fn read(cur: &mut F::Reader<'i>) -> Result<Self, crate::error::Error>;
 }
 
 /// The kinds of value a format's reader tells apart before it reads
@@ -623,7 +621,7 @@ pub trait Write<F: Format> {
 
 impl<'i, F: Format, T: Read<'i, F>> Read<'i, F> for Box<T> {
     #[inline]
-    fn read(cur: &mut F::Reader<'i>) -> Result<Self, F::Error> {
+    fn read(cur: &mut F::Reader<'i>) -> Result<Self, crate::error::Error> {
         T::read(cur).map(Box::new)
     }
 }
@@ -659,13 +657,13 @@ mod tests {
     impl Format for Lines {
         type Reader<'i> = std::str::Lines<'i>;
         type Writer = String;
-        type Error = &'static str;
         type WriteError = std::convert::Infallible;
     }
 
     impl<'i> Read<'i, Lines> for u32 {
-        fn read(cur: &mut std::str::Lines<'i>) -> Result<u32, &'static str> {
-            cur.next().ok_or("no line")?.parse().map_err(|_| "no number")
+        fn read(cur: &mut std::str::Lines<'i>) -> Result<u32, crate::error::Error> {
+            let refused = || crate::error::Error::unexpected(0, ["a number".to_owned()], None);
+            cur.next().ok_or_else(refused)?.parse().map_err(|_| refused())
         }
     }
 
@@ -682,7 +680,7 @@ mod tests {
         let mut cur = "7\n9\nx".lines();
         assert_eq!(<Box<u32> as Read<'_, Lines>>::read(&mut cur), Ok(Box::new(7)));
         assert_eq!(<u32 as Read<'_, Lines>>::read(&mut cur), Ok(9));
-        assert_eq!(<u32 as Read<'_, Lines>>::read(&mut cur), Err("no number"));
+        assert!(<u32 as Read<'_, Lines>>::read(&mut cur).is_err());
         let mut out = String::new();
         let n = 3u32;
         Write::<Lines>::write(&Box::new(1u32), &mut out).unwrap();

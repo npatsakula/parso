@@ -347,11 +347,11 @@ fn a_reader_by_hand_asks_the_grammar_what_a_token_begins() {
     assert_eq!(by_hand::whole("7"), Ok(7));
     assert_eq!(by_hand::whole("[1 [2 x] 3]"), Ok(6));
     assert_eq!(by_hand::whole(" [ ] "), Ok(0));
-    let mut cur = lists::Reader::<parso::Error>::new("[1 [2 [x 9]] 3 [] y]");
+    let mut cur = lists::Reader::new("[1 [2 [x 9]] 3 [] y]");
     assert_eq!(by_hand::shallow(&mut cur), Ok(4));
     assert_eq!(cur.is_done(), Ok(true));
     // A token not taken is still there.
-    let mut cur = lists::Reader::<parso::Error>::new("x 5");
+    let mut cur = lists::Reader::new("x 5");
     assert_eq!(cur.peek_item(), Some(lists::grammar::Prod::word));
     assert!(cur.expect(lists::token::K_Num, "a number").is_err());
     assert_eq!(cur.pos(), 0);
@@ -374,7 +374,7 @@ fn a_readers_errors_are_where_and_what() {
     }
     // A skip is the grammar's verdict on what it passes over.
     let skipped = |text: &str| {
-        let mut cur = lists::Reader::<parso::Error>::new(text);
+        let mut cur = lists::Reader::new(text);
         by_hand::shallow(&mut cur).map_err(|e| e.to_string())
     };
     assert_eq!(skipped("[[1 [2] x] 3]"), Ok(3));

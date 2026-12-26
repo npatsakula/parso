@@ -30,12 +30,11 @@ waits in it, the kind ahead being none, for whoever asks for the token;
 a batch keeps the tokens before the failure, so what is wrong with them
 is said first.
 
-**The cursor every grammar has.** `read::Reader<'i, A, E>` over a
+**The cursor every grammar has.** `read::Reader<'i, A>` over a
 `Lookahead`: `pos`, `next`, `peek`, `bump`, `text`, `is_done`,
-`error_here`, `error_at`, `unexpected`, `refused`. `E` is the error a
-read returns, anything `parso::Error` turns into: every format's error
-is that one type, so what comes back is it and no reader converts one
-by hand. `unexpected` says a token the grammar refuses, a
+`error_here`, `error_at`, `unexpected`, `refused`. A read is refused
+with `parso::Error`: every format's error is that one type, so no
+reader converts one by hand. `unexpected` says a token the grammar refuses, a
 `Syntax` error; `mismatch` and `mistyped` a value of another kind than
 a typed read wanted, a `Type` error, with what was expected and found
 kept as data. What only
@@ -44,7 +43,7 @@ batch's `after`, is asked of `lexer()`: the cursor doesn't deref to it,
 so a reader's completions are the reader's.
 
 **The grammar's own.** `reader;` in `grammar!`, always on in `parser!`,
-emits `Reader<'i, E>`, a new type over that cursor, with
+emits `Reader<'i>`, a new type over that cursor, with
 
 - `next_<rule>(what)` and `peek_<rule>()` for each `choose rule;`: the
   plan's row for the rule, asked of the kind ahead. `next` takes the

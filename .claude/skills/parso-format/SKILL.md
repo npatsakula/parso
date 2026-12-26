@@ -358,10 +358,10 @@ first byte where that byte settles each (MessagePack, CBOR), by a table
 a byte where they are a prefix code with no loop (DER, protobuf), and
 otherwise by their automaton printed as code (BSON, HTTP); `PARSO_DUMP=1`
 says which in its `headers:` line. **Don't write a cursor**: with
-`choose value; skip value;` the `parser!` module has `Reader<'i, E>`
+`choose value; skip value;` the `parser!` module has `Reader<'i>`
 (docs/reader.md), `next_value`, `peek_value`, `skip_value`, the errors
 in the grammar's `label`s, and a format's reader is an inherent `impl`
-on `Reader<'i, Error>` with its own words; give every token a `label`
+on `Reader<'i>` with its own words; give every token a `label`
 and the format's error is `parso::Error` itself. A typed read takes a
 container's count with `open()` and reads that many items, no end
 token. Never mark the lexer's `advance` inline: a recognizer calls it

@@ -187,7 +187,7 @@ impl Chunked {
     /// A chunk's line, the end of the data before it where `after_data`,
     /// and the trailer section after the last: the piece, the state after
     /// it, and the bytes it took.
-    fn line<'i>(&self, cur: &mut Reader<'i, Error>, after_data: bool) -> Result<((Piece<'i>, State), usize)> {
+    fn line<'i>(&self, cur: &mut Reader<'i>, after_data: bool) -> Result<((Piece<'i>, State), usize)> {
         if after_data {
             cur.expect(K_Blank, "the end of a chunk's data")?;
         }

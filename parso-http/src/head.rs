@@ -134,7 +134,7 @@ macro_rules! profile {
                 bounded(Prefix::of_read(read, cur.ran_out(), input.len())?, input, limits)
             }
 
-            fn read_request<'i>(cur: &mut Reader<'i, Error>, input: &'i [u8], limits: &Limits) -> Result<(Request<'i>, usize)> {
+            fn read_request<'i>(cur: &mut Reader<'i>, input: &'i [u8], limits: &Limits) -> Result<(Request<'i>, usize)> {
                 let line = first_line(cur, Prod::request, "a request line", limits)?;
                 // `METHOD target HTTP/1.x`: the method to the first
                 // space, the version the last eight bytes, and spaces
@@ -148,7 +148,7 @@ macro_rules! profile {
                 Ok((Request { method, target, minor, headers }, took))
             }
 
-            fn read_response<'i>(cur: &mut Reader<'i, Error>, input: &'i [u8], limits: &Limits) -> Result<(Response<'i>, usize)> {
+            fn read_response<'i>(cur: &mut Reader<'i>, input: &'i [u8], limits: &Limits) -> Result<(Response<'i>, usize)> {
                 let line = first_line(cur, Prod::response, "a status line", limits)?;
                 // `HTTP/1.x ddd` and then nothing, or a space and the
                 // reason; more spaces where the grammar lets them, which
@@ -170,7 +170,7 @@ macro_rules! profile {
 
             /// The head's first line with its newline left off, past the
             /// empty lines before it.
-            fn first_line<'i>(cur: &mut Reader<'i, Error>, wanted: Prod, what: &str, limits: &Limits) -> Result<&'i [u8]> {
+            fn first_line<'i>(cur: &mut Reader<'i>, wanted: Prod, what: &str, limits: &Limits) -> Result<&'i [u8]> {
                 while cur.peek().is_some_and(|token| token.kind == K_Blank) {
                     cur.bump();
                 }
@@ -185,7 +185,7 @@ macro_rules! profile {
             /// The headers and the empty line after them: the headers,
             /// and where the head ends.
             #[allow(unused_variables, unused_mut, unused_assignments)]
-            fn headers<'i>(cur: &mut Reader<'i, Error>, input: &'i [u8], limits: &Limits, request: bool) -> Result<(Vec<Header<'i>>, usize)> {
+            fn headers<'i>(cur: &mut Reader<'i>, input: &'i [u8], limits: &Limits, request: bool) -> Result<(Vec<Header<'i>>, usize)> {
                 let mut headers = Vec::new();
                 let mut framing = Framing::default();
                 // Where the last header's value begins and the header

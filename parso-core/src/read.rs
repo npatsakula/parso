@@ -67,13 +67,12 @@ pub trait Lookahead<'i>: Kinds {
 }
 
 /// A cursor over a [`Lookahead`]: tokens taken one at a time, and the
-/// errors for the ones that were not what was wanted. `E` is the error
-/// a read returns, made from an [`Error`] where one arises.
+/// errors for the ones that were not what was wanted.
 ///
 /// What the lexer has of its own, a token's parts or a container's
 /// count, is [`Reader::lexer`]'s.
 #[derive(Clone)]
-pub struct Reader<'i, A, E = Error> {
+pub struct Reader<'i, A> {
     ahead: A,
     /// A recognizer's scratch space, kept so that skipping allocates once.
     skip_stack: Vec<u16>,
@@ -83,10 +82,10 @@ pub struct Reader<'i, A, E = Error> {
     rereads: crate::format::Rereads,
     /// The untagged enums being read, each a level of nesting.
     nest: usize,
-    marker: PhantomData<(&'i (), fn() -> E)>,
+    marker: PhantomData<&'i ()>,
 }
 
-impl<'i, A: Lookahead<'i>, E: From<Error>> Reader<'i, A, E> {
+impl<'i, A: Lookahead<'i>> Reader<'i, A> {
     pub fn over(ahead: A) -> Self {
         Reader { ahead, skip_stack: Vec::new(), ran_out: Cell::new(false), rereads: Default::default(), nest: 0, marker: PhantomData }
     }
@@ -109,7 +108,7 @@ impl<'i, A: Lookahead<'i>, E: From<Error>> Reader<'i, A, E> {
     /// is none: `expected <what>, found end of input`.
     #[inline(always)]
     #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self, what: &str) -> Result<A::Token, E> {
+    pub fn next(&mut self, what: &str) -> Result<A::Token, Error> {
         let token = self.ahead.token();
         if A::kind_of(token) == TK_END {
             return Err(self.refused(what, ""));
@@ -119,9 +118,9 @@ impl<'i, A: Lookahead<'i>, E: From<Error>> Reader<'i, A, E> {
     }
 
     /// Whether the input is read to its end. A lexing error is not the end.
-    pub fn is_done(&self) -> Result<bool, E> {
+    pub fn is_done(&self) -> Result<bool, Error> {
         match self.ahead.failure() {
-            Some(lexing) if self.ahead.kind() == TK_END => Err(lexing.into()),
+            Some(lexing) if self.ahead.kind() == TK_END => Err(lexing),
             _ => Ok(self.ahead.kind() == TK_END),
         }
     }
@@ -135,13 +134,13 @@ impl<'i, A: Lookahead<'i>, E: From<Error>> Reader<'i, A, E> {
     /// Input not in the format at a byte of it: `expected`, where
     /// `found` stands.
     #[cold]
-    pub fn error_at(&self, offset: usize, expected: impl Into<Expected>, found: impl Into<Found>) -> E {
-        Error::syntax(offset, expected, found).into()
+    pub fn error_at(&self, offset: usize, expected: impl Into<Expected>, found: impl Into<Found>) -> Error {
+        Error::syntax(offset, expected, found)
     }
 
     /// [`Reader::error_at`] the next token.
     #[cold]
-    pub fn error_here(&self, expected: impl Into<Expected>, found: impl Into<Found>) -> E {
+    pub fn error_here(&self, expected: impl Into<Expected>, found: impl Into<Found>) -> Error {
         self.error_at(self.pos(), expected, found)
     }
 
@@ -149,23 +148,23 @@ impl<'i, A: Lookahead<'i>, E: From<Error>> Reader<'i, A, E> {
     /// found <the token>`, at the token. `words` is what the grammar
     /// calls the token's kind, which a lexer of bytes shows a token by.
     #[cold]
-    pub fn unexpected(&self, token: A::Token, what: &str, words: &str) -> E {
+    pub fn unexpected(&self, token: A::Token, what: &str, words: &str) -> Error {
         let found = self.ahead.found(token, words);
-        Error::unexpected(A::start_of(token), [what.to_owned()], Some(found)).into()
+        Error::unexpected(A::start_of(token), [what.to_owned()], Some(found))
     }
 
     /// [`Reader::unexpected`] of a value of another kind than a typed
     /// read asked for: an [`ErrorKind::Type`](crate::error::ErrorKind::Type).
     #[cold]
-    pub fn mismatch(&self, token: A::Token, what: &str, words: &str) -> E {
+    pub fn mismatch(&self, token: A::Token, what: &str, words: &str) -> Error {
         let found = self.ahead.found(token, words);
-        Error::mismatch(A::start_of(token), what.to_owned(), found.to_string()).into()
+        Error::mismatch(A::start_of(token), what.to_owned(), found.to_string())
     }
 
     /// [`Reader::unexpected`] for the token ahead: the lexer's own error
     /// where it failed there, and the end of input said as such.
     #[cold]
-    pub fn refused(&self, what: &str, words: &str) -> E {
+    pub fn refused(&self, what: &str, words: &str) -> Error {
         if self.ahead.kind() != TK_END {
             return self.unexpected(self.ahead.token(), what, words);
         }
@@ -173,8 +172,8 @@ impl<'i, A: Lookahead<'i>, E: From<Error>> Reader<'i, A, E> {
             self.ran_out.set(true);
         }
         match self.ahead.failure() {
-            Some(lexing) => lexing.into(),
-            None => Error::unexpected(self.pos(), [what.to_owned()], None).into(),
+            Some(lexing) => lexing,
+            None => Error::unexpected(self.pos(), [what.to_owned()], None),
         }
     }
 
@@ -182,7 +181,7 @@ impl<'i, A: Lookahead<'i>, E: From<Error>> Reader<'i, A, E> {
     /// value of another kind than `what`, an
     /// [`ErrorKind::Type`](crate::error::ErrorKind::Type).
     #[cold]
-    pub fn mistyped(&self, what: &str, words: &str) -> E {
+    pub fn mistyped(&self, what: &str, words: &str) -> Error {
         match self.ahead.kind() != TK_END {
             true => self.mismatch(self.ahead.token(), what, words),
             false => self.refused(what, words),
@@ -229,7 +228,7 @@ impl<'i, A: Lookahead<'i>, E: From<Error>> Reader<'i, A, E> {
     }
 }
 
-impl<'i, A: Lookahead<'i> + Clone> Reader<'i, A, Error> {
+impl<'i, A: Lookahead<'i> + Clone> Reader<'i, A> {
     /// After an untagged enum's variant failed with `e`: back to `mark`,
     /// where the try began, for the next variant to try. Not where the
     /// input ran out, which more bytes may mend and the next variant
@@ -248,15 +247,15 @@ impl<'i, A: Lookahead<'i> + Clone> Reader<'i, A, Error> {
     }
 }
 
-impl<'i, H: crate::counted::Headers, E: From<Error>> Reader<'i, crate::counted::Ahead<'i, H>, E> {
+impl<'i, H: crate::counted::Headers> Reader<'i, crate::counted::Ahead<'i, H>> {
     /// An untagged enum's read begins: one level of nesting less for
     /// what it reads, so a variant that holds the enum, read where no
     /// container opens, ends at the depth limit as containers do: the
     /// lexer fails at the token ahead where it is one level too deep.
-    pub fn enter_untagged(&mut self) -> Result<(), E> {
+    pub fn enter_untagged(&mut self) -> Result<(), Error> {
         let max = self.ahead.max_depth();
         if max == 0 {
-            return Err(Error::limit(self.pos(), "nesting", self.nest).into());
+            return Err(Error::limit(self.pos(), "nesting", self.nest));
         }
         self.nest += 1;
         self.ahead.set_max_depth(max - 1);

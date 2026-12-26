@@ -19,7 +19,7 @@ use std::fmt::Display;
 /// [`Reader::begin`], the values in it one after another, optional ones
 /// by [`Reader::at`], and [`Reader::end`].
 pub struct Reader<'i> {
-    cur: crate::grammar::der::Reader<'i, Error>,
+    cur: crate::grammar::der::Reader<'i>,
     /// The tag the next value stands under in place of its own.
     implicit: Option<Tag>,
 }

@@ -111,7 +111,6 @@ impl Format for Der {
     const LIMITS: parso_core::format::Limits = parso_core::format::Limits { depth: parso_core::counted::CountedLexer::DEFAULT_MAX_DEPTH };
     type Reader<'i> = Reader<'i>;
     type Writer = Writer;
-    type Error = Error;
     type WriteError = Error;
 }
 

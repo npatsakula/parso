@@ -18,7 +18,7 @@ pub use parso_core::counted::Token;
 /// that reads itself, or [`Reader::begin_array`] and
 /// [`Reader::begin_map`], which give a count, and then that many
 /// values or pairs. Nothing closes a container: its count does.
-pub type Reader<'i> = crate::grammar::msgpack::Reader<'i, Error>;
+pub type Reader<'i> = crate::grammar::msgpack::Reader<'i>;
 
 /// How a struct's fields stand in the input: by name or by place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

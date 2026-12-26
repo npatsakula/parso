@@ -24,7 +24,7 @@ pub use parso_core::counted::Token;
 ///
 /// A tag before a value is passed over by every read here but
 /// [`Reader::tag`], which gives its number.
-pub type Reader<'i> = crate::grammar::cbor::Reader<'i, Error>;
+pub type Reader<'i> = crate::grammar::cbor::Reader<'i>;
 
 /// How a struct's fields stand in the input: by name or by place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

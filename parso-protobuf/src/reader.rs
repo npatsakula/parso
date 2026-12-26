@@ -19,7 +19,7 @@ use crate::Error;
 /// [`Reader::bytes`], or [`Reader::begin_message`], its fields and
 /// [`Reader::end_message`]; and [`Reader::skip`] for a number the
 /// schema has not.
-pub type Reader<'i> = crate::grammar::proto::Reader<'i, Error>;
+pub type Reader<'i> = crate::grammar::proto::Reader<'i>;
 
 impl<'i> Reader<'i> {
     /// The same cursor under `limits`: containers nest as deep as

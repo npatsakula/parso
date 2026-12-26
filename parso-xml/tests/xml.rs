@@ -1117,10 +1117,9 @@ fn the_bridge_proves_at_construction() {
 #[test]
 fn token_batches_agree_with_the_scanner() {
     use parso_core::read::{Batch, Reader};
-    use parso_core::error::Error as SyntaxError;
 
     fn stream(batch: Batch<'_>) -> Result<Vec<(usize, u32, u32)>, String> {
-        let mut cur: Reader<'_, _, SyntaxError> = Reader::over(batch);
+        let mut cur = Reader::over(batch);
         let mut out = Vec::new();
         while let Some(t) = cur.peek() {
             out.push((t.kind as usize, t.start, t.start + t.len));
