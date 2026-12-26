@@ -209,6 +209,39 @@ impl Automaton {
         &self.trans[state * 256..state * 256 + 256]
     }
 
+    /// [`Way::Needles`] of `s`, if its row is one: every ASCII byte but
+    /// three and those below a bound stays, and the bytes past ASCII
+    /// all stay, or all leave, or, of text, come back as characters.
+    pub(crate) fn needles(&self, s: usize, alphabet: Alphabet) -> Option<Way> {
+        let row = self.row(s);
+        let stays = |b: usize| row[b] as usize == s;
+        let exits: Vec<u8> = (0..0x80).filter(|b| !stays(*b)).map(|b| b as u8).collect();
+        // Past three, the exits may be the bytes from 0 up and three,
+        // where an ASCII byte is left to stay and the bytes past it
+        // do: a body of ASCII alone is a range or a loop.
+        let below = if exits.len() <= 3 || exits.len() == 0x80 { 0 } else { exits.iter().zip(0u8..).take_while(|(b, k)| **b == *k).count() };
+        let exits = &exits[below..];
+        let high = (0x80..256).all(stays) || (alphabet == Alphabet::Utf8 && exits.len() <= 3 && self.utf8_closed(s));
+        (exits.len() <= 3 && (high || (below == 0 && !(0x80..256).any(stays)))).then(|| {
+            let mut needles = [0u8; 3];
+            needles[..exits.len()].copy_from_slice(exits);
+            Way::Needles { needles, n: exits.len() as u8, below: below as u8, high }
+        })
+    }
+
+    /// One token's automaton, to ask [`Automaton::needles`] of.
+    pub(crate) fn of_token(dfa: &crate::bytes::ByteDfa) -> Option<Automaton> {
+        let trans = dfa.transitions.iter().map(|&to| u16::try_from(to).ok()).collect::<Option<Vec<u16>>>()?;
+        Some(Automaton {
+            trans: Cow::Owned(trans),
+            accept: dfa.accepting.iter().map(|&a| u16::from(a)).collect(),
+            start: u16::try_from(dfa.start).ok()?,
+            plain: 0,
+            first_final: 0,
+            ways: Cow::Borrowed(&[]),
+        })
+    }
+
     /// Whether every character past ASCII, read from `s`, leads back to
     /// `s` through states no token ends in.
     fn utf8_closed(&self, s: usize) -> bool {
@@ -345,17 +378,8 @@ impl Automaton {
                 continue;
             }
             let stays = |b: usize| row[b] as usize == s;
-            let exits: Vec<u8> = (0..0x80).filter(|b| !stays(*b)).map(|b| b as u8).collect();
-            // Past three, the exits may be the bytes from 0 up and three,
-            // where an ASCII byte is left to stay and the bytes past it
-            // do: a body of ASCII alone is a range or a loop.
-            let below = if exits.len() <= 3 || exits.len() == 0x80 { 0 } else { exits.iter().zip(0u8..).take_while(|(b, k)| **b == *k).count() };
-            let exits = &exits[below..];
-            let high = (0x80..256).all(stays) || (alphabet == Alphabet::Utf8 && exits.len() <= 3 && old.utf8_closed(s));
-            if exits.len() <= 3 && (high || (below == 0 && !(0x80..256).any(stays))) {
-                let mut needles = [0u8; 3];
-                needles[..exits.len()].copy_from_slice(exits);
-                (sort[s], way[s]) = (1, Some(Way::Needles { needles, n: exits.len() as u8, below: below as u8, high }));
+            if let Some(needles) = old.needles(s, alphabet) {
+                (sort[s], way[s]) = (1, Some(needles));
                 continue;
             }
             let stay: Vec<u8> = (0..256).filter(|b| stays(*b)).map(|b| b as u8).collect();

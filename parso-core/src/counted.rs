@@ -33,7 +33,7 @@
 
 use std::fmt;
 
-use crate::lex::{ByteLexer, ByteSet, Expected, LexError, Lexed, Lexer, Spanned, lang_empty};
+use crate::lex::{ByteSet, Expected, LexError, Lexed, Lexer, Spanned, lang_empty};
 use crate::read::Lookahead;
 use crate::source::{Kinds, TK_END};
 use crate::error::Error;
@@ -507,17 +507,12 @@ impl CountedLexer {
         Cursor::new(self, input, max_depth).collect()
     }
 
-    /// Compiles the headers to byte tables, for [`CountedEngine`].
-    /// `None` if an automaton exceeds the state limit.
+    /// The headers as their IR, for [`CountedEngine`]. `None` if an
+    /// automaton exceeds the state limit.
     pub fn compile(&self) -> Option<CountedEngine> {
-        let headers = self.forms.iter().map(|form| form.header.clone()).collect();
-        // No whitespace: the engine is asked for one token at a place.
-        let headers = Lexer::new_unchecked(0, Re::Empty, headers).compile_bytes()?;
+        let headers = self.headers_ir()?;
         let top = match &self.top {
-            Some(top) => {
-                let header = Lexer::new_unchecked(0, Re::Empty, vec![top.header.clone()]).compile_bytes()?;
-                Some((header, top.kind, top.then))
-            }
+            Some(top) => Some((self.top_ir()?, top.kind, top.then)),
             None => None,
         };
         Some(CountedEngine {
@@ -605,17 +600,17 @@ impl CountedLexer {
     }
 }
 
-/// A [`CountedLexer`] with its headers found by table: the execution
-/// tier, giving the reference's tokens and errors.
+/// A [`CountedLexer`] with its headers found by table or by their IR,
+/// built while a program runs: [`ByIr`] with what it is made of owned.
 pub struct CountedEngine {
-    headers: ByteLexer,
+    headers: crate::ir::LexIr,
     /// The headers by first byte, where that settles them.
     first: Option<Box<FirstBytes>>,
     /// Kind and what follows, by form.
     forms: Vec<(usize, Then)>,
     end: usize,
     /// The top form: its header, kind and what follows.
-    top: Option<(ByteLexer, usize, Then)>,
+    top: Option<(crate::ir::LexIr, usize, Then)>,
 }
 
 /// What a first byte settles, in one row so that a token is one
@@ -716,8 +711,20 @@ pub struct ByIr {
     pub top: Option<(&'static crate::ir::LexIr, usize, Then)>,
 }
 
-impl ByIr {
+/// The header at `input[at..]` by the headers' IR, the form its kind.
+#[inline]
+fn header_by_ir(headers: &crate::ir::LexIr, forms: &[(usize, Then)], input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError> {
+    let (form, len) = headers.next_span_at(input, at)?.expect("not at the end");
+    let (kind, then) = forms[form];
+    Ok((kind, then, len))
+}
 
+/// The top form's header at `input[at..]` by its IR.
+fn top_by_ir(header: &crate::ir::LexIr, kind: usize, then: Then, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError> {
+    header.next_span_at(input, at).map(|found| {
+        let (_, len) = found.expect("not at the end");
+        (kind, then, len)
+    })
 }
 
 impl Headers for ByIr {
@@ -729,17 +736,12 @@ impl Headers for ByIr {
 
     #[inline]
     fn header(&self, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError> {
-        let (form, len) = self.headers.next_span_at(input, at)?.expect("not at the end");
-        let (kind, then) = self.forms[form];
-        Ok((kind, then, len))
+        header_by_ir(self.headers, self.forms, input, at)
     }
 
     fn top(&self, input: &[u8], at: usize) -> Option<Result<(usize, Then, usize), LexError>> {
         let (header, kind, then) = self.top?;
-        Some(header.next_span_at(input, at).map(|found| {
-            let (_, len) = found.expect("not at the end");
-            (kind, then, len)
-        }))
+        Some(top_by_ir(header, kind, then, input, at))
     }
 }
 
@@ -826,20 +828,15 @@ impl Headers for CountedEngine {
 
     #[inline]
     fn header(&self, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError> {
-        if let Some(first) = &self.first {
-            return header_by_first(first, input, at);
+        match &self.first {
+            Some(first) => header_by_first(first, input, at),
+            None => header_by_ir(&self.headers, &self.forms, input, at),
         }
-        let (form, len) = self.headers.next_span_at(input, at)?.expect("not at the end");
-        let (kind, then) = self.forms[form];
-        Ok((kind, then, len))
     }
 
     fn top(&self, input: &[u8], at: usize) -> Option<Result<(usize, Then, usize), LexError>> {
         let (header, kind, then) = self.top.as_ref()?;
-        Some(header.next_span_at(input, at).map(|found| {
-            let (_, len) = found.expect("not at the end");
-            (*kind, *then, len)
-        }))
+        Some(top_by_ir(header, *kind, *then, input, at))
     }
 }
 

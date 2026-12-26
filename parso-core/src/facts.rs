@@ -140,10 +140,19 @@ fn productive_row(
     set
 }
 
-/// The token's dominant run state, if its own automaton has one.
+/// The token's dominant run state, if its own automaton has one: a
+/// state [`detect_run`] takes, or one the IR passes as a
+/// [`Way::Needles`](crate::ir::Way::Needles), a bound below and the
+/// bytes past ASCII coming back as characters.
 fn run_of(dfa: &ByteDfa) -> Option<RunSkip> {
+    let automaton = crate::ir::Automaton::of_token(dfa);
     (1..dfa.accepting.len() as u32).find_map(|s| {
-        detect_run(&dfa.transitions, s as usize * 256, s)
+        detect_run(&dfa.transitions, s as usize * 256, s).or_else(|| {
+            match automaton.as_ref()?.needles(s as usize, crate::ir::Alphabet::Utf8)? {
+                crate::ir::Way::Needles { needles, n, below, high } => Some(RunSkip { needles, n, below, high_exits: !high }),
+                _ => None,
+            }
+        })
     })
 }
 
