@@ -644,3 +644,31 @@ is the walk protocol itself: `Try::branch` 27.5% + the derive body
 objdump shows why analytically — see the next entry (the ABI of a
 pull). PB4 (the read() switch) stays blocked until the protocol rung
 lands.
+
+### The round's close: the sret receipt, the register protocol, the refused switch (2026-11-01)
+
+The register protocol rung (fb83640) removed the pull ABI tax the asm
+exposed (`Result<Option<Spanned>>` under sret — one outlined call and
+four store→load round-trips per token): `Tok {u8, u32, u32}` in
+registers, `TK_END` + sticky error, the derive lowered wholesale onto
+`pull_raw`/`tok_err`. `Try::branch` fell 27.5% → 4% of the profile.
+
+| pairing (bench doc, idle) | morning | now | |
+|---|---|---|---|
+| parso-native (`read()`, String) | 3.53 | **1.626 ms** | −54% round total |
+| parso-native-cow | 2.63 | **1.363 ms** | 11% off the all-time 1.17 floor |
+| fused-native | 4.81 | **2.176 ms** | −55% round total |
+| parso-reader (`read_entries`, control) | 1.56 | 1.51–1.53 | the floor, unmoved |
+
+The fused-vs-batch verdict, receipts-first: both walks are the same
+shape now (read flat ~10–11% each); the fused tier trails by exactly
+the per-token scan (inline `scan_at` + `skip_ws` ≈ 0.85 ms — call, ws
+loop, dispatch per token) against the bulk SoA structural pass
+(0.53 ms). For resident full-document typed reads, scan-then-walk
+wins; the fused tier's case is partial/skip-heavy reads and streaming.
+**The switch (fused-walk rung 3) is refused with receipts**;
+`read_entries` stays (still 7% ahead of the derive, and the parity
+oracle). The sticky-error contract is validate-at-read — the contract
+half of the deferred SIMD discussion; the kernel half (ws-skip,
+string-scan acceleration inside the emitted arms) attacks the fused
+tier's remaining 0.85 ms when that discussion reopens.

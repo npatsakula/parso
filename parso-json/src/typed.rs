@@ -782,16 +782,14 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
         }))
     }
 
-    /// A token's text borrowed for `'i` (the pull-mode reads).
-    #[inline]
     /// A token's text borrowed for `'i` (the raw-tier reads).
     #[inline]
     pub fn text_i(&self, t: Tok) -> &'i str {
         &self.src.input()[t.start as usize..(t.start + t.len) as usize]
     }
 
-    /// Pulls one token — the pull-mode walk's heartbeat (consumed on
-    /// success; kind checks are the caller's).
+    /// Pulls one token as [`Spanned`] (hand readers; the walk rides
+    /// [`Self::pull_raw`]).
     #[inline]
     pub fn pull(&mut self) -> Result<Spanned, Error> {
         self.pull_value()

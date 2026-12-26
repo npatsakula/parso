@@ -23,16 +23,16 @@
 use crate::typed::{reconstruct_path, JsonSource, Tok, TK_END};
 use crate::{Error, Spanned};
 use parso_core::simd::classify_sets;
-use parso_core::simd_bridge::{bridge_facts, BridgeFacts};
+use parso_core::simd_bridge::BridgeFacts;
 use std::sync::OnceLock;
 
 /// The bridge facts, built once per process from the DSL description
-/// (`lexer!` emits `__parso_simd_facts` for exactly this).
+/// (`lexer!` emits `__parso_facts` for exactly this).
 static FACTS: OnceLock<Option<BridgeFacts>> = OnceLock::new();
 
 fn facts() -> Option<&'static BridgeFacts> {
     FACTS
-        .get_or_init(|| crate::jsontok::__parso_simd_facts())
+        .get_or_init(|| crate::jsontok::__parso_facts())
         .as_ref()
 }
 

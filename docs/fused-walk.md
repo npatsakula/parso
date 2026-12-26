@@ -73,22 +73,54 @@ scanner's pass over them; no re-walk).
    `scan_value` by DFA longest-accepting, `scan_delimited` from the
    shape bytes, ws skip, depth-count skip), the path stack. Gate: a
    hand reader over ONLY cursor primitives equals the batch read over
-   the corpus (values, verdicts, error offsets with paths).
+   the corpus (values, verdicts, error offsets with paths). **Landed**
+   (cf226e3), then made compiled through the `Scanner` trait
+   (e51770e, rung (b) 40bd6df).
 2. **Pull-mode derive** — the lowering emits cursor pulls; the batch
    sources stay for events/DOM/`read_entries`. Gate: the fused
    differential — `read` fused vs batch over the corpus and traps,
    values + verdicts + error offsets equal; perf gate ≥ 8% on the
-   bench doc (the Cow read is the bar).
+   bench doc (the Cow read is the bar). **Landed twice over**: the
+   differential is green and full-error (fused-vs-batch, offsets and
+   messages), and the register protocol rung (fb83640) put every
+   pairing at its best ever — derive-over-batch 1.626 ms String /
+   1.363 Cow, fused 2.176. But the fused tier itself FAILS the perf
+   gate: it trails the batch pairing by ~0.55 ms, exactly the
+   per-token scan shape (inline `scan_at` + `skip_ws` ≈ 0.85 ms —
+   call, ws loop and dispatch per token) against the bulk SoA pass
+   (0.53 ms). For resident full-document typed reads the batch
+   scan-then-walk shape wins; the fused tier's win case is work that
+   does NOT visit every byte (partial reads, skip-heavy schemas) and
+   streaming.
 3. **`read()` switches** — fused becomes the default resident entry;
    `StructuralSource` stays public (consumers wanting the batch).
+   **Refused with receipts** per the gate above: `read()` ships the
+   batch pairing (now at 1.626 ms — 46% faster than the morning's
+   3.04, within 7% of the hand reader's 1.51).
 4. **`read_entries` retires** — it becomes a derived instance or
    deletes; the merge the architecture statement called for.
+   **Deferred**: the hand reader still leads the derive by 7% and
+   remains the parity oracle; it retires when a fused or derived tier
+   beats it, not before.
+
+## The register protocol (the rung the asm forced)
+
+The pull ABI was the ceiling: `Result<Option<Spanned>>` is a ~40-byte
+enum returned through memory (sret) — per token, one outlined call,
+four store→load round-trips, two tag checks, where the index-mode
+floor keeps `(start, end, kind)` in three scalar loads. The raw tier
+(`Tok { kind: u8, start: u32, len: u32 }`, `TK_END` = 255 for
+end-or-stuck, the failure recorded in the source and surfaced once by
+`tok_err` — simdjson's validate-at-read in our spelling) removed it:
+`Try::branch` fell from 27.5% of the profile to 4%. Receipts in
+BENCHMARKS.md.
 
 ## Non-goals (recorded)
 
 Streaming stays the `Step` tier's business (the fused cursor is
-resident-input); the simd bridge question reopens AFTER this rung per
-the maintainer — lazy validation and fusion interact (a fused walk
-that validates value tokens by DFA as it scans already IS the lazy
-contract, one value at a time — the interaction is favorable and
-should be re-examined with the fused tier in hand).
+resident-input); the simd bridge question reopens after rung (b) per
+the maintainer — and the register protocol landed the contract half
+of it (sticky errors ARE validate-at-read, one value at a time); the
+remaining half is the kernel half (ws-skip and string-scan
+acceleration inside the emitted arms — the fused tier's ~0.85 ms
+per-token scan cost is exactly what it would attack).

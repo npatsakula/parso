@@ -65,6 +65,29 @@ reserves full input length — the spans heuristic (`len/3`) reallocs
 mid-scan on token-dense grammars (json: a token every ~1.6 bytes paid
 +9.4% until the exact reserve).
 
+## The pull emission: one plan, two tails (rung (b), 2026-11-01)
+
+`lexer!` emits a one-token pull form from the SAME plan the batch
+emission walks — a `Tail::{Batch, Pull}` seam through the three
+token-completion sites (group tail, merged-tables tail, OnceLock
+tail; the only `'outer` couplings were two `continue` sites, both
+becoming `return`s). Per grammar: `__parso_scan_at` (dispatch + group
+arms + fallback, one token returned), `next_token` (inline ws skip +
+the core — the direct-cursor API), and the emitted
+`Scanner::scan_one` IS the compiled core, with the engine's own
+`LexError` riding the trait (`Result<(u8, usize), LexError>`). The
+batch emission stayed byte-identical through the parameterization
+(dump diff empty across all 20 workspace grammars) and the additive
+step removed exactly the 20 old table-walk `scan_one` bodies. The
+expansion-time analysis consolidated first (one `TokenFacts` feeds
+both plans, the fallback tables, and `FIRST_KIND` — the grammar
+compiles once at expansion, ~25% faster touch-rebuilds). The
+differential: `pull_matches_lex_*` over the macro grammars plus a
+deliberately tier-2 `Big` grammar (the OnceLock pull tail was dead in
+the whole tree), full `LexError` equality. Structural mode stays
+batch-only by recorded decision — the lex plan is total via fallback,
+the structural arms have no completion seam worth parameterizing.
+
 ## Engines: byte is the execution tier
 
 The char-level DFA engines (per-token lockstep, merged char product,

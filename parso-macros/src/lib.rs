@@ -1132,10 +1132,13 @@ pub fn lexer(input: TokenStream) -> TokenStream {
 
 
     // -----------------------------------------------------------------
-    // The scanner statics: baked from the SAME analysis the plans and
-    // the fallback read (the grammar compiled once, above). The
-    // alphabet layout is this emission's business: 255 = the none
-    // sentinel (the gate caps kinds at 254).
+    // The scanner static: the first-kind dispatch table, baked from
+    // the SAME analysis the plans and the fallback read (the grammar
+    // compiled once, above). The alphabet layout is this emission's
+    // business: 255 = the none sentinel (the gate caps kinds at 254).
+    // (The interpreted per-token DFA statics are gone — rung (b) made
+    // `scan_one` compiled; `scan_flat` stays in core as the
+    // hand-written default.)
     let scanner_decls: Vec<TokenStream2> = {
         let mut decls = Vec::new();
         if let Some(facts) = &facts {
@@ -1151,31 +1154,6 @@ pub fn lexer(input: TokenStream) -> TokenStream {
             decls.push(quote! {
                 #[doc(hidden)]
                 pub const FIRST_KIND: [u8; 256] = [#(#table),*];
-            });
-            // per-token DFAs as statics, then the table
-            let mut entries: Vec<TokenStream2> = Vec::new();
-            for (k, dfa) in facts.tokens.iter().enumerate() {
-                let tname = format_ident!("__PARSO_SCAN_T{}", k);
-                let aname = format_ident!("__PARSO_SCAN_A{}", k);
-                let trans: Vec<u32> = dfa.transitions.clone();
-                let acc: Vec<bool> = dfa.accepting.clone();
-                let tn = trans.len();
-                let an = acc.len();
-                let start = dfa.start;
-                decls.push(quote! {
-                    #[doc(hidden)]
-                    pub static #tname: [u32; #tn] = [#(#trans),*];
-                    #[doc(hidden)]
-                    pub static #aname: [bool; #an] = [#(#acc),*];
-                });
-                entries.push(quote! { (&#tname, &#aname, #start) });
-            }
-            let entries_len = entries.len();
-            decls.push(quote! {
-                #[doc(hidden)]
-                pub static SCANNER_TOKENS: [(&'static [u32],
-                    &'static [bool], u32); #entries_len] =
-                    [#(#entries),*];
             });
         }
         decls
@@ -1211,12 +1189,12 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                 }
             }
 
-            /// The simd bridge's data, from the same description the
-            /// emission and the checks consumed (feature `simd`):
-            /// the facts' exact first-kind table with per-token byte
-            /// DFAs for candidate verification — the grammar is never
+            /// The grammar-data channel: the facts snapshot (exact
+            /// first-kind table, per-token byte DFAs) from the same
+            /// description the emission and the checks consumed —
+            /// the simd bridge's substrate, and the grammar is never
             /// re-described by hand anywhere downstream.
-            pub fn __parso_simd_facts()
+            pub fn __parso_facts()
             -> ::core::option::Option<
                 ::parso_core::simd_bridge::BridgeFacts,
             > {
@@ -1298,7 +1276,10 @@ pub fn lexer(input: TokenStream) -> TokenStream {
             /// byte) riding the trait.
             impl ::parso_core::scanner::Scanner for #name {
                 fn first_kind(b: u8) -> ::core::option::Option<u8> {
-                    ::core::option::Option::Some(FIRST_KIND[b as usize])
+                    match FIRST_KIND[b as usize] {
+                        255 => ::core::option::Option::None,
+                        k => ::core::option::Option::Some(k),
+                    }
                 }
                 fn is_ws(b: u8) -> bool {
                     WS[b as usize]
