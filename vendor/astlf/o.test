@@ -1,0 +1,16 @@
+keywords "->" "(" ")" "x" "'"
+node "A" "B" (* comm *) % comm
+node "X"
+start "A0"
+grammar
+"X" ::=
+| "x"
+| "X" "'"
+"A1" ::=
+| "X"
+| parens "(" "A0" ")"
+"A0" ::=
+| parens "A1"
+| "A1" "->" "A0"
+postulate_rule [|"A -> B"; "A"|] ==> "B"
+postulate_rule "A -> (B -> A)"
