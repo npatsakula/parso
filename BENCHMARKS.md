@@ -3620,6 +3620,10 @@ asked of those tables, and they may ask for more, so an error is at the bytes it
 
 ## A lexer and a grammar's tables compiled while a program runs, a spike (2026-11-16, M4 Max, parso-jit-lab)
 
+(The crate is removed: its tables' reader was of the IR's Rust as it was then, and the
+walk it compiled is `parso-jit-cranelift`'s now, "A handle's walk compiled by
+Cranelift" below. The lexer it compiled is at 87042af.)
+
 Rung J8 of the IR plan. `parso-jit-lab` is a package of its own and no member of the
 workspace, the one place with `unsafe`: Cranelift 0.137.1 compiles JSON's lexer, 38
 states, a state a block, its row a chain of compares or a jump table, its way a loop
