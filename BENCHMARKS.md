@@ -754,3 +754,31 @@ The −16% is the serde-dispatch removal (~30% of the Ser profile);
 the remaining gap to serde_json is float formatting (core Grisu vs
 ryu) — the deferred number-formatting rung now has a write-side
 stake too.
+
+### Stream retired: the serde surface becomes an adapter (2026-11-01)
+
+The last hand-spelled walk is gone. `Json::parse` = `read::<Value>`
++ `ValueDe` (a pure serde→DOM translation, zero JSON knowledge);
+`Stream`/`SeqStream`/`MapStream`/`KeyDeserializer`/variant accesses
+deleted (~540 lines). Making the DOM zero-copy forced `Value<'i>`
+with `Cow` fields — clean strings and number spellings borrow from
+the input — which also restored the serde path's borrowed-string
+support (`visit_borrowed_str` off the `Cow::Borrowed` arm) and
+honored the handle's `max_depth`. serde's number semantics mirrored
+exactly (the `-0` → `f64` rule caught by the differential).
+
+| DOM read (bench doc, idle machine) | time | |
+|---|---|---|
+| **`read::<parso_json::Value>`** | **2.118 ms** | **1.54× serde_json** |
+| serde_json::Value | 3.267 ms | |
+| `Json::parse::<serde_json::Value>` (compat) | 4.9 ms | the detour, honestly |
+
+The compat path pays the DOM materialization it never paid before;
+the native DOM — the path to use — is the fastest in class and a
+borrowing one. Untagged enums landed alongside (plan:
+docs/readjson.md): the recorded "can't rewind" exclusion was too
+strong — `checkpoint`/`rewind` (position, depth, frames, sticky) on
+the sources made serde's semantics work through BOTH the batch and
+the fused cursor, with the format-property boundary recorded (a
+JSON-shape feature; binary formats may lack self-delimiting values
+and can have outright ambiguous tagless writes).

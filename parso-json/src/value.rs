@@ -16,31 +16,35 @@
 //!   Value)>)`): duplicate keys and their order survive, and the
 //!   canonical form is stable under `write ∘ read`.
 
+use std::borrow::Cow;
+
 use crate::typed::{JsonSource, JsonTyped, ReadJson, WriteJson};
 use crate::Error;
 
-/// A JSON value. See the module docs for the number and object
-/// decisions.
+/// A JSON value. `'i` is the input lifetime: clean strings and
+/// number spellings borrow from the document (the crate's borrowing
+/// tier applied to the DOM — zero copy); escaped content owns
+/// through `Cow`.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Value {
+pub enum Value<'i> {
     Null,
     Bool(bool),
     /// The number's token text (scanner-validated on read; trusted
     /// when constructed by hand).
-    Num(String),
-    Str(String),
-    Arr(Vec<Value>),
+    Num(Cow<'i, str>),
+    Str(Cow<'i, str>),
+    Arr(Vec<Value<'i>>),
     /// Order-preserving entries; duplicates allowed.
-    Obj(Vec<(String, Value)>),
+    Obj(Vec<(Cow<'i, str>, Value<'i>)>),
 }
 
-impl Value {
+impl Value<'_> {
     /// A number from a float (the trusted constructor — writes via
     /// the one `write_f64`, so the `.0` rule applies).
-    pub fn num(v: f64) -> Result<Value, Error> {
+    pub fn num(v: f64) -> Result<Value<'static>, Error> {
         let mut out = String::new();
         crate::write_f64(&mut out, v)?;
-        Ok(Value::Num(out))
+        Ok(Value::Num(Cow::Owned(out)))
     }
 
     /// The number as `f64` (parses the token text; `inf` for
@@ -53,22 +57,26 @@ impl Value {
     }
 }
 
-impl<'i> ReadJson<'i> for Value {
+impl<'i> ReadJson<'i> for Value<'i> {
     fn read<S: JsonSource<'i>>(
         cur: &mut JsonTyped<'i, S>,
-    ) -> Result<Value, Error> {
+    ) -> Result<Value<'i>, Error> {
         let t = cur.pull_raw();
         match t.kind {
             10 => Ok(Value::Null), // null
             8 => Ok(Value::Bool(true)),
             9 => Ok(Value::Bool(false)),
-            1 => Ok(Value::Num(cur.text_i(t).to_owned())),
+            1 => Ok(Value::Num(std::borrow::Cow::Borrowed(cur.text_i(t)))),
             0 => {
                 let body =
                     cur.borrow_range(t.start + 1, t.start + t.len - 1);
-                Ok(Value::Str(
-                    crate::unescape_value(body)?.into_owned(),
-                ))
+                if !body.as_bytes().contains(&b'\\') {
+                    Ok(Value::Str(Cow::Borrowed(body)))
+                } else {
+                    Ok(Value::Str(
+                        crate::unescape_value(body)?,
+                    ))
+                }
             }
             4 => {
                 // '['
@@ -103,8 +111,12 @@ impl<'i> ReadJson<'i> for Value {
                         }
                         let ks = t.start + 1;
                         let ke = t.start + t.len - 1;
-                        let key = crate::unescape_value(cur.borrow_range(ks, ke))?
-                            .into_owned();
+                        let raw = cur.borrow_range(ks, ke);
+                        let key = if raw.as_bytes().contains(&b'\\') {
+                            crate::unescape_value(raw)?
+                        } else {
+                            Cow::Borrowed(raw)
+                        };
                         let c = cur.pull_raw();
                         if c.kind != 7 {
                             return Err(cur.tok_err(c, "expected ':'"));
@@ -134,7 +146,7 @@ impl<'i> ReadJson<'i> for Value {
     }
 }
 
-impl WriteJson for Value {
+impl WriteJson for Value<'_> {
     fn write(&self, out: &mut String) -> Result<(), Error> {
         match self {
             Value::Null => out.push_str("null"),

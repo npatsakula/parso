@@ -162,3 +162,27 @@ grammar re-scans exactly. Binary formats may lack both (and the
 write side can be outright ambiguous: a `u8` and a one-byte array
 are the same tagless bytes — which variant made them is unknowable).
 A future binary-format derive simply does not offer the arm.
+
+
+## The serde surface is an adapter; the DOM is native
+
+`Json::parse::<T: Deserialize>` is now `read::<Value>` (the pinned
+read tier) followed by a **pure translation** — `ValueDe` in
+`src/serde_de.rs` dispatches serde's visitor calls onto the
+materialized DOM and contains no JSON knowledge (no tokens, no
+spans, no grammar). The hand `Stream` deserializer — the last
+hand-spelled walk, ~540 lines of token-level serde plumbing — is
+retired: the JSON structure lives once, in `Value`'s `ReadJson` impl,
+and every byte decision it makes is pinned by the DOM's own laws
+(section, idempotence, serde-oracle, verdict parity). The adapter's
+externally-tagged enum contract mirrors the read tier's; numbers
+follow serde_json's u64→i64→f64 ladder including the negative-zero
+rule (`-0` reads as `f64`, pinned).
+
+**The receipts** (bench doc, idle machine): the native DOM
+(`read::<parso_json::Value>`) reads at **2.12 ms vs serde_json's
+3.27 — 1.54×**, the fastest DOM in the comparison and a borrowing
+one (clean strings are slices of the input). The serde-compat entry
+pays the detour honestly (4.9 ms vs the retired direct-visit's
+~4.0): `Json::parse` materializes the DOM then translates — use the
+native tier when you don't need serde types.

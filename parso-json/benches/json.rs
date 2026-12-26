@@ -242,6 +242,14 @@ fn bench_json(c: &mut Criterion) {
     g.bench_function("parso/handle", |b| {
         b.iter(|| json.parse::<Value>(black_box(&big)).unwrap())
     });
+    // The native DOM: read::<parso Value> — no serde anywhere; the
+    // borrowing tier applied to the tree.
+    g.bench_function("parso/value", |b| {
+        b.iter(|| {
+            parso_json::read::<parso_json::Value>(black_box(&big))
+                .unwrap()
+        })
+    });
     g.bench_function("serde_json", |b| {
         b.iter(|| serde_json::from_str::<Value>(black_box(&big)).unwrap())
     });
