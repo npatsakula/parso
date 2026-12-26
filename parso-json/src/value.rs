@@ -108,75 +108,59 @@ impl Value<'_> {
     }
 }
 
-#[allow(non_upper_case_globals)] // the kind ABI consts in patterns
+/// The DOM reads every production of `value`, so it asks the grammar which
+/// one each token begins and maps it; a production the grammar gains is a
+/// compile error here until the DOM has somewhere to put it.
 impl<'i> ReadJson<'i> for Value<'i> {
     fn read<S: JsonSource<'i>>(
         cur: &mut JsonTyped<'i, S>,
     ) -> Result<Value<'i>, Error> {
+        use crate::json_grammar::{self as g, Prod};
         let t = cur.pull_raw();
-        if t.is_end() {
-            // the protocol's channel, explicit: end or a stuck byte —
-            // tok_err surfaces the recorded lexer error
-            return Err(cur.tok_err(t, "expected a value"));
-        }
-        // the kinds, exhaustively: a new token kind is a COMPILE
-        // ERROR here until the DOM classifies it
-        match crate::jsontoken::kind_of(t.kind as usize) {
-            // the structural four, named — never a silent `_`
-            crate::jsontoken::JsonToken::RBrace
-            | crate::jsontoken::JsonToken::RBracket
-            | crate::jsontoken::JsonToken::Comma
-            | crate::jsontoken::JsonToken::Colon => {
-                Err(cur.tok_err(t, "expected a value"))
-            }
-            crate::jsontoken::JsonToken::Null => Ok(Value::Null),
-            crate::jsontoken::JsonToken::True => Ok(Value::Bool(true)),
-            crate::jsontoken::JsonToken::False => Ok(Value::Bool(false)),
-            crate::jsontoken::JsonToken::Num => Ok(Value::Num(NumText::from_scanner(Cow::Borrowed(
-                cur.text_i(t),
-            )))),
-            crate::jsontoken::JsonToken::Str => {
-                let body =
-                    cur.borrow_range(t.start + 1, t.start + t.len - 1);
+        // `None` is the end of input or a stuck byte as well as a token no
+        // value starts with; the error tells them apart.
+        let Some(prod) = g::choose_value(t.kind) else {
+            return Err(cur.expected_err(t, g::choose_value_expected_text()));
+        };
+        match prod {
+            Prod::null => Ok(Value::Null),
+            Prod::r#true => Ok(Value::Bool(true)),
+            Prod::r#false => Ok(Value::Bool(false)),
+            Prod::number => Ok(Value::Num(NumText::from_scanner(Cow::Borrowed(cur.text_i(t))))),
+            Prod::string => {
+                let body = cur.borrow_range(t.start + 1, t.start + t.len - 1);
                 if !body.as_bytes().contains(&b'\\') {
                     Ok(Value::Str(Cow::Borrowed(body)))
                 } else {
-                    Ok(Value::Str(
-                        crate::unescape_value(body)?,
-                    ))
+                    Ok(Value::Str(crate::unescape_value(body)?))
                 }
             }
-            crate::jsontoken::JsonToken::LBracket => {
-                // '['
+            Prod::array => {
                 cur.f_enter("")?;
                 let mut out = Vec::new();
-                if cur.peek_raw().kind != 5 {
-                    loop {
+                match g::choose_elements(cur.peek_raw().kind) {
+                    Some(Prod::nil) => cur.consume_peeked(),
+                    _ => loop {
                         cur.f_bump();
                         out.push(Value::read(cur)?);
                         let s = cur.pull_raw();
-                        match s.kind {
-                            6 => continue,
-                            5 => break,
-                            _ => return Err(cur.tok_err(s, "expected ',' or ']'")),
+                        match g::choose_elements_rest(s.kind) {
+                            Some(Prod::more) => continue,
+                            Some(_) => break,
+                            None => return Err(cur.expected_err(s, g::choose_elements_rest_expected_text())),
                         }
-                    }
-                } else {
-                    cur.consume_peeked();
+                    },
                 }
                 cur.f_exit();
                 Ok(Value::Arr(out))
             }
-            crate::jsontoken::JsonToken::LBrace => {
-                // '{'
+            Prod::object => {
                 cur.f_enter("")?;
                 let mut out = Vec::new();
                 let mut t = cur.pull_raw();
-                if t.kind != 3 {
-                    loop {
-                        if t.kind != 0 {
-                            return Err(cur.tok_err(t, "expected a string key"));
-                        }
+                match g::choose_members(t.kind) {
+                    Some(Prod::nil) => {}
+                    Some(_) => loop {
                         let ks = t.start + 1;
                         let ke = t.start + t.len - 1;
                         let raw = cur.borrow_range(ks, ke);
@@ -186,29 +170,31 @@ impl<'i> ReadJson<'i> for Value<'i> {
                             Cow::Borrowed(raw)
                         };
                         let c = cur.pull_raw();
-                        if c.kind != 7 {
+                        if c.kind != crate::kinds::K_Colon {
                             return Err(cur.tok_err(c, "expected ':'"));
                         }
                         cur.f_key_dyn(&key);
                         let v = Value::read(cur)?;
                         out.push((key, v));
                         let s = cur.pull_raw();
-                        match s.kind {
-                            6 => {
+                        match g::choose_members_rest(s.kind) {
+                            Some(Prod::more) => {
                                 t = cur.pull_raw();
-                                if t.kind == 3 {
-                                    return Err(cur.tok_err(t, "expected a string key"));
+                                if g::choose_pair(t.kind).is_none() {
+                                    return Err(cur.expected_err(t, g::choose_pair_expected_text()));
                                 }
-                                continue;
                             }
-                            3 => break,
-                            _ => return Err(cur.tok_err(s, "expected ',' or '}'")),
+                            Some(_) => break,
+                            None => return Err(cur.expected_err(s, g::choose_members_rest_expected_text())),
                         }
-                    }
+                    },
+                    None => return Err(cur.expected_err(t, g::choose_members_expected_text())),
                 }
                 cur.f_exit();
                 Ok(Value::Obj(out))
             }
+            // The vocabulary is shared by every rule; `value` has no other.
+            Prod::nil | Prod::cons | Prod::more | Prod::pair => unreachable!("not a production of `value`"),
         }
     }
 }

@@ -262,6 +262,11 @@ where
         self.lowered.rules[rule as usize].lhs
     }
 
+    /// The production a rule completes; `None` for the augmented start.
+    pub fn rule_prod(&self, rule: u32) -> Option<&Pr> {
+        self.lowered.rules[rule as usize].key.as_ref()
+    }
+
     /// A rule's right-hand side.
     pub fn rule_syms(&self, rule: u32) -> Vec<PlanSym> {
         self.lowered.rules[rule as usize]

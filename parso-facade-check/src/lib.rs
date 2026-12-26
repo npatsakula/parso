@@ -28,6 +28,7 @@ parso::grammar! {
         start items;
         terminal '+' = Plus;
         skip items;
+        choose more;
 
         rule items {
             Id more = "first",
@@ -76,4 +77,6 @@ fn a_skip_recognizer_resolves_through_the_facade() {
     let mut s = KindSlice { kinds: &bad, at: 0 };
     let state = list::skip_items(&mut s, &mut Vec::new()).expect_err("`+ +` is no list");
     assert_eq!((s.at, list::skip_items_expected(state).len()), (2, 1));
+    assert_eq!(list::choose_more(vocab::K_Plus), Some(list::Prod::next));
+    assert_eq!(list::choose_more(vocab::K_Id), None);
 }

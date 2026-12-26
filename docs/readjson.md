@@ -66,6 +66,12 @@ balanced brackets; it is now `json_grammar::skip_value`, the recognizer
 `grammar!` emits for `skip value;` (docs/parser-plan.md), iterative and
 with the grammar's verdict.
 
+Since the parse plan, no reader here decides syntax either. What a
+token selects at `value`, after `{`, after a member, after `[` and after
+an element is `json_grammar::choose_*`, the grammar's own table as a
+function of one kind, and a refused token is reported in that rule's
+words (docs/parser-plan.md, "What is emitted from it").
+
 ## The derive
 
 ```rust

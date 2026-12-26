@@ -3,11 +3,20 @@
 //! BENCHMARKS.md. Hidden from docs; the differential pins and the
 //! bench live on it.
 
-#[allow(unused_imports)]
-use crate::typed::{
-    K_COLON, K_COMMA, K_FALSE, K_LBRACE, K_LBRACKET, K_NUMBER,
-    K_NULL, K_RBRACE, K_RBRACKET, K_STRING, K_TRUE,
-};
+// The oracle names kinds for itself and asks the grammar nothing: it is
+// what the grammar's readers are compared with.
+use crate::jsontoken as k;
+const K_STRING: usize = k::K_Str as usize;
+const K_NUMBER: usize = k::K_Num as usize;
+const K_LBRACE: usize = k::K_LBrace as usize;
+const K_RBRACE: usize = k::K_RBrace as usize;
+const K_LBRACKET: usize = k::K_LBracket as usize;
+const K_RBRACKET: usize = k::K_RBracket as usize;
+const K_COMMA: usize = k::K_Comma as usize;
+const K_COLON: usize = k::K_Colon as usize;
+const K_TRUE: usize = k::K_True as usize;
+const K_FALSE: usize = k::K_False as usize;
+const K_NULL: usize = k::K_Null as usize;
 use crate::{scan_structural, unescape, Error, Result};
 /// The bench document's record, as a plain public type.
 #[derive(Debug, Clone, PartialEq)]

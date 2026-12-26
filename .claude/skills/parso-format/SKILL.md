@@ -193,7 +193,10 @@ parso::lexer! {                       // parso_macros::lexer! in members
   `sep(x, ',')`/`sep1(x, ',')` for separated lists with no trailing
   separator. `skip <rule>;` emits `skip_<rule>`, a recognizer over
   kinds for a rule one token of lookahead decides (json skips unread
-  values with it; docs/parser-plan.md). **Multi-char punctuation needs a single-char `Exact`
+  values with it), and `choose a, b;` emits `choose_<rule>(kind)`,
+  the production one kind selects, for readers that map productions
+  onto types and must not decide syntax themselves; a rule's `label`
+  is what such a reader says it expected (docs/parser-plan.md). **Multi-char punctuation needs a single-char `Exact`
   terminal via convert** (json maps `true`→`t`; xml maps `</`→`\`,
   `/>`→`?`), **paired with a `label`** so expected-sets render `</`
   not `\` — and give same-shape tokens distinct labels (both quote

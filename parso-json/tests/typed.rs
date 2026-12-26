@@ -85,12 +85,14 @@ fn traps_are_rejected_with_reasons() {
         fn read<S: parso_json::JsonSource<'i>>(
             cur: &mut parso_json::JsonTyped<'i, S>,
         ) -> Result<Node, parso_json::Error> {
-            match cur.peek_kind()?.0 {
-                10 => {
+            // A hand reader asks the grammar which production it is looking at.
+            use parso_json::json_grammar::{Prod, choose_value};
+            match choose_value(cur.peek_kind()?.0 as u8) {
+                Some(Prod::null) => {
                     cur.consume_peeked();
                     Ok(Node::Nul)
                 }
-                4 => Ok(Node::Arr(cur.value::<Vec<Node>>()?)),
+                Some(Prod::array) => Ok(Node::Arr(cur.value::<Vec<Node>>()?)),
                 _ => Ok(Node::Num(cur.value::<f64>()?)),
             }
         }
@@ -1500,4 +1502,86 @@ fn a_struct_is_only_read_out_of_json() {
     for doc in DOCS {
         assert_eq!(read::<Entry>(doc).is_ok(), json.parse_ast(doc).is_ok() && !doc.starts_with('['), "{doc}");
     }
+}
+
+/// The hand-reader calls hold a reader to the grammar as the derive is held: a key needs
+/// its comma, and a comma needs its key.
+#[test]
+fn the_driver_tier_reads_only_json() {
+    use parso_json::{JsonTyped, StructuralSource};
+    fn keys(doc: &str) -> Result<Vec<String>, parso_json::Error> {
+        let mut cur = JsonTyped::new(StructuralSource::new(doc)?);
+        let mut out = Vec::new();
+        if cur.begin_object()? {
+            while let Some(k) = cur.next_key()? {
+                out.push(cur.decode_key(k)?);
+                cur.skip_value()?;
+            }
+        }
+        match cur.next_token()? {
+            None => Ok(out),
+            Some(_) => Err(cur.error_here("trailing")),
+        }
+    }
+    assert_eq!(keys(r#"{}"#).unwrap(), Vec::<String>::new());
+    assert_eq!(keys(r#"{"a":1,"b":[2]}"#).unwrap(), ["a", "b"]);
+    for bad in [r#"{"a":1 "b":2}"#, r#"{"a":1,}"#, r#"{,"a":1}"#, r#"{"a":1,,"b":2}"#, r#"{"a" 1}"#, r#"{1:2}"#, r#"{"a":1"#, r#"{"a":1]"#] {
+        assert!(keys(bad).is_err(), "{bad} was read");
+    }
+}
+
+/// What a refused token should have been is the grammar's to say, and every reader says
+/// it in the grammar's words: the rule's `label`, or the terminals that could stand there.
+#[test]
+fn readers_say_what_the_grammar_expected() {
+    use std::collections::BTreeMap;
+    #[derive(parso_json::ReadJson, Debug)]
+    #[allow(dead_code)]
+    struct P {
+        id: u8,
+        tags: Vec<u8>,
+        pair: (u8, u8),
+    }
+    fn msg<T: for<'i> ReadJson<'i> + std::fmt::Debug>(doc: &str) -> String {
+        read::<T>(doc).unwrap_err().to_string()
+    }
+    for (doc, want) in [
+        (r#"{1}"#, "expected a string key or '}', found `1`"),
+        (r#"{"id":1,}"#, "expected a string key, found `}`"),
+        (r#"{"id":1,2}"#, "expected a string key, found `2`"),
+        (r#"{"id":1 "tags":[]}"#, "expected ',' or '}', found `\\\"tags\\\"`"),
+        (r#"{"id" 1}"#, "expected ':', found `1`"),
+        (r#"{"tags":[1 2]}"#, "expected ',' or ']', found `2`"),
+        (r#"{"tags":[1,]}"#, "expected a number, found `]`"),
+        (r#"{"pair":[1 2]}"#, "expected ',' or ']', found `2`"),
+        (r#"{"x":[1 2]}"#, "expected ',' or ']'"),
+    ] {
+        let got = msg::<P>(doc);
+        assert!(got.contains(want), "{doc}: {got}");
+    }
+    for (doc, want) in [
+        (r#"{1}"#, "expected a string key or '}', found `1`"),
+        (r#"{"a":1,}"#, "expected a string key, found `}`"),
+        (r#"{"a":1 "b":2}"#, "expected ',' or '}', found `\\\"b\\\"`"),
+        (r#"[1 2]"#, "expected ',' or ']', found `2`"),
+        (r#"[1,]"#, "expected a value, found `]`"),
+        (r#":"#, "expected a value, found `:`"),
+    ] {
+        let got = read::<parso_json::Value>(doc).unwrap_err().to_string();
+        assert!(got.contains(want), "{doc}: {got}");
+    }
+    for (doc, want) in [
+        (r#"{1:2}"#, "expected a string key, found `1`"),
+        (r#"{"a":1,}"#, "expected a string key, found `}`"),
+        (r#"{"a":1 "b":2}"#, "expected ',' or '}', found `\\\"b\\\"`"),
+        (r#"{"a":1"#, "expected ',' or '}', found end of input"),
+    ] {
+        let got = msg::<BTreeMap<String, u8>>(doc);
+        assert!(got.contains(want), "{doc}: {got}");
+    }
+    for (doc, want) in [(r#"[1 2]"#, "expected ',' or ']', found `2`"), (r#"[1,2"#, "found end of input")] {
+        let got = msg::<Vec<u8>>(doc);
+        assert!(got.contains(want), "{doc}: {got}");
+    }
+    assert!(msg::<(u8, u8)>(r#"[1 2]"#).contains("expected ',' or ']', found `2`"));
 }

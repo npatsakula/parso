@@ -98,10 +98,40 @@ have started with is not listed, so the set can be smaller than
 JSON's `skip_value` is this recognizer for `value`. Measured cost in
 `BENCHMARKS.md`, "The skip from the grammar".
 
-Not emitted yet: the steps a typed reader would call (which production,
-take this terminal, is there another item), a whole-input `validate`, and
-a recognizer for a rule that isn't predictive, which would be the LR
-automaton entered at that rule.
+`choose a, b;` emits, for each rule named, the plan's row for it:
+
+- `choose_<rule>(kind) -> Option<Prod>`, the production a token of that
+  kind selects, which is the one it begins or an empty one it may follow;
+- `choose_<rule>_expected()`, the terminals that select anything there;
+- `choose_<rule>_expected_text()`, the same in words: the rule's own
+  `label` (`label pair = "a string key";`) where it has one, and the
+  terminals' labels joined otherwise.
+
+They are pure functions of one kind and read nothing, so a reader pulls
+and peeks exactly as it would by hand and the decision folds into a
+compare. This is what a reader that maps productions onto something of
+its own is given: the JSON derive, the hand-reader calls, the tuple and
+map impls and the DOM ask `choose_value`, `choose_members`,
+`choose_members_rest`, `choose_pair`, `choose_elements` and
+`choose_elements_rest`, and say `choose_*_expected_text` when a token is
+refused. What such a reader still writes is the order it reads a
+production in. `Prod` is one vocabulary for the whole grammar, so a match
+on a rule's choice names the other rules' productions in an arm that is
+never reached; a production the rule gains is still a compile error
+there.
+
+The limit of this is worth being plain about. A reader that asks at every
+choice and still forgets to read a `:` is wrong and compiles. Nothing
+here makes the order of calls the grammar's; the differential tests do
+(`jsonagree`, `parso-json/tests/typed.rs`). Steps that carry the position
+with them, so that only a reader following a production type-checks, were
+considered and not built: they would peek where hand code pulls.
+
+Not emitted yet: a whole-input `validate`, and a recognizer for a rule
+that isn't predictive, which would be the LR automaton entered at that
+rule. Lists written with `sep` lower to fresh nonterminals that a reader
+can't name, so `choose` reaches only rules written out; JSON's lists stay
+written out for that reason.
 
 ## What it refuses
 

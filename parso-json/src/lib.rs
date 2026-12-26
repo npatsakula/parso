@@ -28,7 +28,7 @@ use serde::Serialize;
 #[cfg(feature = "simd")]
 pub use simd_source::MaskSource;
 pub use typed::{
-    BatchSource, EOF_KIND, JsonSource, JsonTyped, ReadJson, StructuralSource, TokSource, WriteJson,
+    BatchSource, JsonSource, JsonTyped, ReadJson, StructuralSource, TokSource, WriteJson,
     read, unescape_value, write,
 };
 pub use value::{NumText, Value};
@@ -49,12 +49,13 @@ mod serde_ser;
 mod simd_source;
 mod typed;
 
-/// The scanner's named kind ABI (u8), published for the derive's
-/// emitted comparisons — the literals are never baked.
 #[doc(hidden)]
 pub mod oracle;
 mod value;
 
+/// The scanner's named kinds (u8), for the one place a reader meets a
+/// terminal with nothing to choose, the `:` of a pair; every choice goes
+/// through `json_grammar::choose_*`.
 #[doc(hidden)]
 pub mod kinds {
     pub use crate::jsontoken::{
@@ -147,6 +148,15 @@ grammar! {
         // A value nobody reads is still read by the grammar: the
         // recognizer the typed readers skip with.
         skip value;
+        // What one token decides at each rule, for the readers that map
+        // productions onto types: they ask here and keep no separator
+        // logic of their own. A rule's label is what a reader says it
+        // expected where the rule may start.
+        choose value, members, members_rest, pair, elements, elements_rest;
+        label value = "a value";
+        label pair = "a string key";
+        label members = "a string key or '}'";
+        label elements = "']' or a value";
 
         rule value {
             '{' members '}' = "object",

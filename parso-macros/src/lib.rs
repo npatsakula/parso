@@ -2389,6 +2389,8 @@ struct GrammarInput {
     terminals: Vec<(char, Ident)>,
     /// `skip rule;` — rules that get a recognizer of their own.
     skips: Vec<Ident>,
+    /// `choose rule, rule;` — rules whose choice of production readers ask for.
+    chooses: Vec<Ident>,
     rules: Vec<(Ident, Vec<(Vec<SeqItem>, String)>)>,
 }
 
@@ -2523,6 +2525,7 @@ impl Parse for GrammarInput {
             token_labels: Vec::new(),
             terminals: Vec::new(),
             skips: Vec::new(),
+            chooses: Vec::new(),
             rules: Vec::new(),
         };
         while !content.is_empty() {
@@ -2580,12 +2583,21 @@ impl Parse for GrammarInput {
                     out.skips.push(content.parse()?);
                     content.parse::<Token![;]>()?;
                 }
+                "choose" => {
+                    loop {
+                        out.chooses.push(content.parse()?);
+                        if content.parse::<Token![,]>().is_err() {
+                            break;
+                        }
+                    }
+                    content.parse::<Token![;]>()?;
+                }
                 other => {
                     return Err(syn::Error::new(
                         kw.span(),
                         format!(
                             "expected `tokens`, `start`, `label`, \
-                             `terminal`, `skip` or `rule`, got `{other}`"
+                             `terminal`, `skip`, `choose` or `rule`, got `{other}`"
                         ),
                     ));
                 }
@@ -3282,12 +3294,12 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     // asks one for, emitted from the parse plan. A rule one token doesn't
     // decide is refused here with the plan's own conflicts.
     let mut descent_tier = TokenStream2::new();
-    if !parsed.skips.is_empty() {
+    if let Some(first) = parsed.skips.first().or(parsed.chooses.first()) {
         let Some(path) = parsed.tokens_path.as_ref().filter(|_| strict_bridge) else {
             return syn::Error::new(
-                parsed.skips[0].span(),
-                "`skip` reads the lexer's kinds, so it needs `tokens` and a \
-                 `terminal` declaration for every exact terminal",
+                first.span(),
+                "`skip` and `choose` read the lexer's kinds, so a grammar with either needs `tokens` \
+                 and a `terminal` declaration for every exact terminal",
             )
             .to_compile_error();
         };
@@ -3308,22 +3320,50 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             quote! { #path::#k }
         };
         descent_tier.extend(descent::kind_consts(&plan, &kind_of));
+        let prod_ident = |p: &str| {
+            prod_vocab
+                .iter()
+                .find(|(_, o)| o == p)
+                .expect("every prod entered the vocabulary")
+                .0
+                .clone()
+        };
+        // What `describe_expected` says at run time, said here.
+        let describe_term = |t: &parso_core::lr::ExpectedTerm<char, &str>| match t {
+            parso_core::lr::ExpectedTerm::Exact(c) => parsed
+                .labels
+                .iter()
+                .find(|(x, _)| x == c)
+                .map_or_else(|| format!("'{c}'"), |(_, text)| text.clone()),
+            parso_core::lr::ExpectedTerm::Payload(p) => parsed
+                .token_labels
+                .iter()
+                .find(|(n, _)| n == p)
+                .map_or_else(|| p.to_string(), |(_, text)| text.clone()),
+            parso_core::lr::ExpectedTerm::Eof => "end of input".to_string(),
+        };
         let mut seen = std::collections::BTreeSet::new();
-        for rule in &parsed.skips {
+        let declared = parsed.skips.iter().map(|r| ("skip", r)).chain(parsed.chooses.iter().map(|r| ("choose", r)));
+        for (what, rule) in declared {
             let name = rule.to_string();
             let Some(nt) = plan.nonterminals().iter().position(|n| *n == name.as_str()) else {
-                return syn::Error::new(rule.span(), format!("`skip {name}`: no such rule"))
+                return syn::Error::new(rule.span(), format!("`{what} {name}`: no such rule"))
                     .to_compile_error();
             };
-            if !seen.insert(name.clone()) {
-                return syn::Error::new(rule.span(), format!("`skip {name}` is declared twice"))
+            if !seen.insert((what, name.clone())) {
+                return syn::Error::new(rule.span(), format!("`{what} {name}` is declared twice"))
                     .to_compile_error();
             }
             if !plan.predictive(nt as u32) {
                 return syn::Error::new(rule.span(), descent::why_not(&plan, nt as u32))
                     .to_compile_error();
             }
-            descent_tier.extend(descent::skip_fn(&plan, nt as u32, rule, &runtime));
+            descent_tier.extend(if what == "skip" {
+                descent::skip_fn(&plan, nt as u32, rule, &runtime)
+            } else {
+                let label = parsed.token_labels.iter().find(|(n, _)| *n == name).map(|(_, t)| t.as_str());
+                descent::choose_fn(&plan, nt as u32, rule, &runtime, &prod_ident, &describe_term, label)
+            });
         }
     }
     quote! {
@@ -3780,6 +3820,41 @@ mod rejection_tests {
             g { tokens toks; start e; terminal '+' = Plus; skip e; skip e; rule e { Id '+' = "id", } }
         });
         assert!(out.contains("declared twice"), "{out}");
+    }
+
+    /// `choose` is held to what `skip` is: a rule one token decides, named
+    /// once, in a grammar with the bridge. It takes several rules at once
+    /// and emits the choice, the set and the words for each.
+    #[test]
+    fn choose_is_refused_as_skip_is_and_emits_three_functions() {
+        let out = expand(quote! { g { start e; choose e; rule e { Id = "id", } } });
+        assert!(out.contains("needs `tokens`"), "{out}");
+        let out = expand(quote! {
+            g { tokens toks; start e; terminal '+' = Plus; choose e, f; rule e { Id '+' = "id", } }
+        });
+        assert!(out.contains("`choose f`: no such rule"), "{out}");
+        let out = expand(quote! {
+            g { tokens toks; start e; terminal '+' = Plus; choose e, e; rule e { Id '+' = "id", } }
+        });
+        assert!(out.contains("declared twice"), "{out}");
+        let out = expand(quote! {
+            g { tokens toks; start e; terminal '+' = Plus; choose e; rule e { e '+' Id = "add", Id = "id", } }
+        });
+        assert!(out.contains("not decided by one token"), "{out}");
+        // A rule may be skipped and chosen both; that is not a repeat.
+        let out = expand(quote! {
+            g {
+                tokens toks; start e; terminal '+' = Plus;
+                skip e; choose e, t; label t = "a tail";
+                rule e { Id t = "e", }
+                rule t { = "none", '+' Id t = "more", }
+            }
+        });
+        assert!(!out.contains("compile_error"), "{out}");
+        for name in ["choose_e", "choose_e_expected", "choose_e_expected_text", "choose_t", "skip_e"] {
+            assert!(out.contains(&format!("fn {name} ")), "{name} in {out}");
+        }
+        assert!(out.contains("\"a tail\""), "{out}");
     }
 
     /// A rule below a conflict is still skippable: predictive is per rule.

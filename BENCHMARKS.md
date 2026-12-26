@@ -1763,3 +1763,54 @@ state and the dispatch loop rightly pass. One survived at first, a terminal take
 without checking it against a kind already read, which only matters after an empty
 production chosen by a kind that follows it somewhere else; `tests/descent.rs` has a
 grammar for that now. All one M4 Max.
+
+## Readers on the grammar's choices (2026-11-12, M4 Max, parso-plan-lab)
+
+The JSON readers no longer decide syntax. `#[derive(ReadJson)]`, the hand-reader calls,
+the tuple and map impls and the DOM ask `json_grammar::choose_*` which production a kind
+selects, and those functions are the parse plan's rows, emitted by `grammar!`. The
+pulls are the ones the hand code made, so this should cost nothing, and the table is
+there to show that it doesn't.
+
+MB/s against the last commit. Each side is built in four link layouts (the default and
+three shuffled function orders), all eight binaries alternate over 3 rounds of 15
+passes, and a layout is its median. `best` compares the fastest layout of each side,
+`median` the middle ones, and `spread` is how far the last commit's own four layouts
+are apart, which is what a difference has to exceed:
+
+| typed | last commit, four layouts | this commit, four layouts | best | median | spread |
+|---|---:|---:|---:|---:|---:|
+| `twitter` | 1831 1859 1873 1859 | 1757 1888 1814 1885 | +0.8% | −0.5% | 2.3% |
+| `twitterescaped` | 1101 1113 1131 1120 | 1082 1105 1098 1121 | −0.9% | −1.3% | 2.7% |
+| `citm_catalog` | 1854 1914 1969 1916 | 1947 1826 1813 1902 | −1.1% | −2.7% | 6.2% |
+| `canada` | 678 704 688 690 | 690 704 695 710 | +0.9% | +1.5% | 3.8% |
+| `numbers` | 783 802 808 804 | 803 827 792 825 | +2.4% | +1.4% | 3.2% |
+| `mesh` | 774 816 820 823 | 794 776 818 828 | +0.6% | −1.5% | 6.3% |
+| `mesh.pretty` | 1294 1260 1271 1312 | 1302 1188 1268 1270 | −0.8% | −1.1% | 4.1% |
+| `github_events` | 2165 2199 2230 2174 | 2220 2195 2153 2153 | −0.4% | −0.6% | 3.0% |
+| `random` | 781 753 803 802 | 776 754 775 776 | −3.4% | −2.0% | 6.6% |
+
+No document moves past its spread. `walk`, which doesn't touch these readers, reads
+−1.7% to +0.5% at the median in the same run.
+
+**The decisions fold.** In the assembly, `choose_value(k) == number` is one compare
+with the kind, `choose_elements(k) != nil` one compare, and the three-way match on
+`choose_elements_rest` two. Returning the shared `Prod` and matching on it leaves
+nothing behind.
+
+**What did cost, and was taken out.** The first build of this lost 11% on `mesh`, 9% on
+`mesh.pretty`, 6.5% on `random`, 6% on `citm_catalog` and 4% on `canada`, at a spread
+under 3.2% on each, so it was real. Putting back the old array separator match changed
+nothing, nor did the old number check, nor did removing the field the cursor gained.
+What it was: the new error helper the walks call with the grammar's words was marked
+`#[cold]`, and `tok_err`, which they called before, is not. With the attribute off the
+same code reads as the table shows. Why a cold call on a path never taken costs a
+tenth of a number array's time wasn't looked into; the derived function's blocks are
+laid out differently and that is all that is known.
+
+**Receipts:** `jsonagree` is clean on all 9 documents and 1,800 damages. Twelve seeded
+mutants, four in the emission of `choose` and eight in the readers that call it (a key
+unchecked after a comma, anything ending an object or an array, a first key unchecked,
+a hand reader's key needing no comma, a tuple passing a missing comma), are all caught.
+The message each reader gives is pinned in `parso-json/tests/typed.rs`. Instructions
+per token were not counted: the counters need root. All one M4 Max.

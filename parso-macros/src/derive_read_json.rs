@@ -3,8 +3,13 @@
 //! tokens into registers from the cursor (no index arithmetic over a
 //! materialized batch — the fused tier), hands the cursor down
 //! sequentially for nested reads, and maintains the path through the
-//! source's frame hooks. Everything is still derived from the field
-//! list and types; the grammar never appears here.
+//! source's frame hooks. The walk is derived from the field list and
+//! types, and its syntax from the grammar: every decision a token makes
+//! (which production of `value`, whether a member or an element follows,
+//! where a key may stand) is a call to `json_grammar::choose_*`, emitted
+//! by `grammar!` from the parse plan, and what a refused token should
+//! have been is that rule's own text. What stays here is the order a
+//! production is read in and the `:` inside a pair.
 //!
 //! Attribute syntax: `#[field = "jsonName"]` renames. `Option<T>`
 //! fields are absent-tolerant and null-rejecting; `Vec<T>` fields
@@ -132,7 +137,7 @@ fn object_walk(
             let store = if f.optional {
                 quote! {
                     #acc = ::core::option::Option::Some(
-                        if cur.peek_raw().kind == ::parso_json::kinds::K_Null {
+                        if ::core::matches!(::parso_json::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::null)) {
                             let _ = cur.pull_raw();
                             ::core::option::Option::None
                         } else {
@@ -234,7 +239,7 @@ fn object_walk(
     let assemble_ctor = quote! { #ctor { #( #assemble )* } };
     quote! {
         let t = cur.pull_raw();
-        if t.kind != ::parso_json::kinds::K_LBrace  {
+        if !::core::matches!(::parso_json::json_grammar::choose_value(t.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::object))  {
             return ::core::result::Result::Err(
                 cur.tok_err(t, "expected '{'"),
             );
@@ -242,13 +247,13 @@ fn object_walk(
         cur.f_enter("")?;
         #( #acc_decls )*
         let mut t = cur.pull_raw();
-        if t.kind != ::parso_json::kinds::K_RBrace  {
+        if !::core::matches!(::parso_json::json_grammar::choose_members(t.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
+            if ::parso_json::json_grammar::choose_members(t.kind).is_none() {
+                return ::core::result::Result::Err(
+                    cur.expected_err(t, ::parso_json::json_grammar::choose_members_expected_text()),
+                );
+            }
             'fields: loop {
-                if t.kind != ::parso_json::kinds::K_Str  {
-                    return ::core::result::Result::Err(
-                        cur.tok_err(t, "expected a string key"),
-                    );
-                }
                 let ks = t.start + 1;
                 let ke = t.start + t.len - 1;
                 let c = cur.pull_raw();
@@ -290,22 +295,20 @@ fn object_walk(
                     }
                 }
                 let s = cur.pull_raw();
-                match s.kind {
-                    ::parso_json::kinds::K_Comma => {
+                match ::parso_json::json_grammar::choose_members_rest(s.kind) {
+                    ::core::option::Option::Some(::parso_json::json_grammar::Prod::more) => {
                         t = cur.pull_raw();
-                        if t.kind == ::parso_json::kinds::K_RBrace  {
+                        if ::parso_json::json_grammar::choose_pair(t.kind).is_none() {
                             return ::core::result::Result::Err(
-                                cur.tok_err(
-                                    t, "expected a string key",
-                                ),
+                                cur.expected_err(t, ::parso_json::json_grammar::choose_pair_expected_text()),
                             );
                         }
                         continue 'fields;
                     }
-                    ::parso_json::kinds::K_RBrace => break 'fields,
-                    _ => {
+                    ::core::option::Option::Some(_) => break 'fields,
+                    ::core::option::Option::None => {
                         return ::core::result::Result::Err(
-                            cur.tok_err(s, "expected ',' or '}'"),
+                            cur.expected_err(s, ::parso_json::json_grammar::choose_members_rest_expected_text()),
                         )
                     }
                 }
@@ -1199,9 +1202,9 @@ fn enum_body(
                         if k > 0 {
                             parts.push(quote! {
                                 let s = cur.pull_raw();
-                                match s.kind {
-                                    ::parso_json::kinds::K_Comma => {}
-                                    ::parso_json::kinds::K_RBracket => {
+                                match ::parso_json::json_grammar::choose_elements_rest(s.kind) {
+                        ::core::option::Option::Some(::parso_json::json_grammar::Prod::more) => {}
+                        ::core::option::Option::Some(_) => {
                                         return ::core::result::Result::Err(
                                             cur.error_here(
                                                 ::std::format!(
@@ -1213,19 +1216,16 @@ fn enum_body(
                                             ),
                                         );
                                     }
-                                    _ => {
+                                    ::core::option::Option::None => {
                                         return ::core::result::Result::Err(
-                                            cur.tok_err(
-                                                s,
-                                                "expected ',' or ']'",
-                                            ),
+                                            cur.expected_err(s, ::parso_json::json_grammar::choose_elements_rest_expected_text()),
                                         );
                                     }
                                 }
                             });
                         }
                         parts.push(quote! {
-                            if cur.peek_raw().kind == ::parso_json::kinds::K_RBracket  {
+                            if ::core::matches!(::parso_json::json_grammar::choose_elements(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
                                 return ::core::result::Result::Err(
                                     cur.error_here(
                                         ::std::format!(
@@ -1251,7 +1251,7 @@ fn enum_body(
                     quote! {{
                         cur.f_key(#vname);
                         let b = cur.pull_raw();
-                        if b.kind != ::parso_json::kinds::K_LBracket  {
+                        if !::core::matches!(::parso_json::json_grammar::choose_value(b.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::array))  {
                             return ::core::result::Result::Err(
                                 cur.tok_err(b, "expected '['"),
                             );
@@ -1259,7 +1259,7 @@ fn enum_body(
                         cur.f_enter("")?;
                         #elems
                         let e = cur.pull_raw();
-                        if e.kind != ::parso_json::kinds::K_RBracket  {
+                        if !::core::matches!(::parso_json::json_grammar::choose_elements_rest(e.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
                             return ::core::result::Result::Err(
                                 cur.tok_err(e, "expected ']'"),
                             );
@@ -1290,7 +1290,7 @@ fn enum_body(
     let (object_arms, object_decoded) = sig_arms(object_entries);
     let object_dispatch = quote! {
         let k = cur.pull_raw();
-        if k.kind != ::parso_json::kinds::K_Str  {
+        if ::parso_json::json_grammar::choose_pair(k.kind).is_none() {
             return ::core::result::Result::Err(
                 cur.tok_err(k, "expected a variant name"),
             );
@@ -1331,7 +1331,7 @@ fn enum_body(
             }
         };
         let cl = cur.pull_raw();
-        if cl.kind != ::parso_json::kinds::K_RBrace  {
+        if !::core::matches!(::parso_json::json_grammar::choose_members_rest(cl.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
             return ::core::result::Result::Err(
                 cur.tok_err(cl, "expected '}'"),
             );
@@ -1342,9 +1342,9 @@ fn enum_body(
 
     Ok(quote! {
         let t = cur.pull_raw();
-        match t.kind {
-            ::parso_json::kinds::K_Str => { #string_dispatch },
-            ::parso_json::kinds::K_LBrace => { #object_dispatch },
+        match ::parso_json::json_grammar::choose_value(t.kind) {
+            ::core::option::Option::Some(::parso_json::json_grammar::Prod::string) => { #string_dispatch },
+            ::core::option::Option::Some(::parso_json::json_grammar::Prod::object) => { #object_dispatch },
             _ => {
                 return ::core::result::Result::Err(
                     cur.tok_err(t, "expected an enum"),
@@ -1477,7 +1477,7 @@ fn tagged_body(
         // ---- pass 1: find the tag (values skipped at the token
         // level; nothing is materialized) ----
         let t = cur.pull_raw();
-        if t.kind != ::parso_json::kinds::K_LBrace  {
+        if !::core::matches!(::parso_json::json_grammar::choose_value(t.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::object))  {
             return ::core::result::Result::Err(
                 cur.tok_err(t, "expected '{'"),
             );
@@ -1490,13 +1490,13 @@ fn tagged_body(
         let mut __tag: ::core::option::Option<::std::string::String> =
             ::core::option::Option::None;
         let mut t = cur.pull_raw();
-        if t.kind != ::parso_json::kinds::K_RBrace  {
+        if !::core::matches!(::parso_json::json_grammar::choose_members(t.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
+            if ::parso_json::json_grammar::choose_members(t.kind).is_none() {
+                return ::core::result::Result::Err(
+                    cur.expected_err(t, ::parso_json::json_grammar::choose_members_expected_text()),
+                );
+            }
             'scan: loop {
-                if t.kind != ::parso_json::kinds::K_Str  {
-                    return ::core::result::Result::Err(
-                        cur.tok_err(t, "expected a string key"),
-                    );
-                }
                 let ks = t.start + 1;
                 let ke = t.start + t.len - 1;
                 {
@@ -1527,7 +1527,7 @@ fn tagged_body(
                         );
                     }
                     let v = cur.pull_raw();
-                    if v.kind != ::parso_json::kinds::K_Str  {
+                    if !::core::matches!(::parso_json::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::string))  {
                         return ::core::result::Result::Err(
                             cur.tok_err(v, "expected a variant name"),
                         );
@@ -1564,22 +1564,20 @@ fn tagged_body(
                     cur.skip_value()?;
                 }
                 let s = cur.pull_raw();
-                match s.kind {
-                    ::parso_json::kinds::K_Comma => {
+                match ::parso_json::json_grammar::choose_members_rest(s.kind) {
+                    ::core::option::Option::Some(::parso_json::json_grammar::Prod::more) => {
                         t = cur.pull_raw();
-                        if t.kind == ::parso_json::kinds::K_RBrace  {
+                        if ::parso_json::json_grammar::choose_pair(t.kind).is_none() {
                             return ::core::result::Result::Err(
-                                cur.tok_err(
-                                    t, "expected a string key",
-                                ),
+                                cur.expected_err(t, ::parso_json::json_grammar::choose_pair_expected_text()),
                             );
                         }
                         continue 'scan;
                     }
-                    ::parso_json::kinds::K_RBrace => break 'scan,
-                    _ => {
+                    ::core::option::Option::Some(_) => break 'scan,
+                    ::core::option::Option::None => {
                         return ::core::result::Result::Err(
-                            cur.tok_err(s, "expected ',' or '}'"),
+                            cur.expected_err(s, ::parso_json::json_grammar::choose_members_rest_expected_text()),
                         )
                     }
                 }
@@ -1636,7 +1634,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
     {
         return quote! {{
             let v = cur.pull_raw();
-            if v.kind != ::parso_json::kinds::K_Str  {
+            if !::core::matches!(::parso_json::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::string))  {
                 return ::core::result::Result::Err(
                     cur.tok_err(v, "expected a string"),
                 );
@@ -1666,9 +1664,9 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             if k > 0 {
                 parts.push(quote! {
                     let s = cur.pull_raw();
-                    match s.kind {
-                        ::parso_json::kinds::K_Comma => {}
-                        ::parso_json::kinds::K_RBracket => {
+                    match ::parso_json::json_grammar::choose_elements_rest(s.kind) {
+                        ::core::option::Option::Some(::parso_json::json_grammar::Prod::more) => {}
+                        ::core::option::Option::Some(_) => {
                             return ::core::result::Result::Err(
                                 cur.error_here(
                                     ::std::format!(
@@ -1680,16 +1678,16 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
                                 ),
                             );
                         }
-                        _ => {
+                        ::core::option::Option::None => {
                             return ::core::result::Result::Err(
-                                cur.tok_err(s, "expected ',' or ']'"),
+                                cur.expected_err(s, ::parso_json::json_grammar::choose_elements_rest_expected_text()),
                             );
                         }
                     }
                 });
             }
             parts.push(quote! {
-                if cur.peek_raw().kind == ::parso_json::kinds::K_RBracket  {
+                if ::core::matches!(::parso_json::json_grammar::choose_elements(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
                     return ::core::result::Result::Err(
                         cur.error_here(
                             ::std::format!(
@@ -1713,7 +1711,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         };
         return quote! {{
             let v = cur.pull_raw();
-            if v.kind != ::parso_json::kinds::K_LBracket  {
+            if !::core::matches!(::parso_json::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::array))  {
                 return ::core::result::Result::Err(
                     cur.tok_err(v, "expected '['"),
                 );
@@ -1721,7 +1719,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             cur.f_enter("")?;
             #elems
             let e = cur.pull_raw();
-            if e.kind != ::parso_json::kinds::K_RBracket  {
+            if !::core::matches!(::parso_json::json_grammar::choose_elements_rest(e.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
                 return ::core::result::Result::Err(
                     cur.tok_err(e, "expected ']'"),
                 );
@@ -1746,7 +1744,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             let t = &seg.ident;
             quote! {{
                 let v = cur.pull_raw();
-                if v.kind != ::parso_json::kinds::K_Num  {
+                if !::core::matches!(::parso_json::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::number))  {
                     return ::core::result::Result::Err(
                         cur.tok_err(v, "expected a number"),
                     );
@@ -1767,9 +1765,9 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         }
         "bool" => quote! {{
             let v = cur.pull_raw();
-            match v.kind {
-                ::parso_json::kinds::K_True => true,
-                ::parso_json::kinds::K_False => false,
+            match ::parso_json::json_grammar::choose_value(v.kind) {
+                ::core::option::Option::Some(::parso_json::json_grammar::Prod::r#true) => true,
+                ::core::option::Option::Some(::parso_json::json_grammar::Prod::r#false) => false,
                 _ => {
                     return ::core::result::Result::Err(
                         cur.tok_err(v, "expected a boolean"),
@@ -1779,7 +1777,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         }},
         "String" => quote! {{
             let v = cur.pull_raw();
-            if v.kind != ::parso_json::kinds::K_Str  {
+            if !::core::matches!(::parso_json::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::string))  {
                 return ::core::result::Result::Err(
                     cur.tok_err(v, "expected a string"),
                 );
@@ -1797,7 +1795,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         }},
         "Cow" => quote! {{
             let v = cur.pull_raw();
-            if v.kind != ::parso_json::kinds::K_Str  {
+            if !::core::matches!(::parso_json::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::string))  {
                 return ::core::result::Result::Err(
                     cur.tok_err(v, "expected a string"),
                 );
@@ -1821,7 +1819,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             let inner = generic_arg(&seg);
             let inner_expr = val_expr(life, inner);
             quote! {{
-                if cur.peek_raw().kind == ::parso_json::kinds::K_Null  {
+                if ::core::matches!(::parso_json::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::null))  {
                     cur.consume_peeked();
                     ::core::option::Option::None
                 } else {
@@ -1834,27 +1832,24 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             let elem = val_expr(life, inner);
             quote! {{
                 let v = cur.pull_raw();
-                if v.kind != ::parso_json::kinds::K_LBracket  {
+                if !::core::matches!(::parso_json::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::array))  {
                     return ::core::result::Result::Err(
                         cur.tok_err(v, "expected '['"),
                     );
                 }
                 cur.f_enter("")?;
                 let mut out = ::std::vec::Vec::new();
-                if cur.peek_raw().kind != ::parso_json::kinds::K_RBracket  {
+                if !::core::matches!(::parso_json::json_grammar::choose_elements(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
                     loop {
                         cur.f_bump();
                         out.push(#elem);
                         let s = cur.pull_raw();
-                        match s.kind {
-                            ::parso_json::kinds::K_Comma => continue,
-                            ::parso_json::kinds::K_RBracket => break,
-                            _ => {
+                        match ::parso_json::json_grammar::choose_elements_rest(s.kind) {
+                            ::core::option::Option::Some(::parso_json::json_grammar::Prod::more) => continue,
+                            ::core::option::Option::Some(_) => break,
+                            ::core::option::Option::None => {
                                 return ::core::result::Result::Err(
-                                    cur.tok_err(
-                                        s,
-                                        "expected ',' or ']'",
-                                    ),
+                                    cur.expected_err(s, ::parso_json::json_grammar::choose_elements_rest_expected_text()),
                                 )
                             }
                         }

@@ -90,6 +90,8 @@ parso::grammar! {
         terminal ')' = Close;
         terminal ',' = Comma;
         skip s;
+        choose s, x;
+        label x = "a name, or nothing";
         rule s {
             x '+' = "plus",
             '(' x ',' s ')' = "paren",
@@ -218,6 +220,38 @@ fn a_kind_that_follows_elsewhere_is_refused_here() {
         assert_eq!(follows::skip_s(&mut s, &mut Vec::new()), Ok(()), "{text}");
         assert_eq!(s.at, kinds.len(), "{text}");
     }
+}
+
+/// `choose` is the plan's row for a rule: the production a kind begins,
+/// the empty one where the kind may follow, and nothing anywhere else.
+#[test]
+fn choose_is_the_plans_row() {
+    use follows::Prod;
+    let all = [words::K_Id, words::K_Num, words::K_Plus, words::K_Star, words::K_Open, words::K_Close, words::K_Comma, words::K_Bang, TK_END];
+    for k in all {
+        let s = match k {
+            words::K_Id | words::K_Plus => Some(Prod::plus),
+            words::K_Open => Some(Prod::paren),
+            _ => None,
+        };
+        let x = match k {
+            words::K_Id => Some(Prod::id),
+            words::K_Plus | words::K_Comma => Some(Prod::none),
+            _ => None,
+        };
+        let no_s = s.is_none();
+        assert_eq!((follows::choose_s(k), follows::choose_x(k)), (s, x), "kind {k}");
+        // A rule a kind doesn't start is where its recognizer fails on that kind.
+        let kinds = [k];
+        let mut at = KindSlice { kinds: &kinds, at: 0 };
+        let refused_at_once = follows::skip_s(&mut at, &mut Vec::new()).is_err() && at.at == 0;
+        assert_eq!(no_s, refused_at_once || k == TK_END, "kind {k}");
+    }
+    use parso::lr::ExpectedTerm::{Exact, Payload};
+    assert_eq!(follows::choose_s_expected(), [Exact('('), Exact('+'), Payload("Id")]);
+    assert_eq!(follows::choose_x_expected(), [Exact('+'), Exact(','), Payload("Id")]);
+    assert_eq!(follows::choose_s_expected_text(), "'(', '+' or Id");
+    assert_eq!(follows::choose_x_expected_text(), "a name, or nothing");
 }
 
 /// A recognizer for a rule below the start takes one of it and stops,

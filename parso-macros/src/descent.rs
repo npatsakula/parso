@@ -55,6 +55,91 @@ pub(super) fn why_not(plan: &MacroPlan<'_>, nt: u32) -> String {
     )
 }
 
+/// `choose_<name>` for a predictive nonterminal: the plan's row for it as
+/// a function of one kind, and what the row accepts. A reader that maps
+/// productions onto something of its own asks here which production it
+/// is in and keeps only the order it reads them in.
+pub(super) fn choose_fn(
+    plan: &MacroPlan<'_>,
+    nt: u32,
+    name: &proc_macro2::Ident,
+    runtime: &TokenStream2,
+    prod_of: &dyn Fn(&str) -> proc_macro2::Ident,
+    describe: &dyn Fn(&ExpectedTerm<char, &str>) -> String,
+    label: Option<&str>,
+) -> TokenStream2 {
+    assert!(plan.predictive(nt), "the caller checks");
+    let starts = plan.starts(nt);
+    let text = match label {
+        Some(l) => l.to_string(),
+        None => in_words(starts.iter().map(|&c| describe(&plan.term(c))).collect()),
+    };
+    let arms = starts.iter().map(|&col| {
+        let rule = plan.predicted(nt, col).expect("a start selects a production");
+        let prod = prod_of(plan.rule_prod(rule).expect("no nonterminal owns rule 0"));
+        let pat = if col == plan.eof_col() {
+            quote! { #runtime::source::TK_END }
+        } else {
+            let k = kind_const(col);
+            quote! { #k }
+        };
+        quote! { #pat => ::core::option::Option::Some(Prod::#prod), }
+    });
+    let terms = starts.iter().map(|&c| expected_term(plan, c, runtime));
+    let choose = format_ident!("choose_{}", name);
+    let choose_expected = format_ident!("choose_{}_expected", name);
+    let choose_text = format_ident!("choose_{}_expected_text", name);
+    let doc = format!(
+        "The production of `{name}` that a token of this kind selects: the          one it begins, or an empty one it may follow. `None` where no          `{name}` can be read; [`{choose_expected}`] is what could have          been there."
+    );
+    quote! {
+        #[doc = #doc]
+        #[inline(always)]
+        pub fn #choose(kind: u8) -> ::core::option::Option<Prod> {
+            match kind {
+                #(#arms)*
+                _ => ::core::option::Option::None,
+            }
+        }
+
+        /// The terminals that select a production there, in the grammar's
+        /// order.
+        #[cold]
+        pub fn #choose_expected() -> &'static [#runtime::lr::ExpectedTerm<char, &'static str>] {
+            &[#(#terms),*]
+        }
+
+        /// The same in words for a message: the rule's `label` where it
+        /// has one, and the terminals' own otherwise.
+        #[inline(always)]
+        pub fn #choose_text() -> &'static str {
+            #text
+        }
+    }
+}
+
+/// `a`, `a or b`, `a, b or c`, cut at six.
+fn in_words(mut parts: Vec<String>) -> String {
+    if parts.len() > 6 {
+        parts.truncate(6);
+        parts.push("...".to_string());
+    }
+    let n = parts.len();
+    parts.iter().enumerate().fold(String::new(), |acc, (i, p)| match i {
+        0 => p.clone(),
+        _ if i + 1 == n => format!("{acc} or {p}"),
+        _ => format!("{acc}, {p}"),
+    })
+}
+
+fn expected_term(plan: &MacroPlan<'_>, col: u32, runtime: &TokenStream2) -> TokenStream2 {
+    match plan.term(col) {
+        ExpectedTerm::Exact(e) => quote! { #runtime::lr::ExpectedTerm::Exact(#e) },
+        ExpectedTerm::Payload(p) => quote! { #runtime::lr::ExpectedTerm::Payload(#p) },
+        ExpectedTerm::Eof => quote! { #runtime::lr::ExpectedTerm::Eof },
+    }
+}
+
 /// `skip_<name>` for a predictive nonterminal: one derivation of it
 /// recognized and passed over, and the table of what it expected where.
 ///
@@ -112,11 +197,7 @@ pub(super) fn skip_fn(
     }
 
     let expected_row = |cols: &[u32]| -> TokenStream2 {
-        let terms = cols.iter().map(|&c| match plan.term(c) {
-            ExpectedTerm::Exact(e) => quote! { #runtime::lr::ExpectedTerm::Exact(#e) },
-            ExpectedTerm::Payload(p) => quote! { #runtime::lr::ExpectedTerm::Payload(#p) },
-            ExpectedTerm::Eof => quote! { #runtime::lr::ExpectedTerm::Eof },
-        });
+        let terms = cols.iter().map(|&c| expected_term(plan, c, runtime));
         quote! { &[#(#terms),*], }
     };
     let cx = Cx { plan, runtime, entry_state: &entry_state, pos_state: &pos_state };
