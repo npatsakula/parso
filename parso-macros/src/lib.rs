@@ -2946,6 +2946,12 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         parts.insert(pos.dot.min(parts.len()), "•".to_string());
         format!("{} → {}", pos.lhs.unwrap_or("start"), parts.join(" "))
     };
+    if dump {
+        // What one token decides top-down, beside the verdict below.
+        // Nonterminals print in name order here: this grammar is the
+        // macro's own, over strings.
+        eprint!("grammar {}: {}", parsed.name, grammar.parse_plan(&start_nt).dump());
+    }
     match grammar.certify(&start_nt) {
         parso_core::nu::Certificate::EmptyLanguage => {
             return syn::Error::new(

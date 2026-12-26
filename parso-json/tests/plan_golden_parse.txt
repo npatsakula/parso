@@ -1,0 +1,27 @@
+parse plan: start value, predictive
+  value: predictive
+    '{' -> object
+    '[' -> array
+    "Str" -> string
+    "Num" -> number
+    't' -> true
+    'f' -> false
+    'n' -> null
+  members: predictive
+    '}' -> nil
+    "Str" -> cons
+  members_rest: predictive
+    '}' -> nil
+    ',' -> more
+  members1: predictive
+    "Str" -> cons
+  pair: predictive
+    "Str" -> pair
+  elements: predictive
+    ']' -> nil
+    '[' 'f' 'n' 't' '{' "Num" "Str" -> cons
+  elements_rest: predictive
+    ']' -> nil
+    ',' -> more
+  elements1: predictive
+    '[' 'f' 'n' 't' '{' "Num" "Str" -> cons

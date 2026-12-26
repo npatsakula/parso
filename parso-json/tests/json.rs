@@ -774,3 +774,18 @@ fn golden_lr_plan() {
     }
     assert_eq!(dump, include_str!("plan_golden_lr.txt"));
 }
+
+/// What one token of lookahead decides in the grammar, and where it
+/// doesn't: the plan a top-down walk is emitted from. Regenerate with
+/// `UPDATE_GOLDEN=1 cargo test -p parso-json --test json`; it moves only
+/// with a recorded reason.
+#[test]
+fn golden_parse_plan() {
+    let grammar = parso_json::grammar();
+    let dump = grammar.parse_plan(&parso_json::json_grammar::START).dump();
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write("tests/plan_golden_parse.txt", &dump).unwrap();
+        return;
+    }
+    assert_eq!(dump, include_str!("plan_golden_parse.txt"));
+}

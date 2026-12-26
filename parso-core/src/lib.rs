@@ -11,6 +11,7 @@ pub mod cfg;
 pub mod compat;
 pub mod escape;
 pub mod facts;
+pub mod gplan;
 pub mod planner;
 pub mod re;
 pub mod shape;

@@ -40,6 +40,7 @@
 pub use parso_core::cfg;
 pub use parso_core::compat;
 pub use parso_core::facts;
+pub use parso_core::gplan;
 pub use parso_core::lex;
 pub use parso_core::lr;
 pub use parso_core::modes;

@@ -1,0 +1,62 @@
+parse plan: start document, not predictive
+  document: lr
+    '<' "TopComment" "TopPI" -> document
+    'D' -> doctyped
+  misc: predictive
+    '<' 'D' end -> nil
+    "TopComment" "TopPI" -> cons
+  mitem: predictive
+    "TopComment" -> comment
+    "TopPI" -> pi
+  doctype: predictive
+    'D' -> doctype
+  docitems: predictive
+    '!' -> nil
+    '[' "DocDq" "DocSq" "DocText" -> cons
+  docitem: predictive
+    "DocText" -> text
+    "DocDq" -> dq
+    "DocSq" -> sq
+    '[' -> subset
+  subitems: predictive
+    ']' -> nil
+    'e' 'g' 'l' 'n' 't' "SubComment" "SubDq" "SubPI" "SubSq" "SubText" -> cons
+  subitem: predictive
+    "SubComment" -> comment
+    "SubPI" -> pi
+    "SubText" -> text
+    "SubDq" -> dq
+    "SubSq" -> sq
+    'g' -> gt
+    'e' -> entity
+    'l' -> element
+    't' -> attlist
+    'n' -> notation
+  element: lr
+    '<' -> root
+  child: lr
+    '(' -> child
+  tag: lr
+    "Name" -> pair
+  attrs: predictive
+    '>' '?' -> nil
+    "Name" -> cons
+  attr: predictive
+    "Name" -> attr
+  value: predictive
+    "AttrDq" -> dq
+    "AttrSq" -> sq
+  content: lr
+    '\\' -> nil
+    '(' "Cdata" "Comment" "Entity" "PI" "Text" -> cons
+  item: lr
+    "Comment" -> comment
+    "PI" -> pi
+    "Text" -> text
+    "Entity" -> entity
+    '(' -> elem
+    "Cdata" -> cdata
+  conflicts
+    document: "TopComment" starts both document and doctyped
+    document: "TopPI" starts both document and doctyped
+    tag: "Name" starts both pair and empty
