@@ -300,10 +300,13 @@ fn utf8(input: &[u8]) -> Result<&str, SyntaxError> {
 impl Handle {
     /// A parser's handle, lexed and walked by the interpreter; another
     /// back end is [`Handle::with_backend`]'s. Refused for what
-    /// `parser!` refuses the description for, in the same words.
+    /// `parser!` refuses the description for, in the same words: a
+    /// refusal at a place of a parser a `use` included is at the `use`,
+    /// with a note of its line there.
     pub fn build(parser: &Parser) -> Result<Handle, Error> {
-        let Split { tokens, grammar, spelling } = split(parser)?;
-        Handle::of(Some(parser.clone()), &tokens, &grammar, &spelling, None, Arc::new(Interp))
+        let placed = |error: Error| parser.placed(error);
+        let Split { tokens, grammar, spelling } = split(parser).map_err(placed)?;
+        Handle::of(Some(parser.clone()), &tokens, &grammar, &spelling, None, Arc::new(Interp)).map_err(placed)
     }
 
     /// The handle of this parser with the statements of `more` added,
@@ -313,16 +316,21 @@ impl Handle {
     /// only the grammar is built.
     pub fn extend(&self, more: &str) -> Result<Handle, Refused> {
         // An error at the extension's text is at its bytes, and so are
-        // the other places it is about there.
-        let rebased = |pos: Pos| if pos.0 >= text::EXTENSION { Pos(pos.0 - text::EXTENSION) } else { pos };
+        // the other places it is about there; one at a place of a parser
+        // this one included is at the `use`, with a note of its line.
+        let rebased = |pos: Pos| if pos.at >= text::EXTENSION { Pos { at: pos.at - text::EXTENSION, source: pos.source } } else { pos };
+        let placed = |error: Error| match &self.built.parser {
+            Some(parser) => parser.placed(error),
+            None => error,
+        };
         let refused = |mut error: Error| {
-            let side = if error.at.0 >= text::EXTENSION { Side::Extension } else { Side::Parser };
+            let side = if error.at.at >= text::EXTENSION { Side::Extension } else { Side::Parser };
             error.at = rebased(error.at);
             error.labels.iter_mut().for_each(|(pos, _)| *pos = rebased(*pos));
-            Refused { side, error }
+            Refused { side, error: placed(error) }
         };
         let Some(parser) = &self.built.parser else {
-            return Err(refused(Error::new(Pos(0), "a handle of a lexer and a grammar written apart is not extended")));
+            return Err(refused(Error::new(Pos::default(), "a handle of a lexer and a grammar written apart is not extended")));
         };
         let more = text::extension(more).map_err(refused)?;
         let parser = parser.extended(&more).map_err(refused)?;

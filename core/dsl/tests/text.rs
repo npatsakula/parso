@@ -47,7 +47,7 @@ fn a_parser_is_read_from_text() {
     let ExprKind::Star(class) = &parts[1].kind else { panic!("a star") };
     assert_eq!(class.kind, ExprKind::Class(vec![('"', '"'), ('\\', '\\'), ('\u{7f}', '\u{7f}')], true));
     // A position is a byte of the text.
-    let at = |pos: parso_dsl::At| &CALC[pos.0 as usize..];
+    let at = |pos: parso_dsl::At| &CALC[pos.at as usize..];
     assert!(at(lexer.tokens[1].pos).starts_with("Id  = "));
     assert!(at(parser.grammar.pos).starts_with("calc {"));
 
@@ -106,7 +106,7 @@ fn a_byte_lexer_and_a_grammar_are_read_from_text() {
 fn what_is_refused_is_said_at_its_byte() {
     let refused = |src: &str, read: &dyn Fn(&str) -> Option<parso_dsl::Error>| {
         let e = read(src).expect("refused");
-        (e.message, src[e.at.0 as usize..].chars().take(6).collect::<String>())
+        (e.message, src[e.at.at as usize..].chars().take(6).collect::<String>())
     };
     let lexer = |src: &str| text::lexer(src).err();
     let grammar = |src: &str| text::grammar(src).err();
@@ -131,9 +131,9 @@ fn what_is_refused_is_said_at_its_byte() {
         said(parso_dsl::lexer::FOLDED_IN_RULE, "\"from\"")
     );
     assert_eq!(text::lexer("L { ws = ' '; A = \"ab\"i 'c'i 'd'; }").unwrap().tokens[0].expr.kind, ExprKind::Concat(vec![
-        parso_dsl::lexer::Expr { pos: parso_dsl::At(18), kind: ExprKind::Fold("ab".to_string()) },
-        parso_dsl::lexer::Expr { pos: parso_dsl::At(24), kind: ExprKind::Fold("c".to_string()) },
-        parso_dsl::lexer::Expr { pos: parso_dsl::At(29), kind: ExprKind::Sym('d') },
+        parso_dsl::lexer::Expr { pos: parso_dsl::At { at: 18, source: 0 }, kind: ExprKind::Fold("ab".to_string()) },
+        parso_dsl::lexer::Expr { pos: parso_dsl::At { at: 24, source: 0 }, kind: ExprKind::Fold("c".to_string()) },
+        parso_dsl::lexer::Expr { pos: parso_dsl::At { at: 29, source: 0 }, kind: ExprKind::Sym('d') },
     ]));
 
     assert_eq!(refused("g { start e; rule e { } }", &grammar), said("a rule needs at least one alternative", "e { } "));

@@ -17,9 +17,10 @@ use crate::parser::{Extension, Parser, Tokens};
 use crate::tree::{self, Cursor, Delim, Kind, Lit, number};
 pub use crate::tree::Tree;
 use crate::{Error, At, bytes, lexer};
+use std::sync::Arc;
 
 fn end(src: &str) -> At {
-    At(src.len() as u32)
+    At { at: src.len() as u32, source: 0 }
 }
 
 /// `Name { ws = …; Token = …; mode m { … } }`, a lexer over text.
@@ -81,14 +82,29 @@ pub fn grammar_in(trees: &[Tree], end: At) -> Result<Grammar, Error> {
 
 /// `name { … }` or `bytes name { … }`, a parser: the statements of a
 /// lexer and of a grammar in one body, a rule saying text as itself.
+/// A `use name as d;` is refused: no parser is given for one —
+/// [`parser_with`] reads a description that has them.
 pub fn parser(src: &str) -> Result<Parser, Error> {
-    parser_in(&tree::trees(src)?, end(src))
+    parser_with(src, &|_| None)
 }
 
-/// [`parser`] of trees that end at `end`.
+/// [`parser`] whose `use name as d;` statements are resolved by
+/// `resolve`: what it gives for `name` is included under `d` by
+/// [`Parser::include`], its rules and tokens a sub-language of the
+/// parser's, the whole checked as one parser is. What it gives nothing
+/// for is refused, as [`parser`] refuses a `use` at all.
+pub fn parser_with(src: &str, resolve: &dyn Fn(&str) -> Option<Parser>) -> Result<Parser, Error> {
+    let mut parser = parser_in(&tree::trees(src)?, end(src), resolve)?;
+    parser.text = Some(Arc::from(src));
+    Ok(parser)
+}
+
+/// [`parser`] of trees that end at `end`, whose `use`s are resolved by
+/// `resolve`. No API: the macros read a parser's trees here, and refuse
+/// a `use` by giving no parser for one.
 #[doc(hidden)]
-pub fn parser_in(trees: &[Tree], end: At) -> Result<Parser, Error> {
-    halves(trees, end, |is_bytes, name, name_at, tokens, directives, close| {
+pub fn parser_in(trees: &[Tree], end: At, resolve: &dyn Fn(&str) -> Option<Parser>) -> Result<Parser, Error> {
+    halves(trees, end, |is_bytes, name, name_at, tokens, directives, uses, close| {
         let tokens = tree::read(tokens, close, |content| {
             Ok(match is_bytes {
                 true => Tokens::Bytes(bytes_body(content, "Token".to_string(), name_at)?),
@@ -96,7 +112,14 @@ pub fn parser_in(trees: &[Tree], end: At) -> Result<Parser, Error> {
             })
         })?;
         let grammar = tree::read(directives, close, |content| grammar_body(content, name.to_string(), name_at, Body::Parser))?;
-        Ok(Parser { tokens, grammar })
+        let mut parser = Parser { tokens, grammar, uses: Vec::new(), text: None };
+        for use_ in uses {
+            let Some(inner) = resolve(&use_.name) else {
+                return Err(Error::new(use_.at, format!("a use names no parser the reader gave: `{}` is not one of them", use_.name)));
+            };
+            parser = parser.include(&use_.alias, use_.at, &inner, use_.mode.as_deref())?;
+        }
+        Ok(parser)
     })
 }
 
@@ -107,10 +130,14 @@ pub const EXTENSION: u32 = 1 << 31;
 
 /// `name { … }`, statements to add to a parser: tokens, `let`s, modes,
 /// `keywords`, labels, `ignore`, and rules, as [`parser`] reads them.
-/// It says no `ws` and no `start`, which are the parser's.
+/// It says no `ws` and no `start`, which are the parser's, and no
+/// `use`, which is read by a parser's own reader.
 pub fn extension(src: &str) -> Result<Extension, Error> {
     let trees = tree::trees_from(src, EXTENSION)?;
-    halves(&trees, At(EXTENSION + src.len() as u32), |is_bytes, name, name_at, tokens, directives, close| {
+    halves(&trees, At { at: EXTENSION + src.len() as u32, source: 0 }, |is_bytes, name, name_at, tokens, directives, uses, close| {
+        if let Some(use_) = uses.first() {
+            return Err(Error::new(use_.at, "an extension says no `use`: it is the parser's"));
+        }
         if let (true, Some(first)) = (is_bytes, tokens.first()) {
             return Err(Error::new(first.at, "a lexer over bytes is not extended: an extension of one is rules alone"));
         }
@@ -123,10 +150,44 @@ pub fn extension(src: &str) -> Result<Extension, Error> {
     })
 }
 
+/// `use name as d;` or `use name as d in mode;`: what a `use` says, the
+/// parser it names resolved by whoever read the description
+/// ([`parser_with`]), included under the alias, in the mode.
+struct Said {
+    name: String,
+    alias: String,
+    mode: Option<String>,
+    /// Where the alias is: the parser is included there, and a refusal
+    /// in it is drawn there.
+    at: At,
+}
+
+/// One `use` statement, its `;` and all.
+fn said_use(statement: &[Tree]) -> Result<Said, Error> {
+    let shape = || Error::new(statement[0].at, "expected `use name as d;` or `use name as d in mode;`");
+    let word = |tree: &Tree| match &tree.kind {
+        Kind::Ident(word) => Some(word.clone()),
+        _ => None,
+    };
+    let (name, alias, mode, at) = match statement {
+        [_, name, as_, alias, _] if word(as_).as_deref() == Some("as") => (word(name), word(alias), None, alias.at),
+        [_, name, as_, alias, in_, mode, _]
+            if word(as_).as_deref() == Some("as") && word(in_).as_deref() == Some("in") && word(mode).is_some() =>
+        {
+            (word(name), word(alias), word(mode), alias.at)
+        }
+        _ => return Err(shape()),
+    };
+    match (name, alias) {
+        (Some(name), Some(alias)) => Ok(Said { name, alias, mode, at }),
+        _ => Err(shape()),
+    }
+}
+
 /// A parser's body by its halves: whether it is over bytes, its name
 /// and where, the statements of the lexer and those of the grammar, the
-/// rules last, and where the body closes.
-fn halves<T>(trees: &[Tree], whole: At, read: impl FnOnce(bool, &str, At, &[Tree], &[Tree], At) -> Result<T, Error>) -> Result<T, Error> {
+/// rules last, its `use`s, and where the body closes.
+fn halves<T>(trees: &[Tree], whole: At, read: impl FnOnce(bool, &str, At, &[Tree], &[Tree], Vec<Said>, At) -> Result<T, Error>) -> Result<T, Error> {
     let shape = || Error::new(whole, "expected `name { … }` or `pub name { … }`");
     let at = trees.iter().position(|tree| matches!(tree.kind, Kind::Group(Delim::Brace, ..)));
     let at = at.filter(|at| *at > 0 && *at + 1 == trees.len()).ok_or_else(shape)?;
@@ -155,7 +216,7 @@ fn halves<T>(trees: &[Tree], whole: At, read: impl FnOnce(bool, &str, At, &[Tree
         return Err(Error::new(stray.at, "this statement has no `;` to end it"));
     }
 
-    let (mut tokens, mut directives, mut rules) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut tokens, mut directives, mut rules, mut uses) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for statement in statements {
         let first = &statement[0];
         let Kind::Ident(kw) = &first.kind else {
@@ -163,6 +224,7 @@ fn halves<T>(trees: &[Tree], whole: At, read: impl FnOnce(bool, &str, At, &[Tree
         };
         match kw.as_str() {
             "mode" if !is_bytes => tokens.extend_from_slice(statement),
+            "use" if !is_bytes => uses.push(said_use(statement)?),
             "terminal" | "tokens" => {
                 return Err(Error::new(first.at, format!("`{kw}` is `grammar!`'s: here a rule names a token by its name or by its text")));
             }
@@ -174,7 +236,7 @@ fn halves<T>(trees: &[Tree], whole: At, read: impl FnOnce(bool, &str, At, &[Tree
         }
     }
     directives.extend(rules);
-    read(is_bytes, name, name_at, &tokens, &directives, *close)
+    read(is_bytes, name, name_at, &tokens, &directives, uses, *close)
 }
 
 /// `pub`, `pub(crate)`, `pub(in path)`, or nothing: passed over.

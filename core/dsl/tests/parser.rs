@@ -35,7 +35,7 @@ fn text_is_a_token_a_terminal_and_a_label() {
     // `"1"`, written in a rule, is taken out of the token that matches it.
     assert!(matches!(&lexer.tokens[3].expr.kind, ExprKind::Diff(terms) if terms[1].kind == ExprKind::Str("1".to_string())));
     // Made tokens first, in the order the rules say them, each once.
-    let names: Vec<(&str, u32)> = lexer.tokens.iter().map(|t| (t.name.as_str(), t.pos.0)).collect();
+    let names: Vec<(&str, u32)> = lexer.tokens.iter().map(|t| (t.name.as_str(), t.pos.at)).collect();
     let (plus, truth, one) = (at(src, r#""+" e"#), at(src, r#""true""#), at(src, r#""1""#));
     let (num, minus) = (at(src, "Num = ['0'"), at(src, "Minus = \"-\""));
     assert_eq!(names, [("Plus", plus), ("True", truth), ("N1", one), ("Num", num), ("Minus", minus)]);
@@ -44,14 +44,14 @@ fn text_is_a_token_a_terminal_and_a_label() {
     let grammar = &halves.grammar;
     let path = grammar.tokens.as_ref().map(|path| path.name.as_str());
     assert_eq!((grammar.name.as_str(), path, grammar.ast.is_some(), grammar.reader.is_some()), ("grammar", Some("token"), true, true));
-    let terminals: Vec<(char, &str, u32)> = grammar.terminals.iter().map(|t| (t.exact, t.token.name.as_str(), t.token.pos.0)).collect();
+    let terminals: Vec<(char, &str, u32)> = grammar.terminals.iter().map(|t| (t.exact, t.token.name.as_str(), t.token.pos.at)).collect();
     assert_eq!(terminals, [('+', "Plus", plus), ('-', "Minus", minus), ('\u{e002}', "True", truth), ('1', "N1", one)]);
     // A token that is text is called by its `label`'s words, or by its text.
     let words = |shown: &[(char, &str)]| shown.iter().map(|(c, w)| (*c, w.to_string())).collect::<Vec<_>>();
     assert_eq!(grammar.labels, words(&[('+', "'+'"), ('-', "a minus"), ('\u{e002}', "'true'"), ('1', "'1'")]));
     assert_eq!(grammar.token_labels, [("Num".to_string(), "a number".to_string())]);
     assert_eq!(halves.spelling, words(&[('+', "'+'"), ('-', "'-'"), ('\u{e002}', "'true'"), ('1', "'1'")]));
-    let (c, r) = (Item::Char, |name: &str| Item::Ref(name.to_string(), At(0)));
+    let (c, r) = (Item::Char, |name: &str| Item::Ref(name.to_string(), At { at: 0, source: 0 }));
     let rows: Vec<&Vec<Item>> = grammar.rules[0].alts.iter().map(|alt| &alt.items).collect();
     assert_eq!(rows, [&vec![r("e"), c('+'), r("e")], &vec![c('-'), r("e")], &vec![c('\u{e002}'), c('+'), c('-'), c('1')], &vec![r("Num")]]);
 
@@ -73,7 +73,7 @@ fn what_a_split_decides() {
     assert!(split(&text::parser(moded).unwrap()).unwrap().grammar.reader.is_none());
 
     let e = taken.grammar.lower().unwrap_err();
-    assert_eq!(e.at.0, at(src, r#""true""#));
+    assert_eq!(e.at.at, at(src, r#""true""#));
     assert!(e.message.starts_with("text in a rule is a parser's"), "{e}");
 }
 

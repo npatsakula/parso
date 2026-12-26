@@ -87,7 +87,7 @@ pub(crate) fn expand(input: &TokenStream2, kind: Kind, again: fn(TokenStream2) -
     // macro's own words, which have no place in the file to point at.
     let message = match refusal(&text, kind) {
         Some(e) => {
-            let (line, col) = line_col(&text, e.at.0 as usize);
+            let (line, col) = line_col(&text, e.at.at as usize);
             let drawn = e.render(&text, &shown, &parso_core::diagnostic::Config::ascii());
             format!("{shown}:{line}:{col}: {}\n{drawn}", e.message)
         }

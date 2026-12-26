@@ -70,7 +70,7 @@ fn token_names(body: TokenStream2, out: &mut Vec<Ident>) {
     }
     let made: Vec<parso_dsl::lexer::Comment> = comments
         .iter()
-        .map(|(_, line)| parso_dsl::lexer::Comment { pos: parso_dsl::At(0), open: "#".to_string(), close: (!line).then(String::new) })
+        .map(|(_, line)| parso_dsl::lexer::Comment { pos: parso_dsl::At { at: 0, source: 0 }, open: "#".to_string(), close: (!line).then(String::new) })
         .collect();
     for (n, (name, _)) in parso_dsl::lexer::Comment::tokens(&made).into_iter().enumerate() {
         let span = comments.get(n).or(comments.first()).map_or(Span::call_site(), |(span, _)| *span);

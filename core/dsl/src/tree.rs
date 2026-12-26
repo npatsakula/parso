@@ -91,11 +91,11 @@ impl Lexer<'_> {
     }
 
     fn pos(&self) -> At {
-        At(self.origin + self.at as u32)
+        At { at: self.origin + self.at as u32, source: 0 }
     }
 
     fn refuse<T>(&self, at: usize, message: &str) -> Result<T, Error> {
-        Err(Error::new(At(self.origin + at as u32), message))
+        Err(Error::new(At { at: self.origin + at as u32, source: 0 }, message))
     }
 
     /// Past blanks and comments; a doc comment is the attribute it stands for.
@@ -135,7 +135,7 @@ impl Lexer<'_> {
                 let text = &rest[..end];
                 let doc = (text.starts_with("/**") && !text.starts_with("/***") && text.len() > 4) || text.starts_with("/*!");
                 if doc {
-                    doc_attr(out, At(self.origin + start as u32), text.starts_with("/*!"), text[3..end - 2].to_string());
+                    doc_attr(out, At { at: self.origin + start as u32, source: 0 }, text.starts_with("/*!"), text[3..end - 2].to_string());
                 }
                 self.at += end;
             } else {

@@ -97,8 +97,8 @@ fn a_grammar_not_lr1_is_refused_where_the_tables_stop() {
 }"#;
     let Err(error) = Handle::build(&text::parser(src).unwrap()) else { panic!("taken") };
     assert_eq!(error.message, "the grammar is not LR(1), and its tree is built by LR(1) tables");
-    assert_eq!(&src[error.at.0 as usize..][..3], "\"a\"");
-    assert_eq!(&src[error.labels[0].0.0 as usize..][..3], "\"b\"");
+    assert_eq!(&src[error.at.at as usize..][..3], "\"a\"");
+    assert_eq!(&src[error.labels[0].0.at as usize..][..3], "\"b\"");
     let notes = error.notes.join("\n");
     assert!(notes.contains("after `'c'`, with 'x' next") && notes.contains("a handle parses by LR(1) tables only"), "{notes}");
 }
@@ -117,9 +117,9 @@ fn a_refusal_is_drawn_over_the_description() {
 }"#;
     let Err(error) = Handle::build(&text::parser(src).unwrap()) else { panic!("taken") };
     assert_eq!(error.message, "the grammar is ambiguous: `'not' Id 'and' Id` parses to two or more trees");
-    assert_eq!(&src[error.at.0 as usize..][..5], "\"and\"");
+    assert_eq!(&src[error.at.at as usize..][..5], "\"and\"");
     assert_eq!(error.labels.len(), 1);
-    assert_eq!(&src[error.labels[0].0.0 as usize..][..5], "\"not\"");
+    assert_eq!(&src[error.labels[0].0.at as usize..][..5], "\"not\"");
     let shown = error.render(src, "logic.parso", &parso_core::diagnostic::Config::ascii());
     let expected = [
         "Error[parso::refused]: the grammar is ambiguous: `'not' Id 'and' Id` parses to two or more trees",
@@ -295,7 +295,7 @@ fn an_extension_is_refused() {
     let refused = |more: &str| {
         let Err(refused) = base.extend(more) else { panic!("taken: {more}") };
         assert_eq!(refused.side, Side::Extension, "{refused}");
-        let at = refused.error.at.0 as usize;
+        let at = refused.error.at.at as usize;
         (more[at..more.len().min(at + 6)].to_string(), refused.error.to_string())
     };
     let cases = [

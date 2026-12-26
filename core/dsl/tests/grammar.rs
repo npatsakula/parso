@@ -13,7 +13,7 @@ fn lowered(src: &str) -> Lowered {
 /// What a grammar is refused for, and the text from where it says so.
 fn said(src: &str) -> (&str, String) {
     let e = text::grammar(src).and_then(|g| g.lower()).unwrap_err();
-    (&src[e.at.0 as usize..], e.message)
+    (&src[e.at.at as usize..], e.message)
 }
 
 /// The rows of a nonterminal, each as its label and its symbols.
@@ -122,12 +122,12 @@ fn an_ambiguous_grammar_is_refused_with_its_witness() {
     let built = lowered.built().unwrap();
     let refusal = lowered.refusal(&built, &built.certify(&"e"), &[]).unwrap();
     // At the production, which stands where its label does.
-    assert!(src[refusal.at.0 as usize..].starts_with("\"add\""));
+    assert!(src[refusal.at.at as usize..].starts_with("\"add\""));
     // A refusal's place is compared: the same words elsewhere are another.
-    assert_ne!(parso_dsl::Error::new(parso_dsl::Pos(7), "x"), parso_dsl::Error::new(parso_dsl::Pos(8), "x"));
+    assert_ne!(parso_dsl::Error::new(parso_dsl::Pos { at: 7, source: 0 }, "x"), parso_dsl::Error::new(parso_dsl::Pos { at: 8, source: 0 }, "x"));
     // A description's are not: two parts alike but for where they stand
     // are equal.
-    let alt = |at| Alt { items: Vec::new(), label: "one".to_string(), pos: At(at) };
+    let alt = |at| Alt { items: Vec::new(), label: "one".to_string(), pos: At { at, source: 0 } };
     assert_eq!(alt(1), alt(2));
     assert_eq!(refusal.message, "the grammar is ambiguous: `Id '+' Id '+' Id` parses to two or more trees");
     assert_eq!(refusal.label, "a production of a tree of it: `e → e '+' e` (\"add\")");

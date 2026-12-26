@@ -12,7 +12,7 @@ fn read(src: &str) -> Lexer {
 /// where it says so.
 fn said(src: &str) -> (String, String) {
     let e = text::lexer(src).and_then(|lexer| lexer.lower()).and_then(|lowered| lowered.build().map(|_| ())).unwrap_err();
-    (src[e.at.0 as usize..].to_string(), e.message)
+    (src[e.at.at as usize..].to_string(), e.message)
 }
 
 /// Two descriptions that say the same are equal wherever they say it.
@@ -29,7 +29,7 @@ fn a_position_is_no_part_of_what_is_said() {
 fn a_name_is_what_it_was_given() {
     let src = "T { ws = [' ']; let word = ['a'..='z']+; Id = word; }";
     let lowered = read(src).lower().unwrap();
-    assert!(src[lowered.modes[0].tokens[0].expr.pos.0 as usize..].starts_with("word; }"));
+    assert!(src[lowered.modes[0].tokens[0].expr.pos.at as usize..].starts_with("word; }"));
     assert_eq!(lowered, read("T { ws = [' ']; Id = ['a'..='z']+; }").lower().unwrap());
     let Built::Plain(plain) = lowered.build().unwrap() else { panic!("a lexer of no modes") };
     assert_eq!(plain.ws_chars, vec![' ']);

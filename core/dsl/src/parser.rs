@@ -9,8 +9,9 @@
 use crate::bytes::{Action, Bytes};
 use crate::grammar::{Alt, Choice, Grammar, Item, Named, Terminal};
 use crate::lexer::{Comment, Expr, ExprKind, Let, Mode, Then, Token};
-use crate::{Error, At};
+use crate::{Error, At, Pos};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// The tokens of a parser: a lexer over text or over bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,13 +20,54 @@ pub enum Tokens {
     Bytes(crate::bytes::Lexer),
 }
 
+/// A parser a description included by a `use`, as the whole reports
+/// what is refused in it: its rules and tokens are a sub-language of
+/// the includer's, and their places are of its own text, which a
+/// refusal is drawn over the includer's at the `use` that included it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Use {
+    /// The alias the rules and tokens are under: `d`, its rule `stamp`
+    /// `d_stamp`, its token `Num` `DNum`.
+    pub alias: String,
+    /// The mode its tokens join, where the `use` named one:
+    /// `use date as d in tpl;`.
+    pub mode: Option<String>,
+    /// Where the `use` is: a refusal in the parser is drawn there.
+    pub at: At,
+    /// The text the parser was read from, a refusal in it quoting its
+    /// line: `None` where it was made a value and not read.
+    pub text: Option<Arc<str>>,
+}
+
 /// A parser as it is written. The grammar's rules may say text,
 /// [`Item::Text`], and name no `tokens` and no `terminal`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Its [`uses`](Parser::uses) are the parsers its `use`s included, kept
+/// as they were read for nothing but what a refusal in one is said by:
+/// the union itself is the rules and tokens, under their prefixes.
+#[derive(Clone, Debug)]
 pub struct Parser {
     pub tokens: Tokens,
     pub grammar: Grammar,
+    /// Each `use` in the order it stood, the parser it included and its
+    /// text: a place of the description is its own where its source is
+    /// 0, and of the `i`th of these where it is `i`.
+    pub uses: Vec<Use>,
+    /// The text it was read from, `None` where it was made a value: the
+    /// text its own places are of, which a parser including it quotes.
+    pub text: Option<Arc<str>>,
 }
+
+/// Equal by what it says, its tokens and its grammar: its `uses` and
+/// its text are where it was said, as a part's [`At`] is, and no two
+/// descriptions are unequal for them.
+impl PartialEq for Parser {
+    fn eq(&self, other: &Parser) -> bool {
+        self.tokens == other.tokens && self.grammar == other.grammar
+    }
+}
+
+impl Eq for Parser {}
 
 /// Statements to add to a parser: what a parser says, but for `ws` and
 /// `start`, which are the parser's own.
@@ -122,7 +164,350 @@ impl Parser {
             }
             own.alts.extend(rule.alts.iter().cloned());
         }
-        Ok(Parser { tokens, grammar })
+        Ok(Parser { tokens, grammar, uses: self.uses.clone(), text: self.text.clone() })
+    }
+
+    /// `error` over this parser's own text: a place of a parser it
+    /// included is at the `use` that included it, and each `use` the
+    /// place's source names adds a note of its line there, so that
+    /// whose text the place is of is not lost by the error's being
+    /// drawn over this parser's.
+    pub(crate) fn placed(&self, error: Error) -> Error {
+        placed(&self.uses, error)
+    }
+}
+
+/// The error with every place of the parsers `uses` included moved to
+/// the `use` that included it, each with a note of its line there: an
+/// error over the includer's own text.
+fn placed(uses: &[Use], mut error: Error) -> Error {
+    let mut notes = std::mem::take(&mut error.notes);
+    let mut place = |pos: Pos| {
+        let mut at = pos;
+        while at.source != 0 {
+            let Some(use_) = uses.get(at.source as usize - 1) else { break };
+            let mut note = format!("in `{}`", use_.alias);
+            if let Some(text) = &use_.text {
+                note.push_str(": `");
+                note.push_str(line(text, at.at));
+                note.push('`');
+            }
+            notes.push(note);
+            at = use_.at.into();
+        }
+        at
+    };
+    error.at = place(error.at);
+    error.labels.iter_mut().for_each(|(pos, _)| *pos = place(*pos));
+    error.notes = notes;
+    error
+}
+
+/// The line `at` is of `text`, trimmed: what a note of a place inside a
+/// parser another included quotes.
+fn line(text: &str, at: u32) -> &str {
+    let mut end = (at as usize).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let start = text[..end].rfind('\n').map_or(0, |at| at + 1);
+    let end = text[start..].find('\n').map_or(text.len(), |at| start + at);
+    text[start..end].trim()
+}
+
+/// An included parser's names as they are in the parser that includes
+/// it, and its places.
+struct Included<'a> {
+    prefix: &'a str,
+    /// The source id its parts take: one past the last of the parser
+    /// including, the parser included itself, and its own `use`s the
+    /// ids after that.
+    source: u32,
+    /// The included tokens by their own names: `Num` is `DNum` under
+    /// `d`, or the including parser's token of the same text.
+    tokens: HashMap<&'a str, String>,
+    /// The mode its top level joins: `main`, or the mode named.
+    main: &'a str,
+}
+
+impl Included<'_> {
+    /// A place of the parser included, which the whole reports at the
+    /// `use`: its byte as it was there, in the source of the parser.
+    fn place(&self, pos: At) -> At {
+        At { at: pos.at, source: self.source + pos.source }
+    }
+
+    /// A rule, a tier, a `let` or a mode: `stamp` is `d_stamp`.
+    fn lower(&self, name: &str) -> String {
+        format!("{}_{name}", self.prefix)
+    }
+
+    fn name(&self, name: &str) -> String {
+        self.tokens.get(name).cloned().unwrap_or_else(|| self.lower(name))
+    }
+
+    fn named(&self, named: &Named) -> Named {
+        Named { name: self.name(&named.name), pos: self.place(named.pos) }
+    }
+
+    fn mode(&self, mode: &str, pos: At) -> (String, At) {
+        (if mode == "main" { self.main.to_string() } else { self.lower(mode) }, self.place(pos))
+    }
+
+    fn expr(&self, expr: &Expr) -> Expr {
+        let all = |parts: &[Expr]| parts.iter().map(|part| self.expr(part)).collect();
+        let one = |inner: &Expr| Box::new(self.expr(inner));
+        let kind = match &expr.kind {
+            ExprKind::Named(name) => ExprKind::Named(self.lower(name)),
+            ExprKind::Concat(parts) => ExprKind::Concat(all(parts)),
+            ExprKind::Alt(parts) => ExprKind::Alt(all(parts)),
+            ExprKind::Diff(parts) => ExprKind::Diff(all(parts)),
+            ExprKind::Star(inner) => ExprKind::Star(one(inner)),
+            ExprKind::Plus(inner) => ExprKind::Plus(one(inner)),
+            ExprKind::Opt(inner) => ExprKind::Opt(one(inner)),
+            leaf => leaf.clone(),
+        };
+        Expr { pos: self.place(expr.pos), kind }
+    }
+
+    fn token(&self, token: &Token) -> Token {
+        let then = match &token.then {
+            Then::Push(mode, pos) => {
+                let (mode, pos) = self.mode(mode, *pos);
+                Then::Push(mode, pos)
+            }
+            Then::Goto(mode, pos) => {
+                let (mode, pos) = self.mode(mode, *pos);
+                Then::Goto(mode, pos)
+            }
+            then => then.clone(),
+        };
+        Token { name: self.name(&token.name), pos: self.place(token.pos), expr: self.expr(&token.expr), then }
+    }
+
+    fn items(&self, items: &[Item]) -> Vec<Item> {
+        items
+            .iter()
+            .map(|item| match item {
+                Item::Ref(name, pos) => Item::Ref(self.name(name), self.place(*pos)),
+                Item::Text(text, pos) => Item::Text(text.clone(), self.place(*pos)),
+                Item::Opt(inner) => Item::Opt(self.items(inner)),
+                Item::Rep { items, plus } => Item::Rep { items: self.items(items), plus: *plus },
+                Item::Group(alts) => Item::Group(
+                    alts.iter()
+                        .map(|alt| Choice { items: self.items(&alt.items), label: alt.label.as_ref().map(|l| Named { name: l.name.clone(), pos: self.place(l.pos) }) })
+                        .collect(),
+                ),
+                Item::Named(field, inner) => {
+                    let mut inner = self.items(std::slice::from_ref(&**inner));
+                    Item::Named(Named { name: field.name.clone(), pos: self.place(field.pos) }, Box::new(inner.pop().expect("one item is one")))
+                }
+                Item::Sep { item, sep, plus, trailing } => Item::Sep { item: self.items(item), sep: self.items(sep), plus: *plus, trailing: *trailing },
+                Item::Char(_) | Item::Tier(_) => item.clone(),
+            })
+            .collect()
+    }
+
+    fn alts(&self, alts: &[Alt]) -> Vec<Alt> {
+        alts.iter().map(|alt| Alt { items: self.items(&alt.items), label: alt.label.clone(), pos: self.place(alt.pos) }).collect()
+    }
+}
+
+/// Every name and every text the items say, sugar looked into.
+fn said<'a>(items: &'a [Item], names: &mut Vec<&'a str>, texts: &mut Vec<&'a str>) {
+    for item in items {
+        match item {
+            Item::Ref(name, _) => names.push(name),
+            Item::Text(text, _) => texts.push(text),
+            Item::Opt(inner) | Item::Rep { items: inner, .. } => said(inner, names, texts),
+            Item::Group(alts) => alts.iter().for_each(|alt| said(&alt.items, names, texts)),
+            Item::Named(_, inner) => said(std::slice::from_ref(&**inner), names, texts),
+            Item::Sep { item, sep, .. } => {
+                said(item, names, texts);
+                said(sep, names, texts);
+            }
+            Item::Char(_) | Item::Tier(_) => {}
+        }
+    }
+}
+
+fn said_by<'a>(rule: &'a crate::grammar::Rule, names: &mut Vec<&'a str>, texts: &mut Vec<&'a str>) {
+    for alt in rule.tiers.iter().flat_map(|tier| &tier.alts).chain(&rule.alts) {
+        said(&alt.items, names, texts);
+    }
+}
+
+impl Parser {
+    /// The parser with the rules of `inner` that its own rules name, a
+    /// sub-language, and the tokens those say: `stamp` of `inner`
+    /// included under `d` is the rule `d_stamp`, its token `Num` is
+    /// `DNum`, a `let`, a tier or a mode `d_<name>`. A rule of `inner`
+    /// no rule here reaches is left out, and so is a token only such a
+    /// rule says; what `inner` ignores is ignored here.
+    ///
+    /// `inner`'s `ws`, `start`, `nesting` and what it asks a macro to
+    /// emit are its own and are not included: its tokens join `mode`
+    /// of this parser (`None`: the top level) and are parted by what
+    /// that mode skips, which must be what parted them there. A token
+    /// of `inner` that is one text this parser has a token of, at the
+    /// top level, is that token; text a rule of either writes is one
+    /// token, as [`split`] makes it.
+    ///
+    /// The whole is checked as any parser is, by what is made of it:
+    /// nothing is refused here but a name said twice. `inner`'s parts
+    /// keep their places, in its own source ([`Parser::uses`]), which
+    /// a refusal is drawn over this parser's at `at`, with a note of
+    /// its line there.
+    pub fn include(&self, prefix: &str, at: At, inner: &Parser, mode: Option<&str>) -> Result<Parser, Error> {
+        let (Tokens::Text(own), Tokens::Text(lexer)) = (&self.tokens, &inner.tokens) else {
+            return Err(Error::new(at, "a parser over bytes is not included, and includes none"));
+        };
+        if lexer.keywords && !own.keywords {
+            return Err(Error::new(at, format!("`{prefix}` says `keywords;`, which is of a whole lexer: say `keywords;` here too")));
+        }
+        // What skips between the tokens where these join, which must be
+        // what parted them there: `inner`'s own `ws` is not included.
+        let skips = match mode {
+            None => Some(&own.ws),
+            Some(named) => own.modes.iter().find(|own| own.name == named).and_then(|own| own.ws.as_ref()),
+        };
+        if skips != Some(&lexer.ws) {
+            return Err(Error::new(
+                at,
+                format!("`{prefix}` skips other whitespace than this parser: enter it by a mode, `use … as {prefix} in mode;`"),
+            ));
+        }
+        let camel: String = prefix.split('_').filter(|p| !p.is_empty()).map(|p| p[..1].to_ascii_uppercase() + &p[1..]).collect();
+        // The source of the parser included: one past this parser's
+        // own `use`s, its own sources the ones after it.
+        let source = (self.uses.len() + 1) as u32;
+
+        // The rules of `inner` the rules here reach, and what they say.
+        let rules = &inner.grammar.rules;
+        let by_name: HashMap<&str, usize> = rules
+            .iter()
+            .enumerate()
+            .flat_map(|(i, rule)| {
+                let tiers = rule.tiers.iter().filter_map(|tier| tier.name.as_ref()).map(move |name| (name.name.as_str(), i));
+                tiers.chain([(rule.name.as_str(), i)])
+            })
+            .collect();
+        let lead = format!("{prefix}_");
+        let (mut names, mut texts) = (Vec::new(), Vec::new());
+        self.grammar.rules.iter().for_each(|rule| said_by(rule, &mut names, &mut texts));
+        let mut reached = vec![false; rules.len()];
+        let mut todo: Vec<usize> = names.iter().filter_map(|name| by_name.get(name.strip_prefix(&lead)?).copied()).collect();
+        if todo.is_empty() {
+            return Err(Error::new(at, format!("no rule here names a rule of `{prefix}`: one is said as `{lead}<rule>`")));
+        }
+        let (mut names, mut texts) = (Vec::new(), Vec::new());
+        while let Some(rule) = todo.pop() {
+            if std::mem::replace(&mut reached[rule], true) {
+                continue;
+            }
+            let from = names.len();
+            said_by(&rules[rule], &mut names, &mut texts);
+            todo.extend(names[from..].iter().filter_map(|name| by_name.get(name).copied()));
+        }
+        let said: HashSet<&str> = names.into_iter().chain(inner.grammar.ignores.iter().map(|token| token.name.as_str())).collect();
+
+        // The tokens: those the reached rules say, what is ignored, and
+        // what enters a mode; every mode, where there is one.
+        let kept: Vec<&Token> = lexer.tokens.iter().filter(|token| said.contains(token.name.as_str()) || token.then != Then::Stay).collect();
+        let mut cx = Included { prefix, source, tokens: HashMap::new(), main: mode.unwrap_or("main") };
+        let mut shared: HashSet<&str> = HashSet::new();
+        for token in kept.iter().copied().chain(lexer.modes.iter().flat_map(|mode| &mode.tokens)) {
+            let one_text = matches!(token.expr.kind, ExprKind::Sym(_) | ExprKind::Str(_)) && token.then == Then::Stay;
+            // One text is one token: this parser's, where it has it.
+            let same = own.tokens.iter().find(|has| mode.is_none() && one_text && has.then == Then::Stay && has.expr.kind == token.expr.kind);
+            if same.is_some() {
+                shared.insert(&token.name);
+            }
+            cx.tokens.insert(&token.name, same.map_or_else(|| format!("{camel}{}", token.name), |same| same.name.clone()));
+        }
+        let mut tokens: Vec<Token> = kept.iter().filter(|token| !shared.contains(token.name.as_str())).map(|token| cx.token(token)).collect();
+        // In a mode, text a rule writes is a token of the mode: `split`
+        // makes a token for text at the top level alone.
+        if mode.is_some() {
+            let declared: HashSet<String> = lexer.tokens.iter().filter_map(|token| match &token.expr.kind {
+                ExprKind::Sym(c) => Some(c.to_string()),
+                ExprKind::Str(s) | ExprKind::Fold(s) => Some(s.clone()),
+                _ => None,
+            }).collect();
+            let mut made: HashSet<&str> = HashSet::new();
+            for text in texts {
+                if !declared.contains(text) && made.insert(text) {
+                    let name: String = text.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase().to_string() } else { punct_name(c) }).collect();
+                    let pos = cx.place(lexer.pos);
+                    tokens.push(Token { name: format!("{camel}{name}"), pos, expr: Expr { pos, kind: ExprKind::Str(text.to_string()) }, then: Then::Stay });
+                }
+            }
+        }
+        let mut modes: Vec<Mode> = lexer
+            .modes
+            .iter()
+            .map(|mode| Mode {
+                name: cx.lower(&mode.name),
+                pos: cx.place(mode.pos),
+                ws: mode.ws.as_ref().map(|ws| cx.expr(ws)),
+                tokens: mode.tokens.iter().map(|token| cx.token(token)).collect(),
+            })
+            .collect();
+        if let Some(mode) = mode {
+            modes.insert(0, Mode { name: mode.to_string(), pos: at, ws: None, tokens: std::mem::take(&mut tokens) });
+        }
+        let lets = lexer.lets.iter().map(|named| Let { name: cx.lower(&named.name), pos: cx.place(named.pos), expr: cx.expr(&named.expr) }).collect();
+        let comments = lexer.comments.iter().map(|comment| Comment { pos: cx.place(comment.pos), ..comment.clone() }).collect();
+
+        let mut grammar = Grammar {
+            name: prefix.to_string(),
+            pos: at,
+            tokens: None,
+            start: None,
+            labels: inner.grammar.labels.clone(),
+            token_labels: Vec::new(),
+            terminals: Vec::new(),
+            ignores: inner.grammar.ignores.iter().map(|token| cx.named(token)).collect(),
+            nesting: None,
+            rules: Vec::new(),
+            skips: Vec::new(),
+            chooses: Vec::new(),
+            tables: false,
+            ast: None,
+            ast_spans: false,
+            steps: None,
+            reader: None,
+        };
+        for (token, words) in &inner.grammar.token_labels {
+            // A rule's words, or a token's: this parser's own of a token it shares.
+            if !shared.contains(token.as_str()) && (cx.tokens.contains_key(token.as_str()) || by_name.get(token.as_str()).is_some_and(|rule| reached[*rule])) {
+                grammar.token_labels.push((cx.name(token), words.clone()));
+            }
+        }
+        for rule in rules.iter().enumerate().filter(|(i, _)| reached[*i]).map(|(_, rule)| rule) {
+            let name = cx.lower(&rule.name);
+            if self.grammar.rules.iter().any(|has| has.name == name) {
+                return Err(Error::new(at, format!("`{name}` is a rule of the parser already, and the name `{}` of `{prefix}` has under it", rule.name)));
+            }
+            let tiers = rule.tiers.iter().map(|tier| crate::grammar::Tier { assoc: tier.assoc, name: tier.name.as_ref().map(|name| cx.named(name)), alts: cx.alts(&tier.alts) });
+            grammar.rules.push(crate::grammar::Rule { name, pos: cx.place(rule.pos), tiers: tiers.collect(), alts: cx.alts(&rule.alts) });
+        }
+        // The `use`s of the whole: this parser's own, this one, and the
+        // parser included's, their places in its source.
+        let mut uses = self.uses.clone();
+        uses.push(Use { alias: prefix.to_string(), mode: mode.map(str::to_string), at, text: inner.text.clone() });
+        for mut use_ in inner.uses.iter().cloned() {
+            use_.at = At { at: use_.at.at, source: source + use_.at.source };
+            uses.push(use_);
+        }
+        let whole = self.extended(&Extension { pos: at, lets, tokens, modes, keywords: false, comments, grammar });
+        match whole {
+            Ok(mut whole) => {
+                whole.uses = uses;
+                Ok(whole)
+            }
+            Err(error) => Err(placed(&uses, error)),
+        }
     }
 }
 

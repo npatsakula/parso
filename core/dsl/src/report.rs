@@ -260,14 +260,18 @@ pub fn grammar(grammar: &Grammar, spelling: &[(char, String)]) -> Result<Grammar
     Ok(GrammarReport { name: lowered.name.clone(), nonterminals, productions: lowered.rows.len(), tables, undecided, certificate })
 }
 
-/// What a parser costs, its lexer and its grammar.
+/// What a parser costs, its lexer and its grammar. A refusal at a place
+/// of a parser a `use` included is at the `use`, with a note of its
+/// line there, as [`Handle::build`](crate::handle::Handle::build) says
+/// it.
 pub fn parser(parser: &Parser) -> Result<Report, Error> {
-    let halves = split(parser)?;
+    let placed = |error: Error| parser.placed(error);
+    let halves = split(parser).map_err(placed)?;
     let tokens = match &halves.tokens {
-        Tokens::Text(tokens) => TokensReport::Text(lexer(tokens)?),
-        Tokens::Bytes(tokens) => TokensReport::Bytes(self::bytes(tokens)?),
+        Tokens::Text(tokens) => TokensReport::Text(lexer(tokens).map_err(placed)?),
+        Tokens::Bytes(tokens) => TokensReport::Bytes(self::bytes(tokens).map_err(placed)?),
     };
-    Ok(Report { tokens, grammar: grammar(&halves.grammar, &halves.spelling)? })
+    Ok(Report { tokens, grammar: grammar(&halves.grammar, &halves.spelling).map_err(placed)? })
 }
 
 impl fmt::Display for LexerReport {

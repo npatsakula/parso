@@ -31,18 +31,31 @@ pub mod text;
 #[doc(hidden)]
 pub mod tree;
 
-/// Where in its source something stands. What the number means is its
-/// maker's: a byte of the text for a description loaded from text, the
-/// place of a span in a table for one a macro read. Two are equal where
-/// they are one place.
+/// Where in its source something stands: a byte of it, and which
+/// source the byte is of. What the byte means is its maker's: a byte of
+/// the text for a description loaded from text, the place of a span in
+/// a table for one a macro read. The source is the description's own
+/// where it is 0, and the parser its `i`th `use` included where it is
+/// `i`: what an included parser is refused for is known to be its and
+/// not the includer's, as [`text::EXTENSION`] knows an extension's of
+/// the parser extended. Two are equal where they are one place.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Pos(pub u32);
+pub struct Pos {
+    /// The byte, as the source's maker counts them.
+    pub at: u32,
+    /// Which source: 0 the description's own, `i` the parser its `i`th
+    /// `use` included.
+    pub source: u32,
+}
 
 /// A [`Pos`] held by a part of a description, which is compared by what
 /// it says and not by where it was said: any two are equal, so that two
 /// descriptions alike but for their places are equal.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct At(pub u32);
+pub struct At {
+    pub at: u32,
+    pub source: u32,
+}
 
 impl PartialEq for At {
     fn eq(&self, _: &At) -> bool {
@@ -54,7 +67,7 @@ impl Eq for At {}
 
 impl From<At> for Pos {
     fn from(at: At) -> Pos {
-        Pos(at.0)
+        Pos { at: at.at, source: at.source }
     }
 }
 
@@ -121,7 +134,7 @@ impl Shown<'_> {
     /// The bytes of what stands at `at`: a string literal to its closing
     /// quote, a name, or else one character.
     fn span(&self, at: Pos) -> std::ops::Range<usize> {
-        let mut start = (at.0 as usize).min(self.src.len());
+        let mut start = (at.at as usize).min(self.src.len());
         while !self.src.is_char_boundary(start) {
             start -= 1;
         }

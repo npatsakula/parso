@@ -163,11 +163,11 @@ struct Spans {
 impl Spans {
     fn at(&mut self, span: Span) -> At {
         self.spans.push(span);
-        At(self.spans.len() as u32 - 1)
+        At { at: self.spans.len() as u32 - 1, source: 0 }
     }
 
     fn span(&self, pos: impl Into<parso_dsl::Pos>) -> Span {
-        self.spans[pos.into().0 as usize]
+        self.spans[pos.into().at as usize]
     }
 
     /// A refusal as plain lines, `note: …` and `help: …` after its
@@ -1770,7 +1770,7 @@ fn parser_tokens(input: TokenStream2) -> TokenStream2 {
     let head = stub::head(input.clone());
     let bytes = bytes::is_byte_lexer(&input);
     let mut spans = Spans::default();
-    let read = spans.read(input, parso_dsl::text::parser_in).and_then(|written| {
+    let read = spans.read(input, |trees, end| parso_dsl::text::parser_in(trees, end, &|_| None)).and_then(|written| {
         let split = parso_dsl::parser::split(&written).map_err(|e| spans.error(&e))?;
         Ok((written, split))
     });
@@ -2915,7 +2915,7 @@ mod expansion_digests {
             "lexer" if bytes::is_byte_lexer(&input) => Described::Bytes(bytes::ByteSource::read(input)?.model),
             "lexer" => Described::Lexer(LexerSource::read(input)?.model),
             "grammar" => Described::Grammar(spans.read(input, parso_dsl::text::grammar_in)?),
-            _ => Described::Parser(spans.read(input, parso_dsl::text::parser_in)?),
+            _ => Described::Parser(spans.read(input, |trees, end| parso_dsl::text::parser_in(trees, end, &|_| None))?),
         })
     }
 
@@ -3149,7 +3149,7 @@ End    ::= "\""
             // A grammar beside its lexer is shown with it, as a parser is.
             match (described(&name, input), lexer) {
                 (Described::Parser(parser), _) => parso_dsl::ebnf::parser(&parser),
-                (Described::Grammar(grammar), Some(Described::Lexer(lexer))) => parso_dsl::ebnf::parser(&Parser { tokens: Tokens::Text(lexer), grammar }),
+                (Described::Grammar(grammar), Some(Described::Lexer(lexer))) => parso_dsl::ebnf::parser(&Parser { tokens: Tokens::Text(lexer), grammar, uses: Vec::new(), text: None }),
                 (Described::Grammar(grammar), _) => parso_dsl::ebnf::grammar(&grammar),
                 _ => unreachable!("a grammar or a parser"),
             }

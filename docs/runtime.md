@@ -159,6 +159,37 @@ the fault is in the extension's text, with positions relative to it.
 Removing something is an edit of the description (`Parser`'s fields are
 public), not an extension.
 
+## Including
+
+```rust
+let date = text::parser(r#"date { … }"#)?;
+let whole = text::parser_with(r#"conf {
+    use date as d;
+    ws  = [' '];
+    Key = ['a'..='z']+;
+    start entry;
+    rule entry { key:Key "=" on:d_date }
+}"#, &|name| (name == "date").then(|| date.clone()))?;
+let handle = Handle::build(&whole)?;
+```
+
+A `use` names a parser the reader resolves, and includes it under its
+alias: the rule `date` of `d` is `d_date`, its token `Year` is `DYear`,
+a `let`, a tier or a mode `d_<name>`. What no rule of this parser
+reaches is left out, and what the parser included ignores is ignored
+here too; the whole is checked as one parser — the union's lexer and
+grammar are built and proved like any parser's, so a token that
+overlaps one of this parser's, or a grammar made ambiguous by the
+rules, is refused as this parser's own would be. A refusal inside the
+parser included is drawn at the `use`, with a note of the line there
+in it: `note: in `d`: `Year = digit digit digit digit;``. `d`'s `ws`,
+`start` and `nesting` are its own and are not included; its tokens are
+parted by this parser's whitespace, which must be what parted them
+there — where it is not, enter the language by a mode instead:
+`use date as d in mode;` joins its tokens to that mode, the mode's
+`ws` its own. `text::parser` refuses a `use`, having no reader to give
+one: `Parser::include` is the same without the text.
+
 ## Back ends and cost
 
 A handle lexes by the lexer's IR (`parso_core::ir::LexIr`) and walks the
