@@ -3,7 +3,7 @@
 //! hide it because their subtrees stay tiny. Counting payload clones
 //! pins this without a timing test.
 
-use parso::cfg::{Ast, Grammar, Sym, Tok};
+use parso_core::cfg::{Ast, Grammar, Sym, Tok};
 use std::cell::Cell;
 
 thread_local! {

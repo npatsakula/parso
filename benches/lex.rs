@@ -14,7 +14,7 @@ use criterion::criterion_main;
 use criterion::Criterion;
 use criterion::Throughput;
 use parso::lex::Lexer;
-use parso::re::Re;
+use parso_core::re::Re;
 
 fn sym(c: char) -> Re<char> {
     Re::sym(c)

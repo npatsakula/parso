@@ -3,7 +3,7 @@
 
 #![cfg(feature = "macros")]
 
-use parso::cfg::{Ast, Grammar, Sym, Tok};
+use parso_core::cfg::{Ast, Grammar, Sym, Tok};
 use parso::lr::ExpectedTerm;
 
 parso::lexer! {
@@ -138,7 +138,7 @@ fn parses_and_prints_like_the_twin() {
     // Theorem 5 on a real grammar: LR(1) ⟹ NU(item_1).
     assert_eq!(
         calc::grammar().noncanonically_unambiguous(&calc::START, 1),
-        parso::nu::NuVerdict::Proven
+        parso_core::nu::NuVerdict::Proven
     );
     for text in ["a + b * c", "a", "( a + b ) * c", "1 + ( 2 * x ) + y"] {
         let toks = tokens(text);

@@ -8,7 +8,7 @@
 //! chaining both directions, which the second test does explicitly.)
 
 use parso::lex::Lexer;
-use parso::re::Re;
+use parso_core::re::Re;
 use proptest::collection;
 use proptest::prelude::*;
 
@@ -139,8 +139,8 @@ proptest! {
 /// keyword subtraction, shared first bytes) far more than random
 /// regexes do: fixed grammars × random soup.
 fn realistic_prop_body(
-    regexes: Vec<parso::re::Re<char>>,
-    ws: parso::re::Re<char>,
+    regexes: Vec<parso_core::re::Re<char>>,
+    ws: parso_core::re::Re<char>,
     input: &[char],
 ) -> Result<(), proptest::test_runner::TestCaseError> {
     let byte = parso::lex::Lexer::new(' ', ws, regexes).unwrap();
@@ -165,7 +165,7 @@ proptest! {
                 Just('='), Just(';'), Just(' '), Just('λ'),
             ], 0..40)
     ) {
-        use parso::re::Re;
+        use parso_core::re::Re;
         let s = |k: &str| Re::string(k.chars());
         let letters = Re::set('a'..='z');
         let mk_ident = |kws: &[&str]| {

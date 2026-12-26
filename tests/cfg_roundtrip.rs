@@ -8,7 +8,7 @@
 //! exercised in both directions: random token streams, and random
 //! well-typed ASTs.
 
-use parso::cfg::{Ast, Grammar, Sym, Tok};
+use parso_core::cfg::{Ast, Grammar, Sym, Tok};
 use proptest::collection;
 use proptest::prelude::*;
 

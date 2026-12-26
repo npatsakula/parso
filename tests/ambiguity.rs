@@ -2,9 +2,9 @@
 //! agree with: the parser (a proof means no sentence has two trees) and
 //! the theorems relating it to LR(1) and to its own lookahead.
 
-use parso::cfg::{Ambiguity, Grammar, Sym};
+use parso_core::cfg::{Ambiguity, Grammar, Sym};
 use parso::lr::Lr;
-use parso::nu::NuVerdict;
+use parso_core::nu::NuVerdict;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 

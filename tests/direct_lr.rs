@@ -11,7 +11,7 @@
 
 #![cfg(feature = "macros")]
 
-use parso::cfg::{Ast, Grammar, Sym, Tok};
+use parso_core::cfg::{Ast, Grammar, Sym, Tok};
 use parso::lr::{ExpectedTerm, Lr, ParseError};
 use parso::tape::{Reduction, RuleShape, RuleSym, Tree};
 use proptest::prelude::*;
@@ -209,8 +209,8 @@ macro_rules! differential {
                 let kinds_of = |t: &ExpectedTerm<char, &'static str>| -> Option<u8> {
                     let term = match t {
                         ExpectedTerm::Eof => return None,
-                        ExpectedTerm::Exact(c) => parso::compat::Term::Exact(*c),
-                        ExpectedTerm::Payload(p) => parso::compat::Term::Payload(*p),
+                        ExpectedTerm::Exact(c) => parso_core::compat::Term::Exact(*c),
+                        ExpectedTerm::Payload(p) => parso_core::compat::Term::Payload(*p),
                     };
                     let i = $m::TERMINALS.iter().position(|x| *x == term)?;
                     Some($m::TERMINAL_KINDS[i])
@@ -218,8 +218,8 @@ macro_rules! differential {
                 let to_tok = |i: usize, k: u8| -> Tok<char, (u32, &'static str)> {
                     let i2 = $m::TERMINAL_KINDS.iter().position(|x| *x == k);
                     match i2.map(|i2| &$m::TERMINALS[i2]) {
-                        Some(parso::compat::Term::Exact(c)) => Tok::Exact(*c),
-                        Some(parso::compat::Term::Payload(p)) => Tok::Payload((i as u32, *p)),
+                        Some(parso_core::compat::Term::Exact(c)) => Tok::Exact(*c),
+                        Some(parso_core::compat::Term::Payload(p)) => Tok::Payload((i as u32, *p)),
                         None => Tok::Payload((i as u32, "unused")),
                     }
                 };

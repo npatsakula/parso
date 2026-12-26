@@ -57,7 +57,13 @@ walk failures. Land in layers, each green:
 A format crate `parso-<format>` depends on **`parso-core` and
 `parso-macros` directly — never the facade `parso`** (dependency
 cycles; the macros' runtime paths resolve to `parso-core` inside the
-workspace). The facade re-exports the crate under a feature if desired
+workspace). Emitted code names every runtime module by one hidden path,
+`#runtime::__private::<module>` — `::parso::__private` through the
+facade, `::parso_core::__private` here; the facade itself exports only
+what a user names (`dsl`, `format`, `record`, `lex`, `modes`,
+`counted`, `lr`, `syntax`, `read`, `source`, `tape`, `ir`, `ir_walk`,
+`stream`), so a module emitted code needs goes in core's `__private`
+list, not the facade's. The facade re-exports the crate under a feature if desired
 (`pub use parso_json as json;` behind `json = ["dep:parso-json", …]`).
 
 Consumption paths, all over the same token set:

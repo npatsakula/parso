@@ -14,7 +14,7 @@
 //!
 //! A read gives the head and how many bytes it took, the body being
 //! what follows; `None` where the bytes end before the head does, to be
-//! asked again when more have come (`parso_stream::Buffered`); an error
+//! asked again when more have come (`parso::stream::Buffered`); an error
 //! where the bytes that are there are no head, said at the byte that
 //! can be in no line of one, or at the end of a line that is not the
 //! one due. Nothing is kept between two reads and nothing is copied: a

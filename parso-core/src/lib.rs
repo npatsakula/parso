@@ -28,4 +28,16 @@ pub mod lex;
 pub mod modes;
 pub mod counted;
 pub mod read;
+pub mod stream;
 pub mod syntax;
+
+/// Every module, under the one path the macros' expansions name:
+/// `::parso::__private::…` through the facade, `::parso_core::__private::…`
+/// in a crate of this workspace. Not an API.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::{
+        cfg, compat, counted, escape, facts, format, gplan, ir, ir_walk, lex, lr, modes, nu, re,
+        read, scan, scanner, source, stream, syntax, tape,
+    };
+}

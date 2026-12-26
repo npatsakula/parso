@@ -2,7 +2,7 @@
 //! `Lex.hs` (lines 122–274), case for case.
 
 use parso::lex::{LexCtorError, Lexed, Lexer};
-use parso::re::Re;
+use parso_core::re::Re;
 
 fn sym(c: char) -> Re<char> {
     Re::sym(c)

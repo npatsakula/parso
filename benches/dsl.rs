@@ -39,7 +39,7 @@ impl Profiler for Gperf {
 }
 use parso::lex::Lexer;
 use parso::lexer;
-use parso::re::Re;
+use parso_core::re::Re;
 
 lexer! {
     Bench {
@@ -91,7 +91,7 @@ lexer! {
 }
 
 fn str_tables() -> parso::lex::ByteLexer {
-    use parso::re::Re;
+    use parso_core::re::Re;
     let hex = Re::set(('0'..='9').chain('a'..='f').chain('A'..='F'));
     let body = Re::not_set(['"', '\\']);
     let simple =
@@ -138,7 +138,7 @@ lexer! {
 }
 
 fn num_tables() -> parso::lex::ByteLexer {
-    use parso::re::Re;
+    use parso_core::re::Re;
     let d = Re::set('0'..='9');
     let int = Re::sym('0').union(Re::set('1'..='9').concat(d.clone().star()));
     let frac = Re::sym('.').concat(d.clone().plus()).opt();

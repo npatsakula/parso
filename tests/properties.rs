@@ -2,7 +2,7 @@
 //! QuickCheck laws in Askar Safin's `Lex.hs` (there they cover the whole
 //! lexer; here they pin down the regex foundation first).
 
-use parso::re::Re;
+use parso_core::re::Re;
 use proptest::collection;
 use proptest::prelude::*;
 

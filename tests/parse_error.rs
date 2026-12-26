@@ -1,7 +1,7 @@
 //! LR parse failures carry position and the exact expected-terminal
 //! row, read off the action table.
 
-use parso::cfg::{Grammar, Sym, Tok};
+use parso_core::cfg::{Grammar, Sym, Tok};
 use parso::lr::ExpectedTerm;
 
 type G = Grammar<&'static str, &'static str, &'static str, &'static str, &'static str>;

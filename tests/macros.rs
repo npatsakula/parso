@@ -83,7 +83,7 @@ fn second_lexer_coexists() {
 
 mod core_mirror {
     use parso::lex::{ByteLexer, LexError, Lexer};
-    use parso::re::Re;
+    use parso_core::re::Re;
 
     pub fn build() -> (Lexer<char>, ByteLexer) {
         let ident_first: Vec<char> = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
@@ -300,7 +300,7 @@ parso::lexer! {
 
 mod strs_mirror {
     use parso::lex::{ByteLexer, LexError, Lexer};
-    use parso::re::Re;
+    use parso_core::re::Re;
 
     pub fn lex(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError> {
         let hex = Re::set(('0'..='9').chain('a'..='f').chain('A'..='F'));
@@ -451,7 +451,7 @@ parso::lexer! {
 
 mod nums_mirror {
     use parso::lex::{ByteLexer, LexError, Lexer};
-    use parso::re::Re;
+    use parso_core::re::Re;
 
     fn num() -> Re<char> {
         let d = Re::set('0'..='9');
@@ -912,7 +912,7 @@ fn sql_quote_escapes_agree_across_paths() {
         }
     }
     use parso::lex::Lexer;
-    use parso::re::Re;
+    use parso_core::re::Re;
     let s = |k: &str| Re::string(k.chars());
     let body = Re::not_set(['\'']);
     let string = Re::sym('\'')

@@ -5,7 +5,7 @@
 //! oracle against the raw byte engine, plus the check-5 teaching pin.
 
 use parso::lex::Lexer;
-use parso::re::Re;
+use parso_core::re::Re;
 
 /// A MessagePack-flavored slice: fixed tags as classes, one counted
 /// body, the reserved byte as separator (excluded from every body —

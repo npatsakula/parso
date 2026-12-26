@@ -4,15 +4,15 @@
 
 #![cfg(feature = "macros")]
 
-use parso::cfg::Tok;
+use parso_core::cfg::Tok;
 use parso::ir::LexIr;
-use parso::compat::{Bridge, Term};
+use parso_core::compat::{Bridge, Term};
 use parso::lex::{LexCtorError, Lexed, Lexer, Spanned, Step};
 use parso::modes::{
     Mode, ModeStack, ModeToken, ModedCtorError, ModedLexError, ModedLexer,
     Transition,
 };
-use parso::re::Re;
+use parso_core::re::Re;
 use proptest::prelude::*;
 
 parso::lexer! {

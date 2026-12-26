@@ -10,7 +10,7 @@
 
 #![cfg(feature = "macros")]
 
-use parso::compat::Term;
+use parso_core::compat::Term;
 use proptest::prelude::*;
 
 parso::lexer! {

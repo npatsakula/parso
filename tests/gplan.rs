@@ -2,8 +2,8 @@
 //! one token decides top-down is one the tables accept, and the plan run
 //! as a table writes the same reduce tape and fails the same way.
 
-use parso::cfg::{Grammar, Sym, Tok};
-use parso::gplan::Conflict;
+use parso_core::cfg::{Grammar, Sym, Tok};
+use parso_core::gplan::Conflict;
 use parso::lr::Lr;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;

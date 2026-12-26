@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use parso::lex::Lexer;
-use parso::re::Re;
+use parso_core::re::Re;
 use std::ops::RangeInclusive;
 
 /// Ranges spelled as one set: the DSL's `'0'..='9'` sugar, expanded.

@@ -13,7 +13,7 @@ use criterion::criterion_group;
 use criterion::criterion_main;
 use criterion::Criterion;
 use criterion::Throughput;
-use parso::cfg::{Grammar, Sym, Tok};
+use parso_core::cfg::{Grammar, Sym, Tok};
 
 type G = Grammar<&'static str, &'static str, &'static str, &'static str, &'static str>;
 type T = Tok<&'static str, char>;

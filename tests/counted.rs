@@ -4,13 +4,13 @@
 //! is LR(1) and decided by one token. Held to `rmpv` on generated
 //! values in every width a count can be written in, and on damage.
 
-use parso::cfg::{Ast, Grammar, Sym, Tok};
+use parso_core::cfg::{Ast, Grammar, Sym, Tok};
 use parso::counted::{
     Count, CountedCtorError, CountedEngine, CountedError, CountedLexer, Form, Then,
 };
 use parso::lex::{LexError, Spanned};
-use parso::nu::Certificate;
-use parso::re::Re;
+use parso_core::nu::Certificate;
+use parso_core::re::Re;
 use proptest::prelude::*;
 use rmpv::Value;
 use std::sync::LazyLock;

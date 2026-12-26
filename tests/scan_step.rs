@@ -55,7 +55,7 @@ fn drive_chunked(
     }
 }
 
-fn grammars() -> Vec<(&'static str, Vec<parso::re::Re<char>>, Vec<char>)> {
+fn grammars() -> Vec<(&'static str, Vec<parso_core::re::Re<char>>, Vec<char>)> {
     vec![
         ("json", json(), vec![' ']),
         ("xml", xml(), vec![' ', '\t', '\n', '\r']),

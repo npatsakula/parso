@@ -1102,7 +1102,6 @@ dependencies = [
  "parso-nix",
  "parso-protobuf",
  "parso-record",
- "parso-stream",
  "parso-toml",
  "proptest",
  "rmpv",
@@ -1269,7 +1268,6 @@ dependencies = [
  "parso-core",
  "parso-macros",
  "parso-msgpack-derive",
- "parso-stream",
  "proptest",
  "rmp-serde",
  "rmpv",
@@ -1363,10 +1361,6 @@ version = "0.1.0"
 dependencies = [
  "parso-core",
 ]
-
-[[package]]
-name = "parso-stream"
-version = "0.1.0"
 
 [[package]]
 name = "parso-toml"

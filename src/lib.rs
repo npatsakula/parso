@@ -96,14 +96,23 @@
 //!
 //! # The parts
 //!
-//! The engine lives in [`parso_core`]; this crate is the facade:
+//! The engine lives in [`parso_core`]; this crate is the facade. The
+//! grammar's compiler (regular expressions, grammars and their checks)
+//! and the scanners' kernels are what the macros' expansions name, by
+//! the hidden `__private`, and are no API here:
 //!
-//! * [`re`] — extended regular expressions (intersection, complement)
-//!   on Brzozowski derivatives, DFAs and merged product automata;
-//! * [`lex`] — the reversible lexer: six decidable construction
-//!   checks, byte-level UTF-8 automata, run-state SWAR skipping;
-//! * [`cfg`] — grammar IR, validation, an LR(1)-promoting parser, a
-//!   minimal-parenthesization reversible printer, ambiguity checking;
+//! * [`dsl`] — lexers and grammars built at run time, from text;
+//! * [`format`] — `Read<'i, F>` and `Write<F>`, the traits every
+//!   format's typed reader and writer is, and [`record`], the record
+//!   tier the derives stand on;
+//! * [`lex`], [`modes`], [`counted`], [`lr`], [`syntax`], [`read`],
+//!   [`source`], [`tape`] — the types a generated lexer, parser or
+//!   reader has in its signatures and errors: tokens, spans, a parse
+//!   error and what it expected, the cursor a reader takes;
+//! * [`ir`], [`ir_walk`] — the IR of a lexer and of a grammar, what
+//!   every back end runs (and `jit`, feature `jit`, the Cranelift one);
+//! * [`stream`] — values read one after another from a source that
+//!   gives its bytes in pieces;
 //! * [`json`] (feature `json`) — serde JSON on the whole stack, the
 //!   `parso-json` member re-exported;
 //! * [`msgpack`] (feature `msgpack`) — MessagePack, the `parso-msgpack`
@@ -150,28 +159,27 @@
 
 #![forbid(unsafe_code)]
 
-pub use parso_core::cfg;
-pub use parso_core::compat;
+// What a user names: the types a generated lexer, parser or reader
+// has in its signatures and errors, and the format traits.
 pub use parso_core::counted;
 pub use parso_dsl as dsl;
-pub use parso_core::facts;
 pub use parso_core::format;
-pub use parso_core::gplan;
 pub use parso_core::ir;
 pub use parso_core::ir_walk;
 pub use parso_core::lex;
 pub use parso_core::lr;
 pub use parso_core::modes;
-pub use parso_core::nu;
-pub use parso_core::re;
 pub use parso_core::read;
 pub mod record;
-pub use parso_core::scan;
-pub use parso_core::scanner;
 pub use parso_core::source;
-pub use parso_stream as stream;
+pub use parso_core::stream;
 pub use parso_core::syntax;
 pub use parso_core::tape;
+
+/// What the macros' expansions name and no user does: the grammar
+/// and its compiler, the scanners' kernels. Not an API.
+#[doc(hidden)]
+pub use parso_core::__private;
 
 #[cfg(feature = "json")]
 pub use parso_json as json;

@@ -692,13 +692,13 @@ fn ws_skip_code(
 // ---------------------------------------------------------------------
 // The macro
 
-/// Resolves the runtime crate's real name (the user may have renamed
-/// the `parso` dependency).
+/// Resolves where the runtime's modules are for emitted code: the
+/// facade's hidden `__private` (the user may have renamed the `parso`
+/// dependency), or `parso-core` itself.
 ///
-/// Downstream users name the facade (`parso` or a rename); inside our
-/// own workspace the facade is `Itself`, where `::parso` does not
-/// resolve — but `parso-core` is always a dependency there, so fall
-/// through to it.
+/// Inside our own workspace the facade is `Itself`, where `::parso`
+/// does not resolve — but `parso-core` is always a dependency there,
+/// so fall through to it.
 fn resolve_runtime() -> Result<TokenStream2, syn::Error> {
     let parso_lookup = proc_macro_crate::crate_name("parso");
     let core_lookup = proc_macro_crate::crate_name("parso-core");
@@ -706,7 +706,7 @@ fn resolve_runtime() -> Result<TokenStream2, syn::Error> {
         (Ok(proc_macro_crate::FoundCrate::Name(name)), _)
         | (_, Ok(proc_macro_crate::FoundCrate::Name(name))) => {
             let ident = Ident::new(name, proc_macro2::Span::call_site());
-            Ok(quote! { ::#ident })
+            Ok(quote! { ::#ident::__private })
         }
         _ => Err(syn::Error::new(
             proc_macro2::Span::call_site(),
@@ -3446,7 +3446,7 @@ mod rejection_tests {
         // A payload token is handed over, an exact one is only read; a rule
         // in last position passes on what is owed, one in the middle the
         // position after it.
-        assert!(out.contains("-> :: core :: result :: Result < (:: parso_core :: source :: Tok , At_e_e_1 < K >) , & 'static Refused >"), "{out}");
+        assert!(out.contains("-> :: core :: result :: Result < (:: parso_core :: __private :: source :: Tok , At_e_e_1 < K >) , & 'static Refused >"), "{out}");
         assert!(out.contains("-> :: core :: result :: Result < At_e_list_1 < K > , & 'static Refused >"), "{out}");
         assert!(out.contains("pub fn enter (self) -> Enter_t < K >"), "{out}");
         assert!(out.contains("pub fn enter (self) -> Enter_e_sep1 < At_e_list_2 < K > >"), "{out}");
@@ -3456,8 +3456,8 @@ mod rejection_tests {
         // production entered without a look; nothing-or-one-thing told
         // apart in one compare, only where a rule is that; the value
         // handed back for `Root`.
-        assert!(out.contains("pub struct Held (:: parso_core :: source :: Tok) ;"), "{out}");
-        assert!(out.contains("pub fn pull < S : :: parso_core :: source :: Toks > (cur : & mut S) -> Held"), "{out}");
+        assert!(out.contains("pub struct Held (:: parso_core :: __private :: source :: Tok) ;"), "{out}");
+        assert!(out.contains("pub fn pull < S : :: parso_core :: __private :: source :: Toks > (cur : & mut S) -> Held"), "{out}");
         assert!(out.contains("pub fn accept (self , held : Held ,)"), "{out}");
         assert!(out.contains("pub fn unless_empty (self , kind : u8) -> Choice_t < K >"), "{out}");
         // `t` and the two rules the list lowers to are nothing or one
