@@ -826,7 +826,7 @@ where
                 memo,
                 in_progress,
             );
-            for (reached, children) in derivations {
+            for (reached, mut children) in derivations {
                 if reached != end {
                     continue;
                 }
@@ -838,10 +838,12 @@ where
                     }),
                     None => {
                         // Transparent link: exactly one child by validation.
-                        let [only] = children.as_slice() else {
-                            unreachable!("validated links have exactly one nonterminal")
-                        };
-                        results.push(only.clone());
+                        debug_assert_eq!(children.len(), 1);
+                        results.push(
+                            children
+                                .pop()
+                                .expect("validated links have exactly one nonterminal"),
+                        );
                     }
                 }
             }

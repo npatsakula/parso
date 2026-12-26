@@ -38,9 +38,11 @@ use parso_core::lex::Lexer;
 use parso_core::re::Re;
 
 mod arms;
+mod lr_arms;
 
 use arms::{
-    byte_set_expr, emit_group_member, structural_arm_code, Tail,
+    byte_set_expr, emit_group_member, structural_arm_code,
+    structural_single_byte_arm, Tail,
 };
 
 mod derive_read_json;
@@ -1171,7 +1173,21 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             else {
                 unreachable!("Mode::Structural plans arms")
             };
-                let arm_code: Vec<TokenStream2> = arms
+                let single: Vec<usize> = arms
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, arm)| {
+                        matches!(
+                            arm,
+                            parso_core::shape::StructuralArm::Lit(l)
+                                if l.len() == 1
+                        ) && (0..256usize)
+                            .any(|b| dispatch[b] == (*k + 1) as u8)
+                    })
+                    .map(|(k, _)| k)
+                    .collect();
+                let merge = single.len() >= 2;
+                let mut arm_code: Vec<TokenStream2> = arms
                     .iter()
                     .enumerate()
                     .filter(|(k, _)| {
@@ -1180,11 +1196,17 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                         // carries them); their standalone arms are
                         // unreachable and would emit an empty pattern.
                         (0..256usize).any(|b| dispatch[b] == (*k + 1) as u8)
+                            && !(merge && single.contains(k))
                     })
                     .map(|(k, arm)| {
                         structural_arm_code(arm, &dispatch, k, &runtime)
                     })
                     .collect();
+                if merge {
+                    arm_code.push(structural_single_byte_arm(
+                        &single, &dispatch,
+                    ));
+                }
                 // The wildcard's expected set: every byte that starts
                 // some token — the filtered start row, baked as a
                 // constant.
@@ -2803,6 +2825,47 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     } else {
         (Vec::new(), Vec::new())
     };
+
+    // ---- the direct-coded tier: the LR(1) tables as code, over the
+    // lexer's dense kinds. Needs the strict bridge for those kinds; other
+    // grammars stay on `Lr::parse` or the forest.
+    let direct_tier = if strict_bridge {
+        let path = parsed.tokens_path.as_ref().expect("checked above");
+        parso_core::lr::Lr::try_compile(&grammar, &start_nt).and_then(|lr| {
+            if dump {
+                eprintln!("grammar {}: {}", parsed.name, lr.plan().dump());
+            }
+            let exact_ids = &parsed.terminals;
+            let kind_of = |t: &parso_core::lr::ExpectedTerm<char, &str>| {
+                let id = match t {
+                    parso_core::lr::ExpectedTerm::Exact(c) => {
+                        let (_, id) = exact_ids
+                            .iter()
+                            .find(|(x, _)| x == c)
+                            .expect("strict: every exact terminal is declared");
+                        id.to_string()
+                    }
+                    parso_core::lr::ExpectedTerm::Payload(p) => p.to_string(),
+                    parso_core::lr::ExpectedTerm::Eof => {
+                        unreachable!("the end of input has no kind")
+                    }
+                };
+                let k = format_ident!("K_{}", id);
+                quote! { #path::#k }
+            };
+            let prod_of = |p: &str| {
+                prod_vocab
+                    .iter()
+                    .find(|(_, o)| o == p)
+                    .expect("every prod entered the vocabulary")
+                    .0
+                    .clone()
+            };
+            lr_arms::direct_lr(&lr, &runtime, &|n: &str| node_of(n).clone(), &prod_of, &kind_of)
+        })
+    } else {
+        None
+    };
     quote! {
         pub mod #module {
             /// The grammar's node vocabulary — also its nonterminal
@@ -2883,6 +2946,8 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             #(#bridge_tables)*
 
             #(#bridge_markers)*
+
+            #direct_tier
         }
     }
 }

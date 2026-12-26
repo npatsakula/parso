@@ -392,14 +392,6 @@ pub struct Xml {
         xml_grammar::Prod,
         xml_grammar::Node,
     >,
-    lr: Option<
-        parso_core::lr::Lr<
-            char,
-            &'static str,
-            xml_grammar::Prod,
-            xml_grammar::Node,
-        >,
-    >,
     /// The PROVED scanner↔parser bridge (C1): kind↔terminal bijection
     /// plus derived print spellings, closed at construction — a
     /// drifted mapping is a construction failure, never a silent
@@ -451,10 +443,8 @@ impl Xml {
         .map_err(|e| {
             Error::custom(format!("scanner↔parser bridge failed: {e}"))
         })?;
-        let lr = parso_core::lr::Lr::try_compile(&grammar, &xml_grammar::START);
         Ok(Xml {
             grammar,
-            lr,
             bridge,
             max_depth,
         })
@@ -503,25 +493,27 @@ impl Xml {
 
     /// Lexes and parses to the named-AST form, the deserialization
     /// half of [`Xml::validate`]. The AST carries no byte offsets, so
-    /// its structural errors render from the LR row when the LR tables
-    /// compiled and as contract texts otherwise.
+    /// its structural errors render from the LR row.
     pub fn parse_ast<'a>(
         &self,
         input: &'a str,
     ) -> Result<Ast<XmlTok<'a>, xml_grammar::Node, xml_grammar::Prod>, Error> {
         let spans = self.lex(input)?;
         let tokens = self.map_tokens(input, &spans)?;
-        let mut asts = match &self.lr {
-            Some(lr) => match lr.parse(&convert, &tokens) {
-                Ok(ast) => vec![ast],
-                Err(pe) => return Err(lr_error(input, &spans, &pe)),
-            },
-            None => self.grammar.parse(&xml_grammar::START, convert, &tokens),
-        };
-        if asts.len() != 1 {
-            return Err(Error::custom("syntax error: not a single XML document"));
+        // The direct-coded tier: same decisions and errors as `Lr::parse`
+        // (tests/direct_lr.rs), and the grammar is LR(1) by its own pin.
+        let kinds: Vec<u8> = spans.iter().map(|s| s.kind as u8).collect();
+        let mut tape = Vec::with_capacity(kinds.len() * 2);
+        if let Err(pe) = xml_grammar::parse_kinds(&kinds, &mut tape) {
+            return Err(lr_error(input, &spans, &pe));
         }
-        Ok(asts.pop().expect("len == 1"))
+        let shapes = xml_grammar::rule_shapes();
+        let mut tree = parso_core::tape::Tree::new();
+        tree.fold(&shapes, &tape);
+        Ok(tree.to_ast(&shapes, |t| match &tokens[t as usize] {
+            Tok::Payload(p) => p.clone(),
+            Tok::Exact(_) => unreachable!("exact terminals are not children"),
+        }))
     }
 
     /// The grammar path's full verdict: parse, then check the two

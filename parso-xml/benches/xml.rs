@@ -180,6 +180,61 @@ impl Profiler for Gperf {
 
 /// A mixed-content catalog: elements with attributes, text runs with
 /// entities, CDATA, comments, PIs — ~1 MB, deterministic.
+/// Nested elements with random names, attributes and text, so the
+/// branches can't be learned the way `doc`'s fixed rhythm can.
+fn random_xml(bytes: usize, seed: u64) -> String {
+    fn below(s: &mut u64, n: u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s % n
+    }
+    fn word(s: &mut u64, out: &mut String) {
+        out.push('n');
+        for _ in 0..below(s, 8) {
+            out.push(char::from(b'a' + below(s, 26) as u8));
+        }
+    }
+    let mut r = seed;
+    let mut out = String::from("<root>");
+    let mut open: Vec<String> = Vec::new();
+    while out.len() < bytes {
+        match below(&mut r, 5) {
+            0 | 1 if open.len() < 32 => {
+                let mut name = String::new();
+                word(&mut r, &mut name);
+                out.push('<');
+                out.push_str(&name);
+                for a in 0..below(&mut r, 3) {
+                    out.push_str(&format!(" a{a}=\""));
+                    word(&mut r, &mut out);
+                    out.push('"');
+                }
+                out.push('>');
+                open.push(name);
+            }
+            2 => {
+                if let Some(name) = open.pop() {
+                    out.push_str("</");
+                    out.push_str(&name);
+                    out.push('>');
+                }
+            }
+            _ => {
+                word(&mut r, &mut out);
+                out.push(' ');
+            }
+        }
+    }
+    while let Some(name) = open.pop() {
+        out.push_str("</");
+        out.push_str(&name);
+        out.push('>');
+    }
+    out.push_str("</root>");
+    out
+}
+
 fn doc(entries: usize) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<!-- a bench document -->\n");
@@ -396,6 +451,39 @@ fn bench_xml(c: &mut Criterion) {
                 .len()
         })
     });
+    let grammar_ref = parso_xml::grammar();
+    let lr_ref =
+        parso_core::lr::Lr::try_compile(&grammar_ref, &parso_xml::xml_grammar::START).unwrap();
+    let convert_ref = |t: &parso_xml::XmlTok<'_>| -> &'static str {
+        use parso_xml::XmlTok as T;
+        match t {
+            T::Word(_) => "Word",
+            T::Entity(_) => "Entity",
+            T::AttrDq(_) => "AttrDq",
+            T::AttrSq(_) => "AttrSq",
+            T::Comment(_) => "Comment",
+            T::Cdata(_) => "Cdata",
+            T::PI(_) => "PI",
+        }
+    };
+    // The reference tier beside `parse_ast`'s direct-coded one, on this
+    // document and on an unpredictable one.
+    let reference = |doc: &str| {
+        let spans = xml.lex(doc).unwrap();
+        let tokens = xml.map_tokens(doc, &spans).unwrap();
+        lr_ref.parse(&convert_ref, black_box(&tokens)).is_ok()
+    };
+    group.bench_function("ast-lr", |b| b.iter(|| reference(black_box(&text))));
+    let random = random_xml(text.len(), 0x9E37_79B9_7F4A_7C15);
+    assert!(xml.parse_ast(&random).is_ok());
+    group.throughput(Throughput::Bytes(random.len() as u64));
+    group.bench_function("random/ast", |b| {
+        b.iter(|| xml.parse_ast(black_box(&random)).is_ok())
+    });
+    group.bench_function("random/ast-lr", |b| {
+        b.iter(|| reference(black_box(&random)))
+    });
+    group.throughput(Throughput::Bytes(text.len() as u64));
     group.bench_function("ast", |b| {
         b.iter(|| xml.parse_ast(black_box(&text)).is_ok())
     });

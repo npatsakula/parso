@@ -25,6 +25,7 @@ pub mod simd_bridge;
 pub mod mask_source;
 pub mod source;
 pub mod lr;
+pub mod tape;
 pub mod nu;
 pub mod lex;
 pub mod modes;

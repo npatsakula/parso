@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use crate::cfg::{Ast, Grammar, Sym, Tok};
+use crate::tape::{Reduction, RuleShape, RuleSym};
 
 /// Cap on automaton size; beyond this the grammar is simply not
 /// LR-friendly enough and the forest engine takes over.
@@ -41,8 +42,9 @@ pub(crate) struct LrRule<Pr> {
     pub syms: Vec<LrSym>,
 }
 
+/// One action-table cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Action {
+pub enum Action {
     Shift(u32),
     Reduce(u32),
     Accept,
@@ -58,6 +60,144 @@ pub struct Lr<Ex, Pn, Pr, Nd> {
     actions: Vec<Action>,
     gotos: Vec<Option<u32>>,
     initial: u32,
+}
+
+/// A read-only view of the tables. Rule and state numbers are this
+/// `Lr`'s own: they depend on the grammar's type parameters through their
+/// ordering, so don't mix numbers across instantiations.
+pub struct LrPlan<'a, Ex, Pn, Pr, Nd> {
+    lr: &'a Lr<Ex, Pn, Pr, Nd>,
+}
+
+impl<Ex: Clone, Pn: Clone, Pr, Nd> LrPlan<'_, Ex, Pn, Pr, Nd> {
+    pub fn states(&self) -> usize {
+        self.lr.actions.len() / self.lr.cols
+    }
+
+    pub fn initial(&self) -> u32 {
+        self.lr.initial
+    }
+
+    /// Column count, the end-of-input column included.
+    pub fn cols(&self) -> usize {
+        self.lr.cols
+    }
+
+    pub fn nonterminals(&self) -> usize {
+        self.lr.node_of.len()
+    }
+
+    /// What a column accepts, which is what an error reports for it.
+    pub fn term(&self, col: usize) -> ExpectedTerm<Ex, Pn> {
+        if col as u32 == self.lr.eof_col {
+            return ExpectedTerm::Eof;
+        }
+        match self.lr.terms[col].clone() {
+            LrTerm::Exact(e) => ExpectedTerm::Exact(e),
+            LrTerm::Payload(p) => ExpectedTerm::Payload(p),
+        }
+    }
+
+    pub fn action(&self, state: usize, col: usize) -> Action {
+        self.lr.actions[state * self.lr.cols + col]
+    }
+
+    pub fn goto(&self, state: usize, nt: usize) -> Option<u32> {
+        self.lr.gotos[state * self.lr.node_of.len() + nt]
+    }
+
+    pub fn rules(&self) -> usize {
+        self.lr.rules.len()
+    }
+
+    pub fn rule_lhs(&self, rule: usize) -> usize {
+        self.lr.rules[rule].lhs as usize
+    }
+
+    pub fn rule_len(&self, rule: usize) -> usize {
+        self.lr.rules[rule].syms.len()
+    }
+
+    pub fn rule_prod(&self, rule: usize) -> Option<&Pr> {
+        self.lr.rules[rule].key.as_ref()
+    }
+
+    pub fn node(&self, nt: usize) -> &Nd {
+        &self.lr.node_of[nt]
+    }
+
+    /// A rule's symbols, as [`crate::tape::Tree::fold`] needs them.
+    pub fn rule_syms(&self, rule: usize) -> Vec<RuleSym> {
+        self.lr.rules[rule]
+            .syms
+            .iter()
+            .map(|s| match s {
+                LrSym::Nt(_) => RuleSym::Nt,
+                LrSym::Term(t) => match self.lr.terms[*t as usize] {
+                    LrTerm::Exact(_) => RuleSym::Exact,
+                    LrTerm::Payload(_) => RuleSym::Payload,
+                },
+            })
+            .collect()
+    }
+
+    /// Whether the rule is the augmented start, which is never reduced.
+    pub fn rule_is_start(&self, rule: usize) -> bool {
+        rule == 0
+    }
+}
+
+impl<Ex: Clone + std::fmt::Debug, Pn: Clone + std::fmt::Debug, Pr, Nd> LrPlan<'_, Ex, Pn, Pr, Nd> {
+    /// One line per state, for `PARSO_DUMP=plan` and the goldens.
+    pub fn dump(&self) -> String {
+        use std::fmt::Write;
+        let mut out = format!(
+            "lr: {} states, {} rules, {} cols\n",
+            self.states(),
+            self.rules(),
+            self.cols()
+        );
+        for s in 0..self.states() {
+            write!(out, "{s}:").unwrap();
+            for c in 0..self.cols() {
+                match self.action(s, c) {
+                    Action::Error => {}
+                    Action::Shift(n) => write!(out, " {:?}=s{n}", self.term(c)).unwrap(),
+                    Action::Reduce(r) => write!(out, " {:?}=r{r}", self.term(c)).unwrap(),
+                    Action::Accept => write!(out, " {:?}=acc", self.term(c)).unwrap(),
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+impl<'a, Ex: Clone, Pn: Clone, Pr, Nd> LrPlan<'a, Ex, Pn, Pr, Nd> {
+    /// The rule shapes a fold needs, borrowed from the tables. `syms`
+    /// holds the storage, one `Vec` per rule: build it with
+    /// [`LrPlan::rule_syms`].
+    pub fn shapes<'s>(&self, syms: &'s [Vec<RuleSym>]) -> Vec<RuleShape<'s, Nd, Pr>>
+    where
+        'a: 's,
+    {
+        let lr: &'a Lr<Ex, Pn, Pr, Nd> = self.lr;
+        lr.rules
+            .iter()
+            .zip(syms)
+            .map(|(r, s)| RuleShape {
+                node: if (r.lhs as usize) < lr.node_of.len() {
+                    &lr.node_of[r.lhs as usize]
+                } else {
+                    // The augmented start has a synthetic left side and
+                    // is never reduced, so its node is never read.
+                    &lr.node_of[0]
+                },
+                prod: r.key.as_ref(),
+                syms: s,
+            })
+            .collect()
+    }
 }
 
 /// A terminal the parser could have accepted where it failed.
@@ -364,6 +504,59 @@ where
         })
     }
 
+    /// The tables as data, for emission and for `PARSO_DUMP`.
+    pub fn plan(&self) -> LrPlan<'_, Ex, Pn, Pr, Nd> {
+        LrPlan { lr: self }
+    }
+
+    /// The table tier of the reduce tape: the same decisions as
+    /// [`Lr::parse`] with no tree built. The grammar-specific tier is the
+    /// `parse_kinds` that `grammar!` emits.
+    pub fn parse_tape<Pl>(
+        &self,
+        convert: &impl Fn(&Pl) -> Pn,
+        tokens: &[Tok<Ex, Pl>],
+        tape: &mut Vec<Reduction>,
+    ) -> Result<(), ParseError<Ex, Pn>> {
+        let mut state_stack = Vec::with_capacity(64);
+        state_stack.push(self.initial);
+        let mut pos = 0usize;
+        loop {
+            let col = if pos < tokens.len() {
+                match &tokens[pos] {
+                    Tok::Exact(e) => self.classify_exact(e),
+                    Tok::Payload(pl) => self.classify_payload(&convert(pl)),
+                }
+            } else {
+                Some(self.eof_col)
+            };
+            let state = *state_stack.last().expect("non-empty state stack");
+            let Some(col) = col else {
+                return Err(self.error_at(state, pos));
+            };
+            match self.actions[state as usize * self.cols + col as usize] {
+                Action::Error => return Err(self.error_at(state, pos)),
+                Action::Shift(next) => {
+                    state_stack.push(next);
+                    pos += 1;
+                }
+                Action::Accept => return Ok(()),
+                Action::Reduce(r) => {
+                    let rule = &self.rules[r as usize];
+                    tape.push(Reduction {
+                        rule: r as u16,
+                        end: pos as u32,
+                    });
+                    state_stack.truncate(state_stack.len() - rule.syms.len());
+                    let top = *state_stack.last().expect("non-empty state stack");
+                    let next = self.gotos[top as usize * self.node_of.len() + rule.lhs as usize]
+                        .expect("goto exists for reachable reduction");
+                    state_stack.push(next);
+                }
+            }
+        }
+    }
+
     /// The failure for `state`/`pos`: the action row in terminal
     /// (column) order (cold path).
     fn error_at(&self, state: u32, pos: usize) -> ParseError<Ex, Pn> {
@@ -463,10 +656,10 @@ where
                         },
                         None => {
                             // Transparent link: exactly one child.
-                            let [only] = &children[..] else {
-                                unreachable!("validated links carry exactly one nonterminal")
-                            };
-                            only.clone()
+                            debug_assert_eq!(children.len(), 1);
+                            children
+                                .pop()
+                                .expect("validated links carry exactly one nonterminal")
                         }
                     };
                     values.truncate(base);

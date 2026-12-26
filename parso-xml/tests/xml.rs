@@ -1148,3 +1148,53 @@ fn token_sources_agree_with_the_scanner() {
         }
     }
 }
+
+/// `parse_ast` rides the direct-coded tier, so it must match `Lr::parse`
+/// on trees and on the errors it renders.
+#[test]
+fn parse_ast_matches_the_reference_tier() {
+    let xml = parso_xml::Xml::new().unwrap();
+    let grammar = parso_xml::grammar();
+    let lr = parso_core::lr::Lr::try_compile(&grammar, &parso_xml::xml_grammar::START).unwrap();
+    let convert = |t: &parso_xml::XmlTok<'_>| -> &'static str {
+        use parso_xml::XmlTok as T;
+        match t {
+            T::Word(_) => "Word",
+            T::Entity(_) => "Entity",
+            T::AttrDq(_) => "AttrDq",
+            T::AttrSq(_) => "AttrSq",
+            T::Comment(_) => "Comment",
+            T::Cdata(_) => "Cdata",
+            T::PI(_) => "PI",
+        }
+    };
+    let (mut ok, mut bad) = (0, 0);
+    let docs = [
+        "<a/>",
+        "<a></a>",
+        "<a b=\"c\" d='e'>text &amp; more<!-- c --><![CDATA[x]]><?pi y?><f/></a>",
+        "<a><b><c>deep</c></b></a>",
+        "<a>",
+        "</a>",
+        "<a b=>",
+        "<a b=\"c\"",
+        "<a/><b/>",
+        "text",
+        "<a></b>",
+        "<a><",
+        "<>",
+    ];
+    for doc in docs {
+        let spans = xml.lex(doc).unwrap();
+        let tokens = xml.map_tokens(doc, &spans).unwrap();
+        match (xml.parse_ast(doc), lr.parse(&convert, &tokens)) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a, b, "{doc}");
+                ok += 1;
+            }
+            (Err(_), Err(_)) => bad += 1,
+            (a, b) => panic!("{doc}: {:?} vs {:?}", a.is_ok(), b.is_ok()),
+        }
+    }
+    assert!(ok >= 4 && bad >= 4, "{ok} {bad}");
+}

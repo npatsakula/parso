@@ -759,3 +759,18 @@ fn numtext_validates_through_the_grammar_itself() {
         "write_f64's output is grammar-valid by construction"
     );
 }
+
+/// The LR tables behind `grammar!`'s direct-coded tier. Regenerate with
+/// `UPDATE_GOLDEN=1 cargo test -p parso-json --test json`; a table moves
+/// only with a recorded reason.
+#[test]
+fn golden_lr_plan() {
+    let grammar = parso_json::grammar();
+    let lr = parso_core::lr::Lr::try_compile(&grammar, &parso_json::json_grammar::START).unwrap();
+    let dump = lr.plan().dump();
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write("tests/plan_golden_lr.txt", &dump).unwrap();
+        return;
+    }
+    assert_eq!(dump, include_str!("plan_golden_lr.txt"));
+}

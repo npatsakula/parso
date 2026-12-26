@@ -51,6 +51,150 @@ fn big_doc(entries: usize) -> String {
     out
 }
 
+/// A small seeded generator, so random corpora are the same every run.
+/// `big_doc` repeats one shape, which the branch predictor learns, so
+/// verdicts need these too (docs/codegen-revision.md).
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+    fn ws(&mut self, out: &mut String) {
+        for _ in 0..self.below(3) {
+            out.push([' ', ' ', '\n', '\t'][self.below(4) as usize]);
+        }
+    }
+    fn string(&mut self, out: &mut String, max: u64) {
+        out.push('"');
+        for _ in 0..self.below(max) {
+            match self.below(32) {
+                0 => out.push_str("\\\""),
+                1 => out.push_str("\\n"),
+                2 => out.push_str("\\u00e9"),
+                3 => out.push('é'),
+                _ => out.push(char::from(b'a' + self.below(26) as u8)),
+            }
+        }
+        out.push('"');
+    }
+    fn number(&mut self, out: &mut String) {
+        use std::fmt::Write;
+        if self.below(4) == 0 {
+            out.push('-');
+        }
+        let digits = 1 + self.below(9) as u32;
+        write!(out, "{}", self.below(10u64.pow(digits))).unwrap();
+        if self.below(2) == 0 {
+            write!(out, ".{}", self.below(100_000)).unwrap();
+        }
+        if self.below(8) == 0 {
+            write!(out, "e{}", self.below(20)).unwrap();
+        }
+    }
+}
+
+/// `big_doc`'s schema with unpredictable lengths, spacing and forms, so
+/// the typed tiers can read it.
+fn random_records(entries: usize, seed: u64) -> String {
+    use std::fmt::Write;
+    let mut r = Rng(seed);
+    let mut out = String::from("[");
+    for i in 0..entries {
+        if i > 0 {
+            out.push(',');
+        }
+        r.ws(&mut out);
+        write!(out, r#"{{"id":"#).unwrap();
+        r.ws(&mut out);
+        write!(out, "{},", r.below(1 << 40)).unwrap();
+        r.ws(&mut out);
+        out.push_str(r#""name":"#);
+        r.ws(&mut out);
+        r.string(&mut out, 40);
+        out.push(',');
+        r.ws(&mut out);
+        out.push_str(r#""tags":["#);
+        for t in 0..r.below(6) {
+            if t > 0 {
+                out.push(',');
+            }
+            r.ws(&mut out);
+            r.string(&mut out, 12);
+        }
+        out.push_str("],");
+        r.ws(&mut out);
+        out.push_str(if r.below(2) == 0 {
+            r#""active":true,"#
+        } else {
+            r#""active":false,"#
+        });
+        r.ws(&mut out);
+        out.push_str(r#""score":"#);
+        r.ws(&mut out);
+        r.number(&mut out);
+        r.ws(&mut out);
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+/// Untyped JSON with random structure, for the tiers that take any
+/// document.
+fn random_value(r: &mut Rng, out: &mut String, depth: usize) {
+    r.ws(out);
+    match r.below(if depth >= 12 { 5 } else { 8 }) {
+        0 => out.push_str("null"),
+        1 => out.push_str(if r.below(2) == 0 { "true" } else { "false" }),
+        2 | 3 => r.number(out),
+        4 => r.string(out, 24),
+        5 => {
+            out.push('[');
+            for i in 0..r.below(6) {
+                if i > 0 {
+                    out.push(',');
+                }
+                random_value(r, out, depth + 1);
+            }
+            out.push(']');
+        }
+        _ => {
+            out.push('{');
+            for i in 0..r.below(6) {
+                if i > 0 {
+                    out.push(',');
+                }
+                r.ws(out);
+                r.string(out, 12);
+                out.push(':');
+                random_value(r, out, depth + 1);
+            }
+            out.push('}');
+        }
+    }
+    r.ws(out);
+}
+
+fn random_json(bytes: usize, seed: u64) -> String {
+    let mut r = Rng(seed);
+    let mut out = String::with_capacity(bytes + 1024);
+    out.push('[');
+    let mut first = true;
+    while out.len() < bytes {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        random_value(&mut r, &mut out, 0);
+    }
+    out.push(']');
+    out
+}
+
 const SMALL: &str = r#"{"a": 1, "b": [true, null], "c": "x"}"#;
 
 /// Mask-compact prototype: pass one classifies every byte
@@ -231,6 +375,146 @@ impl Profiler for Gperf {
             .stop()
             .expect("profiler stop");
     }
+}
+
+/// The parser tiers alone, on prebuilt tokens: the boxed AST and the
+/// table tape are the references for the direct-coded tier.
+fn bench_lr_tiers(c: &mut Criterion) {
+    use parso_core::lr::Lr;
+    use parso_core::tape::Tree;
+    use parso_json::json_grammar as jg;
+
+    let json = Json::new().unwrap();
+    let grammar = parso_json::grammar();
+    let lr = Lr::try_compile(&grammar, &jg::START).unwrap();
+    let shapes = jg::rule_shapes();
+    let periodic = big_doc(10_000);
+    let random = random_json(1_000_000, 0x9E37_79B9_7F4A_7C15);
+    for (name, doc) in [("periodic", &periodic), ("random", &random)] {
+        let spans = parso_json::scan(doc).unwrap();
+        let toks = json.map_tokens(doc, &spans).unwrap();
+        let kinds = parso_json::scan_structural(doc).unwrap().kinds;
+        let mut g = c.benchmark_group(format!("json/lr/{name}"));
+        g.throughput(Throughput::Elements(toks.len() as u64))
+            .warm_up_time(Duration::from_millis(300))
+            .measurement_time(Duration::from_secs(2))
+            .sample_size(20);
+        g.bench_function("ast", |b| {
+            b.iter(|| lr.parse(&convert, black_box(&toks)).unwrap())
+        });
+        let mut tape = Vec::with_capacity(toks.len() * 2);
+        g.bench_function("table-tape", |b| {
+            b.iter(|| {
+                tape.clear();
+                lr.parse_tape(&convert, black_box(&toks), &mut tape)
+                    .unwrap();
+                tape.len()
+            })
+        });
+        g.bench_function("direct-tape", |b| {
+            b.iter(|| {
+                tape.clear();
+                jg::parse_kinds(black_box(&kinds), &mut tape).unwrap();
+                tape.len()
+            })
+        });
+        let mut tree = Tree::new();
+        g.bench_function("direct-tree", |b| {
+            b.iter(|| {
+                tape.clear();
+                jg::parse_kinds(black_box(&kinds), &mut tape).unwrap();
+                tree.fold(&shapes, &tape);
+                tree.len()
+            })
+        });
+        // Scan to tree with nothing reused: comparable with the typed
+        // tiers' time per document, though it builds no typed values.
+        g.throughput(Throughput::Bytes(doc.len() as u64));
+        g.bench_function("scan-to-tree", |b| {
+            b.iter(|| {
+                let kinds = parso_json::scan_structural(black_box(doc)).unwrap().kinds;
+                let mut tape = Vec::with_capacity(kinds.len() * 2);
+                jg::parse_kinds(&kinds, &mut tape).unwrap();
+                let mut tree = Tree::new();
+                tree.fold(&shapes, &tape);
+                tree.len()
+            })
+        });
+        g.finish();
+    }
+}
+
+/// The typed and untyped tiers on unpredictable documents, for every
+/// verdict that the periodic `big_doc` alone can't support.
+fn bench_json_random(c: &mut Criterion) {
+    use parso_json::ReadJson;
+
+    #[derive(ReadJson)]
+    #[allow(dead_code)]
+    struct Entry {
+        id: u64,
+        name: String,
+        tags: Vec<String>,
+        active: bool,
+        score: f64,
+    }
+
+    const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+    let records = random_records(9_000, SEED); // about 1 MB
+    let mut g = c.benchmark_group("json/random-records");
+    g.throughput(Throughput::Bytes(records.len() as u64))
+        .warm_up_time(Duration::from_millis(300))
+        .measurement_time(Duration::from_secs(2))
+        .sample_size(20);
+    g.bench_function("structural", |b| {
+        b.iter(|| parso_json::scan_structural(black_box(&records)).unwrap())
+    });
+    g.bench_function("parso-native", |b| {
+        b.iter(|| {
+            parso_json::read::<Vec<Entry>>(black_box(&records))
+                .unwrap()
+                .len()
+        })
+    });
+    g.bench_function("fused-native", |b| {
+        b.iter(|| {
+            let mut cur = parso_json::JsonTyped::new(
+                parso_json::FusedSource::new(black_box(&records)).unwrap(),
+            );
+            cur.value::<Vec<Entry>>().unwrap().len()
+        })
+    });
+    #[cfg(feature = "simd")]
+    g.bench_function("mask-native", |b| {
+        b.iter(|| {
+            let mut cur = parso_json::JsonTyped::new(
+                parso_json::MaskSource::new(black_box(&records)).unwrap(),
+            );
+            cur.value::<Vec<Entry>>().unwrap().len()
+        })
+    });
+    g.finish();
+
+    let json = Json::new().unwrap();
+    let doc = random_json(1_000_000, SEED);
+    let mut g = c.benchmark_group("json/random");
+    g.throughput(Throughput::Bytes(doc.len() as u64))
+        .warm_up_time(Duration::from_millis(300))
+        .measurement_time(Duration::from_secs(2))
+        .sample_size(20);
+    g.bench_function("structural", |b| {
+        b.iter(|| parso_json::scan_structural(black_box(&doc)).unwrap())
+    });
+    g.bench_function("parse_ast", |b| {
+        b.iter(|| json.parse_ast(black_box(&doc)).unwrap())
+    });
+    g.bench_function("parso/value", |b| {
+        b.iter(|| json.parse::<Value>(black_box(&doc)).unwrap())
+    });
+    g.bench_function("serde_json", |b| {
+        b.iter(|| serde_json::from_str::<Value>(black_box(&doc)).unwrap())
+    });
+    g.finish();
 }
 
 fn bench_json(c: &mut Criterion) {
@@ -508,6 +792,6 @@ fn bench_json(c: &mut Criterion) {
 criterion_group! {
     name = benches;
     config = Criterion::default().with_profiler(Gperf);
-    targets = bench_json
+    targets = bench_json, bench_json_random, bench_lr_tiers
 }
 criterion_main!(benches);

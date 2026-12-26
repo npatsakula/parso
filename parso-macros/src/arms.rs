@@ -498,6 +498,41 @@ fn family_dispatch(
     }
 }
 
+/// The arm shared by every single-byte literal: the kind is a table load
+/// instead of a branch per byte. Separate arms cost about a quarter of the
+/// scan on unpredictable token order, because each literal gets its own
+/// branch target. The kind table is indexed by a `u8`, so no bounds check.
+pub(super) fn structural_single_byte_arm(
+    single: &[usize],
+    dispatch: &[u8; 256],
+) -> TokenStream2 {
+    let mut table = [0u8; 256];
+    let mut bs = Vec::new();
+    for b in 0..256usize {
+        let Some(k) = dispatch[b].checked_sub(1) else { continue };
+        if single.contains(&(k as usize)) {
+            table[b] = k;
+            bs.push(b as u8);
+        }
+    }
+    let pats = byte_ranges(bs).into_iter().map(|(lo, hi)| {
+        if lo == hi {
+            quote! { #lo }
+        } else {
+            quote! { #lo..=#hi }
+        }
+    });
+    quote! {
+        #(#pats)|* => {
+            const KINDS: [u8; 256] = [#(#table),*];
+            out.push((start as u32, start as u32 + 1));
+            kinds.push(KINDS[bytes[i] as usize]);
+            i += 1;
+            continue 'outer;
+        }
+    }
+}
+
 pub(super) fn structural_arm_code(
     arm: &parso_core::shape::StructuralArm,
     dispatch: &[u8; 256],

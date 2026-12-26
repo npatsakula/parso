@@ -1109,3 +1109,288 @@ land: a default-path speedup from the kernels themselves — the
 honest receipts say parity (the bodies were already SWAR'd; the ws
 and run shapes never engage). The performance ceiling moved to the
 classify-once rung, exactly where the survey said it would be.
+
+## The codegen revision, implemented (2026-11-04, M4 Max, repo benches)
+
+The plan is `docs/codegen-revision.md`. Everything here is measured on
+periodic **and** seeded random corpora, which the benches now carry
+(`dsl/random*`, `parser/lr/40k-random`, `json/random*`, `json/lr/*`,
+`xml/random/*`). `cargo bench` here needs
+`LIBRARY_PATH=/opt/zerobrew/lib`. `--profile-time` captures, but
+`go tool pprof` can't symbolize it on macOS (83% lands in `libc++`), so
+profiles came from `sample`.
+
+**The link clone** (`lr.rs`): 1.31 → 21.6 Mtok/s on random parens, 25.3 →
+26.3 periodic. The pin counts payload clones instead of timing.
+
+**The 27% scalar gap is not `unsafe`.** A safe copy of the unsafe control
+ran 535 µs against its 495; putting `scan::find_any_of` into it gave 710,
+parso's own time. The per-string level load, dispatch and vector chunk
+were the cost. Two inline SWAR words before the dispatch:
+
+| | before | change |
+|---|---|---|
+| `json/stages/structural` | 701 µs | −21% |
+| `json/random/structural` | 2.18 ms | −7% |
+| `json/random-records/structural` | 1.53 ms | −10% |
+| `json/typed/parso-native` | 1.54 ms | −9% |
+| `dsl/strs/emitted` | 152 µs | −17% |
+| `dsl/random-strs/emitted` | 30.3 µs | −32% |
+
+**The direct-coded LR tier** (`parse_kinds`, safe Rust, JSON's 50 states):
+
+| Mtok/s | periodic | random |
+|---|---:|---:|
+| `Lr::parse`, boxed AST | 37.8 | 31.3 |
+| `Lr::parse_tape`, tables | 73.9 | 58.0 |
+| `parse_kinds`, tape | 408 | 224 |
+| `parse_kinds` + `Tree::fold` | 188 | 108 |
+
+Both gates pass on random: 3.9× tape over tape (bar 1.5×), 3.5× tree over
+AST (bar 3×). The table tier classifies through a binary search, so part
+of the 3.9× is dense kinds rather than direct coding. Differential: four
+fixed grammars plus 60 one-off random LR(1) grammars at 512 token streams
+each, trees and errors equal. Expansion stays cheap: a 1,363-state grammar
+built its binary in under 5 s, code size 635 KB, against 486 KB at 403
+states.
+
+The gain needs a caller that keeps the tree. Rebuilding a boxed `Ast` from
+it pays most of the saving back:
+
+| | `Lr::parse` | `parse_kinds` + `to_ast` |
+|---|---:|---:|
+| `xml/ast` | 22.8 ms | 18.4 ms |
+| `xml/random/ast` | 31.2 ms | 26.7 ms |
+| `json/stages/parse_ast` | 9.3 ms | 10.1 ms |
+| `json/random/parse_ast` | 10.3 ms | 10.0 ms |
+
+So XML moved and JSON stayed. Scan to walkable tree with no values
+(`json/lr/*/scan-to-tree`) is 2.2 ms periodic and 4.4 ms random. Typed
+`parso-native` on the periodic document is 1.40 ms, or 1.10 ms borrowing,
+so the revision's 1.7 ms estimate was optimistic, and a tree isn't the road
+to `ReadJson`. Against `parse_ast` it is 4× cheaper.
+
+**Safe NEON through `fearless_simd`: the gate failed, nothing integrated.**
+NEON itself needs no `unsafe`: the classifier below runs under
+`#![forbid(unsafe_code)]`. A 19-variant matrix split the cost, in µs,
+interleaved in one run with `structural` as the baseline (fat LTO, fresh
+Vecs, 101 passes, medians, spans and kinds checked against scalar, no
+anomalies on these documents):
+
+| | `structural` | fearless + safe push | fearless + raw pointers | intrinsics + raw pointers |
+|---|---:|---:|---:|---:|
+| dense, two-pass | 591 | 527 (1.12×) | 348 (1.70×) | 355 (1.66×) |
+| dense, windowed | 591 | 433 (1.36×) | 369 (1.60×) | 372 (1.59×) |
+| irregular, two-pass | 1081 | 747 (1.45×) | 686 (1.58×) | 681 (1.59×) |
+| irregular, windowed | 1081 | 841 (1.29×) | 768 (1.41×) | 766 (1.41×) |
+| strings, two-pass | 127 | 75 (1.70×) | 80 (1.60×) | 73 (1.75×) |
+| strings, windowed | 127 | 125 (1.02×) | 54 (2.34×) | 53 (2.42×) |
+| random, two-pass | 2127 | 1186 (1.79×) | 1133 (1.88×) | 1123 (1.89×) |
+| random, windowed | 2127 | 1429 (1.49×) | 1325 (1.61×) | 1274 (1.67×) |
+
+The intrinsics column is `vpaddq` movemask plus `vmull_p64` parity.
+
+- **`fearless_simd` isn't the limit.** Alone it is slower (dense 88 µs against
+  74), but with the same extraction the end-to-end gap is within noise.
+  `vmull_p64` and `vld4q_u8` buy nothing visible here.
+- **Extraction is the cost, mostly on dense input.** With the fearless
+  classifier, raw pointers save 179 µs on dense two-pass, 60 on irregular and
+  53 on random.
+- **Pre-sized zeroed slices don't close it.** Dense two-pass improves to 464 µs
+  (1.27×), still behind windowed safe push, and the rest are flat or worse.
+  The cost of zeroing the slices wasn't separated out.
+- **The scalar fix took the earlier 2.2× down to about 1.7×** on dense.
+- **The gate still fails in safe Rust:** the best safe shape is windowed at
+  1.36× on dense, two-pass at 1.45× on irregular, and neither shape clears
+  1.5× on both.
+- **Unexplained:** safe-push windowed on strings is bimodal between builds
+  and classifiers: 125 µs here, 62 in the earlier run of the same design, and
+  64 with `vpaddq` and shift-xor. Explain that before shipping this shape.
+
+**What dominates the walk: token order, not memory or SIMD.** Same tokens,
+same bytes, one space between tokens, only the order changed (scratch probe,
+fat LTO, 151 interleaved passes, lexing only, since shuffled documents aren't
+valid JSON). µs:
+
+| | `structural` shuffled / sorted | NEON walk, raw, shuffled / sorted | classify only, shuffled / sorted |
+|---|---:|---:|---:|
+| dense, 280k tokens | 2024 / 525 | 1124 / 321 | 96 / 98 |
+| irregular, 204k tokens | 1667 / 449 | 890 / 275 | 105 / 90 |
+| random, 213k tokens | 2033 / 758 | 1141 / 428 | 133 / 102 |
+
+Unpredictable order costs a nearly constant amount per token: about 3 ns on
+the NEON walk, 3.7 on an unsafe scalar control, and 5.3–6 on `structural`.
+Branch misses turned out to be the main cause; the counters are below. Fresh
+against reused buffers moved at most 14%, and only in two-pass. After warm-up
+the runs take no faults, so these benches hide first-run cost: a first 3 MB
+Vec took 192 faults and 316 µs against 51 µs later.
+
+Safe `Vec::push` costs about 0.5 ns per token on sorted input and at most
+0.3 on shuffled, which refines the extraction note above. The probe's
+branch-free edge flatten (raw pointers) barely notices order on irregular and
+random, and helps most where the walk suffers:
+
+| | `structural` | NEON walk | edge flatten |
+|---|---:|---:|---:|
+| dense, original | 619 | 345 | 415 |
+| dense, shuffled | 1937 | 1114 | 600 |
+| irregular, original | 906 | 651 | 570 |
+| irregular, shuffled | 1597 | 859 | 578 |
+| random, shuffled | 1963 | 1097 | 835 |
+
+**Fusion stays unbuilt:** on random records `fused-native` is 3.58 ms against
+3.16 ms for the batch path, the same loss as on the periodic document.
+
+**Shift-DFA, no emitter tier:** on a 10-state number automaton in safe Rust,
+about 2× a plain table, and level with emitted code (27 µs each on random,
+70 against 65 periodic), with the emitted side also writing kinds. It didn't
+beat the emission, which was the bar. The 2× could matter to the runtime
+`ByteLexer` tables, which is unexplored.
+
+### What `structural` paid for order, and a safe flatten
+
+**The ladder.** Starting from a safe scalar control, I put `structural`'s
+shapes back one at a time, on shuffled tokens (µs, fat LTO). Only one moves:
+
+| | control | + one arm per punctuation byte | + byte digits | + `find_any_of` | + ws skip | + keyword arms | `structural` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| dense | 1612 | 2045 | 1572 | 1646 | 1610 | 1596 | 1976 |
+| irregular | 1290 | 1659 | 1321 | 1313 | 1294 | 1283 | 1663 |
+| random | 1508 | 1938 | 1545 | 1544 | 1514 | 1486 | 1994 |
+
+**The fix.** Single-byte literals now share one arm and read their kind from
+a table. On shuffled tokens `structural` went 1976 → 1649, 1663 → 1358 and
+1994 → 1672, level with the control. Real token order gains far less. Both
+builds alternated over five rounds, repo benches (median µs, with the range
+of the per-round ratios):
+
+| | split arms | shared arm | change |
+|---|---:|---:|---:|
+| `json/stages/structural` | 544 | 522 | −4.0% [−6.2, +2.0] |
+| `json/random/structural` | 2110 | 2037 | −3.4% [−4.5, +1.0] |
+| `json/random-records/structural` | 1423 | 1400 | −1.6% [−3.2, −0.7] |
+| `json/typed/parso-native` | 1409 | 1381 | −2.0% [−3.7, −0.4] |
+| `json/random-records/parso-native` | 3046 | 3039 | −0.2% [−1.7, +0.4] |
+| `xml/structural` | 2227 | 2141 | −3.9% [−4.9, −3.2] |
+| `dsl/*/structural`, four benches | | | within ±0.3% |
+
+All of this is under the 10% this file treats as noise, so it is only a
+small win. A first A/B against a saved Criterion baseline reported +2–6%
+regressions on the same code; the control itself had drifted about 6% between
+those runs. Alternate builds for anything this small.
+
+**Safe edge flatten.** It writes through one checked 96-slot array borrow per
+block, in tiers of 8/16/24. Two-pass over `fearless_simd`, with no `unsafe`,
+same spans and kinds on every document (µs, multiple of `structural` in the
+same run):
+
+| | `structural` | safe scalar | safe flatten | raw flatten | raw walk |
+|---|---:|---:|---:|---:|---:|
+| dense, original | 530 | 586 | 492 (1.08×) | 358 (1.48×) | 356 (1.49×) |
+| dense, shuffled | 1617 | 1706 | 664 (2.43×) | 655 (2.47×) | 1167 (1.39×) |
+| irregular, original | 1078 | 1082 | 562 (1.92×) | 543 (1.98×) | 671 (1.61×) |
+| irregular, shuffled | 1335 | 1336 | 598 (2.23×) | 595 (2.24×) | 929 (1.44×) |
+| strings, original | 199 | 107 | 113 (1.76×) | 82 (2.43×) | 73 (2.73×) |
+| strings, shuffled | 282 | 171 | 122 (2.32×) | 87 (3.25×) | 78 (3.60×) |
+| random, original | 2207 | 2032 | 894 (2.47×) | 854 (2.58×) | 1138 (1.94×) |
+| random, shuffled | 1764 | 1604 | 923 (1.91×) | 880 (2.00×) | 1199 (1.47×) |
+
+This changes the earlier reading. Safe extraction costs nearly nothing once
+extraction stops branching per token; what cost so much was the per-token walk
+under unpredictable order. Dense in original order is the exception, the one
+document whose rhythm the predictor learns. There the gate of 1.5× still
+fails, at 1.08× here and 1.24× in a later run. With buffers reused, dense goes
+443 µs safe → 426 with exact kind counts → 404 over the intrinsic classifier →
+362 raw. Zeroing is 7–14 µs and `Six` ties `vmull_p64` (362 each). Exact kind
+counts help dense and strings but cost irregular and random 9% and 6%, so the
+tiered count stays.
+
+Still unexplained: `structural` on the strings document ran 126 µs and 199 µs
+across builds, and it is what makes that row's multiple swing. Not integrated:
+two-pass can't stream, and these probes assert on anomalies instead of handing
+over to the scalar path. The documents are mine, so none of this says how real
+files split between the dense and irregular behaviours.
+
+### The counters
+
+Read through `kperf`, user mode only, as root, on a P-core QoS. Self-test
+first: 0.499 misses per random conditional branch, 0.750 per random four-way
+indirect jump, about 0 on predictable input. That measures a penalty of 17–20
+cycles per conditional miss and 23 per indirect miss. Median of 41 runs, per
+token, with the shared arm unless the row says otherwise:
+
+| | cycles | instructions | IPC | indirect misses | conditional misses |
+|---|---:|---:|---:|---:|---:|
+| dense original, `structural` | 8.0 | 54.7 | 6.85 | 0.000 | 0.000 |
+| dense original, safe flatten | 6.9 | 52.5 | 7.66 | 0.000 | 0.001 |
+| dense shuffled, `structural`, split arms | 30.9 | 57.9 | 1.87 | 0.781 | 0.008 |
+| dense shuffled, `structural` | 25.0 | 58.6 | 2.34 | 0.530 | 0.042 |
+| dense shuffled, NEON walk | 17.6 | 35.7 | 2.03 | 0.000 | 0.508 |
+| dense shuffled, safe flatten | 9.3 | 52.9 | 5.66 | 0.000 | 0.097 |
+| irregular original, `structural` | 20.6 | 58.5 | 2.84 | 0.247 | 0.232 |
+| irregular original, safe flatten | 10.3 | 57.4 | 5.55 | 0.000 | 0.123 |
+| random original, `structural` | 42.2 | 69.9 | 1.65 | 0.400 | 0.948 |
+| random original, safe flatten | 14.2 | 64.0 | 4.52 | 0.000 | 0.231 |
+
+- **Misses are the cost.** Going from original to shuffled, misses times the
+  measured penalty covers about 75–80% of the added cycles on dense and
+  irregular. That penalty comes from a tight loop, so treat it as a floor.
+- **Split arms.** They add 0.25–0.34 indirect misses per token on shuffled
+  input, about 6–8 cycles, which matches the gap the ladder found. The shared
+  arm brings `structural` back to the control's 0.53, with 1.00 indirect jump
+  per token: LLVM's dispatch on the token's first byte.
+- **Why the flatten wins.** Its instruction count is close to `structural`'s
+  (52.5 against 54.7 on dense). It wins by not missing.
+- **Why dense fails the gate.** `structural` already has no misses there and
+  runs at IPC 6.85, so nothing is left for the flatten to remove: only 1.16×
+  in cycles. The walk's 5.5 cycles comes from executing fewer instructions.
+
+**The random document flatters the flatten.** Its generator draws 0–2
+whitespace characters per token. With the same tokens in the same order
+(ns/token):
+
+| | `structural` | safe scalar | safe flatten |
+|---|---:|---:|---:|
+| original whitespace | 9.46 | 9.19 | 3.95 |
+| same order, one space | 6.72 | 6.34 | 3.96 |
+| shuffled, one space | 7.38 | 7.05 | 4.06 |
+
+So uniform whitespace costs scalar scans about 2.7 ns per token, and that is a
+property of my generator more than of real files, which are usually minified
+or regularly indented. The flatten's lead on this document drops from about
+2.4× to 1.7×. The "shuffled" rows above also use one space, which is why
+random got faster when shuffled, and why they understate what order costs on a
+document that also has irregular whitespace.
+
+### Real files, and the NEON decision
+
+`twitter.json` and `citm_catalog.json` from simdjson's `jsonexamples`,
+`canada.json` from `nativejson-benchmark`, not vendored. "Minified" is the same
+tokens with nothing between them; `canada.json` ships minified, so it gets one
+row. µs, interleaved, fat LTO:
+
+| | tokens/byte | `structural` | safe scalar | safe flatten | raw flatten |
+|---|---:|---:|---:|---:|---:|
+| twitter | 0.09 | 195–276 | 200 | 174 | 127 |
+| twitter, minified | 0.12 | 145–204 | 137–148 | 151 | 108 |
+| citm_catalog | 0.08 | 655–659 | 619–658 | 406 | 313 |
+| citm_catalog, minified | 0.27 | 268–283 | 235–259 | 230 | 183 |
+| canada | 0.15 | 1047–1082 | 842–851 | 952 | 818 |
+
+**NEON stays out.** Against the scalar scan it would replace, the safe flatten
+clears 1.5× only on pretty-printed citm_catalog. On canada it loses to the safe
+scalar control, because number tokens are the document and the flatten still
+validates each one with scalar code. Even raw pointers barely beat scalar there.
+The generated documents favoured it: these files have few tokens per byte, long
+strings and little per-token unpredictability for it to remove.
+
+**Number digits are a real scalar gap.** Adding byte digit loops to the control
+takes canada from 842 to 1064 µs, which is `structural`'s number. The ladder saw
+no such cost on the generated documents, whose numbers are short. Not fixed yet.
+
+**Code layout is also a real effect.** `structural`'s range on twitter is the
+same source and input in two probe binaries: 195 µs in one, 267–276 in the
+other, stable within each. Layout is the likely cause but isn't proven, and it
+is larger than every single-shape effect on that file. Treat differences on
+string-heavy documents between binaries as unmeasured, including the earlier
+126–199 µs swing on the strings document.

@@ -42,6 +42,44 @@ fn tokens(count: usize) -> Vec<T> {
     out
 }
 
+/// A small seeded generator, so random corpora are the same every run.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// A valid expression with unpredictable shape: parens at random depths
+/// and operators in random order, so subtrees grow and branches can't be
+/// learned the way `tokens`' fixed rhythm can.
+fn random_tokens(count: usize, seed: u64) -> Vec<T> {
+    let mut rng = Rng(seed);
+    let mut out = Vec::with_capacity(count + 64);
+    let mut depth = 0usize;
+    while out.len() < count {
+        while depth < 64 && rng.below(10) < 3 {
+            out.push(T::Exact("("));
+            depth += 1;
+        }
+        out.push(T::Payload('a'));
+        while depth > 0 && rng.below(10) < 3 {
+            out.push(T::Exact(")"));
+            depth -= 1;
+        }
+        out.push(T::Exact(if rng.below(2) == 0 { "*" } else { "+" }));
+    }
+    out.push(T::Payload('a'));
+    for _ in 0..depth {
+        out.push(T::Exact(")"));
+    }
+    out
+}
+
 fn bench_parse(c: &mut Criterion) {
     let grammar = doc_grammar();
     let compiled = grammar.compile(&"expr").unwrap();
@@ -72,6 +110,11 @@ fn bench_parse(c: &mut Criterion) {
     group.throughput(Throughput::Elements(big.len() as u64));
     group.bench_function("lr/40k-tokens", |b| {
         b.iter(|| compiled.parse(conv, black_box(&big)))
+    });
+    let random = random_tokens(40_000, 0x9E37_79B9_7F4A_7C15);
+    group.throughput(Throughput::Elements(random.len() as u64));
+    group.bench_function("lr/40k-random", |b| {
+        b.iter(|| compiled.parse(conv, black_box(&random)))
     });
     group.finish();
 }

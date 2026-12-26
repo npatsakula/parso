@@ -173,6 +173,130 @@ fn doc(kb: usize) -> String {
     line.repeat(kb)
 }
 
+/// A small seeded generator, so random corpora are the same every run.
+/// The periodic documents let the branch predictor learn the input, so
+/// every verdict needs these too (docs/codegen-revision.md).
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+    fn digits(&mut self, out: &mut String, len: u64) {
+        for _ in 0..len {
+            out.push(char::from(b'0' + self.below(10) as u8));
+        }
+    }
+    fn letters(&mut self, out: &mut String, len: u64) {
+        for _ in 0..len {
+            out.push(char::from(b'a' + self.below(26) as u8));
+        }
+    }
+    fn ws(&mut self, out: &mut String) {
+        out.push(if self.below(4) == 0 { '\n' } else { ' ' });
+        if self.below(4) == 0 {
+            out.push(' ');
+        }
+    }
+}
+
+fn random_doc(bytes: usize, seed: u64) -> String {
+    let mut r = Rng(seed);
+    let mut out = String::with_capacity(bytes + 32);
+    while out.len() < bytes {
+        match r.below(10) {
+            0..=3 => {
+                // `z` first keeps it from spelling a keyword.
+                out.push('z');
+                let len = r.below(9);
+                r.letters(&mut out, len);
+            }
+            4 | 5 => {
+                let len = 1 + r.below(8);
+                r.digits(&mut out, len);
+            }
+            6 => out.push_str(["let", "if", "else", "while"][r.below(4) as usize]),
+            7 => out.push_str(if r.below(2) == 0 { "==" } else { "=" }),
+            8 => out.push('+'),
+            _ => out.push(';'),
+        }
+        r.ws(&mut out);
+    }
+    out
+}
+
+fn random_str_doc(bytes: usize, seed: u64) -> String {
+    let mut r = Rng(seed);
+    let mut out = String::with_capacity(bytes + 128);
+    while out.len() < bytes {
+        match r.below(8) {
+            0 => {
+                let len = 1 + r.below(8);
+                r.letters(&mut out, len);
+            }
+            1 => out.push(','),
+            _ => {
+                out.push('"');
+                for _ in 0..r.below(60) {
+                    match r.below(24) {
+                        0 => out.push_str("\\\""),
+                        1 => out.push_str("\\n"),
+                        2 => out.push_str("\\u00e9"),
+                        3 => out.push('é'),
+                        4 => out.push('中'),
+                        _ => r.letters(&mut out, 1),
+                    }
+                }
+                out.push('"');
+            }
+        }
+        r.ws(&mut out);
+    }
+    out
+}
+
+fn random_num_doc(bytes: usize, seed: u64) -> String {
+    let mut r = Rng(seed);
+    let mut out = String::with_capacity(bytes + 64);
+    while out.len() < bytes {
+        if r.below(8) == 0 {
+            let len = 1 + r.below(6);
+            r.letters(&mut out, len);
+        } else {
+            if r.below(3) == 0 {
+                out.push('-');
+            }
+            if r.below(8) == 0 {
+                out.push('0');
+            } else {
+                out.push(char::from(b'1' + r.below(9) as u8));
+                let len = r.below(9);
+                r.digits(&mut out, len);
+            }
+            if r.below(2) == 0 {
+                out.push('.');
+                let len = 1 + r.below(6);
+                r.digits(&mut out, len);
+            }
+            if r.below(3) == 0 {
+                out.push(if r.below(2) == 0 { 'e' } else { 'E' });
+                match r.below(3) {
+                    0 => out.push('+'),
+                    1 => out.push('-'),
+                    _ => {}
+                }
+                let len = 1 + r.below(3);
+                r.digits(&mut out, len);
+            }
+        }
+        r.ws(&mut out);
+    }
+    out
+}
+
 fn bench_dsl(c: &mut Criterion) {
     let text = doc(600); // ~60 KB
     let tables = table_engine();
@@ -217,6 +341,39 @@ fn bench_dsl(c: &mut Criterion) {
     });
     group.bench_function("nums/tables", |b| {
         b.iter(|| num_tables.lex_str(black_box(&num_text)).unwrap())
+    });
+
+    // The same tiers on unpredictable documents of about the same size.
+    const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+    let random = random_doc(60_000, SEED);
+    group.throughput(Throughput::Bytes(random.len() as u64));
+    group.bench_function("random/emitted", |b| {
+        b.iter(|| bench::lex(black_box(&random)).unwrap())
+    });
+    group.bench_function("random/tables", |b| {
+        b.iter(|| tables.lex_str(black_box(&random)).unwrap())
+    });
+    let random_strs = random_str_doc(50_000, SEED);
+    group.throughput(Throughput::Bytes(random_strs.len() as u64));
+    group.bench_function("random-strs/emitted", |b| {
+        b.iter(|| strs::lex(black_box(&random_strs)).unwrap())
+    });
+    group.bench_function("random-strs/tables", |b| {
+        b.iter(|| str_tables.lex_str(black_box(&random_strs)).unwrap())
+    });
+    group.bench_function("random-strs/structural", |b| {
+        b.iter(|| strs::structural(black_box(&random_strs)).unwrap())
+    });
+    let random_nums = random_num_doc(50_000, SEED);
+    group.throughput(Throughput::Bytes(random_nums.len() as u64));
+    group.bench_function("random-nums/emitted", |b| {
+        b.iter(|| nums::lex(black_box(&random_nums)).unwrap())
+    });
+    group.bench_function("random-nums/structural", |b| {
+        b.iter(|| nums::structural(black_box(&random_nums)).unwrap())
+    });
+    group.bench_function("random-nums/tables", |b| {
+        b.iter(|| num_tables.lex_str(black_box(&random_nums)).unwrap())
     });
     group.finish();
 }

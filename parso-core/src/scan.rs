@@ -49,6 +49,9 @@ pub const MAX_EXITS: usize = 16;
 /// consultation, and the emitted code calls here once per run.
 static LEVEL: OnceLock<Level> = OnceLock::new();
 
+/// SWAR words `find_any_of` tries inline before it dispatches.
+const FIND_HEAD_CHUNKS: usize = 2;
+
 // ---------------------------------------------------------------------
 // The SWAR helpers (the 8-byte middle layer; dependency-free).
 
@@ -160,12 +163,35 @@ fn class_run_end_vec<S: Simd>(
 /// close-sequence first bytes); the SWAR floor is byte-identical in
 /// behavior to the inline body skip the emission carried (a hit chunk
 /// breaks the fast path, ≤7 scalar bytes resolve it).
+///
+/// Most bodies are short, so the first [`FIND_HEAD_CHUNKS`] SWAR words
+/// run inline, before the level load and the dispatch. On a dense JSON
+/// document those two per-string costs were nearly all of a 27% gap to
+/// a safe scalar control (docs/codegen-revision.md).
 #[inline]
 pub fn find_any_of(bytes: &[u8], from: usize, needles: &[u8]) -> usize {
     debug_assert!(!needles.is_empty());
+    let mut i = from;
+    for _ in 0..FIND_HEAD_CHUNKS {
+        let Some(word) = bytes.get(i..i + 8) else {
+            return find_any_of_swar(bytes, i, needles);
+        };
+        let v = u64::from_le_bytes(word.try_into().unwrap());
+        let mut marks = 0;
+        for &n in needles {
+            let x = v ^ (n as u64).wrapping_mul(ONES);
+            marks |= x.wrapping_sub(ONES) & !x & HIGH;
+        }
+        if marks != 0 {
+            // Borrows only mark lanes above a true zero, so the lowest
+            // mark is exact even though the word as a whole isn't.
+            return i + (marks.trailing_zeros() as usize) / 8;
+        }
+        i += 8;
+    }
     let level = *LEVEL.get_or_init(Level::new);
     dispatch!(level, simd =>
-        find_any_of_vec(simd, bytes, from, needles)
+        find_any_of_vec(simd, bytes, i, needles)
     )
 }
 
