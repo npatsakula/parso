@@ -5,153 +5,215 @@ description: Implement a format facade (XML, MessagePack, …) on the parso engi
 
 # Building a format on parso
 
-Reference implementation: `parso-json/src/lib.rs` — read it before
-designing anything. The engine: `parso-core` (`re`, `lex`, `cfg`, `lr`,
-`shape`). The DSLs: `parso-macros`. This skill is the lore that isn't
-in the code: what the checks force, what the DSL spelling is, which
-tests must exist, and how to commit.
+References: `parso-xml/src/lib.rs` is the canonical non-serde facade
+(tokens, event walk, DOM, grammar!) — read it first. `parso-json` for
+the structured `Error` type and the handle pattern only: its `Stream`
+is a serde Deserializer with hundreds of lines of visitor plumbing and
+is a poor mirror for a hand walker — the useful core is a pull cursor
++ its own stack + offset errors, ~30 lines.
 
-## Architecture (the json pattern)
+## Work in this order
+
+Debugging tokens through a walker hides DSL compile errors behind
+walk failures. Land in layers, each green:
+
+1. **Tokens alone**: the `lexer!` block until all six checks pass at
+   compile time, plus the runtime `Re` mirror and the
+   emitted-vs-runtime differential — before any consumer code.
+2. **Walker** (+ DOM + example binary).
+3. **grammar!** + the post-parse context checks (see parity below).
+4. **Verdict parity** last, when both paths are stable.
+
+## Architecture (the xml/json pattern)
 
 A format crate `parso-<format>` depends on **`parso-core` and
 `parso-macros` directly — never the facade `parso`** (dependency
 cycles; the macros' runtime paths resolve to `parso-core` inside the
 workspace). The facade re-exports the crate under a feature if desired
-(`pub use parso_json as json;` behind `json = ["dep:parso-json", ...]`).
+(`pub use parso_json as json;` behind `json = ["dep:parso-json", …]`).
 
-Three consumption paths, all over the same token set:
+Consumption paths, all over the same token set:
 
-1. **Token stream** — `lexer!` emits `mod <name>` with
+1. **Token stream** — `lexer!` emits `mod <name>` (declare it `pub`
+   for integration tests: `lexer! { pub XmlLex { … } }`; the module
+   name is the lowercased *lexer* name, so name the lexer `XLex` to
+   keep `XTok` free for your payload enum, as json does) with
    `lex(&str) -> Result<Vec<(Kind, Range<usize>)>, LexError>`, byte
-   spans, plus `structural()` and `STRUCTURAL_KIND` when the shape gate
-   qualifies (see below).
+   spans, plus `structural()` when the shape gate qualifies (see
+   below). **Declaration order is ABI**: runtime-API walkers match
+   `span.kind` against hand-maintained `K_*` constants — add tokens at
+   the end or renumber, and let the emitted-vs-runtime differential
+   catch drift.
 2. **Grammar** — `grammar!` rules over the token names →
-   `grammar()`/`START`, `compile(&START)` → LR(1) or span-forest
-   `Parser`; errors carry `ParseError { pos, expected }` with the exact
-   action-table row.
-3. **Streaming walker** — the fast path: a hand walk over
-   `ByteLexer::next_span(&input, &mut pos)` (pull API) or the token
-   vector, mirroring `json.rs`'s `Stream`. This is where serde
-   deserializers, DOM builders, and value-dependent skipping live.
+   `grammar()`/`START`, `compile(&START)` → LR(1) or span-forest.
+3. **Streaming walker** — the flagship: a pull event walk over
+   `ByteLexer::next_span(&input, &mut pos)` with its own stack. Split
+   the cursor from the handle borrow (`Events<'a, 'h>` /
+   `EventCursor<'a>` taking `&ByteLexer` per call) if you want a free
+   entry point that *owns* its handle — otherwise lifetimes force
+   `&'a self`.
 
 The **handle pattern**: `X::new()` runs everything constructible once
-(lexer checks, byte tables via `lexer.compile_bytes()`, grammar
-validation, `Lr::try_compile`); `parse`/`to_string` reuse. Free
-functions construct per call and pay for it (json: 2.78 ms construct
-vs 259 ns small parse) — document this.
+(lexer checks, `compile_bytes()`, grammar validation,
+`Lr::try_compile`); parse reuses. Document what free functions cost
+(json: 2.78 ms construct vs 259 ns small parse).
 
 **Errors**: one structured type, `Message(String)` for
 format-contract texts, `Syntax { offset, what }` for anything with a
-byte position; `Display` renders `syntax error at byte N: ...`.
-Lexing failures pass through via `LexError::detail()` (engine-computed
+byte position; `Display` renders `syntax error at byte N: …`. Lex
+failures pass through via `LexError::detail()` (engine-computed
 expected set + found byte — never flatten to "invalid token").
 `#![forbid(unsafe_code)]`, zero runtime deps (serde only if the format
-wants serde integration — json is the only one so far; XML/msgpack
-don't take it).
+wants serde integration — json only).
 
 ## Token design under the six checks
 
 `Lexer::new` runs six decidable checks (`parso-core/src/lex.rs`,
 `Lexer::check`) and **rejects construction** on failure — a token set
-that can't print∘lex round-trip cannot even be built. Design with
-them, not around them:
+that can't print∘lex round-trip cannot even be built. Order matters
+when pinning rejections: 1 nullable, 2 disjoint, 3 ws-prefix, 4
+ws=separator, 5 adjacent, 6 ws-too-long.
 
 1. **Nullable** — nothing matches ε (star/plus fine, opt alone isn't).
-2. **Pairwise disjoint** — unique maximal munch (decided via
-   Brzozowski derivatives; `Re` has intersection/complement for this).
+2. **Pairwise disjoint** — unique maximal munch.
 3. **No token prefix-compatible with whitespace** — a token may not
-   start with a whitespace run.
+   *start* with a whitespace run. `Text = [^<]+` dies HERE (it can
+   start with a space), before check 5 even runs; the ws-*interior*
+   text variants are what check 5 rejects. Show both in rejection
+   pins.
 4. **Whitespace matches the separator** — ws must match the single
-   separator byte/char; there is no "no whitespace" option.
-5. **No `short`+separator extends into `long`** — *the text trap*:
-   a token whose language continues after the separator cannot exist.
-   `Text = [^<]+` is rejected (`"ab" + " "` is a prefix of `"ab c"`).
-   **The fix: text tokens exclude whitespace** (`[^< \t\n\r&]+`); text
-   runs lex as word tokens separated by ws and the consumer rejoins —
-   this is exactly XML's element-content whitespace normalization, and
-   presenting it that way is the feature. A token may contain the
-   separator only as its final byte (then nothing extends).
+   separator char; there is no "no whitespace" option.
+5. **No `short`+separator extends into `long`** — precisely:
+   `short·sep·Σ* ∩ long = ∅` for every pair. The *text trap*: a token
+   whose language continues after the separator cannot exist
+   (`"ab" + " "` is a prefix of `"ab c"`), so **text tokens exclude
+   whitespace entirely**; text runs lex as word tokens separated by ws
+   and the consumer rejoins — which is exactly XML's element-content
+   whitespace normalization; present it as the feature. Note the
+   precise condition also PASSES mid-token separators whenever a
+   delimited token's open bytes are unique (comment/CDATA/PI bodies
+   contain spaces freely) — "separator only as final byte" is a
+   sufficient special case, not the rule.
 6. **Whitespace never matches separator+more** — ws is exactly
    single-symbol runs.
 
-**Context-dependent lexemes** (same chars, different role — XML names
-vs text): use **one token** (`Word`) and let the *grammar* position
-it. No regular token set can distinguish them; pretending otherwise
-fails check 2.
+**Context-dependent lexemes** (same chars, different role — names vs
+text): **one token** (`Word`), the grammar/walker positions it.
 
-**Delimited shapes** (comments, strings, CDATA, PI): `open · body ·
-close` with `body = everything except the needle bytes` — the
-`lexer!` DSL spells these directly and the structural machinery
-recognizes them. Escape mark equal to close mark (SQL `''`) is
-supported (the emitted scan backtracks to the longest accepting close)
-but write the differential if you use it.
+**The maximal-munch trap no check can see**: check 2 guarantees a
+unique longest match *between* tokens, but nothing stops a run token
+EATING a shorter token's first char from the left. A `Word` admitting
+`/` is disjoint from `/>` (all six checks pass) yet `<a/>` lexes as
+`Word("a/") + Gt` — self-closing tags silently never close. Rule: a
+run-class token may not admit, as an interior char, the first char of
+a multi-char token that can follow it; if the char is legal content,
+exclude it from the run and carry it as a bare single-char token
+(XML's `Slash`), admitted by the content rule and the text runs like
+any other word. Trap-corpus `<a/>` is the pin.
 
-**Binary formats** (`T = u8`, runtime API only — `lexer!` is
-char-based): `Re<u8>` with `Re::sym/union_all/concat/…`, `Lexer::new`
-with `T = u8` works — decidability holds even on dense alphabets
-(`Probe for u8` returns no fresh symbol exactly when the leaves span
-all 256, which is precisely when none is needed). The checks still
-demand a **free separator byte** that appears in no token: MessagePack
-has exactly one, the reserved `0xC1`. Fixed-tag lengths
-(`fixstr = 0xA0+n` then n bytes) are finite unrolls — pure structure,
-≤ 4096 arms (`Re::counted` is the char-level cousin). **Value-dependent
-lengths** (a length *field* whose value says how far to read) are
-context-sensitive: they belong to the streaming walker (reader rung),
-never the token set — document, don't hack.
+**Unterminated delimited tokens degrade, they don't lex-fail**:
+maximal munch falls back to shorter tokens (`<!-- abc` lexes `Lt` +
+`Word(!--)` + `Word(abc)`) and the failure moves to the walk/grammar
+one byte in. A delimited token owns its lex failure only when its open
+bytes start no other token (bare quote, `&`). Trap corpora should
+expect walker-level failures whose offset points at the `<`, not the
+`!`.
 
-**DSL spelling gotchas**: a quote inside a class is `[^'\'']` —
-`[^'"']` silently contains a `"` char literal, not a quote. Char
-literals are single chars (`'a'`, `'\\'`); ranges `'a'..='z'`.
-`grammar!` prods are unique per (node, prod) — two sequences can't
-share a prod name (groups therefore lower to fresh nonterminals, not
-distribution).
+## Delimited shapes (multi-char closes need derived bodies)
+
+`open · body · close` with needle exits — but the textbook
+`([^N] | N [^N])*` idiom is **wrong twice** for a multi-char close
+`NNC`, and check 5 catches it as `token + separator extends into
+token`:
+
+- **Unsound**: a tail class that still admits the needle char
+  (`[^>]` admits `]`) lets the body spell the close *inside* itself
+  (`]]]` + `>` contains `]]>`) and swallow a real close. Rule: the
+  class after a needle run must exclude **both** the needle char and
+  the close's next char.
+- **Incomplete**: without a trailing run the body cannot *end* in the
+  needle char, silently rejecting legal content —
+  `<![CDATA[arr[1]]]>` is content `arr[1]`, `<!--a--->` is `a-`,
+  `<?a???>` is `a?`.
+
+Derive the body from the run DFA (states = trailing needle-run length,
+capped at close-length − 1). The shipped, exact shapes:
+
+```
+Comment = "<!--" ( [^'-'] | '-' [^'-'] )* '-'? "-" "-" ">"
+Cdata   = "<![CDATA[" ( [^']'] | ']' [^']'] | ']' ']' ']'* [^'>' ']'] )* ']'? ']'* "]" "]" ">"
+PI      = "<?" ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* "?" ">"
+```
+
+Generalizes to every multi-char close (SQL block comments, heredocs).
+Escape mark equal to close mark (SQL `''`) is supported (the emitted
+scan backtracks to the longest accepting close); write the
+differential if you use it.
 
 ## The DSLs in one screen
 
 ```rust
 parso::lexer! {                       // parso_macros::lexer! in members
-    Xml {
+    pub XmlLex {
         ws     = [' ' '\t' '\n' '\r'];
-        Word   = ['a'..='z' 'A'..='Z' '_' ':'] ['a'..='z' 'A'..='Z' '0'..='9' '_' ':' '.' '-']*;
-        TagOpen  = '<' Word;           // wait: '<' shared first bytes — see below
-        Comment  = '<' '!' '-' '-' ( [^'-'] | '-' [^'-'] )* '-' '-' '>';
+        // negated Word is the load-bearing shape for text-like formats
+        Word   = [^'<' '>' '/' '&' '=' '"' '\'' ' ' '\t' '\n' '\r']+;
+        Eq     = '=';
+        Slash  = '/';
+        Cdata  = "<![CDATA[" ( [^']'] | ']' [^']'] | ']' ']' ']'* [^'>' ']'] )* ']'? ']'* "]" "]" ">";
         // …
     }
 }
 ```
 
 - Construction (all six checks) runs **at compile time**; failures are
-  compile errors at the DSL span. This is the demo — let it teach.
-- Multiple tokens sharing a first byte (`<` opens five XML token
-  kinds) is fine for checks 1–6 (disjointness is about languages, not
-  first bytes) — it only disqualifies the *structural* fast path,
-  whose gate needs pairwise-disjoint first bytes. The grammar then
-  rides the merged-automaton tables + group emission instead. Say so
-  in docs; don't contort the tokens to qualify.
+  compile errors at the DSL span. Let them teach.
+- Tokens sharing a first byte (`<` opens several XML kinds) is fine
+  for checks 1–6 (disjointness is about languages, not first bytes) —
+  it only disqualifies the *structural* fast path (its gate wants
+  pairwise-disjoint first bytes); the grammar then rides the merged
+  tables + group emission. Document; don't contort tokens to qualify.
 - `grammar!`: `tokens <module>; start <rule>; label T = "…";` then
   `rule name { seq = "prod", … }`; items are `'c'`, token/rule
-  idents, `[ x ]` optional, `( x )*` / `( x )+`, `( a | b )` groups
-  (fresh nt). Labels feed `describe_expected` for parse errors.
+  idents, `[ x ]` optional, `( x )*`/`( x )+`, `( a | b )` groups
+  (fresh nt). **Multi-char punctuation needs a single-char `Exact`
+  terminal via convert** (json maps `true`→`t`; xml maps `</`→`\`,
+  `/>`→`?`), **paired with a `label`** so expected-sets render `</`
+  not `\` — and give same-shape tokens distinct labels (both quote
+  kinds labeled "a quoted value" renders "… or a quoted value").
+- DSL spelling: a quote inside a class is `[^'\'']` — `[^'"']`
+  silently contains a `"` char literal. Char literals are single
+  chars; ranges `'a'..='z'`. Prods are unique per (node, prod).
 
 ## Testing discipline (non-negotiable)
 
 - **Differentials**: emitted `lex` vs runtime engine — full `LexError`
-  equality (expected sets included); any second emitted path (e.g.
-  `structural`) vs `lex` — same; char vs byte engines — **offsets
-  only** (char engines report `Expected::Unknown` by design).
+  equality (expected sets included); any second emitted path vs `lex`
+  — same; char vs byte engines — kinds and token counts everywhere,
+  error offsets everywhere, **spans only on ASCII inputs** (char
+  positions are not byte positions).
 - **Trap corpus**: every failure site kind, near-misses, partial
-  constructs, EOF cases, non-ASCII (multi-byte chars at boundaries).
-  Pin exact expected sets and found bytes on representative traps.
-- **Round-trip**: `print`∘`lex` identity over the corpus (document
-  what "value-normalizing" means for the format — XML printing
-  normalizes whitespace in text).
-- **Verdict parity**: every malformed input gets the same
-  accept/reject from every path (stream vs grammar).
+  constructs, EOF cases, non-ASCII at boundaries — and the
+  maximal-munch traps (`<a/>`). Expect degraded-lex failures per the
+  token-design section. Pin exact expected sets and found bytes on
+  representative traps.
+- **Executable rejection pins**: build each rejected first draft via
+  the runtime `Re` API and assert the exact `LexCtorError` variant —
+  cheap, documents the lore, regresses if check priorities move
+  (parso-xml's `first_drafts_are_rejected_by_the_checks`).
+- **Round-trip**: `print`∘`lex` is **not** span equality — the
+  separator shifts byte starts by construction. Compare `(kind, len)`
+  sequences and assert print is a fixpoint.
+- **Verdict parity**: every malformed input, same accept/reject from
+  every path. Context-sensitive rules (end-tag name equality,
+  attribute uniqueness) are not CFG-expressible — put them in a
+  post-parse AST walk of the grammar path and parity is exact, no
+  exceptions.
 - Every commit green: `cargo test --workspace --all-features` and
   `cargo bench --no-run --workspace --all-features`. Perf claims need
   same-session A/B; this machine wobbles ±5–9% between identical-code
-  runs on the scan/structural groups — treat single-run deltas inside
-  that band as noise and say so.
+  runs on the scan/structural groups — single-run deltas inside that
+  band are noise; say so.
 
 ## Commits
 
@@ -163,23 +225,34 @@ tree green at every commit.
 
 ## Agreed designs
 
-**parso-xml** — tokens: `Word` (names *and* text; grammar positions),
-whitespace-significant text (check 5's teaching), `Eq`, quoted
-attribute values as Delimited (both quote kinds, entities folded),
-`Comment`/`Cdata`/`PI` Delimited, tag punctuation as single-char
-tokens (`<`, `</`, `>`, `/>`, `<?`…). Streaming event walk
-(`StartTag{name, attrs} | Text | EndTag | Comment | Cdata | PI`) over
-`next_span` is the flagship; a small DOM builder on top; `grammar!`
-for element structure (mixed content included). Out of scope,
-documented: DOCTYPE (nested internal subsets aren't regular), DTD
-entities beyond the five predefined + numeric `&#…;`, byte-exact
-printing (value-normalizing only). The `<?xml …?>` declaration is a
-PI-shaped token.
+**parso-xml** — shipped (13 tokens; see the crate). The evolved set:
+`Word` (negated class; names *and* text), `Entity`, `Eq`, `Slash`,
+`Lt`, `LtSlash("</")`, `Gt`, `SlashGt("/>")`, both quoted
+attribute-value kinds (entities folded), `Comment`/`Cdata`/`PI` as
+derived delimited bodies. Bare `"`/`'`/`>` in text are
+`&quot;`/`&apos;`/`&gt;` — a lone-quote token is exactly what check 5
+rejects, so the checks choose reversible quoted values. Out of scope,
+documented in the crate: DOCTYPE, DTD entities beyond the five +
+numeric, namespaces, Name validation, encodings, byte-exact printing
+(value-normalizing).
 
-**parso-msgpack** — `Re<u8>` runtime API, separator = reserved
-`0xC1` (the checks' demand met by the spec's own reservation);
-fix-family via tag-counted unrolls (32 fixstr, 16 fixarray/fixmap as
-distinct tokens feeding counting grammar rules); fixed-width ints as
-plain tokens; `str8` as a 256-arm unroll; `str16/32`, `array16/32`,
-`map16/32` in the streaming walker that reads the count and skips —
-one format demonstrating both the pure engine and the reader rung.
+**parso-msgpack** (not yet built) — binary, so the runtime `Re<u8>`
+API (`lexer!` is char-based). The checks demand a **free separator
+byte** in no token: MessagePack's reserved `0xC1` is exactly it.
+Decidability holds even on dense alphabets (`Probe for u8` returns no
+fresh symbol exactly when the leaves span all 256 — precisely when
+none is needed). Fixed-tag lengths (`fixstr = 0xA0+n` then n bytes)
+are finite unrolls (≤ 4096); `str8` a 256-arm unroll; fixarray/fixmap
+tags as distinct tokens feeding counting grammar rules.
+**Value-dependent lengths** (a length *field*'s value says how far to
+read: `str16/32`, `array16/32`, `map16/32`) are context-sensitive —
+they belong to the streaming walker (reader rung), never the token
+set; document, don't hack.
+
+## The self-improving loop
+
+The engine is normative: when the checks reject a draft, the draft is
+wrong — write the minimal fix and pin it. When a draft is rejected
+**three times**, the missing technique belongs back in this skill
+(the run-DFA body derivation above entered exactly that way, from the
+parso-xml run). Leave the skill better than you found it.
