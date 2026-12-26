@@ -7,6 +7,10 @@
 //! their tokens. The descriptions are the `DSL` of each crate's own
 //! module, read back from text.
 //!
+//! Each grammar's handle is built again with the Cranelift back end in
+//! its checked mode, every walk of it held to the interpreter's as it
+//! runs, and is held to the emitted parser by the same cases.
+//!
 //! The lab's corpora are read where they are there; without them the
 //! documents are those written here and the repository's own files.
 
@@ -18,6 +22,19 @@ use parso_core::tape::Reduction;
 use parso_dsl::handle::Handle;
 use parso_dsl::parser::Tokens;
 use parso_dsl::text;
+
+/// The back end that compiles the walk, checking itself.
+fn compiled() -> std::sync::Arc<dyn parso_core::ir_walk::Backend> {
+    std::sync::Arc::new(parso_jit_cranelift::Cranelift::checked())
+}
+
+/// The handle with the compiled walk reads the cases as the handle with
+/// the interpreter's did; where the back end compiles for this machine
+/// it is the compiled walk that ran.
+fn again(by_code: Handle, emitted: &Emitted<'_>, docs: &[Vec<u8>], damage: usize, want: (usize, usize)) {
+    assert_eq!(by_code.declined().is_none(), cfg!(all(target_arch = "aarch64", target_os = "macos")), "{:?}", by_code.declined());
+    assert_eq!(parsed(&by_code, emitted, docs, damage), want);
+}
 
 type Scan = Result<(Vec<u32>, Vec<(u32, u32)>), SyntaxError>;
 
@@ -227,6 +244,7 @@ fn json_is_read_as_emitted() {
         },
     };
     let (cases, taken) = parsed(&handle, &emitted, &docs, 60);
+    again(Handle::from_parts_with(&lexer, &text::grammar(json_grammar::DSL).unwrap(), compiled()).unwrap(), &emitted, &docs, 60, (cases, taken));
     println!("{taken} parsed of {cases}");
     assert!(cases > 400 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
 }
@@ -285,6 +303,7 @@ fn toml_is_read_as_emitted() {
         parse: &|input| Some(toml_grammar::ast::parse(text_of(input)?).err()),
     };
     let (cases, taken) = parsed(&handle, &emitted, &docs, 40);
+    again(Handle::from_parts_with(&lexer, &text::grammar(toml_grammar::DSL).unwrap(), compiled()).unwrap(), &emitted, &docs, 40, (cases, taken));
     println!("{taken} parsed of {cases}");
     assert!(cases > 800 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
 }
@@ -336,6 +355,7 @@ fn nix_is_read_as_emitted() {
         parse: &|input| Some(nix::grammar::ast::parse(text_of(input)?).err()),
     };
     let (cases, taken) = parsed(&handle, &emitted, &docs, 30);
+    again(Handle::build_with(&text::parser(nix::DSL).unwrap(), compiled()).unwrap(), &emitted, &docs, 30, (cases, taken));
     println!("{taken} parsed of {cases}");
     assert!(cases > 500 && taken >= 6 && taken < cases, "{taken} of {cases}");
     let too_deep = handle.parse(&format!("{}x{}", "(".repeat(3000), ")".repeat(3000))).err().expect("past the limit");
@@ -366,6 +386,7 @@ fn msgpack_is_read_as_emitted() {
         parse: &|input| Some(msgpack::grammar::ast::parse(input).err()),
     };
     let (cases, taken) = parsed(&handle, &emitted, &docs, 60);
+    again(Handle::build_with(&text::parser(msgpack::DSL).unwrap(), compiled()).unwrap(), &emitted, &docs, 60, (cases, taken));
     println!("{taken} parsed of {cases}");
     assert!(cases > 200 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
 }

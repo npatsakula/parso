@@ -202,6 +202,9 @@ pub use parso_der as der;
 #[cfg(feature = "protobuf")]
 pub use parso_protobuf as protobuf;
 
+#[cfg(feature = "jit")]
+pub use parso_jit_cranelift as jit;
+
 #[cfg(feature = "macros")]
 pub use parso_macros::{grammar, lexer, parser};
 

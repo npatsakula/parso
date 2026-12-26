@@ -217,7 +217,11 @@ fn rows(name: &str, lexer: &Lexer, handle: &Handle, emitted: &dyn Fn(&str) -> us
 /// over them, and the rest, which is the fold to the tree; beside the
 /// emitted scanner and the emitted walk.
 fn parts(name: &str, handle: &Handle, emitted: [&dyn Fn(&str) -> usize; 2], docs: &[(String, Vec<&str>)], passes: usize, mode: u8) {
-    println!("\n{name}: a handle's parse by its parts\n{:24} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}", "", "lex", "walk", "fold", "parse", "emit lex", "emit all", "tok/byte", "red/tok");
+    // The same handle walked by code: the Cranelift back end.
+    let started = std::time::Instant::now();
+    let by_code = handle.with_backend(std::sync::Arc::new(parso_jit_cranelift::Cranelift::new()));
+    println!("\n{name}: the walk compiled in {:.1} ms{}", started.elapsed().as_secs_f64() * 1e3, by_code.declined().map_or(String::new(), |why| format!(" (declined: {why})")));
+    println!("{name}: a handle's parse by its parts\n{:24} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}", "", "lex", "walk", "jit walk", "fold", "parse", "jit all", "emit lex", "emit all", "tok/byte", "red/tok");
     for (doc, docs) in docs {
         let figure = |run: &dyn Fn(&str) -> usize| cost(passes, mode, docs, run);
         // The documents come in their order, pass after pass.
@@ -231,7 +235,14 @@ fn parts(name: &str, handle: &Handle, emitted: [&dyn Fn(&str) -> usize; 2], docs
             let mut tape = Vec::new();
             handle.parse_kinds(&scan.kinds, &mut tape).map_or(0, |()| tape.len())
         });
+        let jit_walk = figure(&|_| {
+            let scan = &scans[next.get() % scans.len()];
+            next.set(next.get() + 1);
+            let mut tape = Vec::new();
+            by_code.parse_kinds(&scan.kinds, &mut tape).map_or(0, |()| tape.len())
+        });
         let parse = figure(&|doc| handle.parse(doc).map_or(0, |tree| tree.tape().len()));
+        let jit_parse = figure(&|doc| by_code.parse(doc).map_or(0, |tree| tree.tape().len()));
         // What the walk has to do: the tokens a byte, the reductions a token.
         let bytes: usize = docs.iter().map(|doc| doc.len()).sum();
         let tokens: usize = scans.iter().map(|scan| scan.kinds.len()).sum();
@@ -239,7 +250,7 @@ fn parts(name: &str, handle: &Handle, emitted: [&dyn Fn(&str) -> usize; 2], docs
             let mut tape = Vec::new();
             handle.parse_kinds(&scan.kinds, &mut tape).map_or(0, |()| tape.len())
         }).sum();
-        println!("{doc:24} {lex:8.2} {walk:8.2} {:8.2} {parse:8.2} {:8.2} {:8.2} {:8.2} {:8.2}", if mode == 1 { 0.0 } else { parse - lex - walk }, figure(emitted[0]), figure(emitted[1]), tokens as f64 / bytes as f64, reductions as f64 / tokens.max(1) as f64);
+        println!("{doc:24} {lex:8.2} {walk:8.2} {jit_walk:8.2} {:8.2} {parse:8.2} {jit_parse:8.2} {:8.2} {:8.2} {:8.2} {:8.2}", if mode == 1 { 0.0 } else { parse - lex - walk }, figure(emitted[0]), figure(emitted[1]), tokens as f64 / bytes as f64, reductions as f64 / tokens.max(1) as f64);
     }
 }
 

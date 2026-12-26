@@ -17,7 +17,7 @@
 
 use parso_core::counted::CountedEngine;
 use parso_core::ir::{LexIr, NoIr};
-use parso_core::ir_walk::ParseIr;
+use parso_core::ir_walk::{Backend, CompiledWalk, Interp, ParseIr};
 use parso_core::lex::Spanned;
 use parso_core::lr::{ExpectedTerm, Lr};
 use parso_core::modes::ModedLexError;
@@ -43,6 +43,7 @@ pub struct Scan {
     pub spans: Vec<(u32, u32)>,
 }
 
+#[derive(Clone)]
 pub struct Handle {
     /// The description, where the handle is of one parser.
     parser: Option<Parser>,
@@ -51,14 +52,18 @@ pub struct Handle {
     names: Vec<String>,
     scanner: Arc<Scanner>,
     ignored: Vec<bool>,
-    lr: Lr<char, String, String, String>,
-    /// The tables as the walk reads them, where their cells hold them.
-    walk: Option<ParseIr>,
+    lr: Arc<Lr<char, String, String, String>>,
+    /// The walk of the tables, by the back end the handle was built
+    /// with or the interpreter where that declined; none where the
+    /// tables are past what the walk's cells hold.
+    walk: Option<Arc<dyn CompiledWalk>>,
+    backend: Arc<dyn Backend>,
+    declined: Option<String>,
     /// A kind's column of the tables, `u32::MAX` for a token no rule names.
     cols: Vec<u32>,
     /// A column as an error says it, by the grammar's `label`s.
     said: Vec<String>,
-    rules: Vec<Rule>,
+    rules: Arc<Vec<Rule>>,
     nesting: Option<u32>,
 }
 
@@ -105,12 +110,33 @@ impl Found for Said {
     }
 }
 
+/// The back end's walk of the tables, or the interpreter's and why
+/// where it declines.
+fn walk_of(lr: &Lr<char, String, String, String>, cols: &[u32], backend: &dyn Backend) -> (Option<Arc<dyn CompiledWalk>>, Option<String>) {
+    match ParseIr::of(lr) {
+        Some(ir) => match backend.walk(&ir, cols) {
+            Ok(walk) => (Some(walk), None),
+            Err(why) => (Interp.walk(&ir, cols).ok(), Some(why.0)),
+        },
+        None => (None, Some("the tables are past what a walk's cells hold".to_string())),
+    }
+}
+
 impl Handle {
     /// A parser's handle. Refused for what `parser!` refuses the
     /// description for, in the same words.
     pub fn build(parser: &Parser) -> Result<Handle, Error> {
+        Handle::build_with(parser, Arc::new(Interp))
+    }
+
+    /// [`Handle::build`], the tables walked as `backend` has them: the
+    /// interpreter, or a back end that compiles them. Where the back
+    /// end declines the handle walks by the interpreter, and
+    /// [`Handle::declined`] says why. A handle extended keeps its back
+    /// end.
+    pub fn build_with(parser: &Parser, backend: Arc<dyn Backend>) -> Result<Handle, Error> {
         let Split { tokens, grammar, spelling } = split(parser)?;
-        let mut handle = Handle::of(&tokens, &grammar, &spelling, None)?;
+        let mut handle = Handle::of(&tokens, &grammar, &spelling, None, backend)?;
         handle.parser = Some(parser.clone());
         Ok(handle)
     }
@@ -135,7 +161,7 @@ impl Handle {
         let more = text::extension(more).map_err(refused)?;
         let parser = parser.extended(&more).map_err(refused)?;
         let Split { tokens, grammar, spelling } = split(&parser).map_err(refused)?;
-        let mut handle = Handle::of(&tokens, &grammar, &spelling, Some(self)).map_err(refused)?;
+        let mut handle = Handle::of(&tokens, &grammar, &spelling, Some(self), self.backend.clone()).map_err(refused)?;
         handle.parser = Some(parser);
         Ok(handle)
     }
@@ -143,11 +169,30 @@ impl Handle {
     /// The handle of a lexer and a grammar written apart, as `lexer!`
     /// and `grammar!` take them.
     pub fn from_parts(tokens: &Tokens, grammar: &Grammar) -> Result<Handle, Error> {
-        Handle::of(tokens, grammar, &[], None)
+        Handle::of(tokens, grammar, &[], None, Arc::new(Interp))
+    }
+
+    /// [`Handle::from_parts`] with a back end, as [`Handle::build_with`].
+    pub fn from_parts_with(tokens: &Tokens, grammar: &Grammar, backend: Arc<dyn Backend>) -> Result<Handle, Error> {
+        Handle::of(tokens, grammar, &[], None, backend)
+    }
+
+    /// This handle with its tables walked as `backend` has them:
+    /// nothing is built again but the walk.
+    pub fn with_backend(&self, backend: Arc<dyn Backend>) -> Handle {
+        let (walk, declined) = walk_of(&self.lr, &self.cols, &*backend);
+        Handle { walk, declined, backend, ..self.clone() }
+    }
+
+    /// Why the back end the handle was built with made no walk of its
+    /// tables, the handle walking by the interpreter; `None` where it
+    /// made one.
+    pub fn declined(&self) -> Option<&str> {
+        self.declined.as_deref()
     }
 
     /// `before` is a handle whose lexer is taken if it is this one.
-    fn of(tokens: &Tokens, grammar: &Grammar, spelling: &[(char, String)], before: Option<&Handle>) -> Result<Handle, Error> {
+    fn of(tokens: &Tokens, grammar: &Grammar, spelling: &[(char, String)], before: Option<&Handle>, backend: Arc<dyn Backend>) -> Result<Handle, Error> {
         let over_cap = |pos| Error::new(pos, "the lexer's automata are over their cap of states");
         let (names, scanner): (Vec<String>, Arc<Scanner>) = match tokens {
             _ if before.is_some_and(|before| before.tokens == *tokens) => {
@@ -206,7 +251,7 @@ impl Handle {
                 ExpectedTerm::Eof => "end of input".to_string(),
             })
             .collect();
-        let cols = names
+        let cols: Vec<u32> = names
             .iter()
             .map(|name| {
                 let term = match grammar.terminals.iter().find(|terminal| terminal.token.name == *name) {
@@ -229,8 +274,8 @@ impl Handle {
                 Rule { name, label: plan.rule_prod(rule).cloned(), syms: plan.rule_syms(rule), sugar, level }
             })
             .collect();
-        let walk = ParseIr::of(&lr);
-        Ok(Handle { parser: None, tokens: tokens.clone(), names, scanner, ignored, lr, walk, cols, said, rules, nesting: grammar.nesting })
+        let (walk, declined) = walk_of(&lr, &cols, &*backend);
+        Ok(Handle { parser: None, tokens: tokens.clone(), names, scanner, ignored, lr: Arc::new(lr), walk, backend, declined, cols, said, rules: Arc::new(rules), nesting: grammar.nesting })
     }
 
     /// The tokens' names, a kind's at its number.
@@ -304,7 +349,7 @@ impl Handle {
     /// taken out, as the emitted `parse_kinds` gives them.
     pub fn parse_kinds(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), parso_core::lr::ParseError<char, String>> {
         let from = tape.len();
-        if self.walk.as_ref().is_some_and(|walk| walk.walk(kinds, &self.cols, tape).is_ok()) {
+        if self.walk.as_ref().is_some_and(|walk| walk.walk(kinds, tape).is_ok()) {
             return Ok(());
         }
         // Refused: what could have stood there is the tables' to say, cold.

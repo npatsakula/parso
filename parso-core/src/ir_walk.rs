@@ -20,9 +20,18 @@
 //! written rules more. So where it is refused it says only at which
 //! token, and what could have stood there is asked of the tables it was
 //! made of, cold.
+//!
+//! A [`Backend`] is a way of running the walk: [`Interp`], the walk of
+//! the cells here, or one that compiles them. A handle is given one and
+//! keeps the [`CompiledWalk`] it makes; a back end that declines leaves
+//! the handle with the interpreter. A back end reads an IR by
+//! [`ParseIr::cell`] and [`ParseIr::goto`], and may hold it to
+//! [`ParseIr::verify`] first: that every state, rule and nonterminal a
+//! cell names is one the IR has.
 
 use crate::lr::{Action, Lr};
 use crate::tape::Reduction;
+use std::sync::Arc;
 
 const KIND: u64 = 3;
 const SHIFT: u64 = 1;
@@ -41,14 +50,85 @@ pub struct ParseIr {
     /// reduction the rule from bit 2, its length from bit 19, its
     /// nonterminal from bit 32.
     cells: Box<[u64]>,
-    /// `[state << nt_bits | nt]`, a [`landing`].
+    /// `[state << nt_bits | nt]`, a [`landing`] marked as a shift is,
+    /// or nothing.
     gotos: Box<[u64]>,
     /// The rules of the landings, one's after another's.
     after: Box<[u16]>,
     col_bits: u32,
     nt_bits: u32,
     eof: usize,
+    nts: usize,
+    rules: usize,
     initial: u32,
+}
+
+/// Where a shift or a goto ends: the state, and the rules of one symbol
+/// written on the way to it, each with the state under it unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Landing<'a> {
+    pub state: usize,
+    pub rules: &'a [u16],
+}
+
+/// What a state does at a column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cell<'a> {
+    Refuse,
+    /// The token is taken.
+    Shift(Landing<'a>),
+    /// `len` states come off, and the state under them is gone on from
+    /// by `nt`.
+    Reduce { rule: u16, len: usize, nt: usize },
+    Accept,
+}
+
+/// A walk made of an IR and a table from a kind to its column: the
+/// reductions of `kinds` after what `tape` has, or the token refused,
+/// `kinds.len()` where it is the end. What is written to a tape that is
+/// refused is nothing the tables say, and is the caller's to drop.
+pub trait CompiledWalk: Send + Sync {
+    fn walk(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), usize>;
+}
+
+/// Why a back end makes no walk of an IR: the machine is not one it
+/// compiles for, or the IR is past what it takes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declined(pub String);
+
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Declined {}
+
+/// A way of running an IR.
+pub trait Backend: Send + Sync {
+    /// The walk of `ir`, a kind's column by `col_of`, a kind with none
+    /// or past the table being a token no rule takes.
+    fn walk(&self, ir: &ParseIr, col_of: &[u32]) -> Result<Arc<dyn CompiledWalk>, Declined>;
+}
+
+/// The back end that is always there: [`ParseIr::walk`].
+pub struct Interp;
+
+struct Interpreted {
+    ir: ParseIr,
+    col_of: Box<[u32]>,
+}
+
+impl CompiledWalk for Interpreted {
+    fn walk(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), usize> {
+        self.ir.walk(kinds, &self.col_of, tape)
+    }
+}
+
+impl Backend for Interp {
+    fn walk(&self, ir: &ParseIr, col_of: &[u32]) -> Result<Arc<dyn CompiledWalk>, Declined> {
+        Ok(Arc::new(Interpreted { ir: ir.clone(), col_of: col_of.into() }))
+    }
 }
 
 /// The state a step ends in from bit 2, how many rules are written on
@@ -112,17 +192,102 @@ impl ParseIr {
             }
             for nt in 0..nts {
                 if let Some(next) = plan.goto(state, nt) {
-                    gotos[state << nt_bits | nt] = land(state, next);
+                    gotos[state << nt_bits | nt] = land(state, next) | SHIFT;
                 }
             }
         }
-        Some(ParseIr { cells, gotos, after: after.into(), col_bits, nt_bits, eof: cols - 1, initial: plan.initial() })
+        Some(ParseIr { cells, gotos, after: after.into(), col_bits, nt_bits, eof: cols - 1, nts, rules: plan.rules(), initial: plan.initial() })
+    }
+
+    pub fn states(&self) -> usize {
+        self.cells.len() >> self.col_bits
+    }
+
+    /// The columns, the last the end of input.
+    pub fn cols(&self) -> usize {
+        self.eof + 1
+    }
+
+    pub fn nonterminals(&self) -> usize {
+        self.nts
+    }
+
+    pub fn rules(&self) -> usize {
+        self.rules
+    }
+
+    pub fn initial(&self) -> usize {
+        self.initial as usize
+    }
+
+    fn landed(&self, landing: u64) -> Landing<'_> {
+        let (start, rules) = ((landing >> 32) as usize, (landing >> 24 & 0xFF) as usize);
+        Landing { state: (landing >> 2) as usize & (STATES - 1), rules: &self.after[start..start + rules] }
+    }
+
+    pub fn cell(&self, state: usize, col: usize) -> Cell<'_> {
+        assert!(col <= self.eof);
+        let cell = self.cells[state << self.col_bits | col];
+        match cell & KIND {
+            SHIFT => Cell::Shift(self.landed(cell)),
+            REDUCE => Cell::Reduce { rule: (cell >> 2) as u16, len: (cell >> 19 & (LEN as u64 - 1)) as usize, nt: (cell >> 32) as usize },
+            ACCEPT => Cell::Accept,
+            _ => Cell::Refuse,
+        }
+    }
+
+    /// Where `state` goes on to by a nonterminal, if it does.
+    pub fn goto(&self, state: usize, nt: usize) -> Option<Landing<'_>> {
+        assert!(nt < self.nts);
+        let cell = self.gotos[state << self.nt_bits | nt];
+        (cell & KIND == SHIFT).then(|| self.landed(cell))
+    }
+
+    /// That every state, rule and nonterminal a cell names is one the IR
+    /// has, and the rules of a landing are in their table: what a back
+    /// end reads without asking again. An IR [`ParseIr::of`] gave
+    /// passes.
+    pub fn verify(&self) -> Result<(), String> {
+        let states = self.states();
+        if states == 0 || states > STATES || self.cells.len() != states << self.col_bits || self.gotos.len() != states << self.nt_bits {
+            return Err("the tables are not a row a state".to_string());
+        }
+        if self.eof >= 1 << self.col_bits || self.nts > 1 << self.nt_bits || self.initial as usize >= states || self.rules > 1 << 16 {
+            return Err("a row is narrower than its columns, or the start is no state".to_string());
+        }
+        let landing = |cell: u64, what: &str| {
+            let (start, rules) = ((cell >> 32) as usize, (cell >> 24 & 0xFF) as usize);
+            match self.after.get(start..start + rules) {
+                Some(after) if (cell >> 2) as usize & (STATES - 1) < states && after.iter().all(|rule| (*rule as usize) < self.rules) => Ok(()),
+                _ => Err(format!("{what} lands at no state or by no rule")),
+            }
+        };
+        for (at, cell) in self.cells.iter().enumerate() {
+            let (state, col) = (at >> self.col_bits, at & ((1 << self.col_bits) - 1));
+            match cell & KIND {
+                _ if col > self.eof && *cell != 0 => return Err(format!("state {state} has a cell past its columns")),
+                SHIFT => landing(*cell, &format!("state {state} at column {col}"))?,
+                REDUCE if ((cell >> 2) & 0xFFFF) as usize >= self.rules || (cell >> 32) as usize >= self.nts => {
+                    return Err(format!("state {state} at column {col} reduces by no rule or to no nonterminal"));
+                }
+                _ => {}
+            }
+        }
+        for (at, cell) in self.gotos.iter().enumerate() {
+            let (state, nt) = (at >> self.nt_bits, at & ((1 << self.nt_bits) - 1));
+            match cell & KIND {
+                0 if *cell == 0 => {}
+                SHIFT if nt < self.nts => landing(*cell, &format!("state {state} by nonterminal {nt}"))?,
+                _ => return Err(format!("state {state} by nonterminal {nt} is no landing")),
+            }
+        }
+        Ok(())
     }
 
     /// How many shifts and gotos there are, and how many of them go on
     /// through a rule with no load.
     pub fn census(&self) -> (usize, usize) {
-        let steps = self.cells.iter().filter(|cell| *cell & KIND == SHIFT).chain(self.gotos.iter().filter(|cell| **cell != 0));
+        let steps = self.cells.iter().chain(self.gotos.iter()).filter(|cell| *cell & KIND == SHIFT);
         steps.fold((0, 0), |(all, on), cell| (all + 1, on + usize::from(cell >> 24 & 0xFF != 0)))
     }
 
@@ -241,5 +406,48 @@ mod tests {
         assert!(taken > 30 && refused > 100_000, "{taken} taken, {refused} refused");
         // A kind past the table is a token no rule takes.
         assert_eq!(ir.walk(&[99], &col_of, &mut Vec::new()), Err(0));
+        // The interpreter as a back end is that walk.
+        let by_backend = Interp.walk(&ir, &col_of).unwrap();
+        let (n, plus) = (col('n').unwrap() as u32, col('+').unwrap() as u32);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        assert_eq!(by_backend.walk(&[n, plus, n], &mut a), ir.walk(&[n, plus, n], &col_of, &mut b));
+        assert_eq!(a, b);
+        assert_eq!(by_backend.walk(&[n, plus], &mut a), Err(2));
+    }
+
+    #[test]
+    fn an_ir_that_names_what_it_has_not_is_refused() {
+        let ir = ParseIr::of(&sums()).expect("cells hold it");
+        ir.verify().unwrap();
+        // What a back end reads: every cell and goto is of the IR's own.
+        for state in 0..ir.states() {
+            for col in 0..ir.cols() {
+                match ir.cell(state, col) {
+                    Cell::Shift(to) => assert!(to.state < ir.states() && to.rules.iter().all(|rule| (*rule as usize) < ir.rules())),
+                    Cell::Reduce { rule, nt, .. } => assert!((rule as usize) < ir.rules() && ir.nonterminals() > nt),
+                    Cell::Accept | Cell::Refuse => {}
+                }
+            }
+        }
+        let shift = ir.cells.iter().position(|cell| cell & KIND == SHIFT).unwrap();
+        let reduce = ir.cells.iter().position(|cell| cell & KIND == REDUCE).unwrap();
+        let goto = ir.gotos.iter().position(|cell| *cell != 0).unwrap();
+        let damaged: [&dyn Fn(&mut ParseIr); 7] = [
+            // A shift to a state past the last.
+            &|ir| ir.cells[shift] = (ir.states() as u64) << 2 | SHIFT,
+            // A landing by rules that are not in the table.
+            &|ir| ir.cells[shift] |= 0xFF << 24 | 0xFFFF_FFFF << 32,
+            // A reduction by a rule past the last, and to no nonterminal.
+            &|ir| ir.cells[reduce] |= 0xFFFF << 2,
+            &|ir| ir.cells[reduce] |= 0xFFFF << 32,
+            &|ir| ir.gotos[goto] = (ir.states() as u64) << 2 | SHIFT,
+            &|ir| ir.gotos[goto] = REDUCE,
+            &|ir| ir.initial = ir.states() as u32,
+        ];
+        for (at, damage) in damaged.iter().enumerate() {
+            let mut bad = ir.clone();
+            damage(&mut bad);
+            assert!(bad.verify().is_err(), "damage {at} is taken");
+        }
     }
 }

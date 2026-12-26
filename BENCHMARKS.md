@@ -3697,3 +3697,53 @@ its module, half running one compiled before, 24,000 modules made and freed besi
 code that runs: held, 9.0 s. `cranelift-jit` maps its memory writable and then
 executable by `mprotect`, with no `MAP_JIT`, which a process under the hardened
 runtime is refused.
+
+## A handle's walk compiled by Cranelift (2026-11-16, M4 Max, parso-plan-lab)
+
+Rung J9 of the IR plan, for the walk: `parso-jit-cranelift`, a back end of
+`parso_core::ir_walk` and a member of the workspace, the spike's walk compiled from
+`ParseIr` with a compare before every store and load. `Handle::build_with(&parser,
+Arc::new(Cranelift::new()))`. Bin `accel`, the walk of a document's kinds to a new
+tape, a byte of the document, the least of 7 passes for cycles on a performance core
+and of 5 for instructions; `emitted` is the emitted scanner and walk less the emitted
+scanner. All three write a tape of the same reductions into a vector made for the
+call: the interpreter and the emitted walk grow theirs, the compiled walk asks for two
+reductions a token before it starts.
+
+| document | cycles interp | cycles jit | cycles emitted | ins interp | ins jit | ins emitted | parse interp | parse jit |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `apache_builds.json` | 2.53 | 0.40 | 0.97 | 8.03 | 3.80 | 6.91 | 6.32 | 4.22 |
+| `canada.json` | 4.73 | 0.73 | 1.67 | 14.56 | 7.11 | 13.00 | 11.00 | 6.95 |
+| `citm_catalog.json` | 2.34 | 0.36 | 0.81 | 6.63 | 3.16 | 5.58 | 5.88 | 3.89 |
+| `github_events.json` | 2.00 | 0.33 | 0.83 | 6.00 | 2.77 | 5.19 | 5.40 | 3.72 |
+| `gsoc-2018.json` | 0.58 | 0.08 | 0.22 | 1.76 | 0.84 | 1.52 | 1.85 | 1.34 |
+| `instruments.json` | 3.22 | 0.49 | 1.24 | 9.72 | 4.66 | 8.50 | 7.89 | 5.17 |
+| `marine_ik.json` | 6.14 | 0.99 | 2.84 | 19.98 | 9.68 | 18.46 | 14.54 | 9.23 |
+| `mesh.json` | 5.16 | 1.00 | 2.54 | 20.31 | 9.99 | 18.58 | 13.44 | 9.55 |
+| `mesh.pretty.json` | 2.37 | 0.46 | 1.17 | 9.23 | 4.58 | 8.53 | 7.17 | 5.25 |
+| `numbers.json` | 3.08 | 0.64 | 1.66 | 12.94 | 6.33 | 12.01 | 9.10 | 6.63 |
+| `random.json` | 4.64 | 0.69 | 1.78 | 13.59 | 6.52 | 11.83 | 10.98 | 6.98 |
+| `twitter.json` | 2.30 | 0.37 | 0.92 | 6.78 | 3.26 | 5.94 | 5.90 | 3.99 |
+| `twitterescaped.json` | 2.58 | 0.42 | 1.03 | 7.62 | 3.66 | 6.68 | 8.08 | 5.97 |
+| `update-center.json` | 3.20 | 0.51 | 1.21 | 9.35 | 4.47 | 8.11 | 7.49 | 4.83 |
+| nixpkgs, 34,232 files | 5.45 | 1.90 | | 15.91 | 9.27 | | 16.25 | 12.41 |
+
+The compiled walk is at 0.14 to 0.21 of the interpreter's cycles on JSON and 0.35 on
+Nix, and at 0.35 to 0.44 of the emitted walk's cycles and a half of its instructions,
+as the spike had it. `parse` is a handle's whole parse to its tree, cycles a byte: 0.63
+to 0.74 of what it was on JSON, 0.76 on Nix, the lexer and the fold being the rest and
+as they were. Nix's emitted parser builds typed nodes and is not set beside it.
+
+To compile: JSON's tables, 28 states, 1.6 to 2.4 ms; Nix's, 719 states, 211 to 217 ms,
+a megabyte of code by the spike's count, a handle of Nix being built in about 0.2 s
+before it.
+
+The first figures were a half again worse on the documents of long lists,
+`canada.json` 11.97 instructions for 7.11: the stack began at 1,024 states, JSON's
+lists nest to the right in its grammar, and a walk that filled it was run again from
+the start with four times the room. The stack now begins at a state a token.
+
+Not done: a refused input is walked twice, by the code and then by the tables for what
+could have stood there; a walk that fills a buffer starts over where it could go on;
+the jump by a table keeps Cranelift's guard against speculation, `csdb`, which no flag
+of 0.137 takes off; a lexer is not compiled; only aarch64 macOS.

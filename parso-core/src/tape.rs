@@ -12,7 +12,11 @@ use crate::cfg::Ast;
 /// One reduction: the rule, and how many tokens had been shifted when it
 /// fired. The count locates the rule's terminals, which a sequence of
 /// rule ids alone can't do in a forward pass.
+///
+/// Laid out as C lays it, the rule and then the count: a back end that
+/// is code made while a program runs writes these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct Reduction {
     pub rule: u16,
     pub end: u32,

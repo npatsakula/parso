@@ -122,13 +122,60 @@ two and a half to three and a half times the emitted scanner and walk
 on JSON (BENCHMARKS.md, "A handle walks the tables by cells that say a
 whole step").
 
+## Back ends
+
+What walks a handle's tables is a back end, `parso_core::ir_walk::Backend`:
+it is handed the `ParseIr` and a column for each kind and gives a
+`CompiledWalk`, kinds to a tape or the token refused. There are two.
+
+```rust
+let handle = Handle::build(&calc)?;                                   // the interpreter
+let handle = Handle::build_with(&calc, Arc::new(Cranelift::new()))?;  // code
+let faster = handle.with_backend(Arc::new(Cranelift::new()));         // the same handle, its walk made again
+```
+
+`Interp`, what `Handle::build` uses, walks the cells. It is safe Rust,
+costs nothing to make, and is everywhere.
+
+`parso_jit_cranelift::Cranelift`, the facade's `parso::jit` behind the
+feature `jit`, compiles the tables with Cranelift as the handle is
+built: a state is a block of code that branches on its token, a shift a
+jump, a reduction a jump by the state under it. The walk is then at a
+fifth of the interpreter's cycles and under the emitted walk's
+(BENCHMARKS.md, "A handle's walk compiled by Cranelift"). A parse is
+quicker by a fifth to a third, the lexer and the fold being as they
+were. It costs 2 ms to compile JSON's tables and 0.2 s Nix's, as long
+again as building Nix's handle, and a megabyte of code for Nix. Take it
+for a handle that is built once and reads much; leave it for one built
+to read a line.
+
+It is the one crate of parso with `unsafe`, and nothing depends on it
+that did not ask: `parso-dsl` knows the trait and not the crate. The
+code calls nothing and has a compare before every store and load, so
+the tables are trusted for what is parsed and not for what memory is
+touched; `Cranelift::checked()` runs Cranelift's verifier, keeps words
+past each buffer and holds every walk to the interpreter's, a panic
+where they differ. It compiles for aarch64 macOS. Elsewhere, and for
+tables it will not take, it declines: the handle walks by the
+interpreter and `Handle::declined` says why. A handle extended keeps
+its back end, and its walk is compiled again.
+
+Refused input is walked twice: the code says which token, and the
+tables say what could have stood there.
+
 ## Not here
 
 - Typed results: a handle gives names, the macros types.
 - A grammar that is not LR(1), which the forest engine of
   `parso_core::cfg` takes.
-- The Rust the macros emit printed from the IRs, and a JIT: the next
-  rungs of the plan.
+- The Rust the macros emit printed from the IRs: a later rung of the
+  plan.
+- A lexer compiled: the spike's missed its threshold against the
+  emitted scanner (BENCHMARKS.md), so a handle lexes by the interpreter
+  under either back end.
+- The compiled walk in a process of the hardened runtime, which wants
+  code mapped with `MAP_JIT` and Cranelift's JIT maps it without; and
+  on machines other than aarch64 macOS, where it has not been run.
 - An IR of a lexer over bytes that counts, or of one whose whitespace
   is no set of ASCII: those are run by the engines of `parso_core`,
   which scan a token by the same automaton and keep their own loops

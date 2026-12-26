@@ -9,6 +9,7 @@ members = [
     "parso-record",
     "parso-stream",
     "parso-dsl",
+    "parso-jit-cranelift",
     "parso-macros",
     "parso-derive",
     "parso-json",
@@ -48,6 +49,7 @@ parso-der = { path = "parso-der", version = "0.1.0", optional = true }
 parso-protobuf = { path = "parso-protobuf", version = "0.1.0", optional = true }
 parso-nix = { path = "parso-nix", version = "0.1.0", optional = true }
 parso-http = { path = "parso-http", version = "0.1.0", optional = true }
+parso-jit-cranelift = { path = "parso-jit-cranelift", version = "0.1.0", optional = true }
 
 [features]
 default = []
@@ -75,6 +77,10 @@ der = ["dep:parso-der", "macros"]
 # `parso_protobuf` as `parso::protobuf`.
 protobuf = ["dep:parso-protobuf", "macros"]
 macros = ["dep:parso-macros"]
+# `parso_jit_cranelift` as `parso::jit`: a back end that compiles the
+# walk of a handle's tables while a program runs. The one crate with
+# `unsafe`, and Cranelift with it; nothing has them without this.
+jit = ["dep:parso-jit-cranelift"]
 
 [dev-dependencies]
 proptest = "1"
