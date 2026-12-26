@@ -550,6 +550,16 @@ impl ModedByteLexer {
 
     /// Lexes a whole `str` into spans with flat kinds.
     pub fn lex_str(&self, input: &str) -> Result<Vec<Spanned>, ModedLexError> {
+        match self.lex_str_open(input)? {
+            (out, 0) => Ok(out),
+            (_, depth) => Err(ModedLexError::Unclosed { depth }),
+        }
+    }
+
+    /// [`ModedByteLexer::lex_str`], with an input that ends inside modes
+    /// reported beside its tokens, by how many, instead of as an error:
+    /// for a caller that can say better what was left open.
+    pub fn lex_str_open(&self, input: &str) -> Result<(Vec<Spanned>, usize), ModedLexError> {
         let mut stack = ModeStack::new();
         let mut pos = 0;
         let mut out = Vec::new();
@@ -565,10 +575,7 @@ impl ModedByteLexer {
                 .map_err(|_| ModedLexError::PopAtBase { offset: span.start })?;
             out.push(Spanned { kind, ..span });
         }
-        match stack.depth() {
-            0 => Ok(out),
-            depth => Err(ModedLexError::Unclosed { depth }),
-        }
+        Ok((out, stack.depth()))
     }
 
     /// One streaming step in `mode`, the [`ByteLexer::scan_step`]

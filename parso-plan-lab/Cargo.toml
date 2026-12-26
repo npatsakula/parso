@@ -40,6 +40,8 @@ httparse = "1.10"
 # For the lab's own `grammar!`, the one `tree` measures a generated tree with.
 parso-core = { path = "../parso-core" }
 parso-record = { path = "../parso-record" }
+# For `handle`: a parser built at run time, held to the one the macros emit.
+parso-dsl = { path = "../parso-dsl" }
 parso-macros = { path = "../parso-macros" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

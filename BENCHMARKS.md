@@ -3314,3 +3314,44 @@ no `&str` from bytes without it or `unsafe`; the list of headers on the heap is 
 What would close it is the walk's: a state that leads to itself on bytes that are a
 few ranges passed sixteen at a time, which every name and number of every text format
 would then be tried against.
+
+## A parser built while a program runs: what it costs to build, and its lexing (2026-11-15, M4 Max, parso-plan-lab)
+
+`parso::dsl::handle::Handle` is built from a description, here the `DSL` text each
+expansion carries, and lexes by the automata a `stepper()` walks. Bin `handle`, the
+least of 5 passes of each stage, milliseconds, release:
+
+| | read | checks | automata | grammar | certify | tables | the handle |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| JSON | 0.03 | 1.11 | 1.20 | 0.01 | 0.03 | 0.03 | 2.37 |
+| TOML | 0.10 | 53.27 | 18.68 | 0.04 | 0.11 | 0.10 | 73.08 |
+| Nix | 0.16 | 151.65 | 14.55 | 0.08 | 14.17 | 18.17 | 183.91 |
+
+`read` is the text to the model, `checks` the lexer lowered and held to the six
+construction checks, `automata` its automata over bytes, `grammar` the tiers and sugar
+lowered and the grammar built, `certify` the certificate, `tables` the LR tables with a
+tier's step taken out; the handle does not yet build the tables, so its column is the
+others less that one. Nix is 4.2 s inside the macro and 0.18 s here: the difference is
+the macro crate built without optimisation and the code it emits. What is left is the
+lexer's: the checks of tokens against each other are four fifths of Nix and seven
+tenths of TOML, and a grammar's part is 32 ms of Nix and nothing of the others. So an
+extension that adds no token need not pay 166 of Nix's 184 ms, and one that adds a
+token pays the pairs of the new token alone if the checks are asked of those.
+
+Lexing, MB/s, the handle beside the scanner the macro emits of the same description,
+the same tokens and spans (parso-plan-lab tests/handle.rs):
+
+| document | handle | emitted | |
+|---|---:|---:|---:|
+| `canada.json` | 394 | 2,849 | 7.2 times |
+| `citm_catalog.json` | 542 | 2,869 | 5.3 times |
+| `twitter.json` | 656 | 3,263 | 5.0 times |
+| `gsoc-2018.json` | 2,237 | 7,141 | 3.2 times |
+| `mesh.json` | 348 | 2,124 | 6.1 times |
+| nixpkgs, 34,232 files | 358 | 745 | 2.1 times |
+
+Wall clock on a machine with other work, so a figure is to one digit. The emitted
+scanner takes a token by its shape, a literal by a compare, a string by a search for
+its end; the handle walks a state a byte and passes a state that leads to itself by
+words. A handle that ran the shapes the planner already decides is arc A of the plan,
+and this is the number it is entered on.

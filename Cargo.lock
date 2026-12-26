@@ -1039,6 +1039,7 @@ dependencies = [
  "parso-cbor",
  "parso-core",
  "parso-der",
+ "parso-dsl",
  "parso-http",
  "parso-json",
  "parso-macros",
