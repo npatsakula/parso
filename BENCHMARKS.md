@@ -1073,3 +1073,39 @@ baseline — the bench that wandered 524→601→651 across the day's
 emission changes: layout-suspect, the inlined zmm kernels are visible
 in its asm; the formal idle pair lands with rung 3). All 28 suites
 green both feature sets.
+
+## simd by default (2026-11-03, rung 3 — the flip and the adjudication)
+
+`parso-json` and `parso-xml` default `simd` on (the mask/classify
+tier: lazy mask sources, the simdjson classifier; the scan kernels
+have been unconditional since fearless became a required dependency).
+The floor is `default-features = false`; 28 suites green in every
+combo (default, all-features, no-default).
+
+Receipts (same-session): `xml/mask-tokens` 2.32 ms now rides in the
+default build (the degenerate-license receipt's 2.41 holds);
+`json/stages/mask-tokens` 726 µs (the 745 receipt's tail);
+`xml/structural` flat 2.02 across builds.
+
+**The `json/stages/structural` anomaly is adjudicated: binary
+layout.** The bench read 524→601→649→651→609 µs across today's
+builds while its emitted source stayed byte-identical (the dump is
+feature-independent by rung 2) — and the cleanest pair settles it:
+default vs `--no-default-features` differ by 6% on that bench, where
+the only difference between the two binaries is which cfg-gated
+modules sit in the parso-core rlib. Same code, different layout,
+6%. The simd snapshot's flagged +13% was the same phenomenon; the
+causal instrument (the diag's same-binary structural phase, flat at
+2.06 ms through every change today) never moved. Recorded as the
+machine's standing caveat with a mechanism, not a mystery.
+
+The day's net for the simd-default arc: the primitives stratum (three
+kernels, layered, proptested — one real SWAR bug caught pre-ship),
+the emission on `find_any_of` with inlined avx-512 body scans, the
+gate gone, the dump feature-independent, and TWO guarded-kernel
+anti-results recorded with disasm (the ws skip and class runs stay
+loops until classify-once makes them architectural). What did NOT
+land: a default-path speedup from the kernels themselves — the
+honest receipts say parity (the bodies were already SWAR'd; the ws
+and run shapes never engage). The performance ceiling moved to the
+classify-once rung, exactly where the survey said it would be.

@@ -9,7 +9,11 @@ parso-macros = { path = "../parso-macros", version = "0.1.0" }
 serde = "1"
 
 [features]
-# Forwards to parso-core's SIMD run-scan tier (see parso-xml's note).
+# The mask/classify tier, ON by default: the scan kernels are always
+# compiled (fearless_simd is a required parso-core dependency now);
+# this feature adds the lazy mask source and the simdjson-shaped
+# classifier. `default-features = false` builds without them.
+default = ["simd"]
 simd = ["parso-core/simd"]
 
 [dev-dependencies]
