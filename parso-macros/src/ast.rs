@@ -245,6 +245,7 @@ pub(super) fn ast_mod(
     plan: &MacroPlan<'_>,
     start: u32,
     runtime: &TokenStream2,
+    one_pass: bool,
 ) -> Result<TokenStream2, String> {
     let nts = plan.nonterminals();
     let n = nts.len();
@@ -426,12 +427,18 @@ pub(super) fn ast_mod(
     // each value on them started, since a reduction says only where it
     // ended.
     let stack = |a: u32| format_ident!("s{}", a);
-    let stack_decls = (0..n as u32).map(|a| {
+    let stacks: Vec<Ident> = (0..n as u32).map(stack).collect();
+    let stack_fields = (0..n as u32).map(|a| {
         let s = stack(a);
         let t = if cx.counted(a) { quote! { usize } } else { cx.ty(a) };
-        quote! { let mut #s: ::std::vec::Vec<#t> = ::std::vec::Vec::new(); }
+        quote! { #s: ::std::vec::Vec<#t>, }
     });
+    // What a rule's production does when it is complete, as a method:
+    // the fold calls it for a reduction and the descent where it finishes
+    // the production, so the two build one tree by one piece of code.
+    let action = |r: u32| format_ident!("r{}", r);
     let mut arms = Vec::new();
+    let mut actions = Vec::new();
     for r in 1..plan.rules() as u32 {
         let a = plan.rule_lhs(r);
         let syms = plan.rule_syms(r);
@@ -573,10 +580,19 @@ pub(super) fn ast_mod(
                 }
             }
         };
-        let (id, s) = (r as u16, stack(a));
-        arms.push(quote! {
-            #id => {
-                let mut pos = red.end;
+        let (id, s, act) = (r as u16, stack(a), action(r));
+        arms.push(quote! { #id => b.#act(red.end), });
+        let doc = format!(
+            "`{}`'s production `{label}` is complete, its last token the one before `end`.",
+            nts[a as usize]
+        );
+        actions.push(quote! {
+            #[doc = #doc]
+            #[inline]
+            pub(super) fn #act(&mut self, end: u32) {
+                let (input, spans): (&'i str, &[(u32, u32)]) = (self.input, self.spans);
+                let Self { starts, #(#stacks,)* .. } = self;
+                let mut pos = end;
                 #(#takes)*
                 starts.push(pos);
                 #s.push(#value);
@@ -694,7 +710,77 @@ pub(super) fn ast_mod(
     };
     let doc_start = format!("The tree of the start rule, `{}`.", nts[start as usize]);
 
+    let parse_tokens = if one_pass {
+        quote! {
+            /// Parses tokens into the tree: `kinds` decide the parse and
+            /// `spans` find each payload's text in `input`. One token
+            /// decides every production of this grammar, so the tree is
+            /// built in one pass over the kinds, each production's value
+            /// made where the production ends, with no tape between. The
+            /// error is the LR tier's, its `pos` an index into `kinds`:
+            /// an input this pass refuses is parsed again by the tables
+            /// for what they say of it.
+            pub fn parse_tokens<'i>(
+                input: &'i str,
+                spans: &[(u32, u32)],
+                kinds: &[u8],
+            ) -> ::core::result::Result<#root_use, #runtime::lr::ParseError<char, &'static str>> {
+                ::core::assert_eq!(spans.len(), kinds.len(), "one span per kind");
+                let mut b = Build::new(input, spans);
+                let mut s = #runtime::source::KindSlice { kinds, at: 0 };
+                let mut stack = ::std::vec::Vec::new();
+                if super::__parso_ast_descend(&mut s, &mut stack, &mut b).is_ok() && s.at == kinds.len() {
+                    return ::core::result::Result::Ok(b.root());
+                }
+                parse_tokens_by_tape(input, spans, kinds)
+            }
+
+            /// [`parse_tokens`] by the reduce tape and [`fold`]: the same
+            /// tree in two passes, kept to hold the one pass to.
+            #[cold]
+            pub fn parse_tokens_by_tape<'i>(
+                input: &'i str,
+                spans: &[(u32, u32)],
+                kinds: &[u8],
+            ) -> ::core::result::Result<#root_use, #runtime::lr::ParseError<char, &'static str>> {
+                ::core::assert_eq!(spans.len(), kinds.len(), "one span per kind");
+                let mut tape = ::std::vec::Vec::new();
+                super::parse_kinds(kinds, &mut tape)?;
+                ::core::result::Result::Ok(fold(input, spans, &tape))
+            }
+        }
+    } else {
+        quote! {
+            /// Parses tokens into the tree: `kinds` decide the parse and
+            /// `spans` find each payload's text in `input`. The error is
+            /// the LR tier's, its `pos` an index into `kinds`.
+            pub fn parse_tokens<'i>(
+                input: &'i str,
+                spans: &[(u32, u32)],
+                kinds: &[u8],
+            ) -> ::core::result::Result<#root_use, #runtime::lr::ParseError<char, &'static str>> {
+                ::core::assert_eq!(spans.len(), kinds.len(), "one span per kind");
+                let mut tape = ::std::vec::Vec::new();
+                super::parse_kinds(kinds, &mut tape)?;
+                ::core::result::Result::Ok(fold(input, spans, &tape))
+            }
+        }
+    };
+    let descend = if one_pass {
+        let name = format_ident!("__parso_ast_descend");
+        let into = quote! { ast::Build<'_, '_> };
+        let done = |r: u32| {
+            let act = action(r);
+            quote! { b.#act(s.at as u32); }
+        };
+        crate::descent::build_fn(plan, start, &name, runtime, &into, &done)
+    } else {
+        TokenStream2::new()
+    };
+
     Ok(quote! {
+        #descend
+
         /// The grammar's tree in types of its own: an enum per rule, a
         /// variant per production. Exact terminals are not kept, payload
         /// terminals are their text, `?` is an `Option`, `*`, `+` and
@@ -722,15 +808,44 @@ pub(super) fn ast_mod(
                 spans: &[(u32, u32)],
                 tape: &[#runtime::tape::Reduction],
             ) -> #root_use {
-                #(#stack_decls)*
-                let mut starts: ::std::vec::Vec<u32> = ::std::vec::Vec::new();
+                let mut b = Build::new(input, spans);
                 for red in tape {
                     match red.rule {
                         #(#arms)*
                         _ => ::core::unreachable!("a tape holds this grammar's rules"),
                     }
                 }
-                #root_stack.pop().expect("a parse ends in its start rule")
+                b.root()
+            }
+
+            /// The tree while it is built: one value stack per
+            /// nonterminal, and one of where each value on them started,
+            /// since a completed production says only where it ended.
+            #[allow(dead_code)]
+            pub(super) struct Build<'i, 's> {
+                input: &'i str,
+                spans: &'s [(u32, u32)],
+                starts: ::std::vec::Vec<u32>,
+                #(#stack_fields)*
+            }
+
+            #[allow(unused_variables, unused_mut, unused_assignments, dead_code, clippy::let_unit_value)]
+            impl<'i, 's> Build<'i, 's> {
+                pub(super) fn new(input: &'i str, spans: &'s [(u32, u32)]) -> Self {
+                    Build {
+                        input,
+                        spans,
+                        starts: ::std::vec::Vec::new(),
+                        #(#stacks: ::std::vec::Vec::new(),)*
+                    }
+                }
+
+                /// The finished tree, the start rule being complete.
+                pub(super) fn root(mut self) -> #root_use {
+                    self.#root_stack.pop().expect("a parse ends in its start rule")
+                }
+
+                #(#actions)*
             }
 
             /// One terminal of a tree: an exact one as the grammar writes
@@ -750,19 +865,7 @@ pub(super) fn ast_mod(
                 #root_leaves(root, out)
             }
 
-            /// Parses tokens into the tree: `kinds` decide the parse and
-            /// `spans` find each payload's text in `input`. The error is
-            /// the LR tier's, its `pos` an index into `kinds`.
-            pub fn parse_tokens<'i>(
-                input: &'i str,
-                spans: &[(u32, u32)],
-                kinds: &[u8],
-            ) -> ::core::result::Result<#root_use, #runtime::lr::ParseError<char, &'static str>> {
-                ::core::assert_eq!(spans.len(), kinds.len(), "one span per kind");
-                let mut tape = ::std::vec::Vec::new();
-                super::parse_kinds(kinds, &mut tape)?;
-                ::core::result::Result::Ok(fold(input, spans, &tape))
-            }
+            #parse_tokens
         }
     })
 }

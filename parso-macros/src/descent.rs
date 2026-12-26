@@ -156,97 +156,9 @@ pub(super) fn skip_fn(
     name: &proc_macro2::Ident,
     runtime: &TokenStream2,
 ) -> TokenStream2 {
-    assert!(plan.predictive(entry), "the caller checks");
-
-    // The nonterminals this one reaches, itself first.
-    let mut nts = vec![entry];
-    let mut rules_of: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for r in 1..plan.rules() as u32 {
-        rules_of.entry(plan.rule_lhs(r)).or_default().push(r);
-    }
-    let mut i = 0;
-    while i < nts.len() {
-        for &r in rules_of.get(&nts[i]).map_or(&[][..], |v| v) {
-            for sym in plan.rule_syms(r) {
-                if let PlanSym::Nt(b) = sym {
-                    if !nts.contains(&b) {
-                        nts.push(b);
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-
-    // State numbers: entries, then every position past a production's
-    // first symbol.
-    let mut entry_state: BTreeMap<u32, u16> = BTreeMap::new();
-    let mut pos_state: BTreeMap<(u32, usize), u16> = BTreeMap::new();
-    let mut next = 0u16;
-    for &a in &nts {
-        entry_state.insert(a, next);
-        next += 1;
-    }
-    for &a in &nts {
-        for &r in rules_of.get(&a).map_or(&[][..], |v| v) {
-            for d in 1..plan.rule_syms(r).len() {
-                pos_state.insert((r, d), next);
-                next = next.checked_add(1).expect("fewer than 65,536 positions");
-            }
-        }
-    }
-
-    let expected_row = |cols: &[u32]| -> TokenStream2 {
-        let terms = cols.iter().map(|&c| expected_term(plan, c, runtime));
-        quote! { &[#(#terms),*], }
-    };
-    let cx = Cx { plan, runtime, entry_state: &entry_state, pos_state: &pos_state };
-    let run = |r: u32, d: usize, known: Option<u32>| cx.run(r, d, known, Vec::new(), INLINE_READS);
-
-    let mut arms = Vec::new();
-    let mut expected: BTreeMap<u16, TokenStream2> = BTreeMap::new();
-    for &a in &nts {
-        let s = entry_state[&a];
-        let choices = plan.starts(a).into_iter().map(|col| {
-            let rule = plan.predicted(a, col).expect("a start selects a production");
-            let (pat, body) = (cx.pattern(col), run(rule, 0, Some(col)));
-            quote! { #pat => { #body } }
-        });
-        let otherwise = cx.fail(s);
-        arms.push(quote! {
-            #s => match s.peek_kind() {
-                #(#choices)*
-                _ => { #otherwise }
-            },
-        });
-        expected.insert(s, expected_row(&plan.starts(a)));
-    }
-    for (&(r, d), &s) in &pos_state {
-        match plan.rule_syms(r)[d] {
-            PlanSym::Term(col) => {
-                let (pat, then, otherwise) = (cx.pattern(col), run(r, d + 1, None), cx.fail(s));
-                arms.push(quote! {
-                    #s => if s.peek_kind() == #pat {
-                        s.advance();
-                        #then
-                    } else {
-                        #otherwise
-                    },
-                });
-                expected.insert(s, expected_row(&[col]));
-            }
-            PlanSym::Nt(b) => {
-                let then = run(r, d, None);
-                arms.push(quote! { #s => { #then } });
-                expected.insert(s, expected_row(&plan.starts(b)));
-            }
-        }
-    }
-
+    let Machine { arms, rows, first } = machine(plan, entry, runtime, None);
     let skip = format_ident!("skip_{}", name);
     let skip_expected = format_ident!("skip_{}_expected", name);
-    let rows = expected.values();
-    let first = entry_state[&entry];
     let doc = format!(
         "Recognizes one `{name}` and passes over it, reading kinds alone: \
          the grammar's own verdict on what it skips. `stack` is scratch \
@@ -285,6 +197,159 @@ pub(super) fn skip_fn(
     }
 }
 
+/// The same walk building as it goes: where a production completes, the
+/// code `done` gives for its rule runs, with the cursor just past the
+/// production's last token. Productions complete in the order the LR tier
+/// reduces them, children before their parent and left before right, so
+/// what folds a reduce tape can be run from here with no tape. `s` is a
+/// [`KindSlice`](parso_core::source::KindSlice), whose `at` is where the
+/// cursor is, and `b` whatever `done`'s code builds into.
+///
+/// It differs from the recognizer in one way: a rule in last position is
+/// come back from like any other, its parent having something to do when
+/// it is done, so a list written `item rest` holds a state for each item
+/// until its end where the recognizer loops in place.
+pub(super) fn build_fn(
+    plan: &MacroPlan<'_>,
+    entry: u32,
+    name: &proc_macro2::Ident,
+    runtime: &TokenStream2,
+    into: &TokenStream2,
+    done: &dyn Fn(u32) -> TokenStream2,
+) -> TokenStream2 {
+    let Machine { arms, first, .. } = machine(plan, entry, runtime, Some(done));
+    quote! {
+        #[allow(unused_variables, clippy::all)]
+        fn #name(
+            s: &mut #runtime::source::KindSlice<'_>,
+            stack: &mut ::std::vec::Vec<u16>,
+            b: &mut #into,
+        ) -> ::core::result::Result<(), u16> {
+            use #runtime::source::Kinds as _;
+            let base = stack.len();
+            let mut state: u16 = #first;
+            loop {
+                match state {
+                    #(#arms)*
+                    _ => ::core::unreachable!("states are closed under the plan"),
+                }
+            }
+        }
+    }
+}
+
+/// A walk's dispatch: an arm per state, what each state expected, and
+/// the state it starts in.
+struct Machine {
+    arms: Vec<TokenStream2>,
+    rows: Vec<TokenStream2>,
+    first: u16,
+}
+
+fn machine(
+    plan: &MacroPlan<'_>,
+    entry: u32,
+    runtime: &TokenStream2,
+    done: Option<&dyn Fn(u32) -> TokenStream2>,
+) -> Machine {
+    assert!(plan.predictive(entry), "the caller checks");
+
+    // The nonterminals this one reaches, itself first.
+    let mut nts = vec![entry];
+    let mut rules_of: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for r in 1..plan.rules() as u32 {
+        rules_of.entry(plan.rule_lhs(r)).or_default().push(r);
+    }
+    let mut i = 0;
+    while i < nts.len() {
+        for &r in rules_of.get(&nts[i]).map_or(&[][..], |v| v) {
+            for sym in plan.rule_syms(r) {
+                if let PlanSym::Nt(b) = sym {
+                    if !nts.contains(&b) {
+                        nts.push(b);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // State numbers: entries, then every position past a production's
+    // first symbol.
+    let mut entry_state: BTreeMap<u32, u16> = BTreeMap::new();
+    let mut pos_state: BTreeMap<(u32, usize), u16> = BTreeMap::new();
+    let mut next = 0u16;
+    for &a in &nts {
+        entry_state.insert(a, next);
+        next += 1;
+    }
+    for &a in &nts {
+        for &r in rules_of.get(&a).map_or(&[][..], |v| v) {
+            // A walk that builds comes back to a production's end too.
+            let len = plan.rule_syms(r).len();
+            for d in 1..if done.is_some() { len + 1 } else { len } {
+                pos_state.insert((r, d), next);
+                next = next.checked_add(1).expect("fewer than 65,536 positions");
+            }
+        }
+    }
+
+    let expected_row = |cols: &[u32]| -> TokenStream2 {
+        let terms = cols.iter().map(|&c| expected_term(plan, c, runtime));
+        quote! { &[#(#terms),*], }
+    };
+    let cx = Cx { plan, runtime, entry_state: &entry_state, pos_state: &pos_state, done };
+    let run = |r: u32, d: usize, known: Option<u32>| cx.run(r, d, known, Vec::new(), INLINE_READS);
+
+    let mut arms = Vec::new();
+    let mut expected: BTreeMap<u16, TokenStream2> = BTreeMap::new();
+    for &a in &nts {
+        let s = entry_state[&a];
+        let choices = plan.starts(a).into_iter().map(|col| {
+            let rule = plan.predicted(a, col).expect("a start selects a production");
+            let (pat, body) = (cx.pattern(col), run(rule, 0, Some(col)));
+            quote! { #pat => { #body } }
+        });
+        let otherwise = cx.fail(s);
+        arms.push(quote! {
+            #s => match s.peek_kind() {
+                #(#choices)*
+                _ => { #otherwise }
+            },
+        });
+        expected.insert(s, expected_row(&plan.starts(a)));
+    }
+    for (&(r, d), &s) in &pos_state {
+        match plan.rule_syms(r).get(d).copied() {
+            // The end of a production, come back to: what is done there,
+            // and on to whoever is waiting.
+            None => {
+                let then = run(r, d, None);
+                arms.push(quote! { #s => { #then } });
+                expected.insert(s, expected_row(&[]));
+            }
+            Some(PlanSym::Term(col)) => {
+                let (pat, then, otherwise) = (cx.pattern(col), run(r, d + 1, None), cx.fail(s));
+                arms.push(quote! {
+                    #s => if s.peek_kind() == #pat {
+                        s.advance();
+                        #then
+                    } else {
+                        #otherwise
+                    },
+                });
+                expected.insert(s, expected_row(&[col]));
+            }
+            Some(PlanSym::Nt(b)) => {
+                let then = run(r, d, None);
+                arms.push(quote! { #s => { #then } });
+                expected.insert(s, expected_row(&plan.starts(b)));
+            }
+        }
+    }
+    Machine { arms, rows: expected.into_values().collect(), first: entry_state[&entry] }
+}
+
 /// How many kinds a state may read past its own before it hands back to
 /// the dispatch loop. Each read that picks a production multiplies the
 /// code by the number of kinds that can start there, so this stays small;
@@ -296,6 +361,8 @@ struct Cx<'a, 'g> {
     runtime: &'a TokenStream2,
     entry_state: &'a BTreeMap<u32, u16>,
     pos_state: &'a BTreeMap<(u32, usize), u16>,
+    /// What a walk that builds does where a rule's production completes.
+    done: Option<&'a dyn Fn(u32) -> TokenStream2>,
 }
 
 impl Cx<'_, '_> {
@@ -344,7 +411,11 @@ impl Cx<'_, '_> {
         loop {
             let syms = plan.rule_syms(r);
             match syms.get(d).copied() {
-                None => match pending.pop() {
+                None => {
+                    if let Some(done) = self.done {
+                        code.extend(done(r));
+                    }
+                    match pending.pop() {
                     Some(back) => (r, d) = back,
                     None => {
                         code.extend(quote! {
@@ -355,7 +426,8 @@ impl Cx<'_, '_> {
                         });
                         return code;
                     }
-                },
+                    }
+                }
                 Some(PlanSym::Term(col)) => match known {
                     Some(k) if k == col => {
                         code.extend(quote! { s.advance(); });
@@ -388,7 +460,9 @@ impl Cx<'_, '_> {
                     }
                 },
                 Some(PlanSym::Nt(b)) => {
-                    if d + 1 < syms.len() {
+                    // A recognizer has nothing to do after a rule in
+                    // last position and never comes back to it.
+                    if d + 1 < syms.len() || self.done.is_some() {
                         pending.push((r, d + 1));
                     }
                     match known {

@@ -2126,3 +2126,51 @@ open or pushed when empty, a subset token fetched twice, a fetched token held as
 end of input, `resumed` emitted after a token. `xmlagree` is clean on 8 documents and
 1,600 damages: events against quick-xml, streaming, and the grammar path. All one M4
 Max.
+
+## The tree in one pass (2026-11-12, M4 Max, parso-plan-lab)
+
+`ast::parse_tokens` parsed to a reduce tape and folded the tape. Where one token decides
+every production of a grammar it now builds the tree as it reads the kinds, the fold's
+own action for a rule run where a top-down walk completes that rule's production, with
+no tape (docs/parser-plan.md, "One pass where one token decides"). The lab's JSON
+grammar, two rules with `sep` lists, is such a grammar.
+
+`python3 parso-plan-lab/ab.py 4f50f29 <this> --bin tree --lab-from <this>`: both sides
+built with this commit's lab, four link layouts a side, 3 rounds of 15 passes, MB/s at
+the median layout, `spread` the base's own four layouts. `typed` is `parse_tokens`
+from the text, scan included; `fold` is the scan, the tape parse and `ast::fold`, which
+is what `typed` was before and what a grammar that isn't predictive still gets.
+
+| document | typed, 4f50f29 | typed, this commit | median | best | spread | fold, 4f50f29 | fold, this commit | median |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `twitter` | 1335 | 1674 | +25.4% | +26.8% | 2.4% | 1337 | 1326 | −0.8% |
+| `citm_catalog` | 1214 | 1438 | +18.5% | +18.2% | 3.8% | 1214 | 1230 | +1.2% |
+| `canada` | 724 | 865 | +19.4% | +21.3% | 2.7% | 726 | 733 | +1.0% |
+| `numbers` | 896 | 1108 | +23.5% | +24.1% | 0.3% | 896 | 902 | +0.6% |
+| `mesh` | 608 | 772 | +26.8% | +28.2% | 1.3% | 612 | 610 | −0.2% |
+| `github_events` | 1448 | 1778 | +22.8% | +23.7% | 0.8% | 1453 | 1453 | +0.0% |
+| `random` | 750 | 936 | +24.8% | +25.7% | 0.5% | 750 | 746 | −0.4% |
+
+The gate was that the one pass be no slower than the fold on any document, and it is
+18.5% to 26.8% faster on all seven, far past every spread. The fold, whose actions
+moved from the arms of one loop into methods the one pass also calls, is where it was:
+−0.8% to +1.2%, within its spread (0.4% to 3.9%) on every document but `numbers`,
++0.6% at 0.4%. The tape parse alone, in the same run, −1.5% to +0.2%.
+
+What the one pass saves is the tape, written by one loop and read by another, and the
+tables' dispatch, a production being chosen by a match on one kind. What it keeps is
+every allocation of the tree, which is most of the time on `canada`: the scan and the
+tape parse together run at 1,400 MB/s there and the tree at 865.
+
+**Receipts:** the tree of each of the seven documents is compared with `fold` of its
+tape before anything is timed. `tests/ast.rs` holds every tree in every property to
+the fold, on a grammar with every shape of sugar that one token decides and on two
+that take the tape; nesting 200,000 deep and a list of 200,000 items build off the
+call stack. Thirteen seeded mutants: four in the walk (nothing done where a production
+completes, a rule in last position not come back from, a production's end with no
+state, the recognizer made to come back too), three in the one pass (a production
+ending one token on, tokens after the start rule let be, a refusal taken for a tree),
+four in the actions the walk and the fold share (a value starting where it ends, a
+list left back to front, a counted list an item short, a payload from the token
+after), and the choice of path forced each way. Nine are caught by the tree tests and
+four stop the tests' own grammars from building. All one M4 Max.

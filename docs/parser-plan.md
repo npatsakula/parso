@@ -260,7 +260,9 @@ because its labels and the driver's `begin_members1` name the rules.
 a variant per production, and the fold that builds them from the reduce
 tape. It goes where the direct LR tier goes, so left recursion is fine
 and a grammar needs `tokens` and its `terminal` declarations and nothing
-else. Nobody writes the walk from `Tree` to their own types.
+else. Nobody writes the walk from `Tree` to their own types. Where one
+token decides every production the tree is built in one pass with no
+tape, by the same code a production at a time; that is below.
 
 What a symbol becomes:
 
@@ -311,12 +313,48 @@ What it doesn't do:
   goes between tokens, and no `print` is emitted.
 - The fold doesn't recurse, but dropping, comparing or printing a tree
   does, as deep as the tree nests.
-- There is no top-down tier that builds the tree without the tape. The
-  tape parse and the fold are separate passes over a predictive grammar
-  that one descent could do in one.
+- A grammar with `x+` is not built in one pass. `x+` lowers to two
+  productions that start alike, which the tables read and one token
+  doesn't decide, so such a grammar takes the tape and the fold whole.
+  Deciding it would take the lowering giving `x+` as `x x*`.
+- The one pass's own refusal is not reported. It says where the input
+  went wrong and with a weaker expected set than the tables', so a
+  refused input is parsed again by the tables and theirs is the error:
+  an input that doesn't parse is read twice.
 - A grammar past the direct tier's 2,048 states gets no tree.
 
-Measured in `BENCHMARKS.md`, "A tree from the grammar".
+### One pass where one token decides
+
+What the fold does for a reduction depends on the rule and on where the
+reduction ended, and on nothing else in the tape. So each rule's action
+is a method of `ast::Build`, the value stacks, taking that end, and the
+fold is a loop that calls them. A top-down walk can call them too. It
+completes productions in the order the tables reduce them, children
+before their parent and left before right, and where it completes one the
+cursor is just past the production's last token, which is the
+reduction's end. `descent::build_fn` is that walk: the recognizer `skip`
+emits, the same states and the same run of expansion-time decisions,
+calling a rule's method where its production ends.
+
+It differs from the recognizer in one thing. A recognizer has nothing to
+do after a rule in last position, so `item rest` is a jump and a list
+holds nothing. A builder has the parent's action still to run, so it
+comes back to the end of every production, and a list written
+`item rest` holds a state for each item until the list ends, on the heap
+stack the walk already had. That is what the tables hold for the same
+list.
+
+`parse_tokens` takes the one pass when `ParsePlan::is_ll1` says every
+nonterminal is predictive, and otherwise the tape and the fold as before;
+`fold` stays public either way, and a one-pass grammar also has
+`parse_tokens_by_tape`, the two passes, to be held to. The tests hold
+every tree to `fold` of the tape of the same tokens (`tests/ast.rs`), on
+random words and on sentences generated from the grammars, so a
+difference between the walk and the tables is a failing property and not
+a wrong tree.
+
+Measured in `BENCHMARKS.md`, "A tree from the grammar" and "The tree in
+one pass".
 
 ## XML's walks on the choices
 

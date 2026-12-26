@@ -126,6 +126,41 @@ parso::grammar! {
     }
 }
 
+// `zoo` is not decided by one token, `x+` lowering to two productions
+// that start alike, so it is built from the tape. This is `zoo` with no
+// `+`, which one token decides throughout: every other shape of sugar,
+// built in one pass.
+parso::grammar! {
+    park {
+        tokens words;
+        start doc;
+        terminal '+' = Plus;
+        terminal '-' = Minus;
+        terminal '*' = Star;
+        terminal '(' = Open;
+        terminal ')' = Close;
+        terminal '[' = LBr;
+        terminal ']' = RBr;
+        terminal ',' = Comma;
+        terminal ':' = Colon;
+        terminal ';' = Semi;
+        terminal '!' = Bang;
+        ast;
+        rule doc {
+            stmt* = "doc",
+        }
+        rule stmt {
+            Id ( '+' | '-' Num | Id ) ';' = "op",
+            '!' Id? ';' = "bang",
+            '(' ( Id ':' Num )* ')' ';' = "pairs",
+            '[' [ stmt ] ']' = "nest",
+            '*' ( ','* Num )* ';' = "stars",
+            '+' sep1('!', ',') ';' = "marks",
+            '-' sep(Id, ',') ';' = "names",
+        }
+    }
+}
+
 /// The tokens of `text` as the grammar spells them, through the bridge's
 /// own tables: what a tree's leaves have to be.
 macro_rules! sentence {
@@ -153,9 +188,13 @@ macro_rules! tree_of {
         let text: &str = $text;
         let scan = words::structural(text).expect("lexes");
         let tree = $g::ast::parse_tokens(text, &scan.spans, &scan.kinds);
-        let tape = $g::parse_kinds(&scan.kinds, &mut Vec::new());
+        let mut reductions = Vec::new();
+        let tape = $g::parse_kinds(&scan.kinds, &mut reductions);
         match (tree, tape) {
             (Ok(tree), Ok(())) => {
+                // However it was built, in one pass where one token
+                // decides or by the tape, it is the tape's fold.
+                assert_eq!(tree, $g::ast::fold(text, &scan.spans, &reductions), "{text}");
                 let mut leaves = Vec::new();
                 $g::ast::leaves(&tree, &mut |l| leaves.push(l));
                 assert_eq!(leaves, sentence!($g, text, &scan), "{text}");
@@ -198,6 +237,14 @@ proptest! {
         2 => Just("["), 2 => Just("]"), 2 => Just(","), 1 => Just(":"), 4 => Just(";"), 2 => Just("!"),
     ], 16)) {
         tree_of!(zoo, &text);
+    }
+
+    #[test]
+    fn park_trees_are_their_sentences(text in words_of(prop_oneof![
+        3 => Just("7"), 3 => Just("x"), 1 => Just("+"), 1 => Just("-"), 1 => Just("*"), 1 => Just("("), 1 => Just(")"),
+        2 => Just("["), 2 => Just("]"), 2 => Just(","), 1 => Just(":"), 4 => Just(";"), 2 => Just("!"),
+    ], 16)) {
+        tree_of!(park, &text);
     }
 }
 
@@ -246,8 +293,31 @@ fn zoo_sentence() -> impl Strategy<Value = String> {
     proptest::collection::vec(nested, 0..5).prop_map(|v| v.join(" "))
 }
 
+fn park_sentence() -> impl Strategy<Value = String> {
+    let stmt = prop_oneof![
+        Just("x + ;".to_string()),
+        Just("x - 7 ;".to_string()),
+        Just("x y ;".to_string()),
+        any::<bool>().prop_map(|id| format!("! {};", if id { "x " } else { "" })),
+        (0usize..4).prop_map(|n| format!("( {}) ;", "k : 7 ".repeat(n))),
+        proptest::collection::vec(0usize..3, 0..4)
+            .prop_map(|v| format!("* {};", v.iter().map(|&c| format!("{}7 ", ", ".repeat(c))).collect::<String>())),
+        (1usize..5).prop_map(|n| format!("+ {} ;", vec!["!"; n].join(" , "))),
+        (0usize..5).prop_map(|n| format!("- {} ;", vec!["k"; n].join(" , "))),
+    ];
+    let nested = stmt.prop_recursive(4, 8, 1, |inner| {
+        prop_oneof![Just("[ ]".to_string()), inner.prop_map(|s| format!("[ {s} ]"))]
+    });
+    proptest::collection::vec(nested, 0..5).prop_map(|v| v.join(" "))
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(5_000))]
+
+    #[test]
+    fn park_sentences_parse_to_themselves(text in park_sentence()) {
+        prop_assert!(tree_of!(park, &text).is_some(), "{}", text);
+    }
 
     #[test]
     fn calc_sentences_parse_to_themselves(text in calc_sentence()) {
@@ -329,6 +399,45 @@ fn building_does_not_recurse() {
     let scan = words::structural(&text).expect("lexes");
     let tree = calc::ast::parse_tokens(&text, &scan.spans, &scan.kinds).expect("parses");
     std::mem::forget(tree);
+}
+
+/// Which grammar builds how. `data` and `park` are decided by one token
+/// throughout and build in one pass, which is why they have the two-pass
+/// parse beside it to be held to; `calc` is left-recursive and `zoo` has
+/// `x+`, they have only the tape, and a `calc::ast::parse_tokens_by_tape`
+/// would not compile.
+#[test]
+fn one_pass_where_one_token_decides() {
+    for text in ["[ 1 ! , ( a : [ ] , b : x ) ]", "[ 1 , ]", "( )", "", "[ ] ]", "x y"] {
+        let scan = words::structural(text).expect("lexes");
+        assert_eq!(
+            data::ast::parse_tokens(text, &scan.spans, &scan.kinds),
+            data::ast::parse_tokens_by_tape(text, &scan.spans, &scan.kinds),
+            "{text}"
+        );
+    }
+    for text in ["a + ; ! b ; ( a : 1 b : 2 ) ; [ a - 3 ; ] * , , 4 5 ; + ! , ! ; - a , b ;", "a + ; ]", "[ ; ]", "* ;"] {
+        let scan = words::structural(text).expect("lexes");
+        assert_eq!(
+            park::ast::parse_tokens(text, &scan.spans, &scan.kinds),
+            park::ast::parse_tokens_by_tape(text, &scan.spans, &scan.kinds),
+            "{text}"
+        );
+    }
+    // The one pass holds what it comes back to on the heap, as the fold
+    // holds values: nesting this deep builds off the call stack.
+    let depth = 200_000;
+    let text = format!("{}{}", "[ ".repeat(depth), "] ".repeat(depth));
+    let scan = words::structural(&text).expect("lexes");
+    let tree = data::ast::parse_tokens(&text, &scan.spans, &scan.kinds).expect("parses");
+    std::mem::forget(tree);
+    // And a list this long, each item a state held until the list's end.
+    let text = format!("[ {} 1 ]", "1 , ".repeat(depth));
+    let scan = words::structural(&text).expect("lexes");
+    let Ok(data::ast::Value::List(items)) = data::ast::parse_tokens(&text, &scan.spans, &scan.kinds) else {
+        panic!("a list")
+    };
+    assert_eq!(items.len(), depth + 1);
 }
 
 /// A tape from a failed parse is not a tree, and an error is the LR

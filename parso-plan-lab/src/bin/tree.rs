@@ -3,10 +3,15 @@
 //! DOM and serde_json's.
 //!
 //! The stages nest: `scan` finds tokens, `tape` adds the LR parse to a reduce
-//! tape, and then either `typed`, the fold `ast;` emits, or `boxed`,
-//! `Tree::fold` and `Tree::to_ast`. `dom` is parso-json's hand reader into
+//! tape, and then either `fold`, the typed tree folded from that tape, or
+//! `boxed`, `Tree::fold` and `Tree::to_ast`. `typed` is `ast::parse_tokens`,
+//! what a caller asks for: the tree built in one pass over the kinds with no
+//! tape, this grammar being decided by one token throughout, and the same tree
+//! as `fold`'s, which is checked before anything is timed. `dom` is parso-json's hand reader into
 //! `Value` and `serde` is `serde_json::Value`; both decode strings, which a
 //! tree of token texts doesn't, so they do more.
+//!
+//! Rows are `document stage MB/s`, which is what `ab.py --bin tree` reads.
 //!
 //! usage: tree CORPORA_DIR [PASSES]
 use parso_core::tape::Tree;
@@ -93,7 +98,7 @@ fn main() {
             black_box(json::ast::parse_tokens(&d.text, &s.spans, &s.kinds).expect("parses"));
         }
     }
-    println!("{:<20} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}   MB/s", "document", "scan", "tape", "typed", "boxed", "dom", "serde");
+    println!("{:<28}{:<14}{:>8}", "document", "stage", "MB/s");
     for d in docs {
         if d.grammar != "json" || !only.contains(&d.name.as_str()) {
             continue;
@@ -107,6 +112,9 @@ fn main() {
         json::ast::leaves(&tree, &mut |_| leaves += 1);
         assert_eq!(leaves, scan.kinds.len(), "{}", d.name);
         assert_eq!(count(&tree), count_serde(&serde_json::from_str(text).expect("json")), "{}", d.name);
+        let mut tape = Vec::new();
+        json::parse_kinds(&scan.kinds, &mut tape).expect("parses");
+        assert!(tree == json::ast::fold(text, &scan.spans, &tape), "{}: one pass and the fold differ", d.name);
         drop(tree);
 
         let time = |f: &mut dyn FnMut()| {
@@ -138,6 +146,12 @@ fn main() {
                 let s = jtok::structural(black_box(text)).unwrap();
                 let mut tape = Vec::new();
                 json::parse_kinds(&s.kinds, &mut tape).unwrap();
+                black_box(json::ast::fold(text, &s.spans, &tape));
+            }),
+            time(&mut || {
+                let s = jtok::structural(black_box(text)).unwrap();
+                let mut tape = Vec::new();
+                json::parse_kinds(&s.kinds, &mut tape).unwrap();
                 let mut tree = Tree::new();
                 tree.fold(&shapes, &tape);
                 black_box(tree.to_ast(&shapes, |t| {
@@ -152,10 +166,8 @@ fn main() {
                 black_box(serde_json::from_str::<serde_json::Value>(black_box(text)).unwrap());
             }),
         ];
-        println!(
-            "{:<20} {:7.0} {:7.0} {:7.0} {:7.0} {:7.0} {:7.0}",
-            d.name.trim_end_matches(".json"),
-            row[0], row[1], row[2], row[3], row[4], row[5]
-        );
+        for (stage, mbs) in ["scan", "tape", "typed", "fold", "boxed", "dom", "serde"].iter().zip(row) {
+            println!("{:<28}{:<14}{:8.0}", d.name, stage, mbs);
+        }
     }
 }

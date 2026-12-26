@@ -3423,7 +3423,30 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                 .iter()
                 .position(|n| *n == start_nt)
                 .expect("the start is a rule") as u32;
-            match ast::ast_mod(&plan, start_ix, &runtime) {
+            // One token deciding every production, the tree is built as
+            // the kinds are read; the walk reads the lexer's kinds by the
+            // names the descent tier gave them, or gives them here.
+            let one_pass = plan.is_ll1();
+            if one_pass && first_descent.is_none() {
+                let path = parsed.tokens_path.as_ref().expect("the direct tier has `tokens`");
+                let exact_ids = &parsed.terminals;
+                let kind_of = |t: &parso_core::lr::ExpectedTerm<char, &str>| {
+                    let id = match t {
+                        parso_core::lr::ExpectedTerm::Exact(c) => exact_ids
+                            .iter()
+                            .find(|(x, _)| x == c)
+                            .expect("strict: every exact terminal is declared")
+                            .1
+                            .to_string(),
+                        parso_core::lr::ExpectedTerm::Payload(p) => p.to_string(),
+                        parso_core::lr::ExpectedTerm::Eof => unreachable!("the end of input has no kind"),
+                    };
+                    let k = format_ident!("K_{}", id);
+                    quote! { #path::#k }
+                };
+                descent_tier.extend(descent::kind_consts(&plan, &kind_of));
+            }
+            match ast::ast_mod(&plan, start_ix, &runtime, one_pass) {
                 Ok(m) => m,
                 Err(why) => return syn::Error::new(span, why).to_compile_error(),
             }
@@ -4052,6 +4075,41 @@ mod rejection_tests {
         ] {
             assert!(out.contains(want), "{want} in {out}");
         }
+        // One token decides this grammar, so the tree is built in one
+        // pass: the walk, the two-pass parse kept beside it, and a method
+        // per production that the walk and the fold both call.
+        for want in [
+            "fn __parso_ast_descend",
+            "pub fn parse_tokens_by_tape < 'i >",
+            "pub (super) struct Build < 'i , 's >",
+            "b . r1 (s . at as u32) ;",
+            "=> b . r1 (red . end) ,",
+            "const __PARSO_DESCENT_KIND_0 : u8",
+        ] {
+            assert!(out.contains(want), "{want} in {out}");
+        }
+        assert_eq!(out.matches("const __PARSO_DESCENT_KIND_0 : u8").count(), 1, "{out}");
+        // With `skip` beside it the kinds are named once, by whichever.
+        let out = expand(quote! {
+            g {
+                tokens toks; start e; terminal '(' = Open; terminal ')' = Close;
+                ast; skip e;
+                rule e { '(' e ')' = "paren", Id = "id", }
+            }
+        });
+        assert!(!out.contains("compile_error") && out.contains("fn __parso_ast_descend"), "{out}");
+        assert_eq!(out.matches("const __PARSO_DESCENT_KIND_0 : u8").count(), 1, "{out}");
+        // Left recursion is the tables' alone: the fold, and no walk.
+        let out = expand(quote! {
+            g {
+                tokens toks; start e; terminal '+' = Plus;
+                ast;
+                rule e { e '+' Id = "add", Id = "one", }
+            }
+        });
+        assert!(!out.contains("compile_error") && out.contains("pub fn fold < 'i >"), "{out}");
+        assert!(!out.contains("__parso_ast_descend") && !out.contains("parse_tokens_by_tape"), "{out}");
+        assert!(out.contains("=> b . r1 (red . end) ,"), "{out}");
     }
 
     /// A rule below a conflict is still skippable: predictive is per rule.
