@@ -1050,44 +1050,34 @@ where
         LrPlan { lr: self }
     }
 
-    /// The table tier of the reduce tape: the same decisions as
-    /// [`Lr::parse`] with no tree built. The grammar-specific tier is the
-    /// `parse_kinds` that `grammar!` emits.
-    pub fn parse_tape<Pl>(
-        &self,
-        convert: &impl Fn(&Pl) -> Pn,
-        tokens: &[Tok<Ex, Pl>],
-        tape: &mut Vec<Reduction>,
-    ) -> Result<(), ParseError<Ex, Pn>> {
+    /// The tables walked step by step, a column asked of each state as it
+    /// stands: the walk every other walk is held to, the reference. The
+    /// tokens are their columns, as [`LrPlan::term`] numbers them, one
+    /// that is no terminal's being an error where it stands. `step` is
+    /// told each token taken, `None` and its position, and each rule
+    /// reduced by, `Some(rule)` and the position it ends at.
+    fn steps(&self, cols: &[u32], mut step: impl FnMut(Option<u32>, usize)) -> Result<(), ParseError<Ex, Pn>> {
         let mut state_stack = Vec::with_capacity(64);
         state_stack.push(self.initial);
         let mut pos = 0usize;
         loop {
-            let col = if pos < tokens.len() {
-                match &tokens[pos] {
-                    Tok::Exact(e) => self.classify_exact(e),
-                    Tok::Payload(pl) => self.classify_payload(&convert(pl)),
-                }
-            } else {
-                Some(self.eof_col)
+            let col = match cols.get(pos) {
+                Some(&col) if col < self.eof_col => col,
+                Some(_) => return Err(self.refused_at(cols, pos)),
+                None => self.eof_col,
             };
             let state = *state_stack.last().expect("non-empty state stack");
-            let Some(col) = col else {
-                return Err(self.error_at(convert, tokens, pos));
-            };
             match self.actions[state as usize * self.cols + col as usize] {
-                Action::Error => return Err(self.error_at(convert, tokens, pos)),
+                Action::Error => return Err(self.refused_at(cols, pos)),
                 Action::Shift(next) => {
                     state_stack.push(next);
+                    step(None, pos);
                     pos += 1;
                 }
                 Action::Accept => return Ok(()),
                 Action::Reduce(r) => {
+                    step(Some(r), pos);
                     let rule = &self.rules[r as usize];
-                    tape.push(Reduction {
-                        rule: r as u16,
-                        end: pos as u32,
-                    });
                     state_stack.truncate(state_stack.len() - rule.syms.len());
                     let top = *state_stack.last().expect("non-empty state stack");
                     let next = self.gotos[top as usize * self.node_of.len() + rule.lhs as usize]
@@ -1098,12 +1088,35 @@ where
         }
     }
 
-    /// The error of [`Lr::parse_cols`] at token `pos`, or at the end
-    /// where it is `cols.len()`: what could have stood there, the tokens
-    /// before it walked again, cold.
+    /// The error of a walk at token `pos`, or at the end where it is
+    /// `cols.len()`: what could have stood there, the tokens before it
+    /// walked again, cold.
     #[cold]
     fn refused_at(&self, cols: &[u32], pos: usize) -> ParseError<Ex, Pn> {
         ParseError { pos, expected: self.expected(self.cols, pos, |i| cols[i] as usize).into_iter().map(|c| self.plan().term(c)).collect() }
+    }
+
+    /// Each token's column, `u32::MAX` for one no terminal is.
+    fn columns<Pl>(&self, convert: &impl Fn(&Pl) -> Pn, tokens: &[Tok<Ex, Pl>]) -> Vec<u32> {
+        tokens
+            .iter()
+            .map(|token| match token {
+                Tok::Exact(e) => self.classify_exact(e),
+                Tok::Payload(pl) => self.classify_payload(&convert(pl)),
+            }.unwrap_or(u32::MAX))
+            .collect()
+    }
+
+    /// The reductions of `tokens`, appended to `tape`: the reference
+    /// walk with no tree built, which the emitted `parse_kinds` and a
+    /// handle's walk are held to.
+    pub fn parse_tape<Pl>(
+        &self,
+        convert: &impl Fn(&Pl) -> Pn,
+        tokens: &[Tok<Ex, Pl>],
+        tape: &mut Vec<Reduction>,
+    ) -> Result<(), ParseError<Ex, Pn>> {
+        self.parse_cols(&self.columns(convert, tokens), tape)
     }
 
     /// [`Lr::parse_tape`] of tokens that are already their columns, as
@@ -1111,151 +1124,58 @@ where
     /// from its lexer's kinds to them. A column that is none of a
     /// terminal's is a token no rule takes, an error where it stands.
     pub fn parse_cols(&self, cols: &[u32], tape: &mut Vec<Reduction>) -> Result<(), ParseError<Ex, Pn>> {
-        let refused = |pos: usize| self.refused_at(cols, pos);
-        let mut state_stack = Vec::with_capacity(64);
-        state_stack.push(self.initial);
-        let mut pos = 0usize;
-        loop {
-            let col = match cols.get(pos) {
-                Some(&col) if col < self.eof_col => col,
-                Some(_) => return Err(refused(pos)),
-                None => self.eof_col,
-            };
-            let state = *state_stack.last().expect("non-empty state stack");
-            match self.actions[state as usize * self.cols + col as usize] {
-                Action::Error => return Err(refused(pos)),
-                Action::Shift(next) => {
-                    state_stack.push(next);
-                    pos += 1;
-                }
-                Action::Accept => return Ok(()),
-                Action::Reduce(r) => {
-                    let rule = &self.rules[r as usize];
-                    tape.push(Reduction { rule: r as u16, end: pos as u32 });
-                    state_stack.truncate(state_stack.len() - rule.syms.len());
-                    let top = *state_stack.last().expect("non-empty state stack");
-                    let next = self.gotos[top as usize * self.node_of.len() + rule.lhs as usize]
-                        .expect("goto exists for reachable reduction");
-                    state_stack.push(next);
-                }
+        self.steps(cols, |rule, pos| {
+            if let Some(rule) = rule {
+                tape.push(Reduction { rule: rule as u16, end: pos as u32 });
             }
-        }
-    }
-
-    /// The failure at `pos`: the terminals the tables would take there,
-    /// in terminal (column) order (cold path).
-    fn error_at<Pl>(
-        &self,
-        convert: &impl Fn(&Pl) -> Pn,
-        tokens: &[Tok<Ex, Pl>],
-        pos: usize,
-    ) -> ParseError<Ex, Pn> {
-        let col = |i: usize| match &tokens[i] {
-            Tok::Exact(e) => self.classify_exact(e),
-            Tok::Payload(pl) => self.classify_payload(&convert(pl)),
-        };
-        let expected = self
-            .expected(self.cols, pos, |i| col(i).expect("a token before the error has a column") as usize)
-            .into_iter()
-            .map(|c| self.plan().term(c))
-            .collect();
-        ParseError { pos, expected }
+        })
     }
 
     /// The single AST if the input parses (an LR(1) table without
     /// conflicts admits exactly one parse), or the failure position
-    /// with the exact expected-terminal set.
+    /// with the exact expected-terminal set. The tree is built here, by
+    /// the reference walk, and not folded from a tape: what
+    /// [`crate::tape::Tree::fold`] is held to.
     pub fn parse<Pl: Clone>(
         &self,
         convert: &impl Fn(&Pl) -> Pn,
         tokens: &[Tok<Ex, Pl>],
     ) -> Result<Ast<Pl, Nd, Pr>, ParseError<Ex, Pn>> {
-        let mut state_stack = Vec::with_capacity(tokens.len() + 8);
-        state_stack.push(self.initial);
         let mut values: Vec<Option<Ast<Pl, Nd, Pr>>> = Vec::with_capacity(tokens.len() + 8);
-        let mut pos = 0usize;
-        loop {
-            let (col, payload) = if pos < tokens.len() {
-                match &tokens[pos] {
-                    Tok::Exact(e) => (self.classify_exact(e), None),
-                    Tok::Payload(pl) => (
-                        self.classify_payload(&convert(pl)),
-                        Some(Ast::Terminal(pl.clone())),
-                    ),
-                }
-            } else {
-                (Some(self.eof_col), None)
+        self.steps(&self.columns(convert, tokens), |rule, pos| {
+            let Some(r) = rule else {
+                values.push(match &tokens[pos] {
+                    Tok::Exact(_) => None,
+                    Tok::Payload(pl) => Some(Ast::Terminal(pl.clone())),
+                });
+                return;
             };
-            let Some(col) = col else {
-                // Token outside the grammar's terminals: the row says
-                // what the grammar wanted instead. (Cold: the state
-                // loads here so the hot path keeps its original order —
-                // keeping `state` live across classification measured
-                // seven percent slower on 40k tokens.)
-                return Err(self.error_at(convert, tokens, pos));
-            };
-            let state = *state_stack.last().expect("non-empty state stack");
-            match self.actions[state as usize * self.cols + col as usize] {
-                Action::Error => return Err(self.error_at(convert, tokens, pos)),
-                Action::Shift(next) => {
-                    state_stack.push(next);
-                    values.push(payload);
-                    pos += 1;
-                }
-                Action::Accept => {
-                    let ast = values
-                        .pop()
-                        .flatten()
-                        .expect("start nonterminal value on accept");
-                    return Ok(ast);
-                }
-                Action::Reduce(r) => {
-                    let rule = &self.rules[r as usize];
-                    let n = rule.syms.len();
-                    let base = values.len() - n;
-                    let mut children = Vec::with_capacity(n);
-                    for (i, sym) in rule.syms.iter().enumerate() {
-                        match sym {
-                            LrSym::Term(t) => {
-                                if matches!(self.terms[*t as usize], LrTerm::Payload(_)) {
-                                    children.push(
-                                        values[base + i]
-                                            .take()
-                                            .expect("payload terminal value"),
-                                    );
-                                }
-                            }
-                            LrSym::Nt(_) => {
-                                children.push(
-                                    values[base + i].take().expect("nonterminal value"),
-                                );
-                            }
+            let rule = &self.rules[r as usize];
+            let n = rule.syms.len();
+            let base = values.len() - n;
+            let mut children = Vec::with_capacity(n);
+            for (i, sym) in rule.syms.iter().enumerate() {
+                match sym {
+                    LrSym::Term(t) => {
+                        if matches!(self.terms[*t as usize], LrTerm::Payload(_)) {
+                            children.push(values[base + i].take().expect("payload terminal value"));
                         }
                     }
-                    let value = match &rule.key {
-                        Some(prod) => Ast::NonTerminal {
-                            node: self.node_of[rule.lhs as usize].clone(),
-                            prod: prod.clone(),
-                            children,
-                        },
-                        None => {
-                            // Transparent link: exactly one child.
-                            debug_assert_eq!(children.len(), 1);
-                            children
-                                .pop()
-                                .expect("validated links carry exactly one nonterminal")
-                        }
-                    };
-                    values.truncate(base);
-                    state_stack.truncate(state_stack.len() - n);
-                    let top = *state_stack.last().expect("non-empty state stack");
-                    let next = self.gotos[top as usize * self.node_of.len() + rule.lhs as usize]
-                        .expect("goto exists for reachable reduction");
-                    state_stack.push(next);
-                    values.push(Some(value));
+                    LrSym::Nt(_) => children.push(values[base + i].take().expect("nonterminal value")),
                 }
             }
-        }
+            let value = match &rule.key {
+                Some(prod) => Ast::NonTerminal { node: self.node_of[rule.lhs as usize].clone(), prod: prod.clone(), children },
+                None => {
+                    // Transparent link: exactly one child.
+                    debug_assert_eq!(children.len(), 1);
+                    children.pop().expect("validated links carry exactly one nonterminal")
+                }
+            };
+            values.truncate(base);
+            values.push(Some(value));
+        })?;
+        Ok(values.pop().flatten().expect("start nonterminal value on accept"))
     }
 
     /// Terminal column of an exact token — compares by reference, no

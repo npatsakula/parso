@@ -54,9 +54,8 @@ pub struct Handle {
     ignored: Vec<bool>,
     lr: Arc<Lr<char, String, String, String>>,
     /// The walk of the tables, by the back end the handle was built
-    /// with or the interpreter where that declined; none where the
-    /// tables are past what the walk's cells hold.
-    walk: Option<Arc<dyn CompiledWalk>>,
+    /// with or the interpreter where that declined.
+    walk: Arc<dyn CompiledWalk>,
     /// The scan of a lexer of text, by the back end or the interpreter
     /// where that declined.
     scan: Option<Arc<dyn CompiledScan>>,
@@ -115,13 +114,10 @@ impl Found for Said {
 
 /// The back end's walk of the tables, or the interpreter's and why
 /// where it declines.
-fn walk_of(lr: &Lr<char, String, String, String>, cols: &[u32], backend: &dyn Backend) -> (Option<Arc<dyn CompiledWalk>>, Option<String>) {
-    match ParseIr::of(lr) {
-        Some(ir) => match backend.walk(&ir, cols) {
-            Ok(walk) => (Some(walk), None),
-            Err(why) => (Interp.walk(&ir, cols).ok(), Some(why.0)),
-        },
-        None => (None, Some("the tables are past what a walk's cells hold".to_string())),
+fn walk_of(ir: &ParseIr, cols: &[u32], backend: &dyn Backend) -> (Arc<dyn CompiledWalk>, Option<String>) {
+    match backend.walk(ir, cols) {
+        Ok(walk) => (walk, None),
+        Err(why) => (Interp.walk(ir, cols).expect("the interpreter walks every IR"), Some(why.0)),
     }
 }
 
@@ -193,7 +189,8 @@ impl Handle {
     /// This handle with its tables walked as `backend` has them:
     /// nothing is built again but the walk.
     pub fn with_backend(&self, backend: Arc<dyn Backend>) -> Handle {
-        let (walk, declined) = walk_of(&self.lr, &self.cols, &*backend);
+        let ir = ParseIr::of(&self.lr).expect("a handle's tables have their IR");
+        let (walk, declined) = walk_of(&ir, &self.cols, &*backend);
         let (scan, no_scan) = scan_of(&self.scanner, &self.ignored, &*backend);
         Handle { walk, scan, declined: declined.or(no_scan), backend, ..self.clone() }
     }
@@ -288,7 +285,10 @@ impl Handle {
                 Rule { name, label: plan.rule_prod(rule).cloned(), syms: plan.rule_syms(rule), sugar, level }
             })
             .collect();
-        let (walk, declined) = walk_of(&lr, &cols, &*backend);
+        let Some(ir) = ParseIr::of(&lr) else {
+            return Err(Error::new(grammar.pos, "the grammar's tables are past what a walk's cells hold"));
+        };
+        let (walk, declined) = walk_of(&ir, &cols, &*backend);
         let (scan, no_scan) = scan_of(&scanner, &ignored, &*backend);
         let declined = declined.or(no_scan);
         Ok(Handle { parser: None, tokens: tokens.clone(), names, scanner, ignored, lr: Arc::new(lr), walk, scan, backend, declined, cols, said, rules: Arc::new(rules), nesting: grammar.nesting })
@@ -358,7 +358,7 @@ impl Handle {
     pub fn parse_kinds(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), parso_core::lr::ParseError<char, String>> {
         let from = tape.len();
         let cols = |kinds: &[u32]| -> Vec<u32> { kinds.iter().map(|kind| self.cols.get(*kind as usize).copied().unwrap_or(u32::MAX)).collect() };
-        let Some(walk) = &self.walk else { return self.lr.parse_cols(&cols(kinds), tape) };
+        let walk = &self.walk;
         let pos = match walk.walk(kinds, tape) {
             Ok(()) => return Ok(()),
             Err(pos) => pos,

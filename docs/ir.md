@@ -95,6 +95,13 @@ the caller's to drop.
 `ParseIr::verify` holds every state, rule and nonterminal a cell or a
 landing names to the IR.
 
+`ParseIr` is the one walk that parses. The tables, `Lr`, keep a walk of
+their own, one loop with no fold: the reference every other walk is
+held to (`Lr::parse` to a tree built as it goes, `parse_tape` and
+`parse_cols` to a tape), and what the cold errors are said from. A
+grammar whose tables are past what a cell has bits for has no
+`ParseIr`, and `Handle::build` refuses it.
+
 ## Back ends
 
 `parso_core::ir_walk::Backend` is a way of running the two:
