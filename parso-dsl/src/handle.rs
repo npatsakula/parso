@@ -36,6 +36,8 @@
 //! assert_eq!((tree.rule(root), tree.label(root)), ("expr", "add"));
 //! assert_eq!(tree.sexpr(b"a + 12 * b", false),
 //!     "(expr:add\n  (expr:id (Id \"a\"))\n  (expr:mul\n    (expr:num (Num \"12\"))\n    (expr:id (Id \"b\"))))\n");
+//! assert_eq!(format!("{tree:?}"),
+//!     "expr:add @0..10 [expr:id @0..1 [Id @0..1], expr:mul @4..10 [expr:num @4..6 [Num @4..6], expr:id @9..10 [Id @9..10]]]");
 //!
 //! // A rule's new productions, as a new handle; `handle` is unchanged.
 //! let more = handle.extend(r#"more { rule expr { left prod { expr "%" expr = "rem" } } }"#).unwrap();
@@ -817,6 +819,38 @@ impl Tree<'_> {
         }
         out.push('\n');
         out
+    }
+}
+
+/// The tree without its input: each node its rule, its label after a
+/// colon, its bytes and its children; each token its kind and its
+/// bytes. `{:#?}` puts each on a line of its own.
+impl std::fmt::Debug for Tree<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        At(self, Child::Node(self.root())).fmt(f)
+    }
+}
+
+/// A child of a tree, as `Tree`'s `Debug` writes it.
+struct At<'t, 'h>(&'t Tree<'h>, Child);
+
+impl std::fmt::Debug for At<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let At(tree, child) = *self;
+        match child {
+            Child::Token(token) => {
+                let (from, to) = tree.token_span(token);
+                write!(f, "{} @{from}..{to}", tree.kind(token))
+            }
+            Child::Node(node) => {
+                let (from, to) = tree.span(node);
+                match tree.label(node) {
+                    "" => write!(f, "{} @{from}..{to} ", tree.rule(node))?,
+                    label => write!(f, "{}:{label} @{from}..{to} ", tree.rule(node))?,
+                }
+                f.debug_list().entries(tree.children(node).into_iter().map(|child| At(tree, child))).finish()
+            }
+        }
     }
 }
 
