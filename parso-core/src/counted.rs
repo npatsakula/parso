@@ -632,6 +632,72 @@ impl<'a, H: Headers> Cursor<'a, H> {
         Err(CountedError::TruncatedItems { offset: self.opened, missing: self.owed })
     }
 
+    /// [`Cursor::next_token`] for the tokens there are most of, short
+    /// enough to be inlined where a token is taken: an end already
+    /// owed, a token that opens nothing, an empty container, and a
+    /// container opened where the frames have room. The item may fill its container, not the
+    /// one around that. `None`, with nothing changed, for any other,
+    /// an error among them, which `next_token` then gives.
+    #[inline(always)]
+    pub fn next_plain(&mut self) -> Option<Spanned> {
+        let start = self.pos;
+        if self.ends > 0 {
+            self.ends -= 1;
+            (self.header, self.count) = (0, 0);
+            return Some(Spanned { kind: self.headers.end(), start, len: 0 });
+        }
+        if start == self.input.len() {
+            return None;
+        }
+        let (kind, then, header) = self.headers.header(self.input, start).ok()?;
+        let left = (self.input.len() - start - header) as u64;
+        let mut len = header;
+        let (mut counted, mut ends) = (0, 0);
+        match then {
+            Then::Plain => {}
+            Then::Bytes(count) => {
+                counted = count.read(&self.input[start..start + header]);
+                if counted > left {
+                    return None;
+                }
+                len += counted as usize;
+            }
+            Then::Items(count) => {
+                counted = count.read(&self.input[start..start + header]);
+                if counted == 0 {
+                    // Open and full at once: an item like any other, its end owed.
+                    ends = 1;
+                } else {
+                    let depth = self.frames.len();
+                    if counted > left || depth == self.frames.capacity() || depth == self.max_depth {
+                        return None;
+                    }
+                    self.frames.push((self.owed, self.opened));
+                    (self.owed, self.opened) = (counted, start);
+                    (self.header, self.count) = (header, counted);
+                    self.pos = start + header;
+                    return Some(Spanned { kind, start, len: header });
+                }
+            }
+        }
+        if self.owed == 1 {
+            // The container fills: it is an item of the one around it.
+            match self.frames.last() {
+                Some(&(around, opened)) if around > 1 => {
+                    self.frames.pop();
+                    (self.owed, self.opened) = (around, opened);
+                    ends += 1;
+                }
+                _ => return None,
+            }
+        }
+        self.ends = ends;
+        (self.header, self.count) = (header, counted);
+        self.pos = start + len;
+        self.owed -= 1;
+        Some(Spanned { kind, start, len })
+    }
+
     /// One item is complete; so is every container it was the last of.
     #[inline]
     fn item_done(&mut self) {
@@ -650,6 +716,9 @@ impl<H: Headers> Iterator for Cursor<'_, H> {
     fn next(&mut self) -> Option<Self::Item> {
         if self.failed {
             return None;
+        }
+        if let Some(token) = self.next_plain() {
+            return Some(Ok(token));
         }
         let token = self.next_token().transpose();
         self.failed = matches!(token, Some(Err(_)));

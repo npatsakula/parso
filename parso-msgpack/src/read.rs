@@ -116,13 +116,19 @@ impl<'i> ReadMsgpack<'i> for f64 {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let (prod, token) = cur.next_value("a number")?;
-        if let Some(f) = float(cur, &prod, token) {
-            return Ok(f);
+        match float(cur, &prod, token) {
+            Some(f) => Ok(f),
+            None => whole_as_float(cur, prod, token),
         }
-        match integer(cur, &prod, token) {
-            Some(n) => Ok(n.as_f64()),
-            None => Err(cur.unexpected(token, "a number")),
-        }
+    }
+}
+
+/// Out of line, so that a float read is small where it is inlined.
+#[inline(never)]
+fn whole_as_float(cur: &Reader<'_>, prod: Prod, token: Token) -> Result<f64, Error> {
+    match integer(cur, &prod, token) {
+        Some(n) => Ok(n.as_f64()),
+        None => Err(cur.unexpected(token, "a number")),
     }
 }
 

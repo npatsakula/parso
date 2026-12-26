@@ -85,21 +85,33 @@ impl<'i> Reader<'i> {
         reader
     }
 
-    /// Lexes the token after the one ahead. One call a token: what
-    /// takes a token is inlined into its caller down to this.
-    #[inline(never)]
+    /// Lexes the token after the one ahead: in place for the tokens
+    /// there are most of, by one call for the rest.
+    #[inline(always)]
     fn bump(&mut self) {
+        match self.cursor.next_plain() {
+            Some(span) => self.ahead = self.token(span),
+            None => self.bump_any(),
+        }
+    }
+
+    #[inline(never)]
+    fn bump_any(&mut self) {
         match self.cursor.next_token() {
-            Ok(Some(span)) => {
-                self.ahead = Token {
-                    start: span.start as u32,
-                    len: span.len as u32,
-                    count: self.cursor.counted() as u32,
-                    header: self.cursor.header() as u8,
-                    kind: span.kind as u8,
-                };
-            }
+            Ok(Some(span)) => self.ahead = self.token(span),
             ended => self.ended(ended.err()),
+        }
+    }
+
+    /// The cursor's last token as the reader keeps one.
+    #[inline(always)]
+    fn token(&self, span: parso_core::lex::Spanned) -> Token {
+        Token {
+            start: span.start as u32,
+            len: span.len as u32,
+            count: self.cursor.counted() as u32,
+            header: self.cursor.header() as u8,
+            kind: span.kind as u8,
         }
     }
 
