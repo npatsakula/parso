@@ -1460,19 +1460,52 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                         Structural,
                         #runtime::lex::LexError,
                     > {
-                        let bytes = input.as_bytes();
-                        let mut out = ::std::vec::Vec::with_capacity(
-                            bytes.len() / 3 + 1,
-                        );
+                        let bytes = input.len();
                         // One byte per token — the dense grammars
                         // (json: a token every ~1.6 bytes) blow the
                         // spans heuristic and pay a mid-scan realloc
                         // otherwise; a full-length reserve is one
                         // byte of input per byte of input and never
                         // grows.
-                        let mut kinds = ::std::vec::Vec::with_capacity(
-                            bytes.len(),
-                        );
+                        structural_from(
+                            input,
+                            ::std::vec::Vec::with_capacity(bytes / 3 + 1),
+                            ::std::vec::Vec::with_capacity(bytes),
+                        )
+                    }
+
+                    /// [`structural`] into two buffers of the caller's,
+                    /// emptied first and kept for the next input: many
+                    /// small inputs, a line each, then cost no
+                    /// allocation. After an error the buffers are empty.
+                    pub fn structural_into(
+                        input: &str,
+                        spans: &mut ::std::vec::Vec<(u32, u32)>,
+                        kinds: &mut ::std::vec::Vec<u8>,
+                    ) -> ::core::result::Result<(), #runtime::lex::LexError> {
+                        let (mut out, mut kept) = (::core::mem::take(spans), ::core::mem::take(kinds));
+                        out.clear();
+                        kept.clear();
+                        out.reserve(input.len() / 3 + 1);
+                        kept.reserve(input.len());
+                        let scan = structural_from(input, out, kept)?;
+                        (*spans, *kinds) = (scan.spans, scan.kinds);
+                        ::core::result::Result::Ok(())
+                    }
+
+                    // The loop, once, for the two above. Not inlined
+                    // into them: tried, and every typed row was 1% to
+                    // 3% more instructions.
+                    fn structural_from(
+                        input: &str,
+                        mut out: ::std::vec::Vec<(u32, u32)>,
+                        mut kinds: ::std::vec::Vec<u8>,
+                    ) -> ::core::result::Result<Structural, #runtime::lex::LexError> {
+                        let bytes = input.as_bytes();
+                        // Said here for the loop to know, as it did when
+                        // the buffers were made beside it.
+                        ::core::assert!(kinds.is_empty() && kinds.capacity() >= bytes.len());
+                        ::core::assert!(out.is_empty() && out.capacity() > bytes.len() / 3);
                         let mut i = 0usize;
                         'outer: while i < bytes.len() {
                             #structural_ws_skip

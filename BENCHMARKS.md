@@ -2764,3 +2764,66 @@ the tree.
 What would take the rest is not a change to a table: a reader for the grammar that keeps the
 cursor's state in registers across the loop, which means no call in it, and a typed read
 that takes a token's bytes as the lexer measured them. Neither is tried.
+
+## Records: lines of fields into types (2026-11-14, M4 Max, parso-plan-lab)
+
+`cargo run --release -p parso-plan-lab --bin records -- 200000 15`: 200,000 generated lines a
+format, the best of 15 passes, instructions a byte, cycles a byte from passes wholly on
+performance cores, and MB/s. Every reader of one format reads the same fields, converts the
+same ones and is held to one sum before it is timed. The records are derived,
+`parso-plan-lab/src/logs.rs`; the design is docs/record.md.
+
+The access log, read five ways. The controls are in the bin, each written as one would
+write it and none tuned; the one by hand takes one space where a record takes any run and
+checks nothing it doesn't convert.
+
+| reader | in/B | cy/B | MB/s |
+|---|---|---|---|
+| `#[derive(Scan)]` | 13.31 | 2.55 | 1,622 |
+| `nom` 7 | 15.65 | 3.24 | 1,262 |
+| `split_once` by hand | 16.80 | 3.48 | 1,168 |
+| `combine` 4 | 18.04 | 3.98 | 1,015 |
+| `regex` captures | 134.87 | 42.42 | 96 |
+
+The other formats, against `regex` captures only:
+
+| format | record in/B | cy/B | MB/s | regex in/B | MB/s |
+|---|---|---|---|---|---|
+| syslog | 13.95 | 3.09 | 1,372 | 149.55 | 93 |
+| an enum of three shapes | 13.33 | 3.06 | 1,405 | 132.54 | 112 |
+| a JSON payload a line | 35.26 | 6.63 | 609 | 148.03 | 105 |
+
+**A variant that isn't the line builds no error.** The enum's log was 20.09 instructions a
+byte and 4.06 cycles when its variants were tried by the readers that say what is wrong, one
+line in seventeen being no `Entry` and building an error for it that nobody read. Tried by
+their twins that build none, 13.33 and 3.06.
+
+**A reader a line, and its buffers.** The payload's row was 39.82 instructions a byte and
+7.44 cycles. The payloads alone, each read as a document by `parso_json::read`, were 48.46
+against `serde_json`'s 23.78: building the reader was 33.2 of it, and of that the two token
+buffers allocated and freed were 12.3. A reader now leaves its buffers to the thread's next
+one when they hold no more than 16,384 tokens, and the scan is emitted a second way,
+`structural_into`, that fills buffers it is given:
+
+| | before | after | `serde_json` |
+|---|---|---|---|
+| payloads alone, in/B | 48.46 | 40.97 | 23.78 |
+| payloads alone, cy/B | 7.64 | 6.96 | 5.33 |
+| the record's row, in/B | 39.82 | 35.26 | |
+| the record's row, cy/B | 7.44 | 6.63 | |
+
+How the scan takes its buffers mattered to documents that never use the spare ones. Filled
+through two `&mut Vec`, or by value with nothing said of them, the loop was 10.69
+instructions a byte on `canada.json` where it had been 10.35, and 1.7% more on `numbers`:
+with the buffers made beside it the compiler knew their capacity, and without that a push
+tests it. Two assertions at the head of the loop, that each buffer is empty and as large as
+it was reserved, say it again, and every `scan` and `typed` row of the lab's JSON is what it
+was to 0.2%. The loop inlined into both entry points was tried and not kept: `scan` the
+same, every `typed` row 1% to 3% more.
+
+What is left is not allocation. A document of 45 bytes and thirteen tokens costs about 88
+instructions a token to scan where `canada.json` costs about 30. By a sample of a loop that
+only builds readers, taken before the buffers were kept, a fifth of what was not the
+allocator was `find_any_of`, called here for strings of five bytes; the rest was in the scan
+itself and is not looked into. The payloads read by `parso_json::read` are 0.77 of
+`serde_json` by cycles, and that is where it stands.

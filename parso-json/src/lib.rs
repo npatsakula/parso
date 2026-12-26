@@ -35,6 +35,7 @@
 //!   refuses (`01`, `"a\q"`, a trailing comma) is refused by all of them.
 
 pub use error::{Error, Result};
+pub use inline::Inline;
 pub use parso_macros::{ReadJson, WriteJson};
 pub use read::{read, ReadJson};
 pub use reader::Reader;
@@ -44,6 +45,7 @@ pub use write::{write, WriteJson};
 
 mod error;
 pub mod grammar;
+mod inline;
 mod number;
 mod read;
 mod reader;

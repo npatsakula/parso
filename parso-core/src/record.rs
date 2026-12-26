@@ -32,7 +32,8 @@
 //!
 //! A record is itself a [`Scan`], so records nest, and [`Records`]
 //! reads a buffer of them one at a time, keeping nothing: a file
-//! mapped into memory is read as it lies.
+//! mapped into memory is read as it lies. [`Lines`] reads them from a
+//! stream, holding a line at a time.
 //!
 //! Nobody writes a record's `Scan` by hand: `#[derive(Scan)]` writes it
 //! from a pattern, with the assertions, and `#[derive(Print)]` the
@@ -464,6 +465,116 @@ impl Print for std::net::Ipv4Addr {
     }
 }
 
+macro_rules! floats_scan {
+    ($($t:ty),*) => {$(
+        /// A decimal number: digits, a fraction and an exponent where
+        /// digits follow the `.` and the `e`, a `-` before it all.
+        impl Scan<'_> for $t {
+            const FIRST: ByteSet = DIGITS.union(ByteSet::single(b'-'));
+            const CONTINUE: ByteSet = DIGITS.union(ByteSet::single(b'.')).union(ByteSet::single(b'e')).union(ByteSet::single(b'E'));
+            const WHAT: &'static str = "a number";
+
+            #[inline]
+            fn scan(input: &[u8], at: &mut usize) -> Result<Self, SyntaxError> {
+                let from = *at;
+                let digits = |mut i: usize| {
+                    while input.get(i).is_some_and(u8::is_ascii_digit) {
+                        i += 1;
+                    }
+                    i
+                };
+                let whole = from + usize::from(input.get(from) == Some(&b'-'));
+                let mut end = digits(whole);
+                if end == whole {
+                    return Err(refused(input, from, Self::WHAT));
+                }
+                // A `.` or an `e` is the number's only with a digit after it.
+                if input.get(end) == Some(&b'.') && digits(end + 1) > end + 1 {
+                    end = digits(end + 1);
+                }
+                if matches!(input.get(end), Some(b'e' | b'E')) {
+                    let exponent = end + 1 + usize::from(matches!(input.get(end + 1), Some(b'+' | b'-')));
+                    if digits(exponent) > exponent {
+                        end = digits(exponent);
+                    }
+                }
+                // Digits, a sign, a dot and an `e`: text, and a number as `FromStr` reads one.
+                match std::str::from_utf8(&input[from..end]).ok().and_then(|text| text.parse().ok()) {
+                    Some(value) => {
+                        *at = end;
+                        Ok(value)
+                    }
+                    None => Err(refused(input, from, Self::WHAT)),
+                }
+            }
+        }
+    )*};
+}
+floats_scan!(f32, f64);
+
+impl Scan<'_> for bool {
+    const FIRST: ByteSet = ByteSet::single(b't').union(ByteSet::single(b'f'));
+    const CONTINUE: ByteSet = ByteSet::empty();
+    const WHAT: &'static str = "true or false";
+
+    #[inline]
+    fn scan(input: &[u8], at: &mut usize) -> Result<Self, SyntaxError> {
+        let here = &input[*at..];
+        let (value, len) = match (here.starts_with(b"true"), here.starts_with(b"false")) {
+            (true, _) => (true, 4),
+            (_, true) => (false, 5),
+            _ => return Err(refused(input, *at, Self::WHAT)),
+        };
+        *at += len;
+        Ok(value)
+    }
+}
+
+impl Print for bool {
+    fn print(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(if *self { b"true" } else { b"false" });
+    }
+}
+
+/// The bytes an address of either kind is written in.
+const ADDRESS: ByteSet = DIGITS
+    .union(ByteSet::range(b'a', b'f'))
+    .union(ByteSet::range(b'A', b'F'))
+    .union(ByteSet::single(b':'))
+    .union(ByteSet::single(b'.'));
+
+macro_rules! addresses {
+    ($($t:ty: $what:literal),*) => {$(
+        /// Every byte an address is written in, for as long as they
+        /// run, read as `FromStr` reads one.
+        impl Scan<'_> for $t {
+            const FIRST: ByteSet = ADDRESS;
+            const CONTINUE: ByteSet = ADDRESS;
+            const WHAT: &'static str = $what;
+
+            #[inline]
+            fn scan(input: &[u8], at: &mut usize) -> Result<Self, SyntaxError> {
+                let from = *at;
+                let len = input[from..].iter().position(|&b| !ADDRESS.contains(b)).unwrap_or(input.len() - from);
+                match std::str::from_utf8(&input[from..from + len]).ok().and_then(|text| text.parse().ok()) {
+                    Some(address) => {
+                        *at = from + len;
+                        Ok(address)
+                    }
+                    None => Err(refused(input, from, Self::WHAT)),
+                }
+            }
+        }
+
+        impl Print for $t {
+            fn print(&self, out: &mut Vec<u8>) {
+                out.extend_from_slice(self.to_string().as_bytes());
+            }
+        }
+    )*};
+}
+addresses!(std::net::IpAddr: "an IP address", std::net::Ipv6Addr: "an IPv6 address");
+
 /// Reads one record, all of `input`: a line, with or without its newline.
 pub fn scan<'i, T: Scan<'i>>(input: &'i [u8]) -> Result<T, SyntaxError> {
     let mut at = 0;
@@ -491,6 +602,12 @@ pub fn end(input: &[u8], at: &mut usize) -> Result<(), SyntaxError> {
         }
         _ => Err(refused(input, *at, "the end of the record")),
     }
+}
+
+/// Which line of `input` the byte at `offset` is in, the first being 1:
+/// for an error of [`records`], which says where by the byte.
+pub fn line_of(input: &[u8], offset: usize) -> usize {
+    1 + input[..offset.min(input.len())].iter().filter(|&&b| b == b'\n').count()
 }
 
 /// The records of a buffer, a line each, one at a time. A record that
@@ -550,5 +667,98 @@ impl<'i, T: Scan<'i>> Iterator for Records<'i, T> {
         }
         self.at = at;
         Some(read)
+    }
+}
+
+/// What reading a stream's record can fail by: the stream, or the line.
+#[derive(Debug)]
+pub enum ReadError {
+    /// The reader's own error.
+    Io(std::io::Error),
+    /// A line that is no record: which line, the first being 1, and
+    /// what is wrong with it, at its offset in the stream.
+    Syntax { line: u64, error: SyntaxError },
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::Io(e) => e.fmt(f),
+            ReadError::Syntax { line, error } => write!(f, "line {line}: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+impl From<std::io::Error> for ReadError {
+    fn from(e: std::io::Error) -> Self {
+        ReadError::Io(e)
+    }
+}
+
+/// The records of a stream, a line each: standard input, a pipe, a file
+/// too large to hold. One line is held at a time, and a record borrows
+/// from it until the next is read.
+///
+/// ```
+/// use parso_core::record::lines;
+///
+/// let mut input = lines(&b"12\n7\nseven\n30\n"[..]);
+/// let (mut sum, mut bad) = (0, Vec::new());
+/// while let Some(number) = input.read::<u32>() {
+///     match number {
+///         Ok(n) => sum += n,
+///         Err(e) => bad.push(e.to_string()),
+///     }
+/// }
+/// assert_eq!(sum, 49);
+/// assert_eq!(bad, ["line 3: syntax error at byte 5: expected a number, found `seven`"]);
+/// ```
+pub struct Lines<R> {
+    reader: R,
+    held: Vec<u8>,
+    /// Where the held line starts in the stream.
+    offset: usize,
+    line: u64,
+}
+
+/// The records of `reader`, to be read one at a time by [`Lines::read`].
+pub fn lines<R: std::io::BufRead>(reader: R) -> Lines<R> {
+    Lines { reader, held: Vec::new(), offset: 0, line: 0 }
+}
+
+impl<R: std::io::BufRead> Lines<R> {
+    /// Reads the next line as a `T`, or `None` at the end of the
+    /// stream. A line that is no `T` is that line's error and the next
+    /// call reads the line after it; a stream that fails is an error
+    /// each time it does.
+    pub fn read<'a, T: Scan<'a>>(&'a mut self) -> Option<Result<T, ReadError>> {
+        self.offset += self.held.len();
+        self.held.clear();
+        match self.reader.read_until(b'\n', &mut self.held) {
+            Ok(0) => return None,
+            Ok(_) => self.line += 1,
+            Err(e) => return Some(Err(ReadError::Io(e))),
+        }
+        Some(match scan(&self.held) {
+            Ok(record) => Ok(record),
+            Err(mut e) => {
+                e.offset += self.offset;
+                Err(ReadError::Syntax { line: self.line, error: e })
+            }
+        })
+    }
+
+    /// The number of the line read last, the first being 1. A record
+    /// borrows the reader, so this is asked for when the record is
+    /// done with; an error has its line in it.
+    pub fn line(&self) -> u64 {
+        self.line
+    }
+
+    /// Where in the stream the line read last starts.
+    pub fn offset(&self) -> usize {
+        self.offset
     }
 }

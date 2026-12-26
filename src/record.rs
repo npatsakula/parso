@@ -61,8 +61,10 @@
 //! one's own, `parso::json::read` for a payload that is JSON. Its error
 //! is the record's, at the field.
 //!
-//! **Any other type ends itself**, and is a [`Scan`]: the integers,
-//! `Ipv4Addr`, another record, an enum of keywords. `Option<T>` needs the literal that
+//! **Any other type ends itself**, and is a [`Scan`]: the integers and
+//! the floats, `bool`, `IpAddr` and its two kinds, another record, an
+//! enum of keywords, and with the `json` feature `parso::json::Inline`,
+//! a JSON value wherever in the line it stands. `Option<T>` needs the literal that
 //! stands for `None`, `#[scan(none = "-")]`.
 //!
 //! # What is refused
@@ -177,10 +179,45 @@
 //!
 //! # Reading
 //!
-//! [`scan`] reads one record, a line. [`records`] reads a buffer of
-//! them, a file read whole or mapped, one at a time and keeping
-//! nothing, and [`Records::split`] cuts it at line ends for as many
-//! threads.
+//! - [`scan`] reads one record, a line.
+//! - [`records`] reads a buffer of them, a file read whole or mapped,
+//!   one at a time and keeping nothing. [`Records::split`] cuts it at
+//!   line ends for as many threads, and [`line_of`] turns an error's
+//!   byte into its line.
+//! - [`lines`] reads a stream, standard input or a pipe, holding one
+//!   line at a time:
+//!
+//! ```
+//! # #[cfg(feature = "macros")] {
+//! use parso::record::{lines, Scan};
+//!
+//! #[derive(Scan)]
+//! #[scan("{name}: {took}ms")]
+//! struct Step<'a> {
+//!     name: &'a str,
+//!     took: f64,
+//! }
+//!
+//! let piped = &b"fetch: 12.5ms\nparse: fast\nwrite: 3ms\n"[..];
+//! let mut input = lines(piped); // `std::io::stdin().lock()`, a `BufReader` of a file
+//! let (mut total, mut slowest) = (0.0, String::new());
+//! while let Some(step) = input.read::<Step>() {
+//!     match step {
+//!         Ok(step) => {
+//!             total += step.took;
+//!             if step.took > 10.0 {
+//!                 slowest = step.name.to_string();
+//!             }
+//!         }
+//!         Err(e) => assert_eq!(e.to_string(), "line 2: syntax error at byte 21: expected a number, found `fast` in `took`"),
+//!     }
+//! }
+//! assert_eq!((total, slowest.as_str()), (15.5, "fetch"));
+//! # }
+//! ```
+//!
+//! `examples/logs.rs` is a program of both: a web server's log summed
+//! by status, from a file on every core or from standard input.
 
 pub use parso_core::record::*;
 #[cfg(feature = "macros")]

@@ -130,13 +130,36 @@ pub struct Reader<'i> {
     first_key: bool,
 }
 
+// The token buffers of the last reader a thread dropped, for the next
+// it makes: a document a line, a log's payloads or a file of them, is
+// then read with no allocation after the first. Only buffers, and only
+// small ones: nothing a reader decides is here.
+thread_local! {
+    static SPARE: std::cell::Cell<(Vec<(u32, u32)>, Vec<u8>)> = const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+}
+
+/// The most tokens a thread keeps buffers for, nine bytes each.
+const SPARE_TOKENS: usize = 1 << 14;
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        let (spans, kinds) = self.src.take_buffers();
+        if kinds.capacity() <= SPARE_TOKENS && spans.capacity() <= SPARE_TOKENS {
+            // A thread being torn down has nowhere to keep them.
+            let _ = SPARE.try_with(|spare| spare.set((spans, kinds)));
+        }
+    }
+}
+
 impl<'i> Reader<'i> {
     /// A reader over `input`, scanned whole here: a byte no token
     /// begins with is this call's error.
     pub fn new(input: &'i str) -> Result<Self, Error> {
-        let scan = crate::grammar::jsontoken::structural(input).map_err(Error::from_lex)?;
+        // The buffers of the reader this thread dropped last, if it kept them.
+        let (mut spans, mut kinds) = SPARE.take();
+        crate::grammar::jsontoken::structural_into(input, &mut spans, &mut kinds).map_err(Error::from_lex)?;
         Ok(Reader {
-            src: Batch::new(input, scan.spans, scan.kinds),
+            src: Batch::new(input, spans, kinds),
             depth: 0,
             max_depth: 128,
             skip_stack: Vec::new(),

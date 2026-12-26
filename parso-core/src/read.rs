@@ -342,6 +342,13 @@ impl<'i> Batch<'i> {
         self.input
     }
 
+    /// The two buffers the tokens are in, taken for the next batch to
+    /// be filled into. For a batch that is done with, where it is
+    /// dropped: nothing can be read from it after.
+    pub fn take_buffers(&mut self) -> (Vec<(u32, u32)>, Vec<u8>) {
+        (std::mem::take(&mut self.spans), std::mem::take(&mut self.kinds))
+    }
+
     /// Every token's start and end, in order.
     #[inline(always)]
     pub fn spans(&self) -> &[(u32, u32)] {

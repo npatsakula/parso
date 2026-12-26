@@ -53,6 +53,15 @@ impl Error {
     }
 }
 
+impl Error {
+    /// What is wrong, without where.
+    pub(crate) fn what(&self) -> &str {
+        match &self.kind {
+            ErrorKind::Message(what) | ErrorKind::Syntax { what, .. } => what,
+        }
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.kind {

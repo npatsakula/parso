@@ -2,7 +2,8 @@
 
 #![cfg(feature = "macros")]
 
-use parso::record::{records, scan, Print, Scan};
+use parso::record::{lines, records, scan, Print, ReadError, Scan};
+use std::net::{IpAddr, Ipv6Addr};
 use std::net::Ipv4Addr;
 
 /// A record inside a record: it ends itself by its last field.
@@ -241,4 +242,116 @@ fn what_is_none_of_the_rest_and_what_is_tried_in_order() {
         "syntax error at byte 10: expected `=`, found the end of the record"
     );
     assert_eq!(<Setting as Scan>::WHAT, "a setting");
+}
+
+/// Numbers with fractions, yes and no, and addresses of either kind.
+#[derive(Scan, Print, Debug, PartialEq)]
+#[scan("{client} [{server}]:{port} {took}s {ratio} cached={cached}")]
+struct Request {
+    client: IpAddr,
+    server: Ipv6Addr,
+    port: u16,
+    took: f64,
+    ratio: f32,
+    cached: bool,
+}
+
+#[test]
+fn floats_addresses_and_booleans_end_themselves() {
+    let line = "203.0.113.9 [2001:db8::1]:443 0.125s -1.5e3 cached=true";
+    let request: Request = scan(line.as_bytes()).unwrap();
+    assert_eq!(
+        request,
+        Request {
+            client: "203.0.113.9".parse().unwrap(),
+            server: "2001:db8::1".parse().unwrap(),
+            port: 443,
+            took: 0.125,
+            ratio: -1500.0,
+            cached: true,
+        }
+    );
+    assert_eq!(printed(&request), "203.0.113.9 [2001:db8::1]:443 0.125s -1500 cached=true");
+    let v6: Request = scan(b"::ffff:10.0.0.1 [::1]:1 3s 2 cached=false").unwrap();
+    assert_eq!((v6.client, v6.took, v6.ratio, v6.cached), ("::ffff:10.0.0.1".parse().unwrap(), 3.0, 2.0, false));
+    // A `.` or an `e` with no digit after it is not the number's.
+    assert_eq!(scan::<f64>(b"12.").unwrap_err().to_string(), "syntax error at byte 2: expected the end of the record, found `.`");
+    let mut at = 0;
+    assert_eq!((<f64 as Scan>::scan(b"7e", &mut at), at), (Ok(7.0), 1));
+    let mut at = 0;
+    assert_eq!((<f64 as Scan>::scan(b"7e-2,", &mut at), at), (Ok(0.07), 4));
+    let error = |line: &str| scan::<Request>(line.as_bytes()).unwrap_err().to_string();
+    assert_eq!(
+        error("203.0.113 [::1]:1 3s 2 cached=no"),
+        "syntax error at byte 0: expected an IP address, found `203.0.113 [::1]:…` in `client`"
+    );
+    assert_eq!(
+        error("::1 [::1]:1 3s 2 cached=no"),
+        "syntax error at byte 24: expected true or false, found `no` in `cached`"
+    );
+    assert_eq!(error("::1 [::1]:1 fast 2 cached=no"), "syntax error at byte 12: expected a number, found `fast 2 cached=no` in `took`");
+}
+
+/// A stream is read a line at a time, a record borrowing the line held.
+#[test]
+fn a_stream_is_read_a_line_at_a_time() {
+    let text = "10.0.0.1:443 -> 10.0.0.2:8080 {SYN} 3ms first\r\nnot a hop\n10.0.0.2:8080 -> 10.0.0.1:443 {ACK} 4ms last";
+    // A reader that hands out seven bytes at a time: a line is whole however it arrives.
+    let mut input = lines(std::io::BufReader::with_capacity(7, text.as_bytes()));
+    let (mut notes, mut bad) = (Vec::new(), Vec::new());
+    while let Some(hop) = input.read::<Hop>() {
+        match hop {
+            Ok(hop) => notes.push((hop.took, hop.note)),
+            Err(e) => bad.push((input.line(), input.offset(), e.to_string())),
+        }
+    }
+    assert_eq!(notes, [(3, "first".to_string()), (4, "last".to_string())]);
+    assert_eq!(input.line(), 3);
+    assert_eq!(bad, [(2, 47, "line 2: syntax error at byte 47: expected an IPv4 address, found `not a hop` in `host` in `from`".to_string())]);
+    assert!(input.read::<Hop>().is_none());
+
+    struct Broken;
+    impl std::io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("the pipe is gone"))
+        }
+    }
+    let mut input = lines(std::io::BufReader::new(Broken));
+    assert!(matches!(input.read::<Mark>(), Some(Err(ReadError::Io(e))) if e.to_string() == "the pipe is gone"));
+}
+
+/// Another format's value in the middle of a line, and at its end.
+#[cfg(feature = "json")]
+mod json {
+    use parso::json::{Inline, ReadJson};
+    use parso::record::{scan, Scan};
+
+    #[derive(ReadJson, Debug, PartialEq)]
+    struct Payload<'a> {
+        user: u64,
+        action: &'a str,
+    }
+
+    #[derive(Scan, Debug, PartialEq)]
+    #[scan("{code} {payload} {took}ms {tail}")]
+    struct Event<'a> {
+        code: u16,
+        payload: Inline<Payload<'a>>,
+        took: u32,
+        #[scan(with = parso::json::read)]
+        tail: Vec<u8>,
+    }
+
+    #[test]
+    fn json_stands_in_a_line_and_ends_itself() {
+        let line = br#"200 {"user":7,"action":"log in} now"} 12ms [1, 2]"#;
+        let event: Event = scan(line).unwrap();
+        assert_eq!(event, Event { code: 200, payload: Inline(Payload { user: 7, action: "log in} now" }), took: 12, tail: vec![1, 2] });
+        assert_eq!(event.payload.action, "log in} now");
+        let error = scan::<Event>(br#"200 {"user":"x","action":"a"} 12ms []"#).unwrap_err();
+        assert_eq!(error.offset, 12, "{error}");
+        assert!(error.message.ends_with("in `payload`"), "{error}");
+        let error = scan::<Event>(br#"200 {"user":1 12ms []"#).unwrap_err();
+        assert_eq!(error.to_string(), "syntax error at byte 4: expected a JSON value, found `{\\\"user\\\":1 12ms […` in `payload`");
+    }
 }

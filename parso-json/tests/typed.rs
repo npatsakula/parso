@@ -1341,3 +1341,31 @@ fn a_generic_struct_derives_its_writer() {
     let w = Wrapped::<u8, 3> { inner: 1, many: vec![2, 3] };
     assert_eq!(parso_json::write(&w).unwrap(), r#"{"inner":1,"many":[2,3]}"#);
 }
+
+/// A reader's token buffers are kept for the thread's next reader: two
+/// alive at once, dropped in either order, and one that failed leave
+/// every later read what it would have been.
+#[test]
+fn readers_one_after_another_and_at_once_read_alike() {
+    let small = r#"{"a":[1,2,3],"b":"text"}"#;
+    let expect = parso_json::read::<parso_json::Value>(small).unwrap();
+    for _ in 0..3 {
+        assert_eq!(parso_json::read::<parso_json::Value>(small).unwrap(), expect);
+    }
+    let mut first = parso_json::Reader::new("[1, 2]").unwrap();
+    let mut second = parso_json::Reader::new("[30, 40, 50]").unwrap();
+    assert_eq!(second.value::<Vec<u32>>().unwrap(), [30, 40, 50]);
+    assert_eq!(first.value::<Vec<u32>>().unwrap(), [1, 2]);
+    drop(first);
+    assert_eq!(parso_json::read::<Vec<u32>>("[7]").unwrap(), [7]);
+    drop(second);
+    assert!(parso_json::read::<Vec<u32>>("[7, ?]").is_err());
+    assert!(parso_json::Reader::new("[1, \u{1}]").is_err());
+    assert_eq!(parso_json::read::<parso_json::Value>(small).unwrap(), expect);
+    // A document past what a thread keeps buffers for, and a small one after it.
+    let big = format!("[{}0]", "1,".repeat(40_000));
+    assert_eq!(parso_json::read::<Vec<u8>>(&big).unwrap().len(), 40_001);
+    assert_eq!(parso_json::read::<parso_json::Value>(small).unwrap(), expect);
+    let other = std::thread::spawn(move || parso_json::read::<Vec<u32>>("[1, 2, 3]").unwrap()).join().unwrap();
+    assert_eq!(other, [1, 2, 3]);
+}

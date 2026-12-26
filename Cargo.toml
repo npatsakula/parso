@@ -46,6 +46,10 @@ rmpv = "1"
 name = "calc"
 required-features = ["macros"]
 
+[[example]]
+name = "logs"
+required-features = ["macros"]
+
 [[bench]]
 name = "lex"
 harness = false

@@ -290,4 +290,25 @@ fn main() {
         sum
     });
     assert_eq!(ours, theirs, "events: the two read different things");
+
+    // The payloads alone, each a document: what of the row above is JSON's.
+    let payloads: Vec<&str> = log.lines().map(|line| &line[line.find('{').unwrap()..]).collect();
+    let bytes: usize = payloads.iter().map(|p| p.len()).sum();
+    let ours = row("payload", "parso", bytes, passes, || {
+        let mut sum = 0u64;
+        for payload in black_box(&payloads) {
+            let p: parso_plan_lab::logs::Payload = parso_json::read(payload).unwrap();
+            sum += p.user + p.ms as u64 + p.action.len() as u64;
+        }
+        sum
+    });
+    let theirs = row("payload", "serde", bytes, passes, || {
+        let mut sum = 0u64;
+        for payload in black_box(&payloads) {
+            let p: Payload = serde_json::from_str(payload).unwrap();
+            sum += p.user + p.ms as u64 + p.action.len() as u64;
+        }
+        sum
+    });
+    assert_eq!(ours, theirs, "payload: the two read different things");
 }
