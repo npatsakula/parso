@@ -25,6 +25,10 @@ pub enum Item {
     /// `( a | b )` — wraps in a fresh nonterminal; `( a = "x" | b = "y" )`
     /// names its alternatives as a rule's productions are named.
     Group(Vec<Choice>),
+    /// `@name` — a semantic action after the symbols before it. Its
+    /// synthetic production consumes that prefix and its value replaces
+    /// it in the enclosing production.
+    Action(Named),
     /// `name:item` — a symbol of a production with a name, which makes
     /// the production a struct in the typed tree: a field of that name.
     Named(Named, Box<Item>),
@@ -41,6 +45,10 @@ pub enum Item {
 /// The label of the production that takes a tier to the next one. No
 /// rule can write it.
 pub const NEXT_TIER: &str = "$next";
+
+/// The label of the synthetic production a positioned action lowers to.
+/// No rule can write it.
+pub const ACTION: &str = "$action";
 
 /// How the operators of a tier group: `a - b - c` from the left, `a -> b
 /// -> c` from the right, `a == b == c` not at all.
@@ -147,8 +155,8 @@ pub struct Grammar {
     pub rules: Vec<Rule>,
     /// What the macros are asked to emit, which changes nothing of the
     /// language: `skip rule;`, `choose rule, rule;`, `tables;`, `ast;`,
-    /// `steps;`, `reader;`.
-    /// `ast`, `steps` and `reader` are where each is said.
+    /// `semantics;`, `steps;`, `reader;`.
+    /// `ast`, `semantics`, `steps` and `reader` are where each is said.
     pub skips: Vec<Named>,
     pub chooses: Vec<Named>,
     pub tables: bool,
@@ -156,6 +164,17 @@ pub struct Grammar {
     /// `ast spans;`: each node of the tree with where it stood, as a
     /// parser's always has.
     pub ast_spans: bool,
+    /// `semantics;`: the grammar gets a `Semantics` trait, a type per
+    /// rule, inline group and positioned action, and a fallible method
+    /// per production or action, for a user's own actions — where it is said.
+    pub semantics: Option<At>,
+    /// `output name, name;`: the semantic methods a session stops after,
+    /// by the action's or the production's name — where it is said. With
+    /// none, a session stops after every positioned action; with one, the
+    /// other actions are the parse's own, run where they reduce with no
+    /// stop, and the walk between two stops is a descent through the
+    /// productions with what it collects in locals.
+    pub output: Option<(At, Vec<Named>)>,
     pub steps: Option<At>,
     pub reader: Option<At>,
     /// `lang;`: the parser's language as a `pub const LANG` — where it
@@ -236,6 +255,9 @@ pub enum Made {
     Tail,
     /// `sep_trailing(x, s)`: `empty` or `last: x s`, `one: x`, `more: x s self`.
     Trail,
+    /// `@name`: one synthetic production for the completed prefix before
+    /// the action, whose value is the action's associated type.
+    Action,
     /// `( a | b )`, a production an alternative; its number among the
     /// rule's made nonterminals.
     Group(usize),
@@ -263,7 +285,7 @@ fn name_tiers(items: &mut [Item], named: &[(String, String)]) {
                     *item = Item::Tier(nt.clone());
                 }
             }
-            Item::Char(..) | Item::Tier(_) | Item::Text(..) => {}
+            Item::Char(..) | Item::Tier(_) | Item::Text(..) | Item::Action(..) => {}
             Item::Opt(inner) | Item::Rep { items: inner, .. } => name_tiers(inner, named),
             Item::Group(alts) => alts.iter_mut().for_each(|alt| name_tiers(&mut alt.items, named)),
             Item::Sep { item, sep, .. } => {
@@ -281,20 +303,27 @@ fn names_of(items: &[Item]) -> Vec<Option<String>> {
     if !items.iter().any(|item| matches!(item, Item::Named(..))) {
         return Vec::new();
     }
-    items
-        .iter()
-        .map(|item| match item {
+    let mut names = Vec::new();
+    for item in items {
+        if matches!(item, Item::Action(..)) {
+            continue;
+        }
+        names.push(match item {
             Item::Named(name, _) => Some(name.name.clone()),
             _ => None,
-        })
-        .collect()
+        });
+    }
+    names
 }
 
 /// A label is a variant of the typed vocabulary: with `$` read as `_`,
 /// an identifier that a raw one can stand for, or empty (a rule's only
 /// production, or a group's unnamed alternative).
 fn check_label(label: &str, pos: At) -> Result<(), Error> {
-    let name = label.replace('$', "_");
+    if matches!(label, NEXT_TIER | ACTION) {
+        return Err(Error::new(pos, format!("`{label}` is reserved for a production the grammar makes")));
+    }
+    let name = label.strip_prefix("r#").unwrap_or(label).replace('$', "_");
     let mut chars = name.chars();
     let ident = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
     if label.is_empty() || ident && !matches!(name.as_str(), "_" | "self" | "Self" | "super" | "crate") {
@@ -303,13 +332,27 @@ fn check_label(label: &str, pos: At) -> Result<(), Error> {
     Err(Error::new(pos, "a label names a variant: a letter or `_`, then letters, digits and `_`"))
 }
 
-/// Names stand on a production's own symbols and a group's
+/// Names and actions stand on a production's own symbols and a group's
 /// alternatives', once each, and nowhere deeper.
 fn check_names(items: &[Item], own: bool) -> Result<(), Error> {
     let mut seen: Vec<&str> = Vec::new();
+    let mut actions: Vec<&str> = Vec::new();
     for item in items {
         match item {
+            Item::Action(action) => {
+                if !own {
+                    return Err(Error::new(action.pos, "an action stands directly in a production or group alternative, not inside a list, option or repetition"));
+                }
+                check_label(&action.name, action.pos)?;
+                if actions.contains(&action.name.as_str()) {
+                    return Err(Error::new(action.pos, format!("`@{}` names two actions of one production", action.name)));
+                }
+                actions.push(&action.name);
+            }
             Item::Named(name, inner) => {
+                if let Item::Action(action) = &**inner {
+                    return Err(Error::new(name.pos, format!("an action is already named by `@{}` and cannot be a field", action.name)));
+                }
                 if !own {
                     return Err(Error::new(
                         name.pos,
@@ -386,6 +429,12 @@ impl Lowering<'_> {
         let mut syms = Vec::new();
         for item in items {
             match item {
+                Item::Action(_) => {
+                    let nt = format!("{rule}$act{}", self.fresh());
+                    self.row(&nt, ACTION, syms.clone());
+                    made(&nt, item, Made::Action, &mut self.sugar);
+                    syms = vec![Sym::NonTerm(nt)];
+                }
                 Item::Named(_, inner) => {
                     syms.extend(self.seq(std::slice::from_ref(&**inner), rule, owner));
                 }
@@ -529,7 +578,7 @@ impl Grammar {
         fn first<'i>(items: &'i [Item], bad: &dyn Fn(&str) -> bool) -> Option<(&'i str, At)> {
             items.iter().find_map(|item| match item {
                 Item::Ref(name, pos) if bad(name) => Some((name.as_str(), *pos)),
-                Item::Ref(..) | Item::Char(..) | Item::Text(..) | Item::Tier(_) => None,
+                Item::Ref(..) | Item::Char(..) | Item::Text(..) | Item::Tier(_) | Item::Action(..) => None,
                 Item::Opt(inner) | Item::Rep { items: inner, .. } => first(inner, bad),
                 Item::Group(alts) => alts.iter().find_map(|alt| first(&alt.items, bad)),
                 Item::Sep { item, sep, .. } => first(item, bad).or_else(|| first(sep, bad)),
@@ -558,7 +607,7 @@ impl Grammar {
         fn first(items: &[Item], declared: &BTreeSet<char>) -> Option<(char, At)> {
             items.iter().find_map(|item| match item {
                 Item::Char(c, at) if !declared.contains(c) => Some((*c, *at)),
-                Item::Char(..) | Item::Ref(..) | Item::Text(..) | Item::Tier(_) => None,
+                Item::Char(..) | Item::Ref(..) | Item::Text(..) | Item::Tier(_) | Item::Action(..) => None,
                 Item::Opt(inner) | Item::Rep { items: inner, .. } => first(inner, declared),
                 Item::Group(alts) => alts.iter().find_map(|alt| first(&alt.items, declared)),
                 Item::Sep { item, sep, .. } => first(item, declared).or_else(|| first(sep, declared)),
@@ -658,14 +707,42 @@ impl Grammar {
         fn text(items: &[Item]) -> Option<At> {
             items.iter().find_map(|item| match item {
                 Item::Text(_, pos) => Some(*pos),
-                Item::Char(..) | Item::Ref(..) | Item::Tier(_) => None,
+                Item::Action(..) | Item::Char(..) | Item::Ref(..) | Item::Tier(_) => None,
                 Item::Opt(inner) | Item::Rep { items: inner, .. } => text(inner),
                 Item::Group(alts) => alts.iter().find_map(|alt| text(&alt.items)),
                 Item::Sep { item, sep, .. } => text(item).or_else(|| text(sep)),
                 Item::Named(_, inner) => text(std::slice::from_ref(&**inner)),
             })
         }
+        fn action(items: &[Item]) -> Option<At> {
+            items.iter().find_map(|item| match item {
+                Item::Action(action) => Some(action.pos),
+                Item::Char(..) | Item::Ref(..) | Item::Text(..) | Item::Tier(_) => None,
+                Item::Opt(inner) | Item::Rep { items: inner, .. } => action(inner),
+                Item::Group(alts) => alts.iter().find_map(|alt| action(&alt.items)),
+                Item::Sep { item, sep, .. } => action(item).or_else(|| action(sep)),
+                Item::Named(_, inner) => action(std::slice::from_ref(&**inner)),
+            })
+        }
         let alts = self.rules.iter().flat_map(|rule| rule.tiers.iter().flat_map(|tier| &tier.alts).chain(&rule.alts));
+        if self.semantics.is_none() && let Some(pos) = alts.clone().find_map(|alt| action(&alt.items)) {
+            return Err(Error::new(pos, "`@name` is a semantic action: say `semantics;`"));
+        }
+        if let Some((at, names)) = &self.output {
+            if self.semantics.is_none() {
+                return Err(Error::new(*at, "`output` names the methods a session stops after: say `semantics;`"));
+            }
+            if names.is_empty() {
+                return Err(Error::new(*at, "`output` names at least one action or production: `output start, end;`"));
+            }
+            let mut seen: Vec<&str> = Vec::new();
+            for named in names {
+                if seen.contains(&named.name.as_str()) {
+                    return Err(Error::new(named.pos, format!("`output` names `{}` twice", named.name)));
+                }
+                seen.push(&named.name);
+            }
+        }
         if let Some(pos) = alts.clone().find_map(|alt| text(&alt.items)) {
             return Err(Error::new(pos, "text in a rule is a parser's: a grammar names a token, or a character a `terminal` declares"));
         }

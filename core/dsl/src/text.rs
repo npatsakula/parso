@@ -960,6 +960,11 @@ fn seq_one(input: &mut Cursor<'_>, text: bool, items: &mut Vec<Item>) -> Result<
         if input.is_empty() || input.peek("=") || input.peek(",") || input.peek("|") {
             return Err(input.error("expected a symbol"));
         }
+        if input.eat("@").is_some() {
+            let (name, at) = input.ident()?;
+            items.push(Item::Action(Named { name, pos: at }));
+            return Ok(());
+        }
         if input.peek_group(Delim::Bracket) {
             let (mut content, _) = input.group(Delim::Bracket)?;
             items.push(Item::Opt(seq(&mut content, text)?));
@@ -1091,12 +1096,14 @@ enum Directive {
     Steps,
     Reader,
     Ast,
+    Semantics,
+    Output,
     Lang,
 }
 
 impl Directive {
     /// Every directive, in the order the body's refusal says them.
-    const ALL: [Directive; 13] = [
+    const ALL: [Directive; 15] = [
         Directive::Tokens,
         Directive::Start,
         Directive::Label,
@@ -1109,6 +1116,8 @@ impl Directive {
         Directive::Steps,
         Directive::Reader,
         Directive::Ast,
+        Directive::Semantics,
+        Directive::Output,
         Directive::Lang,
     ];
 
@@ -1127,6 +1136,8 @@ impl Directive {
             Directive::Steps => "steps",
             Directive::Reader => "reader",
             Directive::Ast => "ast",
+            Directive::Semantics => "semantics",
+            Directive::Output => "output",
             Directive::Lang => "lang",
         }
     }
@@ -1161,6 +1172,8 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, body: Body) -> R
         tables: false,
         ast: None,
         ast_spans: false,
+        semantics: None,
+        output: None,
         steps: None,
         reader: None,
         lang: None,
@@ -1230,14 +1243,18 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, body: Body) -> R
                 out.terminals.push(Terminal { exact, token: named(content)? });
             }
             Directive::Skip => out.skips.push(named(content)?),
-            Directive::Ast | Directive::Steps | Directive::Reader => {
+            Directive::Ast | Directive::Semantics | Directive::Steps | Directive::Reader => {
                 let flag = match directive {
                     Directive::Ast => &mut out.ast,
+                    Directive::Semantics => &mut out.semantics,
                     Directive::Steps => &mut out.steps,
                     _ => &mut out.reader,
                 };
                 if flag.replace(kw_at).is_some() {
                     return Err(Error::new(kw_at, format!("`{kw}` is declared twice")));
+                }
+                if directive == Directive::Semantics && partial {
+                    return Err(Error::new(kw_at, "`semantics;` is the parser's: an extension adds rules to a parser whose semantics are its own"));
                 }
                 if directive == Directive::Ast
                     && let Some((word, at)) = content.name(0).map(|w| (w.to_string(), content.pos()))
@@ -1259,6 +1276,21 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, body: Body) -> R
                 }
                 if out.lang.replace(kw_at).is_some() {
                     return Err(Error::new(kw_at, "`lang` is declared twice"));
+                }
+            }
+            Directive::Output => {
+                let mut names = Vec::new();
+                loop {
+                    names.push(named(content)?);
+                    if content.eat(",").is_none() {
+                        break;
+                    }
+                }
+                if out.output.replace((kw_at, names)).is_some() {
+                    return Err(Error::new(kw_at, "`output` is declared twice"));
+                }
+                if partial {
+                    return Err(Error::new(kw_at, "`output;` is the parser's: an extension adds rules to a parser whose stops are its own"));
                 }
             }
             Directive::Tables => out.tables = true,

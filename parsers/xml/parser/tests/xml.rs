@@ -12,9 +12,15 @@ use parso_core::lex::LexError;
 use parso_core::modes::ModedLexError;
 use parso_xml::grammar::print_tokens;
 use parso_xml::grammar::xmllex;
+use parso_xml::Error;
+use parso_xml::ErrorKind;
 use parso_xml::Event;
 use parso_xml::EventStep;
+use parso_xml::Expected;
+use parso_xml::Found;
+use parso_xml::Limits;
 use parso_xml::Xml;
+use parso_xml::grammar::events::{Built, build};
 
 fn xml() -> Xml {
     Xml::new()
@@ -686,8 +692,8 @@ fn nesting_limit_guards_untrusted_input() {
 // Verdict parity: the walk vs the grammar path
 
 /// Every malformed input (and every well-formed one) gets the same
-/// verdict from the streaming walk and the grammar path (parse plus
-/// the AST's context-sensitive checks). This is the discipline that
+/// verdict from the streaming walk and the grammar path (parse plus the
+/// reductions' context-sensitive checks). This is the discipline that
 /// keeps the two paths one language.
 #[test]
 fn event_walk_and_grammar_path_agree_on_every_verdict() {
@@ -748,6 +754,163 @@ fn grammar_errors_name_what_was_expected() {
     for doc in DOCS {
         assert_eq!(xml.dom(doc).is_ok(), by_grammar.validate(doc).is_ok(), "on {doc:?}");
     }
+}
+
+/// The grammar path's errors are at the byte of the whole input: the
+/// token the LR walk refused, read from the scanner's own spans, and the
+/// input's end where the grammar wanted more. A byte order mark is
+/// passed over, and the same bytes after it refuse at the same bytes.
+#[test]
+fn grammar_errors_are_at_the_byte_of_the_whole_input() {
+    let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
+    let bom = "\u{FEFF}";
+    for (shift, mark) in [(0, ""), (3, bom)] {
+        // The token refused, and what it was.
+        let err = by_grammar.validate(&format!("{mark}<a b>")).unwrap_err();
+        assert_eq!(err.offset(), Some(shift + 4), "{err}");
+        assert_eq!(err.found(), Some(&Found::Text(">".into())), "{err}");
+        let err = by_grammar.validate(&format!("{mark}<a b=\"c\" x=>")).unwrap_err();
+        assert_eq!(err.offset(), Some(shift + 11), "{err}");
+        // The input's end, where more was wanted.
+        let err = by_grammar.validate(&format!("{mark}<a><b>")).unwrap_err();
+        assert_eq!(err.offset(), Some(shift + 6), "{err}");
+        assert_eq!(err.found(), Some(&Found::End), "{err}");
+        assert!(matches!(err.kind(), ErrorKind::Eof { .. }), "{err}");
+        let err = by_grammar.validate(&format!("{mark}<a b=")).unwrap_err();
+        assert_eq!(err.offset(), Some(shift + 5), "{err}");
+        assert!(matches!(err.kind(), ErrorKind::Eof { .. }), "{err}");
+        // The scan's own refusal, at its byte of the whole input.
+        let err = by_grammar.validate(&format!("{mark}<a/>tail")).unwrap_err();
+        assert_eq!(err.offset(), Some(shift + 4), "{err}");
+        assert!(err.to_string().contains("found `t`"), "{err}");
+    }
+}
+
+// ---------------------------------------------------------------------
+// The grammar path's semantic checks: which fault, and how deep
+
+/// The findings of `validate`'s checks over the reductions, which carry
+/// no offsets: the kinds the event walks report at a byte.
+fn duplicate(name: &str) -> ErrorKind {
+    ErrorKind::Duplicate { what: "attribute", name: name.to_string(), first: None }
+}
+
+fn mismatched(open: &str, found: &str) -> ErrorKind {
+    ErrorKind::Syntax {
+        expected: Expected::Names(vec![format!("`</{open}>`").into()]),
+        found: Found::Text(format!("</{found}>")),
+        contexts: Vec::new(),
+    }
+}
+
+fn no_pi_target() -> ErrorKind {
+    ErrorKind::Syntax { expected: "a processing instruction's target".into(), found: "none".into(), contexts: Vec::new() }
+}
+
+fn no_character(reference: &str) -> ErrorKind {
+    ErrorKind::Syntax { expected: "a reference to a character".into(), found: Found::Text(reference.to_string()), contexts: Vec::new() }
+}
+
+fn too_deep(limit: usize) -> ErrorKind {
+    ErrorKind::Limit { what: "nesting", limit }
+}
+
+/// A document of several faults is refused for one, pinned: every name
+/// check over the whole document before any value or depth check; among
+/// names, a tag's duplicate attributes before its end tag, its end tag
+/// before its contents, and its contents in order; among values and
+/// depth, one walk in document order, an element's depth at its close
+/// before what it holds. Each fault alone is the anchor it is held to.
+#[test]
+fn semantic_faults_keep_their_priority() {
+    let cases: &[(&str, usize, ErrorKind)] = &[
+        // Each fault alone, at the nesting limit the cases below use.
+        ("<a><??></a>", 128, no_pi_target()),
+        ("<a b=\"&#xD800;\"/>", 128, no_character("&#xD800;")),
+        ("<a x=\"1\" x=\"2\"/>", 128, duplicate("x")),
+        ("<a></b>", 128, mismatched("a", "b")),
+        ("<a><b></b></a>", 1, too_deep(1)),
+        ("<a><b><c></c></b></a>", 2, too_deep(2)),
+        // Names before values and depth, wherever in the document each stands.
+        ("<a><??><b y=\"1\" y=\"2\"/></a>", 128, duplicate("y")),
+        ("<a><b y=\"1\" y=\"2\"></b></a>", 1, duplicate("y")),
+        // A tag's duplicate attributes before its end tag, and its end
+        // tag before its contents.
+        ("<a x=\"1\" x=\"2\"></b>", 128, duplicate("x")),
+        ("<a><b x=\"1\" x=\"2\"></b></c>", 128, mismatched("a", "c")),
+        // Contents in order, whichever fault each child has.
+        ("<a><b x=\"1\" x=\"2\"></b><c></d></a>", 128, duplicate("x")),
+        ("<a><c></d><b x=\"1\" x=\"2\"></b></a>", 128, mismatched("c", "d")),
+        // Values and depth in one walk: document order, an element's
+        // depth at its close before what it holds.
+        ("<a b=\"&#xD800;\"><??></a>", 128, no_character("&#xD800;")),
+        ("<a b=\"ok &amp; &#38; &#xD800;\"/>", 128, no_character("&#xD800;")),
+        ("<a><??><b><c>&#xD800;</c></b></a>", 2, no_pi_target()),
+        ("<a><b><c><??></c></b></a>", 2, too_deep(2)),
+    ];
+    for (input, limit, want) in cases {
+        let by_grammar = parso_xml::grammar::XmlGrammar::with_limits(Limits::depth(*limit)).unwrap();
+        let err = by_grammar.validate(input).expect_err(&format!("{input:?} is accepted"));
+        assert_eq!(err.kind(), want, "on {input:?}");
+    }
+}
+
+/// The summaries a parse's reductions fold into keep the walk's own
+/// findings. A depth finding stands at its element's close against the
+/// values around it: after the tag's own attribute values, before what
+/// the element holds, after an outer tag's values. Each tag's names are
+/// its own, though an outer tag is reduced only after all it holds. And
+/// the duplicate named is the walks': of sixteen distinct names, a pair
+/// past them and then one of the first again, the last — looked for
+/// among the first before it over the whole tag, before the set looks
+/// past them — where the pair alone is the set's finding.
+#[test]
+fn summary_findings_order_depth_with_values_and_name_as_the_walk_does() {
+    let xml = xml();
+    for (input, limit, want) in [
+        ("<a><b t=\"&#xD800;\"></b></a>", 1, no_character("&#xD800;")),
+        ("<a><??><b><c/></b></a>", 2, no_pi_target()),
+        ("<a><b t=\"1\"><??></b></a>", 1, too_deep(1)),
+        ("<a t=\"&#xD800;\"><b></b></a>", 1, no_character("&#xD800;")),
+    ] {
+        let by_grammar = parso_xml::grammar::XmlGrammar::with_limits(Limits::depth(limit)).unwrap();
+        let err = by_grammar.validate(input).expect_err(&format!("{input:?} is accepted"));
+        assert_eq!(err.kind(), &want, "on {input:?}");
+    }
+    let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
+    by_grammar.validate("<c q=\"1\"><c q=\"2\"/></c>").unwrap();
+    assert_eq!(by_grammar.validate("<c q=\"1\"><c p=\"2\" p=\"3\"/></c>").unwrap_err().kind(), &duplicate("p"));
+    let mut doc = String::from("<r");
+    for i in 0..16 {
+        doc.push_str(&format!(" a{i}='1'"));
+    }
+    let pair_then_first = format!("{doc} q='1' q='2' a0='3'/>");
+    assert!(walk_all(&xml, &pair_then_first).unwrap_err().to_string().contains("attribute `a0` given twice"));
+    assert_eq!(by_grammar.validate(&pair_then_first).unwrap_err().kind(), &duplicate("a0"));
+    let pair_alone = format!("{doc} q='1' q='2'/>");
+    assert!(walk_all(&xml, &pair_alone).unwrap_err().to_string().contains("attribute `q` given twice"));
+    assert_eq!(by_grammar.validate(&pair_alone).unwrap_err().kind(), &duplicate("q"));
+}
+
+/// Ten thousand elements deep, validated on a 1 MiB stack: the semantic
+/// checks fold summaries from the reductions without recursion. One
+/// element deeper is the limit's refusal, and a name fault at the
+/// bottom is still found.
+#[test]
+fn deep_documents_validate_on_a_small_stack() {
+    parso_test_support::small(|| {
+        let depth = 10_000;
+        let by_grammar = parso_xml::grammar::XmlGrammar::with_limits(Limits::depth(depth)).unwrap();
+        let nested = |open: usize, innermost: &str, close: usize| {
+            format!("{}{innermost}{}", "<a>".repeat(open), "</a>".repeat(close))
+        };
+        by_grammar.validate(&nested(depth, "", depth)).unwrap();
+        let err = by_grammar.validate(&nested(depth + 1, "", depth + 1)).unwrap_err();
+        assert_eq!(err.kind(), &too_deep(depth), "{err}");
+        // The innermost `a` closed as a `b`, under ten thousand others.
+        let err = by_grammar.validate(&nested(depth, "</b>", depth - 1)).unwrap_err();
+        assert_eq!(err.kind(), &mismatched("a", "b"), "{err}");
+    });
 }
 
 /// An entity-free run is the input's bytes and must borrow, whatever whitespace it holds;
@@ -1250,6 +1413,596 @@ fn the_reader_refuses_bytes_that_are_not_utf8() {
     assert_eq!(said, "syntax error at byte 3: expected UTF-8 text, found bytes that are not UTF-8");
 }
 
+// ---------------------------------------------------------------------
+// The batch prototype: the events through the grammar's positioned actions
+
+/// `grammar::events::build` runs the grammar's `semantics;` as a session over
+/// the walk's own token batch, a token at a time, and stops after each
+/// positioned action (`@opened`, `@dup`, `@start`, `@empty`, `@end`,
+/// `@run_text`, `@run_entity`), which is where the walk emits an event.
+/// What it makes is held to the walk here: the same events to the `Cow`
+/// variant, in the same order, before the end or before the refusal; the
+/// same verdict; and on a refusal the walk's own findings to the kind and
+/// the byte, a refusal of shape to the byte (its words are the grammar's).
+/// The production path is `Events` still; this is the prototype's ground.
+
+/// The walk's events before its end or its refusal, and its error if any.
+fn walked<'d>(xml: &Xml, doc: &'d str) -> (Vec<Event<'d>>, Option<Error>) {
+    let mut out = Vec::new();
+    let mut ev = xml.events(doc);
+    loop {
+        match ev.next_event() {
+            Ok(Some(e)) => out.push(e),
+            Ok(None) => return (out, None),
+            Err(e) => return (out, Some(e)),
+        }
+    }
+}
+
+/// Whether a refusal is one of the walk's own findings, which the prototype
+/// must make the same to the kind: an attribute named twice, the nesting
+/// limit, an end tag that closes another element, a reference that names no
+/// character, a processing instruction of no target, an element left open at
+/// the end, the end before any element, and the scanner's own refusal (the
+/// same error object by both). A refusal of shape is the grammar's, in the
+/// grammar's words: there the two share the byte. A DOCTYPE the input ends
+/// inside is the walk's own word too (`a DOCTYPE`), which the grammar has
+/// no rule to say: its refusal there is of shape, at the same byte.
+fn finding(kind: &ErrorKind) -> bool {
+    match kind {
+        ErrorKind::Duplicate { .. } | ErrorKind::Limit { .. } => true,
+        ErrorKind::Eof { open: Some(open), .. } => open.what.starts_with("element"),
+        ErrorKind::Eof { expected: Expected::Names(names), open: None } => names.len() == 1 && names[0] == "an element",
+        ErrorKind::Syntax { expected, found, contexts } => {
+            contexts.is_empty()
+                && match expected {
+                    Expected::Rule(rule) => rule == "a processing instruction's target" || rule == "a reference to a character",
+                    Expected::Names(names) => {
+                        names.len() == 1 && names[0].starts_with("`</") && names[0].ends_with(">`") && matches!(found, Found::Text(_))
+                    }
+                    Expected::Bytes(_) => matches!(found, Found::Byte(_)),
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+/// The prototype's reading of `doc` under `limit` must be the walk's: its
+/// events, its verdict, and its refusal's byte and, where the walk's is a
+/// finding, its kind.
+fn assert_agree(doc: &str, limit: usize) {
+    let (events, err) = walked(&Xml::with_limits(Limits::depth(limit)), doc);
+    let made = build(doc, limit as u32);
+    let shown = || format!("{doc:?} (limit {limit})");
+    match (err, made.result) {
+        (None, Ok(())) => assert_eq!(events, made.events, "the events on {}", shown()),
+        (None, Err(e)) => panic!("the walk reads {}, the prototype refuses it: {e}\n  walk: {events:?}\n  made: {:?}", shown(), made.events),
+        (Some(e), Ok(())) => panic!("the walk refuses {} ({e}), the prototype reads it\n  walk: {events:?}\n  made: {:?}", shown(), made.events),
+        (Some(e), Err(mine)) => {
+            assert_eq!(events, made.events, "the events before the refusal on {}: {e} vs {mine}", shown());
+            assert_eq!(e.offset(), mine.offset(), "the refusal's byte on {}: {e} vs {mine}", shown());
+            if finding(e.kind()) {
+                assert_eq!(e.kind(), mine.kind(), "the finding on {}: {e} vs {mine}", shown());
+            }
+        }
+    }
+}
+
+/// Every document, every trap and every external fixture: the prototype is
+/// the walk, event for event and refusal for refusal.
+#[test]
+fn the_batch_prototype_agrees_with_the_walk_on_the_corpus() {
+    for doc in DOCS.iter().chain(TRAPS.iter()).copied().chain(fixtures::FIXTURES.iter().copied()) {
+        assert_agree(doc, 128);
+    }
+}
+
+/// Runs and references in every order, attributes of both quotes with
+/// entities and whitespace, a duplicate at the name before its value is
+/// decoded, a bad reference in a value before and after a duplicate, end
+/// tags that close another element, markup before the root and after it,
+/// empty and self-closing tags, a DOCTYPE with a subset and one left open,
+/// a processing instruction of no target, references naming no character
+/// in a run's first piece and a later one.
+#[test]
+fn the_batch_prototype_agrees_on_the_focused_shapes() {
+    for doc in [
+        "<a>x</a>",
+        "<a>&amp;</a>",
+        "<a>x&amp;</a>",
+        "<a>&amp;x</a>",
+        "<a>x&amp;y&#65;z&#x26;w</a>",
+        "<a>&lt;tag&gt;</a>",
+        "<a> </a>",
+        "<a>\t\n </a>",
+        "<a>1<b/>2</a>",
+        "<a>1&amp;<b/>&lt;2</a>",
+        "<r>text <b>bold</b> tail <c/> end</r>",
+        "<a>lead &#65; tail</a>",
+        "<a>x<![CDATA[y]]>z</a>",
+        "<a x=\"1\" y='2'/>",
+        "<a x=\"\" y=''/>",
+        "<a x=\"&#38;&#x26;&amp;&lt;&gt;&quot;&apos;\"/>",
+        "<a x=\"a\tb\nc\r\"/>",
+        "<a x=\"x>y\"/>",
+        "<a x=\"  padded  \"/>",
+        "<a b=\"1\" b=\"2\"/>",
+        "<a b=\"&#xD800;\" b=\"x\"/>",
+        "<a b=\"x\" b=\"&#xD800;\"/>",
+        "<a b=\"&#xD800;\" c=\"x\"/>",
+        "<a b=\"x\" c=\"&#xD800;\"/>",
+        "<a b='&#xDFFF;' b='1'/>",
+        "<a x=\"1\" x=\"2\" y=\"3\"/>",
+        "<a x=\"1\" y=\"2\" x=\"3\"/>",
+        "<a x=\"1\" y=\"&#xD800;\" x=\"3\"/>",
+        "<a b b>",
+        "<a b=\"1\" b=\"2\" b>",
+        "<a><b></c></a>",
+        "<a><b></b></c>",
+        "<a><b/><c/></a></b>",
+        "<a>text<b>x</b></a>",
+        "<!-- c --><?p d?><a><!-- e --><![CDATA[f]]><?g h?></a><!-- i --><?j k?>",
+        "<a/>",
+        "<a></a>",
+        "<a><b/><c></c></a>",
+        "<a ></a >",
+        "<a\tb='1'\n/>",
+        "<!DOCTYPE a><a/>",
+        "<!DOCTYPE a [<!-- x -->]><a/>",
+        "<!DOCTYPE a [",
+        "<!DOCTYPE a",
+        "<? x?><a/>",
+        "<a><? x?><b/></a>",
+        "<a><??></a>",
+        "<a>&#xD800;</a>",
+        "<a>x&#xD800;</a>",
+        "<a>&#1114112;y</a>",
+        "<a>x&#110000;y</a>",
+    ] {
+        assert_agree(doc, 128);
+    }
+}
+
+/// The end of the input at every byte boundary of every document and every
+/// trap: the walk's events before it, and its word for what it ends inside,
+/// the prototype's too — a start tag whose `>` is the last byte, a run that
+/// runs to the end, a child's end tag whole, a tag cut in its attributes, an
+/// end tag cut in its name, a reference cut, a comment cut.
+#[test]
+fn the_batch_prototype_agrees_at_every_prefix_of_the_corpus() {
+    for doc in DOCS.iter().chain(TRAPS.iter()).copied().chain(fixtures::FIXTURES.iter().copied()) {
+        for end in 0..=doc.len() {
+            if doc.is_char_boundary(end) {
+                assert_agree(&doc[..end], 128);
+            }
+        }
+    }
+}
+
+/// A byte order mark is passed over, and a refusal after it is at its byte
+/// of the whole input: the mark's bytes are not the prototype's offsets'.
+#[test]
+fn the_batch_prototype_agrees_under_a_byte_order_mark() {
+    let bom = "\u{FEFF}";
+    for doc in [
+        "<a/>",
+        "<a>x</a>",
+        "<a b=\"1\">&amp;x</a>",
+        "<a b>",
+        "<a></b>",
+        "<a>",
+        "<a>x",
+        "<a><b/>",
+        "<a>&nbsp;</a>",
+        "<a b=\"1\" b>",
+        "<a><a><a>",
+    ] {
+        assert_agree(&format!("{bom}{doc}"), 128);
+        let plain = build(doc, 128);
+        let text = format!("{bom}{doc}");
+        let marked = build(&text, 128);
+        assert_eq!(marked.events, plain.events, "{doc:?}");
+        if let (Err(a), Err(b)) = (plain.result, marked.result) {
+            assert_eq!(b.offset(), a.offset().map(|at| at + bom.len()), "{doc:?}: {b}");
+        }
+    }
+    // A mark that is not at the start is no whitespace.
+    assert_agree("<a/>\u{FEFF}", 128);
+}
+
+/// The prototype holds to the handle's nesting limit as the walk does: at
+/// the limit both read, one past it neither does, the refusal at the `<`
+/// that trips it; an empty element opens nothing; and a name fault under a
+/// tag too deep is the limit's, as the walk finds the depth first.
+#[test]
+fn the_batch_prototype_holds_to_the_nesting_limit() {
+    for limit in [1usize, 2, 3, 128] {
+        for depth in [0, limit, limit + 1] {
+            let doc = format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
+            assert_agree(&doc, limit);
+        }
+        let flat = format!("{}<b/>{}", "<a>".repeat(limit), "</a>".repeat(limit));
+        assert_agree(&flat, limit);
+        let deep_wrong = format!("{}<b></c>{}", "<a>".repeat(limit), "</a>".repeat(limit));
+        assert_agree(&deep_wrong, limit);
+        let deep_bad = format!("{}<b x=\"&#xD800;\"/>{}", "<a>".repeat(limit), "</a>".repeat(limit));
+        assert_agree(&deep_bad, limit);
+        let deep_dup = format!("{}<b x=\"1\" x=\"2\"/>{}", "<a>".repeat(limit), "</a>".repeat(limit));
+        assert_agree(&deep_dup, limit);
+    }
+    // A deep stack cut at the end: the element left open is the innermost.
+    assert_agree(&"<a>".repeat(200), 128);
+    assert_agree(&format!("{}{}", "<a>".repeat(40), "</a>".repeat(39)), 128);
+}
+
+/// A tag of many attributes: a name among the first sixteen looked for over
+/// the whole tag before the set looks past them, as the walk finds it, and
+/// the one named again at the end refused at its byte by both.
+#[test]
+fn the_batch_prototype_finds_late_duplicates_as_the_walk_does() {
+    let attrs = |n: usize| (0..n).map(|i| format!(" a{i}='1'")).collect::<String>();
+    for n in [3usize, 15, 16, 17, 400] {
+        let fine = format!("<r{}/>", attrs(n));
+        assert_agree(&fine, 128);
+        for (k, dup) in [(0, 0), (n - 1, 0), (n / 2, n - 1)] {
+            let doc = format!("<r{} a{dup}=\"x\"{}/>", attrs(k + 1), &attrs(n)[attrs(k + 1).len()..]);
+            assert_agree(&doc, 128);
+        }
+    }
+    let mut doc = String::from("<r");
+    for i in 0..16 {
+        doc.push_str(&format!(" a{i}='1'"));
+    }
+    // Of sixteen distinct names, a pair past them and then one of the first
+    // again: the last, looked for among the first over the whole tag; where
+    // the pair stands alone, it is the set's finding.
+    for tail in [" q='1' q='2' a0='3'/>", " q='1' q='2'/>", " q='1' a0='3' q='2'/>"] {
+        let doc = format!("{doc}{tail}");
+        assert_agree(&doc, 128);
+        assert!(matches!(build(&doc, 128).result.unwrap_err().kind(), ErrorKind::Duplicate { .. }), "{doc}");
+    }
+}
+
+/// An attribute's name that repeats and is not followed by `=`: the walk
+/// says the duplicate at the name, before it reads the `=`. `@dup`'s rule is
+/// the name alone, and the walk reduces a rule of one symbol as that symbol
+/// is shifted, whatever stands after it — so the prototype says the
+/// duplicate at the name too, where a missing `=` is the grammar's to
+/// refuse only once the name is looked past. The events before are the
+/// same, none here.
+#[test]
+fn a_duplicate_attribute_name_is_found_at_the_name_whatever_follows_it() {
+    for (doc, at, name) in [
+        ("<a b=\"1\" b>", 9, "b"),
+        ("<a b=\"1\" b c=\"2\">", 9, "b"),
+        ("<a b=\"1\" b", 9, "b"),
+        ("<a b=\"1\" b  >", 9, "b"),
+        ("\u{FEFF}<a b=\"1\" b>", 12, "b"),
+        ("<a><b c='1' d='2' c='3'/></a>", 18, "c"),
+        ("<a b=\"1\" b=\"2\"/>", 9, "b"),
+        ("<a b=\"1\" b=\"x\">t</a>", 9, "b"),
+        ("<a b='1' b='&#xD800;'/>", 9, "b"),
+        ("<a b=\"1\" b=\"2\" b>", 9, "b"),
+    ] {
+        let (events, err) = walked(&xml(), doc);
+        let err = err.unwrap_or_else(|| panic!("{doc:?} is refused by the walk"));
+        assert_eq!(err.kind(), &ErrorKind::Duplicate { what: "attribute", name: name.into(), first: None }, "{doc:?}: {err}");
+        assert_eq!(err.offset(), Some(at), "{doc:?}: {err}");
+        assert!(doc[at..].starts_with(name), "{doc:?}: the duplicate's byte");
+        let made = build(doc, 128);
+        let mine = made.result.unwrap_err();
+        assert_eq!(made.events, events, "{doc:?}");
+        assert_eq!(mine.kind(), err.kind(), "{doc:?}: {mine}");
+        assert_eq!(mine.offset(), Some(at), "{doc:?}: {mine}");
+    }
+}
+
+/// The actions that wait for a token after them, at the end of the input
+/// where there is none: the prototype makes the walk's last event all the
+/// same — a child's end tag (`<a><b></b>`), a run (`<a>x`, `<a>x&amp;`,
+/// `<a>&#65;`), a start tag (`<a>`), a comment (`<a><!-- c -->`) — and says
+/// the walk's word for the end, the outer element left open. A run before a
+/// scanner's refusal is no event of the walk's, whose look past it failed;
+/// its finding is still made (`<a>x&#xD800;`), its text is not (`<a>x&`).
+#[test]
+fn the_waiting_actions_are_made_at_the_end_and_not_past_a_scanner_s_refusal() {
+    for doc in ["<a>", "<a>x", "<a>x&amp;", "<a>&#65;", "<a><b></b>", "<a><!-- c -->", "<a><![CDATA[x]]>", "<a><?p?>", "<a><b/>"] {
+        assert_agree(doc, 128);
+        let made = build(doc, 128);
+        let walked_count = walked(&xml(), doc).0.len();
+        assert_eq!(made.events.len(), walked_count, "{doc:?}");
+        assert!(matches!(made.result.unwrap_err().kind(), ErrorKind::Eof { open: Some(_), .. }), "{doc:?}");
+    }
+    for doc in ["<a>x&", "<a>x&#xD800;&", "<a>&nbsp;", "<a/>tail", "<a></a>tail", "<a><b></b>tail"] {
+        assert_agree(doc, 128);
+    }
+    let made = build("<a>x&#xD800;&", 128);
+    assert_eq!(made.events.len(), 1, "{:?}", made.events);
+    assert!(made.result.unwrap_err().to_string().contains("reference to a character"));
+    let made = build("<a>x&", 128);
+    assert_eq!(made.events.len(), 1, "{:?}", made.events);
+}
+
+/// A token after the root that is no epilog's: the walk emitted the root's
+/// end tag on its `>` and refuses the token; `@end` waits for that token, so
+/// the prototype feeds the end in its place, makes the end tag, and says the
+/// walk's word for the epilog. `@empty` needs no such care: its `/>` is the
+/// one symbol of its rule, reduced as the `/>` is shifted, and the refusal
+/// after it is the grammar's own, at the same byte.
+#[test]
+fn a_token_after_the_root_loses_no_end_tag() {
+    for (doc, at, needle) in [
+        ("<a></a><b/>", 7, "content after the document element"),
+        ("<a></a><!DOCTYPE a>", 7, "a DOCTYPE after the document element"),
+        ("<a><b/></a><c/>", 11, "content after the document element"),
+    ] {
+        assert_agree(doc, 128);
+        let made = build(doc, 128);
+        assert!(matches!(made.events.last(), Some(Event::EndTag { .. })), "{doc:?}: {:?}", made.events);
+        let err = made.result.unwrap_err();
+        assert_eq!(err.offset(), Some(at), "{doc:?}: {err}");
+        assert_eq!(err.to_string(), walked(&xml(), doc).1.unwrap().to_string(), "{doc:?}");
+        assert!(err.to_string().contains(needle), "{doc:?}: {err}");
+    }
+    // A root's end tag of another name, and junk after it: the walk read
+    // the end tag and refused its name on the `>`, before it looked at the
+    // junk; so does the prototype, the finding the walk's.
+    for doc in ["<a></b><c/>", "<a></b><!DOCTYPE a>", "<parent>!child><grand/></child></parent>"] {
+        assert_agree(doc, 128);
+        let made = build(doc, 128);
+        let err = made.result.unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::Syntax { .. }), "{doc:?}: {err}");
+        assert_eq!(err.kind(), walked(&xml(), doc).1.unwrap().kind(), "{doc:?}");
+    }
+    for (doc, at) in [("<a/><b/>", 4), ("<a/><!DOCTYPE a>", 4)] {
+        assert_agree(doc, 128);
+        let made = build(doc, 128);
+        assert!(matches!(made.events.last(), Some(Event::StartTag { self_closing: true, .. })), "{doc:?}: {:?}", made.events);
+        assert_eq!(made.result.unwrap_err().offset(), Some(at), "{doc:?}");
+    }
+}
+
+// ---------------------------------------------------------------------
+// The pull reader: the batch prototype's session as `next_event`, step by
+// step against the specialized walk — event, `Cow` variant, cursor,
+// `skip_blank` and `source_from` at every step, the refusal at the end.
+
+use parso_xml::EventSource;
+use parso_xml::__private::{COMMIT_BUDGET, SemanticEvents, semantic_events_budgeted, semantic_events_with};
+
+/// Every budget the reader is held to the walk under: a stop an event, the
+/// default, and the powers of two around it.
+const BUDGETS: [u32; 6] = [1, 2, 4, 8, 16, 32];
+
+/// An event as text, the `Cow` variants shown: a text run and an attribute
+/// value that borrow are marked, so a reader that owned what the walk
+/// borrows is told apart.
+fn shaped(e: &Event<'_>) -> String {
+    let cow = |c: &Cow<'_, str>| match c {
+        Cow::Borrowed(t) => format!("~{t:?}"),
+        Cow::Owned(t) => format!("${t:?}"),
+    };
+    match e {
+        Event::StartTag { name, attrs, self_closing } => format!(
+            "start {name} [{}] {self_closing}",
+            attrs.iter().map(|a| format!("{}={}", a.name, cow(&a.value))).collect::<Vec<_>>().join(", ")
+        ),
+        Event::EndTag { name } => format!("end {name}"),
+        Event::Text(t) => format!("text {}", cow(t)),
+        Event::Comment(c) => format!("comment {c:?}"),
+        Event::Cdata(c) => format!("cdata {c:?}"),
+        Event::PI { target, data } => format!("pi {target}|{data:?}"),
+    }
+}
+
+/// One step of the two readers side by side, `blank` saying whether the
+/// step skips blank text first as a typed read does, the pull reader's step
+/// stopping after `budget` commits: the cursor and the source before it,
+/// the event or the refusal after it, and the cursor then.
+fn steps_agree(doc: &str, limit: usize, blank: bool) {
+    for budget in BUDGETS {
+        steps_agree_budgeted(doc, limit, blank, budget);
+    }
+}
+
+fn steps_agree_budgeted(doc: &str, limit: usize, blank: bool, budget: u32) {
+    let mut walk = Xml::with_limits(Limits::depth(limit)).events(doc);
+    let mut pull: SemanticEvents<'_> = semantic_events_budgeted(doc, limit as u32, budget);
+    let mut step = 0usize;
+    loop {
+        assert_eq!(pull.byte_offset(), walk.byte_offset(), "{doc:?} (limit {limit}, step {step}): the cursor before");
+        assert_eq!(pull.source_from(walk.byte_offset()), EventSource::source_from(&walk, walk.byte_offset()), "{doc:?}: the source before step {step}");
+        assert_eq!(pull.source_from(doc.len()), EventSource::source_from(&walk, doc.len()), "{doc:?}: the source at the end");
+        assert_eq!(pull.source_from(doc.len() + 1), EventSource::source_from(&walk, doc.len() + 1), "{doc:?}: the source past the end");
+        if blank {
+            assert_eq!(pull.skip_blank(), EventSource::skip_blank(&mut walk), "{doc:?}: skipping blank at step {step}");
+            assert_eq!(pull.byte_offset(), walk.byte_offset(), "{doc:?}: the cursor after skipping blank at step {step}");
+        }
+        match (walk.next_event(), pull.next_event()) {
+            (Ok(Some(a)), Ok(Some(b))) => {
+                assert_eq!(shaped(&b), shaped(&a), "{doc:?} (limit {limit}, step {step})");
+                assert_eq!(pull.byte_offset(), walk.byte_offset(), "{doc:?}: the cursor after step {step}");
+                step += 1;
+            }
+            (Ok(None), Ok(None)) => {
+                assert_eq!(pull.byte_offset(), walk.byte_offset(), "{doc:?}: the cursor at the end");
+                // The end said again.
+                assert_eq!(walk.next_event().unwrap(), None);
+                assert_eq!(pull.next_event().unwrap(), None);
+                assert_eq!(pull.byte_offset(), walk.byte_offset(), "{doc:?}: the cursor at the end, again");
+                break;
+            }
+            (Err(a), Err(b)) => {
+                assert_eq!(a.offset(), b.offset(), "{doc:?} (limit {limit}, step {step}): {a} vs {b}");
+                if finding(a.kind()) {
+                    assert_eq!(a.kind(), b.kind(), "{doc:?} (limit {limit}, step {step}): {a} vs {b}");
+                }
+                assert_eq!(pull.byte_offset(), walk.byte_offset(), "{doc:?}: the cursor after the refusal {a}");
+                // The pull reader keeps its refusal; the walk's state past one is its own.
+                assert_eq!(pull.next_event().unwrap_err().offset(), a.offset(), "{doc:?}: the pull's refusal again");
+                break;
+            }
+            (a, b) => panic!("{doc:?} (limit {limit}, step {step}): {a:?} vs {b:?}"),
+        }
+    }
+}
+
+/// Every document, trap, fixture and byte prefix, with and without blank
+/// text skipped between events: the pull reader is the walk step for step.
+#[test]
+fn the_pull_reader_agrees_with_the_walk_step_by_step() {
+    for doc in DOCS.iter().chain(TRAPS.iter()).copied().chain(fixtures::FIXTURES.iter().copied()) {
+        steps_agree(doc, 128, false);
+        steps_agree(doc, 128, true);
+    }
+    for doc in DOCS.iter().chain(TRAPS.iter()).copied() {
+        for end in 0..=doc.len() {
+            if doc.is_char_boundary(end) {
+                steps_agree(&doc[..end], 128, false);
+                steps_agree(&doc[..end], 128, true);
+            }
+        }
+    }
+}
+
+/// A step makes a batch of events and then refuses: the events come first,
+/// one a call, each with the cursor the walk stands at after its own, then
+/// the refusal with the walk's cursor at it — the nesting limit's, a
+/// reference to no character, an end tag of another name, the scanner's —
+/// and said again. The same on a deep document, a batch at a time.
+#[test]
+fn the_events_of_a_batch_come_before_its_refusal_each_at_its_cursor() {
+    let deep = format!("{}<b/>{}", "<a>".repeat(2000), "</a>".repeat(2000));
+    for budget in BUDGETS {
+        for (doc, limit) in [
+            ("<a><b/><c></a>", 128usize),
+            ("<a><b/></a>", 1),
+            ("<a><b/>&#xD800;</a>", 128),
+            ("<a><b/>&x</a>", 128),
+            ("<a><b/><c/>", 128),
+            ("<a><b/>  <c d='1'>&amp;</c></a>  ", 128),
+            (deep.as_str(), 128),
+        ] {
+            let walk_of = || Xml::with_limits(Limits::depth(limit)).events(doc);
+            let (events, err) = walked(&Xml::with_limits(Limits::depth(limit)), doc);
+            let mut pull: SemanticEvents<'_> = semantic_events_budgeted(doc, limit as u32, budget);
+            let mut cursors = Vec::new();
+            for expected in &events {
+                let made = pull.next_event().expect("an event before the refusal");
+                assert_eq!(shaped(&made.expect("an event")), shaped(expected), "{doc:?} (limit {limit}, budget {budget})");
+                cursors.push(pull.byte_offset());
+            }
+            let mut walk = walk_of();
+            let mut walk_cursors = Vec::new();
+            while let Ok(Some(_)) = walk.next_event() {
+                walk_cursors.push(walk.byte_offset());
+            }
+            assert_eq!(cursors, walk_cursors, "{doc:?} (limit {limit}, budget {budget}): a cursor an event");
+            match err {
+                Some(e) => {
+                    let refused = pull.next_event().expect_err("the refusal after the events");
+                    assert_eq!(refused.offset(), e.offset(), "{doc:?} (limit {limit}, budget {budget}): {refused}");
+                    assert_eq!(pull.byte_offset(), walk.byte_offset(), "{doc:?} (limit {limit}, budget {budget}): the cursor after the refusal");
+                    assert_eq!(pull.next_event().unwrap_err().offset(), refused.offset(), "{doc:?}: said again");
+                }
+                None => {
+                    assert_eq!(pull.next_event().unwrap(), None, "{doc:?} (limit {limit}, budget {budget}): the end after the events");
+                    assert_eq!(pull.byte_offset(), walk.byte_offset(), "{doc:?} (limit {limit}, budget {budget}): the cursor at the end");
+                }
+            }
+        }
+    }
+}
+
+/// A byte order mark before the document: the cursor and the source are the
+/// whole input's on both readers, and the skipping of blank text too.
+#[test]
+fn the_pull_reader_agrees_with_the_walk_under_a_byte_order_mark() {
+    let bom = "\u{FEFF}";
+    for doc in [
+        "<a/>",
+        "<a>x</a>",
+        "<a>  <b> y </b>\n</a>",
+        "<a b=\"1\">&amp;x</a>",
+        "<a b>",
+        "<a></b>",
+        "<a>",
+        "<a>x",
+        "<a><b/>",
+        "<a>&nbsp;</a>",
+        "<a b=\"1\" b>",
+        "<a><a><a>",
+    ] {
+        steps_agree(&format!("{bom}{doc}"), 128, false);
+        steps_agree(&format!("{bom}{doc}"), 128, true);
+    }
+    let doc = format!("{bom}<a>  <b/>\n</a>");
+    let mut pull: SemanticEvents<'_> = semantic_events_with(&doc, 128);
+    assert_eq!(pull.byte_offset(), bom.len(), "the cursor is at the first token, past the mark");
+    assert!(matches!(pull.next_event(), Ok(Some(Event::StartTag { .. }))));
+    assert_eq!(pull.byte_offset(), bom.len() + 3);
+    assert!(pull.skip_blank().is_ok());
+    assert_eq!(pull.byte_offset(), bom.len() + 5, "past the blank run");
+}
+
+/// The nesting limit is the handle's on the pull reader too.
+#[test]
+fn the_pull_reader_holds_to_the_nesting_limit() {
+    for limit in [1usize, 2, 3, 128] {
+        for depth in [0, limit, limit + 1] {
+            steps_agree(&format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth)), limit, false);
+        }
+        steps_agree(&format!("{}<b/>{}", "<a>".repeat(limit), "</a>".repeat(limit)), limit, false);
+    }
+}
+
+/// The waiting actions at the end and the scanner's refusal, the root's end
+/// tag followed by junk, and the cursor at each: one event a call, whatever
+/// the step's budget, the refusal after them, said again.
+#[test]
+fn the_pull_reader_keeps_the_batch_fallbacks_step_by_step() {
+    for budget in BUDGETS {
+        fallbacks_step_by_step(budget);
+    }
+    // The cursor after a refusal is the walk's: the token after the one the
+    // grammar refused, the scanner's offset where it refused.
+    for budget in BUDGETS {
+        for (doc, at) in [("<a b>", 5), ("<a>&nbsp;", 3), ("<a></b>", 7), ("<a>", 3), ("<a><a><a>", 9)] {
+            let mut pull: SemanticEvents<'_> = semantic_events_budgeted(doc, 128, budget);
+            while pull.next_event().is_ok_and(|e| e.is_some()) {}
+            assert!(pull.byte_offset() > 0, "{doc:?}: the walk went in");
+            assert_eq!(pull.byte_offset(), at, "{doc:?} (budget {budget}): the cursor after the refusal");
+        }
+    }
+}
+
+fn fallbacks_step_by_step(budget: u32) {
+    for (doc, events) in [
+        ("<a>", 1),
+        ("<a>x", 2),
+        ("<a><b></b>", 3),
+        ("<a>x&#xD800;", 1),
+        ("<a>x&", 1),
+        ("<a/>tail", 1),
+        ("<a></a><b/>", 2),
+        ("<a></b><c/>", 1),
+        ("<a b=\"1\" b>", 0),
+    ] {
+        let mut pull: SemanticEvents<'_> = semantic_events_budgeted(doc, 128, budget);
+        let mut got = Vec::new();
+        for _ in 0..events {
+            got.push(shaped(&pull.next_event().unwrap().expect("an event")));
+        }
+        assert_eq!(pull.next_event().is_err(), true, "{doc:?}: the refusal after {got:?}");
+        assert_eq!(pull.next_event().is_err(), true, "{doc:?}: said again");
+        assert_eq!(pull.next_event().unwrap_err().offset(), walk_all(&xml(), doc).unwrap_err().offset(), "{doc:?}");
+        let mut walk = xml().events(doc);
+        while walk.next_event().is_ok_and(|e| e.is_some()) {}
+        assert_eq!(pull.byte_offset(), walk.byte_offset(), "{doc:?} (budget {budget}): the cursor after the refusal");
+    }
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::prelude::ProptestConfig { cases: 2048, ..proptest::prelude::ProptestConfig::default() })]
 
@@ -1257,7 +2010,8 @@ proptest::proptest! {
     /// by XML's own bytes or any: the resident walk, the grammar and the
     /// streaming walk over small windows say the same verdict, the two
     /// walks the same offset where they refuse and the same events where
-    /// they read.
+    /// they read; and the batch prototype is the resident walk, events,
+    /// verdict and refusal.
     #[test]
     fn the_three_readers_agree_on_damage(
         doc in proptest::sample::select(DOCS),
@@ -1291,6 +2045,9 @@ proptest::proptest! {
                 proptest::prop_assert_eq!(&streamed, &events, "{:?} at chunk {}", text, cs);
             }
         }
+        assert_agree(text, 128);
+        steps_agree(text, 128, false);
+        steps_agree(text, 128, true);
     }
 }
 

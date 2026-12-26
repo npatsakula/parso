@@ -13,6 +13,9 @@ use quote::{format_ident, quote};
 
 pub(super) type MacroPlan<'g> = ParsePlan<char, &'g str, &'g str, &'g str>;
 
+/// The LR tables as the macros hold them: over the lowered grammar's names.
+pub(super) type MacroLr<'g> = parso_core::lr::Lr<char, &'g str, &'g str, &'g str>;
+
 pub(super) fn kind_const(col: u32) -> proc_macro2::Ident {
     format_ident!("__PARSO_DESCENT_KIND_{}", col)
 }
@@ -116,6 +119,140 @@ pub(super) fn choose_fn(
             #text
         }
     }
+}
+
+/// What a semantic walk may take as decided about the LR tier's
+/// reductions of a predictive grammar: for every production, whether the
+/// walk makes it as soon as its last symbol is taken, in every state it
+/// is made in, and otherwise the lookaheads it is made on, the same in
+/// every state. A walk that builds as it descends runs each production's
+/// method where the walk makes its reduction, so it has to know both.
+///
+/// A rule of no symbol is made where the plan selects it, on the
+/// lookaheads that may follow it where it stands; `precise` says which of
+/// those a walk has to find the same in every state (a positioned action's,
+/// which stands in one place), and the rest are read of the context.
+///
+/// `None` where the tables don't say one thing of a production: a
+/// one-symbol rule the walk makes without a lookahead in one state and on
+/// one in another, a rule made on different lookaheads in different
+/// states, or a precise empty one the plan selects differently. Such a
+/// grammar keeps the LR walk for its semantics.
+#[derive(Debug)]
+pub(super) struct Schedule {
+    of: Vec<Decision>,
+}
+
+#[derive(Debug)]
+pub(super) enum Decision {
+    /// Made as the last symbol is taken, whatever the next token is: a
+    /// rule of one symbol in a state that makes it and nothing else.
+    Eager,
+    /// Made on a lookahead of these columns, which every state that makes
+    /// it agrees on.
+    Lazy(Vec<u32>),
+    /// A rule of no symbol, made where the plan selects it: on what may
+    /// follow it where it stands, which the walk reads of its parent.
+    Empty,
+}
+
+impl Schedule {
+    pub(super) fn of(&self, rule: u32) -> &Decision {
+        &self.of[rule as usize]
+    }
+}
+
+/// The schedule of a predictive grammar's productions as its LR tables
+/// make them, or `None` where the grammar is not predictive or the tables
+/// make a production differently in different states. `precise` says
+/// whether a rule's empty production has to be made on the same lookaheads
+/// everywhere.
+pub(super) fn schedule(
+    plan: &MacroPlan<'_>,
+    lr: &MacroLr<'_>,
+    precise: &dyn Fn(u32) -> bool,
+) -> Option<Schedule> {
+    use parso_core::lr::{Action, Col, RuleId};
+    if !plan.is_ll1() {
+        return None;
+    }
+    let tables = lr.plan();
+    let (states, cols) = (tables.states(), tables.cols());
+    // The rule a state makes whatever comes next, of one symbol: the one
+    // the walk makes without a lookahead, as `ParseIr::of` has it.
+    let mut alone: Vec<Option<u32>> = vec![None; states];
+    for s in 0..states {
+        let mut first: Option<u32> = None;
+        let mut same = true;
+        for c in 0..cols {
+            match tables.action(s, Col(c as u32)) {
+                Action::Error => {}
+                Action::Reduce(r) => match first {
+                    None => first = Some(r),
+                    Some(f) if f == r => {}
+                    Some(_) => same = false,
+                },
+                Action::Shift(_) | Action::Accept => same = false,
+            }
+        }
+        if let Some(r) = first
+            && same
+            && tables.rule_len(RuleId(r as u16)) == 1
+        {
+            alone[s] = Some(r);
+        }
+    }
+    // Every rule: the states that make it, whether each makes it alone,
+    // and on which lookaheads.
+    let mut seen: Vec<Vec<(bool, Vec<u32>)>> = vec![Vec::new(); plan.rules()];
+    for s in 0..states {
+        let mut made: Vec<(u32, Vec<u32>)> = Vec::new();
+        for c in 0..cols {
+            if let Action::Reduce(r) = tables.action(s, Col(c as u32)) {
+                match made.iter_mut().find(|(rule, _)| *rule == r) {
+                    Some((_, cs)) => cs.push(c as u32),
+                    None => made.push((r, vec![c as u32])),
+                }
+            }
+        }
+        for (r, cs) in made {
+            seen[r as usize].push((alone[s] == Some(r), cs));
+        }
+    }
+    let mut of = Vec::with_capacity(plan.rules());
+    for r in 0..plan.rules() as u32 {
+        let made = &seen[r as usize];
+        let decision = if plan.rule_syms(r).is_empty() {
+            // Made where the plan selects it. A precise one, one place:
+            // the tables and the plan have to agree on where that is.
+            let selected: Vec<u32> = (0..plan.eof_col() + 1)
+                .filter(|&c| plan.predicted(parso_core::lr::Nt(plan.rule_lhs(r)), Col(c)) == Some(RuleId(r as u16)))
+                .collect();
+            if made.iter().all(|(_, cs)| *cs == selected) {
+                Decision::Empty
+            } else if precise(r) {
+                return None;
+            } else {
+                Decision::Empty
+            }
+        } else {
+            match made.as_slice() {
+                [] => Decision::Lazy(Vec::new()),
+                _ if made.iter().all(|&(alone, _)| alone) => Decision::Eager,
+                _ if made.iter().all(|&(alone, _)| !alone) => {
+                    // One set of lookaheads, the same wherever it is made.
+                    let cs = &made[0].1;
+                    if made.iter().any(|(_, other)| other != cs) {
+                        return None;
+                    }
+                    Decision::Lazy(cs.clone())
+                }
+                _ => return None,
+            }
+        };
+        of.push(decision);
+    }
+    Some(Schedule { of })
 }
 
 /// `a`, `a or b`, `a, b or c`, cut at six.

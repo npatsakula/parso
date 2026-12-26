@@ -733,3 +733,221 @@ fn a_walk_that_backs_up_far_is_walked_once() {
         assert!(sixteen < n * 48, "{name}: {n:?} for 4,000, {sixteen:?} for 64,000");
     }
 }
+
+// ---------------------------------------------------------------------
+// The chunked source: `structural_open`'s tokens, depth and errors, a
+// bounded chunk at a time into the caller's buffer, which it reuses.
+
+/// The chunk sizes the sources are cut at: around the default's 64 and
+/// past it.
+const CHUNK_SIZES: [usize; 13] = [1, 2, 3, 7, 31, 32, 63, 64, 65, 127, 128, 200, 1000];
+
+/// `$lexer` on `$doc`, read in chunks of `$size` tokens into one buffer
+/// and collected to the end: the tokens of every chunk and the depth the
+/// last one ended at — or the error a chunk gave, as `structural_open`
+/// gives it with the tokens it had scanned dropped.
+macro_rules! chunked {
+    ($lexer:ident, $doc:expr, $size:expr) => {{
+        let mut src = $lexer::TokenSource::new($doc);
+        let mut out = $lexer::Structural { spans: vec![], kinds: vec![] };
+        let (mut spans, mut kinds) = (vec![], vec![]);
+        loop {
+            match src.next_chunk_with_limit(&mut out, $size) {
+                Ok($lexer::Chunk::More) => {
+                    assert!(!out.spans.is_empty() && out.spans.len() <= $size, "a chunk before the end has one token at least and {} at most", $size);
+                    spans.extend_from_slice(&out.spans);
+                    kinds.extend_from_slice(&out.kinds);
+                }
+                Ok($lexer::Chunk::End(depth)) => {
+                    assert!(out.spans.len() <= $size);
+                    spans.extend_from_slice(&out.spans);
+                    kinds.extend_from_slice(&out.kinds);
+                    break Ok((spans, kinds, depth));
+                }
+                Err(e) => break Err(e),
+            }
+        }
+    }};
+}
+
+/// `$lexer` on `$doc` in chunks of every size in `$sizes` is
+/// `structural_open` on it, tokens, depth and error.
+macro_rules! chunks_agree {
+    ($lexer:ident, $doc:expr, $sizes:expr) => {{
+        let doc: &str = $doc;
+        let whole = $lexer::structural_open(doc).map(|(s, depth)| (s.spans, s.kinds, depth));
+        for size in $sizes {
+            assert_eq!(chunked!($lexer, doc, size), whole, "{} on {doc:?} in chunks of {size}", stringify!($lexer));
+        }
+    }};
+}
+
+/// Every surface's documents, errors among them, at every chunk size; and
+/// every size to one past a document's token count, so every place a
+/// chunk's bound can fall on does.
+#[test]
+fn plain_chunks_agree_with_structural_open_at_every_size() {
+    for doc in [
+        "let", "in", "letx", "inlet", "x1", "_a", "Z_9", "42", "0", "007", "==", "=",
+        "===", "\"\"", "\"a b\"", "\"a\\\"b\"", "\"unterminated", "let in", "a=b==c",
+        "  \n\t let x_1 == 42", "l", "i", "n", "le", "inn", "letter", "innn",
+        "let==in= x", "\"\"\"\"", "\\\\", "@", "a @", "@@", "é", "aé", "éa",
+        "", " ", "\t\n", "================",
+    ] {
+        chunks_agree!(kind, doc, CHUNK_SIZES);
+    }
+    for doc in ["a bb", "a", "bb", "ab", "", " a b ", "c"] {
+        chunks_agree!(other, doc, CHUNK_SIZES);
+    }
+    for doc in [
+        r#""""#, r#""abc""#, r#""a b""#, r#""a\nb""#, r#""a\\b""#,
+        r#""\/""#, r#""A""#, r#""😀""#, r#""\u00g4""#, r#""\u004""#,
+        r#""\qb""#, r#""unterminated"#, r#""abc\"#, "\"é中😀\"",
+        "a b", r#" "a" "b" "#, r#""a"a"#, "@", "\"",
+    ] {
+        chunks_agree!(strs, doc, CHUNK_SIZES);
+    }
+    for doc in [
+        "0", "1", "123", "-0", "-17", "3.25", "-2.5e10", "1e-3", "0.1", "1E+3",
+        "007", "0 0 7", "1.", "1e", "1e+", "-.", ".5", "1.e3", "-", "--", "1-2",
+        "0.", "00.1", "1e00", "123abc", "a1", "abc", ",", "1, 2, 3", "- 1",
+        "1.2.3", "1e2e3", "9", "e3", "+1", "", " ", "@", "1a2b",
+    ] {
+        chunks_agree!(nums, doc, CHUNK_SIZES);
+    }
+    for doc in [
+        "0", "-17", "3.25", "-2.5e10", "1e-3", "1E+3", "1e00",
+        r#""\"q""#, r#""A\u00e9""#, r#""\u00e9\u4e2d""#, "\u{e9}\u{4e2d} \u{1f600}", r#""\ud83d\ude00""#, r#""Aé""#, r#""é中""#, r#""😀""#,
+        r#"{ "k" : 1 , "j" : [ true , null ] }"#, "ABC A12", "12ABC 0.5e3 -7", r#""a\qb""#,
+        "1e", "1e+", "1.", "0.5e", "01", "0x1", "-", "- 1", "1e5x",
+        "1.x", "tru", "truu", "nul", "t", "fals", r#""abc"#,
+        r#""abc\"#, r#"""#, "{ } extra", "@", "AB@", "{}@",
+    ] {
+        chunks_agree!(data, doc, CHUNK_SIZES);
+    }
+    let a = |n: usize| "a".repeat(n);
+    for doc in [
+        String::new(), " ".into(), "\u{3000}".into(), "@".into(), "12".into(), "1 2 3".into(),
+        format!("{}v", a(5)), format!("{}v", a(10)), format!("{}w", a(7)), format!("{}x 7", a(22)),
+        format!("{}y {}v", a(13), a(5)), format!("{}v", a(7)), a(5), format!("{}y", a(65)),
+        format!("{}z", a(5)), format!("{}y 9", a(65)),
+    ] {
+        chunks_agree!(apart, &doc, CHUNK_SIZES);
+    }
+    for doc in ["", " ", "\u{3000}", "a\u{3000}b", " a \u{3000} bc\u{3000}", "a\u{3001}", "\u{3000}\u{3000}é"] {
+        chunks_agree!(wide, doc, CHUNK_SIZES);
+    }
+    for doc in ["a.a.a", "a.a/a.a", "a.b.c/d", "a. a.b/", "a", "a.", "/", &"ab.".repeat(40), &format!("{}/", "a.".repeat(40))] {
+        chunks_agree!(paths, doc, CHUNK_SIZES);
+    }
+    for doc in ["let x1 == 42 in", "\"a b\" x", "1, 2, 3", "a.a/a.a a", "{ k : [ true ] }"] {
+        for size in 1..=18 {
+            chunks_agree!(kind, doc, [size]);
+            chunks_agree!(strs, doc, [size]);
+            chunks_agree!(nums, doc, [size]);
+            chunks_agree!(paths, doc, [size]);
+            chunks_agree!(data, doc, [size]);
+        }
+    }
+}
+
+/// An error after the chunk's tokens gives them first with `More`, the error
+/// on the next call, the same one on every call after and no tokens with
+/// it; one before any token is the call's own.
+#[test]
+fn a_plain_error_is_sticky_and_follows_its_tokens() {
+    let mut src = kind::TokenSource::new("let @ x");
+    let mut out = kind::Structural { spans: vec![], kinds: vec![] };
+    let stuck = kind::lex("let @ x").unwrap_err();
+    assert_eq!(src.next_chunk(&mut out), Ok(kind::Chunk::More));
+    assert_eq!((out.spans.clone(), out.kinds.clone()), (vec![(0, 3)], vec![kind::K_Let]));
+    assert_eq!(src.next_chunk(&mut out), Err(stuck.clone()));
+    assert!(out.spans.is_empty() && out.kinds.is_empty(), "no tokens with the error");
+    assert_eq!(src.next_chunk(&mut out), Err(stuck));
+    assert!(out.spans.is_empty());
+    // Cut so the error is a chunk's first byte: no token before it.
+    let mut src = kind::TokenSource::new("@ let");
+    assert_eq!(src.next_chunk(&mut out), Err(kind::lex("@ let").unwrap_err()));
+    assert!(out.spans.is_empty());
+    assert_eq!(src.next_chunk(&mut out), Err(kind::lex("@ let").unwrap_err()));
+    // The error of a walk that read on and found no end: the unterminated
+    // string is an error at its own first byte, so the chunk's own, at any size.
+    let mut src = strs::TokenSource::new("a \"x");
+    let mut out = strs::Structural { spans: vec![], kinds: vec![] };
+    assert_eq!(src.next_chunk_with_limit(&mut out, 1), Ok(strs::Chunk::More));
+    assert_eq!(out.spans.clone(), vec![(0, 1)]);
+    let unterminated = strs::structural_open("a \"x").unwrap_err();
+    assert_eq!(unterminated.offset, 2);
+    assert_eq!(src.next_chunk_with_limit(&mut out, 1), Err(unterminated.clone()));
+    assert!(out.spans.is_empty());
+    assert_eq!(src.next_chunk_with_limit(&mut out, 1), Err(unterminated));
+    // One token inside the string, then its bad escape: the chunk gives
+    // the token with `More`, the error the next call's.
+    let mut src = data::TokenSource::new("\"a\\qb\"");
+    let mut out = data::Structural { spans: vec![], kinds: vec![] };
+    assert_eq!(src.next_chunk(&mut out), Err(data::structural_open("\"a\\qb\"").unwrap_err()), "the string is one token, so nothing precedes its error");
+    let mut src = data::TokenSource::new("true \"a\\qb\"");
+    assert_eq!(src.next_chunk(&mut out), Ok(data::Chunk::More));
+    assert_eq!(out.kinds.clone(), vec![data::K_True]);
+    assert_eq!(src.next_chunk(&mut out), Err(data::structural_open("true \"a\\qb\"").unwrap_err()));
+    assert_eq!(src.next_chunk(&mut out), Err(data::structural_open("true \"a\\qb\"").unwrap_err()));
+}
+
+/// One source and one buffer, input after input: `reset` is the start of
+/// the next input with nothing of the last left in it, the buffer's
+/// capacity kept; an empty input ends at once, and so does one of
+/// whitespace; the default bound holds, and a full chunk that used the
+/// input up is the end in that call.
+#[test]
+fn a_plain_source_resets_onto_the_next_input() {
+    let mut src = kind::TokenSource::new("let @");
+    let mut out = kind::Structural { spans: vec![], kinds: vec![] };
+    assert_eq!(src.next_chunk(&mut out), Ok(kind::Chunk::More));
+    assert!(src.next_chunk(&mut out).is_err());
+    let long = "x ".repeat(300);
+    src.reset(&long);
+    let (mut calls, mut total) = (0, 0);
+    loop {
+        match src.next_chunk(&mut out).unwrap() {
+            kind::Chunk::More => {
+                assert_eq!(out.spans.len(), kind::TokenSource::CHUNK);
+                calls += 1;
+            }
+            kind::Chunk::End(depth) => {
+                assert_eq!(depth, 0);
+                break;
+            }
+        }
+        total += out.spans.len();
+    }
+    total += out.spans.len();
+    assert_eq!((calls, total), (4, 300));
+    let (cap_spans, cap_kinds) = (out.spans.capacity(), out.kinds.capacity());
+    assert!(cap_spans >= kind::TokenSource::CHUNK && cap_kinds >= kind::TokenSource::CHUNK);
+    for (doc, status) in [("", kind::Chunk::End(0)), (" \t\n ", kind::Chunk::End(0)), ("x in y", kind::Chunk::End(0))] {
+        src.reset(doc);
+        assert_eq!(src.next_chunk(&mut out), Ok(status), "{doc:?}");
+        let (whole, _) = kind::structural_open(doc).unwrap();
+        assert_eq!((out.spans.clone(), out.kinds.clone()), (whole.spans, whole.kinds));
+        assert!(out.spans.capacity() >= cap_spans && out.kinds.capacity() >= cap_kinds, "the capacity is kept");
+        assert_eq!(src.next_chunk(&mut out), Ok(kind::Chunk::End(0)));
+        assert!(out.spans.is_empty() && out.kinds.is_empty(), "the end has no tokens the second time");
+    }
+    // After a sticky error too.
+    src.reset("@");
+    assert!(src.next_chunk(&mut out).is_err());
+    src.reset("x");
+    assert_eq!(src.next_chunk(&mut out), Ok(kind::Chunk::End(0)));
+    assert_eq!((out.spans.clone(), out.kinds.clone()), (vec![(0, 1)], vec![kind::K_Ident]));
+    // A full last chunk is the end in that call, not a call later.
+    let full = format!("{}x", "x ".repeat(127));
+    src.reset(&full);
+    assert_eq!(src.next_chunk(&mut out), Ok(kind::Chunk::More));
+    assert_eq!(out.spans.len(), 64);
+    assert_eq!(src.next_chunk(&mut out), Ok(kind::Chunk::End(0)));
+    assert_eq!(out.spans.len(), 64);
+    let spaced = "x ".repeat(64);
+    src.reset(&spaced);
+    assert_eq!(src.next_chunk(&mut out), Ok(kind::Chunk::End(0)), "the whitespace after the last token is passed");
+    assert_eq!(out.spans.len(), 64);
+}

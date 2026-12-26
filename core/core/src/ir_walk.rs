@@ -30,6 +30,15 @@
 //! [`ParseIr::cell`] and [`ParseIr::goto`], and may hold it to
 //! [`ParseIr::verify`] first: that every state, rule and nonterminal a
 //! cell names is one the IR has.
+//!
+//! The walk itself is one step, [`ParseIr::step`]: the cell at the state
+//! on top of a stack and a column, taken — a reduction with the goto gone
+//! on from, or a shift — and what it has to say left to the caller, the
+//! rules of a landing among them, each step proved never to take more
+//! off the stack than it has. The interpreter's batch is the fold of it
+//! over a whole input, writing a tape; a session that takes a token at a
+//! time and stops where its callback says runs the same step and keeps the
+//! stack and the position itself, so both walk alike.
 
 use crate::ir::{CompiledScan, LexIr};
 use crate::lr::{Action, Col, Lr, Nt, ParseError, RuleId};
@@ -524,59 +533,281 @@ fn vec_truncate_u32(v: &mut Vec<u32>, len: usize)
     v.truncate(len);
 }
 
+/// The walk's stack, the state it is in on top of it and under that a
+/// state for each symbol taken: every state one the tables have, and no
+/// state deeper than the certified depth of its place. That is what keeps
+/// every reduction's pops within the stack, as [`step_u32`] counts on.
+pub(crate) open spec fn stack_ok(depths: Seq<u32>, stack: Seq<u32>) -> bool {
+    stack.len() >= 1
+        && (forall|i: int|
+            0 <= i < stack.len() ==> (#[trigger] stack[i] as int) < depths.len() && (depths[stack[i] as int] as int) <= i + 1)
+}
+
+/// The rules a landing has to say, as a step hands them to its caller:
+/// each one a rule of the tables.
+pub(crate) open spec fn rules_ok(rules: Seq<u16>, rules_count: int) -> bool {
+    forall|k: int| 0 <= k < rules.len() ==> (rules[k] as int) < rules_count
+}
+
+/// What one step of the walk took, from the state on top of its stack and
+/// the column looked at. The rules of a landing are the walk's to say in
+/// order, each with the position as the step left it; a caller may stop
+/// among them and say the rest from where it stopped. They are said here
+/// by where they are in the IR's `after`: `start` for `count` of them.
+pub(crate) enum Taken {
+    /// The cell reduces: `rule` is said, its states came off and the goto
+    /// was gone on from, so the stack is where the goto landed. The rules
+    /// of the goto's landing are said after the rule; then the walk looks
+    /// at the same column again from where it landed.
+    Reduced { rule: RuleId, start: usize, count: usize },
+    /// The cell shifts: the token is taken, and the stack is where the
+    /// shift landed. The rules of the shift's landing are said; then the
+    /// walk wants the token after the one taken.
+    Shifted { start: usize, count: usize },
+    /// The input is accepted, at the end of it.
+    Finished,
+    /// The column is refused where the walk stands; the stack is as it was.
+    Refused,
+}
+
+/// Where a landing ends and the rules it says on the way: the state from
+/// bit 2, and `after` from bit 32 for as many as bit 24 counts. A landing
+/// of nothing (no goto at all) ends in the start state and says nothing.
+#[allow(unused_variables)]
 #[inline(always)]
 fn land_u32(
     after: &[u16],
     landing: u64,
-    pos: usize,
-    tape: &mut Vec<Reduction>,
     Ghost(source): Ghost<int>,
     Ghost(states): Ghost<int>,
     Ghost(rules_count): Ghost<int>,
     Ghost(depths): Ghost<Seq<u32>>,
-) -> (target: usize)
+) -> (res: (usize, usize, usize))
     requires
         states >= 1,
         depths.len() == states,
         0 <= source < states,
-        pos <= u32::MAX as usize,
         landing == 0 || landing_ok(landing, source, states, rules_count, after@, depths),
     ensures
-        target < states,
-        landing == 0 ==> target == 0,
-        landing != 0 ==> depths[target as int] as int <= depths[source] as int + 1,
+        res.0 < states,
+        {
+            let target: int = ((landing >> 2u64) as usize & STATES_MASK) as int;
+            let start: int = (landing >> 32u64) as usize as int;
+            let count: int = ((landing >> 24u64) & 0xFFu64) as usize as int;
+            res.0 as int == target && res.1 as int == start && res.2 as int == count && start + count <= after@.len()
+        },
+        landing == 0 ==> res.0 == 0,
+        landing != 0 ==> {
+            let target: int = ((landing >> 2u64) as usize & STATES_MASK) as int;
+            depths[target] as int <= depths[source] + 1
+        },
     no_unwind
 {
-    let rules = ((landing >> 24u64) & 0xFFu64) as usize;
-    if rules != 0 {
-        proof {
-            if landing == 0 {
-                assert(((0u64 >> 24u64) & 0xFFu64) == 0u64) by (bit_vector);
-            }
-        }
-        let start = (landing >> 32u64) as usize;
-        let _after_len = after.len();
-        let mut i: usize = 0;
-        while i < rules
-            invariant
-                0 <= i <= rules,
-                start + rules <= after@.len(),
-                after@.len() <= usize::MAX,
-                pos <= u32::MAX as usize,
-            decreases rules - i,
-        {
-            vec_push_reduction(tape, Reduction { rule: RuleId(after[start + i]), end: pos as u32 });
-            i += 1;
-        }
-    }
+    let start = (landing >> 32u64) as usize;
+    let count = ((landing >> 24u64) & 0xFFu64) as usize;
+    let target = (landing >> 2u64) as usize & STATES_MASK;
     proof {
+        // A landing of nothing is all zeros; one of some says rules that
+        // are in `after`, as `landing_ok` has it.
         if landing == 0 {
+            assert(((0u64 >> 32u64) as usize) == 0usize) by (bit_vector);
+            assert(((0u64 >> 24u64) & 0xFFu64) == 0u64) by (bit_vector);
             assert(((0u64 >> 2u64) as usize & STATES_MASK) == 0usize) by (bit_vector);
+        } else {
+            assert(landing_ok(landing, source, states, rules_count, after@, depths));
         }
     }
-    (landing >> 2u64) as usize & STATES_MASK
+    (target, start, count)
 }
 
+/// One step of the walk from the state on top of `stack`, on column `col`
+/// (`eof` for the end of input): the cell there is read, and is a
+/// reduction, a shift, the acceptance or a refusal ([`Taken`]). What the
+/// step says it did to the stack it has done: a reduction's pops are
+/// within the stack, as the depth certified for the state says, and the
+/// goto and the shift land where the tables do. The position is the
+/// caller's to move past a shifted token. The same step for [`run_u32`],
+/// which folds it over a whole input, and for a caller that keeps the
+/// stack itself and stops where it will.
+#[allow(unused_variables)]
+#[verifier::exec_allows_no_decreases_clause]
+pub(crate) fn step_u32(
+    cells: &[u64],
+    gotos: &[u64],
+    after: &[u16],
+    Ghost(depths): Ghost<Seq<u32>>,
+    col_bits: u32,
+    nt_bits: u32,
+    eof: usize,
+    nts: usize,
+    rules_count: usize,
+    initial: u32,
+    stack: &mut Vec<u32>,
+    col: usize,
+) -> (res: Taken)
+    requires
+        wf_tables(cells@, gotos@, after@, depths, col_bits, nt_bits, eof, nts, rules_count, initial),
+        stack_ok(depths, old(stack)@),
+        col <= eof,
+    ensures
+        stack_ok(depths, final(stack)@),
+        res is Shifted ==> col < eof,
+        match res {
+            Taken::Reduced { rule, start, count } => {
+                &&& (rule.0 as int) < rules_count as int
+                &&& start + count <= after@.len()
+                &&& rules_ok(after@.subrange(start as int, start as int + count as int), rules_count as int)
+            },
+            Taken::Shifted { start, count } => {
+                &&& start + count <= after@.len()
+                &&& rules_ok(after@.subrange(start as int, start as int + count as int), rules_count as int)
+            },
+            _ => true,
+        },
+    no_unwind
+{
+    let ghost states: usize = depths.len() as usize;
+    let ghost col_stride: usize = 1usize << col_bits;
+    let ghost nt_stride: usize = 1usize << nt_bits;
+    let ghost old_len = stack@.len();
+    // The state the walk is in is on top of the stack, and its depth is
+    // no more than the stack is long.
+    proof {
+        assert(old_len >= 1);
+        assert(stack_ok(depths, old(stack)@) ==> (old(stack)@[old_len - 1] as int) < states as int);
+        assert(stack_ok(depths, old(stack)@) ==> depths[old(stack)@[old_len - 1] as int] as int <= old_len);
+    }
+    let state = stack[stack.len() - 1] as usize;
+    proof {
+        assert(state as int == old(stack)@[old_len - 1] as int);
+        lemma_shift_or_index(state, col, col_bits, states, cells.len());
+    }
+    let cell = cells[(state << col_bits) | col];
+    proof {
+        assert(cell_ok(
+            cell,
+            state as int,
+            col as int,
+            states as int,
+            eof as int,
+            nts as int,
+            rules_count as int,
+            after@,
+            depths,
+        ));
+    }
+    if (cell & KIND) == REDUCE {
+        let rule = ((cell >> 2u64) & 0xFFFFu64) as u16;
+        let pop = ((cell >> 19u64) & LEN_MASK) as usize;
+        proof {
+            assert((((cell >> 2u64) & 0xFFFFu64) as u16) as usize == ((cell >> 2u64) & 0xFFFFu64) as usize) by (bit_vector);
+            assert(rule as usize == ((cell >> 2u64) & 0xFFFFu64) as usize);
+            assert((rule as int) < rules_count as int);
+            assert((pop as int) < depths[state as int] as int);
+            assert((pop as int) < old_len);
+        }
+        let new_len = stack.len() - pop;
+        vec_truncate_u32(stack, new_len);
+        let under = stack[stack.len() - 1] as usize;
+        let nt = (cell >> 32u64) as usize;
+        proof {
+            assert(nt < nts);
+            assert(depths[under as int] as int <= new_len as int);
+            lemma_shift_or_index(under, nt, nt_bits, states, gotos.len());
+        }
+        let goto_cell = gotos[(under << nt_bits) | nt];
+        proof {
+            assert(goto_ok(
+                goto_cell,
+                under as int,
+                nt as int,
+                states as int,
+                nts as int,
+                rules_count as int,
+                after@,
+                depths,
+            ));
+            if goto_cell == 0 {
+                assert(depths[0] as int <= 2);
+            }
+        }
+        let (target, start, count) = land_u32(after, goto_cell, Ghost(under as int), Ghost(states as int), Ghost(rules_count as int), Ghost(depths));
+        proof {
+            assert(1 <= new_len);
+            if goto_cell == 0 {
+                // A landing of nothing says no rule and ends in the start
+                // state, shallow enough for anywhere it is pushed.
+                assert(((0u64 >> 32u64) as usize) == 0usize) by (bit_vector);
+                assert(((0u64 >> 24u64) & 0xFFu64) == 0u64) by (bit_vector);
+                assert(target == 0);
+                assert(count as int == 0);
+                assert(after@.subrange(start as int, start as int + count as int).len() == 0);
+                assert(depths[target as int] as int <= 2);
+            } else {
+                assert(rules_ok(after@.subrange(start as int, start as int + count as int), rules_count as int));
+                assert(depths[target as int] as int <= depths[under as int] + 1);
+            }
+        }
+        vec_push_u32(stack, target as u32);
+        proof {
+            assert(stack@.len() == new_len as int + 1);
+            assert(depths[target as int] as int <= new_len as int + 1);
+        }
+        Taken::Reduced { rule: RuleId(rule), start, count }
+    } else if (cell & KIND) == SHIFT {
+        proof {
+            assert(cell != 0u64) by (bit_vector) requires (cell & KIND) == SHIFT;
+            assert(col < eof);
+            assert(landing_ok(cell, state as int, states as int, rules_count as int, after@, depths));
+        }
+        let (target, start, count) = land_u32(after, cell, Ghost(state as int), Ghost(states as int), Ghost(rules_count as int), Ghost(depths));
+        proof {
+            assert(rules_ok(after@.subrange(start as int, start as int + count as int), rules_count as int));
+            assert(depths[target as int] as int <= depths[state as int] + 1);
+        }
+        vec_push_u32(stack, target as u32);
+        proof {
+            assert(stack@.len() == old_len + 1);
+            assert(depths[target as int] as int <= old_len + 1);
+        }
+        Taken::Shifted { start, count }
+    } else if (cell & KIND) == ACCEPT {
+        Taken::Finished
+    } else {
+        Taken::Refused
+    }
+}
+
+/// The rules of a landing said to a tape, each at `pos`: `count` of them
+/// from `after`'s `start`.
+#[inline(always)]
+fn say_u32(after: &[u16], start: usize, count: usize, pos: usize, tape: &mut Vec<Reduction>)
+    requires
+        start + count <= after@.len(),
+        pos <= u32::MAX as usize,
+    no_unwind
+{
+    let _after_len = after.len();
+    let mut i: usize = 0;
+    while i < count
+        invariant
+            0 <= i <= count,
+            start + count <= after@.len(),
+            after@.len() <= usize::MAX,
+            pos <= u32::MAX as usize,
+        decreases count - i,
+    {
+        vec_push_reduction(tape, Reduction { rule: RuleId(after[start + i]), end: pos as u32 });
+        i += 1;
+    }
+}
+
+/// The walk of `kinds` as one fold of [`step_u32`]: each token's column
+/// looked up by `col_of`, or the end of input after them where `end` is
+/// set, and every reduction of a cell and of the landings after it
+/// written to `tape` as it is made. The stack once every kind is taken
+/// where it is not the end, the token refused where one is, `kinds.len()`
+/// where it is the end they refuse.
 #[allow(unused_variables)]
 #[verifier::exec_allows_no_decreases_clause]
 pub(crate) fn run_u32(
@@ -604,27 +835,16 @@ pub(crate) fn run_u32(
     }
     let _cells_len = cells.len();
     let _gotos_len = gotos.len();
-    let ghost states: usize = depths.len() as usize;
-    let ghost col_stride: usize = 1usize << col_bits;
-    let ghost nt_stride: usize = 1usize << nt_bits;
 
     let mut stack: Vec<u32> = vec_with_capacity_64();
     vec_push_u32(&mut stack, initial);
-    let mut state: usize = initial as usize;
     let mut pos: usize = 0;
     loop
         invariant
             wf_tables(cells@, gotos@, after@, depths, col_bits, nt_bits, eof, nts, rules_count, initial),
-            states == depths.len(),
-            col_stride == (1usize << col_bits),
-            nt_stride == (1usize << nt_bits),
-            cells@.len() <= usize::MAX,
-            gotos@.len() <= usize::MAX,
+            stack_ok(depths, stack@),
             kinds@.len() <= u32::MAX as usize,
             pos <= kinds@.len(),
-            stack@.len() >= 1,
-            state == stack@[stack@.len() - 1] as usize,
-            forall|i: int| 0 <= i < stack@.len() ==> (#[trigger] stack@[i] as usize) < states && (depths[stack@[i] as int] as int) <= i + 1,
     {
         let col: usize = if pos < kinds.len() {
             let kind = kinds[pos] as usize;
@@ -643,62 +863,36 @@ pub(crate) fn run_u32(
         } else {
             return Ok(stack);
         };
-        proof {
-            lemma_shift_or_index(state, col, col_bits, states, cells.len());
-        }
-        let mut cell = cells[(state << col_bits) | col];
-        while (cell & KIND) == REDUCE
-            invariant
-                wf_tables(cells@, gotos@, after@, depths, col_bits, nt_bits, eof, nts, rules_count, initial),
-                states == depths.len(),
-                col_stride == (1usize << col_bits),
-                nt_stride == (1usize << nt_bits),
-                cells@.len() <= usize::MAX,
-                gotos@.len() <= usize::MAX,
-                kinds@.len() <= u32::MAX as usize,
-                pos <= kinds@.len(),
-                col <= eof,
-                col < eof ==> pos < kinds@.len(),
-                stack@.len() >= 1,
-                state == stack@[stack@.len() - 1] as usize,
-                forall|i: int| 0 <= i < stack@.len() ==> (#[trigger] stack@[i] as usize) < states && (depths[stack@[i] as int] as int) <= i + 1,
-                cell == cells@[(state as int) * (col_stride as int) + (col as int)],
-        {
-            vec_push_reduction(tape, Reduction { rule: RuleId((cell >> 2u64) as u16), end: pos as u32 });
-            let pop = ((cell >> 19u64) & LEN_MASK) as usize;
-            let new_len = stack.len() - pop;
-            vec_truncate_u32(&mut stack, new_len);
-            let under = stack[stack.len() - 1] as usize;
-            let nt = (cell >> 32u64) as usize;
-            proof {
-                lemma_shift_or_index(under, nt, nt_bits, states, gotos.len());
+        match step_u32(
+            cells,
+            gotos,
+            after,
+            Ghost(depths),
+            col_bits,
+            nt_bits,
+            eof,
+            nts,
+            rules_count,
+            initial,
+            &mut stack,
+            col,
+        ) {
+            Taken::Reduced { rule, start, count } => {
+                vec_push_reduction(tape, Reduction { rule, end: pos as u32 });
+                say_u32(after, start, count, pos, tape);
             }
-            let goto_cell = gotos[(under << nt_bits) | nt];
-            state = land_u32(after, goto_cell, pos, tape, Ghost(under as int), Ghost(states as int), Ghost(rules_count as int), Ghost(depths));
-            vec_push_u32(&mut stack, state as u32);
-            proof {
-                lemma_shift_or_index(state, col, col_bits, states, cells.len());
+            Taken::Shifted { start, count } => {
+                // Only a token the walk had is shifted, so the position
+                // moves within the input.
+                proof {
+                    assert(col < eof);
+                    assert(pos < kinds@.len());
+                }
+                pos += 1;
+                say_u32(after, start, count, pos, tape);
             }
-            cell = cells[(state << col_bits) | col];
-        }
-        if (cell & KIND) == SHIFT {
-            let ghost old_state = state;
-            let ghost old_len = stack@.len();
-            proof {
-                assert(cell != 0u64) by (bit_vector) requires (cell & KIND) == SHIFT;
-            }
-            pos += 1;
-            state = land_u32(after, cell, pos, tape, Ghost(state as int), Ghost(states as int), Ghost(rules_count as int), Ghost(depths));
-            proof {
-                assert((stack@[old_len - 1] as usize) == old_state);
-                assert(depths[old_state as int] as int <= old_len);
-                assert(depths[state as int] as int <= old_len + 1);
-            }
-            vec_push_u32(&mut stack, state as u32);
-        } else if (cell & KIND) == ACCEPT {
-            return Ok(stack);
-        } else {
-            return Err(pos);
+            Taken::Finished => return Ok(stack),
+            Taken::Refused => return Err(pos),
         }
     }
 }
@@ -892,6 +1086,28 @@ pub struct ParseIr {
 pub struct Landing<'a> {
     pub state: usize,
     pub rules: &'a [u16],
+}
+
+/// What one [`ParseIr::step`] took, from the state on top of the caller's
+/// stack and the column it was given. The rules of a landing are the
+/// walk's to say in order, each at the position as the step left it; a
+/// caller may stop among them and say the rest from where it stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step<'a> {
+    /// The cell reduces: `rule` is said, its states came off and the goto
+    /// was gone on from, so the stack is where the goto landed. The rules
+    /// of the goto's landing are said after the rule; then the walk looks
+    /// at the same column again from where it landed.
+    Reduced { rule: RuleId, landing: &'a [u16] },
+    /// The cell shifts: the token is taken, so the caller moves its
+    /// position past it, and the stack is where the shift landed. The
+    /// rules of the shift's landing are said, at the position after it;
+    /// then the walk wants the token there.
+    Shifted { landing: &'a [u16] },
+    /// The input is accepted, at the end of it.
+    Finished,
+    /// The column is refused where the walk stands; the stack is as it was.
+    Refused,
 }
 
 /// What a state does at a column.
@@ -1140,12 +1356,52 @@ impl ParseIr {
         self.eof + 1
     }
 
+    /// The column of the end of input, the last of a row: what a step is
+    /// given for it, and the past what a kind's column has to be to name
+    /// a token the tables take.
+    pub fn eof(&self) -> usize {
+        self.eof
+    }
+
     pub fn nonterminals(&self) -> usize {
         self.nts
     }
 
     pub fn initial(&self) -> usize {
         self.initial as usize
+    }
+
+    /// One step of the walk for a caller that keeps its own stack, as the
+    /// macros' `Parser` sessions do a token at a time: the stack's top is
+    /// the walk's state, [`initial`](ParseIr::initial) on an empty one,
+    /// and under it a state for each symbol taken, as every step leaves
+    /// it. `col` is the column of the token at the caller's position, or
+    /// [`eof`](ParseIr::eof) for the end of input; a step is proved never
+    /// to take more off the stack than it has, and lands where the tables
+    /// do. The position is the caller's, moved past the token by a
+    /// [`Step::Shifted`]; what a step says, the caller says: the rule of a
+    /// reduction, then the rules of its landing, each at the position.
+    #[inline(always)]
+    pub fn step(&self, stack: &mut Vec<u32>, col: usize) -> Step<'_> {
+        match step_u32(
+            &self.cells,
+            &self.gotos,
+            &self.after,
+            Ghost::assume_new(),
+            self.col_bits,
+            self.nt_bits,
+            self.eof,
+            self.nts,
+            self.rules,
+            self.initial,
+            stack,
+            col,
+        ) {
+            Taken::Reduced { rule, start, count } => Step::Reduced { rule, landing: &self.after[start..start + count] },
+            Taken::Shifted { start, count } => Step::Shifted { landing: &self.after[start..start + count] },
+            Taken::Finished => Step::Finished,
+            Taken::Refused => Step::Refused,
+        }
     }
 
     fn landed(&self, landing: u64) -> Landing<'_> {
@@ -1250,14 +1506,15 @@ impl ParseIr {
     /// [`ParseIr::walk`] where `end` is set — the end of input taken
     /// after the kinds — and [`ParseIr::stack`] where it is not, which
     /// stops with the stack once every kind is taken. What it writes to
-    /// `tape` is the walk's; `stack`'s is nothing it says.
+    /// `tape` is the walk's; `stack`'s is nothing it says. The same fold
+    /// of [`ParseIr::step`] as [`run_u32`], for kinds and columns of any
+    /// width.
     fn run<K: Copy + Into<u32>, C: Copy + Into<u32>>(&self, kinds: &[K], col_of: &[C], tape: &mut Vec<Reduction>, end: bool) -> Result<Vec<u32>, usize> {
         if kinds.len() > u32::MAX as usize {
             return Err(u32::MAX as usize);
         }
         let mut stack: Vec<u32> = Vec::with_capacity(64);
         stack.push(self.initial);
-        let mut state = self.initial as usize;
         let mut pos = 0;
         loop {
             let col = match kinds.get(pos) {
@@ -1268,35 +1525,19 @@ impl ParseIr {
                 None if end => self.eof,
                 None => return Ok(stack),
             };
-            let mut cell = self.cells[state << self.col_bits | col];
-            while cell & KIND == REDUCE {
-                tape.push(Reduction { rule: RuleId((cell >> 2) as u16), end: pos as u32 });
-                stack.truncate(stack.len() - (cell >> 19 & (LEN as u64 - 1)) as usize);
-                let under = *stack.last().expect("the start is under every rule") as usize;
-                state = self.land(self.gotos[under << self.nt_bits | (cell >> 32) as usize], pos, tape);
-                stack.push(state as u32);
-                cell = self.cells[state << self.col_bits | col];
-            }
-            match cell & KIND {
-                SHIFT => {
-                    pos += 1;
-                    state = self.land(cell, pos, tape);
-                    stack.push(state as u32);
+            match self.step(&mut stack, col) {
+                Step::Reduced { rule, landing } => {
+                    tape.push(Reduction { rule, end: pos as u32 });
+                    tape.extend(landing.iter().map(|rule| Reduction { rule: RuleId(*rule), end: pos as u32 }));
                 }
-                ACCEPT => return Ok(stack),
-                _ => return Err(pos),
+                Step::Shifted { landing } => {
+                    pos += 1;
+                    tape.extend(landing.iter().map(|rule| Reduction { rule: RuleId(*rule), end: pos as u32 }));
+                }
+                Step::Finished => return Ok(stack),
+                Step::Refused => return Err(pos),
             }
         }
-    }
-
-    #[inline(always)]
-    fn land(&self, landing: u64, pos: usize, tape: &mut Vec<Reduction>) -> usize {
-        let rules = (landing >> 24 & 0xFF) as usize;
-        if rules != 0 {
-            let start = (landing >> 32) as usize;
-            tape.extend(self.after[start..start + rules].iter().map(|rule| Reduction { rule: RuleId(*rule), end: pos as u32 }));
-        }
-        (landing >> 2) as usize & (STATES - 1)
     }
 }
 
@@ -1435,6 +1676,179 @@ mod tests {
         assert_eq!(by_backend.walk(&[n, plus, n], &mut a), ir.walk(&[n, plus, n], &col_of, &mut b));
         assert_eq!(a, b);
         assert_eq!(by_backend.walk(&[n, plus], &mut a), Err(2));
+    }
+
+    /// What a session's step ended in: the walk wants the token at its
+    /// position, or stopped where its callback said, or is done, or has
+    /// refused the token.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Stopped {
+        NeedInput,
+        Output,
+        Finished,
+        Refused,
+    }
+
+    /// A session over [`ParseIr::step`], as the macros' `Parser` keeps
+    /// one: the stack and the position its own, the token it looks at,
+    /// what a landing has still to say, and a stop after the `stop_at`-th
+    /// reduction it says, as a callback pausing there would.
+    struct Session<'i> {
+        ir: &'i ParseIr,
+        col_of: &'i [u32],
+        stack: Vec<u32>,
+        pos: usize,
+        /// The token at `pos` if one was given and not yet shifted, the
+        /// end of input if that was given, nothing if neither.
+        la: Option<Option<u32>>,
+        landing: &'i [u16],
+        tape: Vec<Reduction>,
+        stop_at: usize,
+        said: usize,
+    }
+
+    impl<'i> Session<'i> {
+        fn new(ir: &'i ParseIr, col_of: &'i [u32], stop_at: usize) -> Session<'i> {
+            Session { ir, col_of, stack: vec![ir.initial() as u32], pos: 0, la: None, landing: &[], tape: Vec::new(), stop_at, said: 0 }
+        }
+
+        /// Says a reduction where the walk made it; whether the walk stops
+        /// after it.
+        fn say(&mut self, rule: RuleId) -> bool {
+            self.tape.push(Reduction { rule, end: self.pos as u32 });
+            self.said += 1;
+            self.said == self.stop_at
+        }
+
+        /// Says the rules of a landing in order; where it stopped among
+        /// them, if it did.
+        fn say_landing(&mut self, rules: &'i [u16]) -> Option<&'i [u16]> {
+            let mut rest = rules;
+            while let [rule, after @ ..] = rest {
+                rest = after;
+                if self.say(RuleId(*rule)) {
+                    return Some(rest);
+                }
+            }
+            None
+        }
+
+        /// Goes on until the walk has one thing to say: `Some(la)` is a
+        /// token or the end of input given, `None` nothing new.
+        fn advance(&mut self, la: Option<Option<u32>>) -> Stopped {
+            if la.is_some() {
+                self.la = la;
+            }
+            if !self.landing.is_empty() {
+                if let Some(rest) = self.say_landing(self.landing) {
+                    self.landing = rest;
+                    return Stopped::Output;
+                }
+                self.landing = &[];
+            }
+            let Some(la) = self.la else { return Stopped::NeedInput };
+            let col = match la {
+                Some(kind) => match self.col_of.get(kind as usize) {
+                    Some(&col) if (col as usize) < self.ir.eof() => col as usize,
+                    _ => return Stopped::Refused,
+                },
+                None => self.ir.eof(),
+            };
+            loop {
+                match self.ir.step(&mut self.stack, col) {
+                    Step::Reduced { rule, landing } => {
+                        if self.say(rule) {
+                            self.landing = landing;
+                            return Stopped::Output;
+                        }
+                        if let Some(rest) = self.say_landing(landing) {
+                            self.landing = rest;
+                            return Stopped::Output;
+                        }
+                    }
+                    Step::Shifted { landing } => {
+                        self.la = None;
+                        self.pos += 1;
+                        if let Some(rest) = self.say_landing(landing) {
+                            self.landing = rest;
+                            return Stopped::Output;
+                        }
+                        return Stopped::NeedInput;
+                    }
+                    Step::Finished => return Stopped::Finished,
+                    Step::Refused => return Stopped::Refused,
+                }
+            }
+        }
+    }
+
+    /// The step a caller keeps the stack for walks as the fold does: the
+    /// same verdict, the same tape in the same order, stopping after any
+    /// one reduction and gone on from there with nothing new, on every
+    /// short input over the alphabet, the refused ones too.
+    #[test]
+    fn a_step_at_a_time_stopping_at_any_reduction_walks_as_the_fold_does() {
+        let lr = sums();
+        let ir = ParseIr::of(&lr).expect("cells hold it");
+        let plan = lr.plan();
+        let col = |c: char| (0..plan.cols() - 1).find(|col| match plan.term(Col(*col as u32)) {
+            crate::lr::ExpectedTerm::Term(crate::lr::Term::Exact(e)) => e == c,
+            crate::lr::ExpectedTerm::Term(crate::lr::Term::Payload(_)) => c == 'n',
+            crate::lr::ExpectedTerm::Eof => false,
+        });
+        let col_of: Vec<u32> = (0..plan.cols() as u32 - 1).chain([u32::MAX]).collect();
+        let none = plan.cols() as u32 - 1;
+        let alphabet = ['n', '+', '*', '(', ')', '?'];
+        let (mut taken, mut refused, mut stopped) = (0, 0, 0);
+        for len in 0..=6u32 {
+            for mut code in 0..alphabet.len().pow(len) {
+                let kinds: Vec<u32> = (0..len)
+                    .map(|_| {
+                        let c = alphabet[code % alphabet.len()];
+                        code /= alphabet.len();
+                        col(c).map_or(none, |col| col as u32)
+                    })
+                    .collect();
+                let mut tape = Vec::new();
+                let want = ir.walk(&kinds, &col_of, &mut tape);
+                // After every reduction in turn, and after none.
+                for stop_at in 0..=tape.len() {
+                    let mut session = Session::new(&ir, &col_of, stop_at);
+                    let mut input = kinds.iter().copied().map(Some).map(Some).chain([Some(None)]).fuse();
+                    // What the session says, in turn: where it stopped, gone
+                    // on from with nothing new; where it asked for a token,
+                    // the next one given, and the end of input after them.
+                    let verdict = loop {
+                        match session.advance(None) {
+                            Stopped::Output => continue,
+                            Stopped::Finished => break Ok(()),
+                            Stopped::Refused => break Err(session.pos),
+                            Stopped::NeedInput => match input.next() {
+                                Some(la) => drop(session.advance(la)),
+                                None => break Err(kinds.len()),
+                            },
+                        }
+                    };
+                    assert_eq!(verdict, want, "{kinds:?}: stopped after {stop_at}");
+                    assert_eq!(session.tape, tape, "{kinds:?}: stopped after {stop_at}");
+                    if stop_at > 0 {
+                        stopped += 1;
+                    }
+                }
+                match want {
+                    Ok(()) => taken += 1,
+                    Err(_) => refused += 1,
+                }
+            }
+        }
+        assert!(taken > 10 && refused > 10_000 && stopped > 1000, "{taken} taken, {refused} refused, {stopped} stopped");
+        // A kind past the table, and one no rule names, are refused where
+        // they stand by the step too, with the stack as it was.
+        let mut session = Session::new(&ir, &col_of, 0);
+        assert_eq!(session.advance(Some(Some(99))), Stopped::Refused);
+        assert_eq!((session.pos, session.tape.len()), (0, 0));
+        assert_eq!(session.advance(Some(Some(none))), Stopped::Refused);
+        assert_eq!(session.pos, 0);
     }
 
     #[test]

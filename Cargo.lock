@@ -1412,6 +1412,7 @@ dependencies = [
  "httparse",
  "lexical-core",
  "libc",
+ "mimalloc",
  "nom",
  "parso-bson",
  "parso-cbor",

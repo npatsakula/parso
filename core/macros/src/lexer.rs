@@ -785,6 +785,122 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
                 ::core::result::Result::Ok(())
             }
 
+            /// How a call of [`TokenSource::next_chunk`] ended.
+            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            #[must_use]
+            pub enum Chunk {
+                /// The chunk's bound was reached, and the input goes on.
+                More,
+                /// The input ended, `depth` modes still open, which for a
+                /// lexer with none is none: what [`structural_open`]
+                /// reports as its depth, and no error.
+                End(usize),
+            }
+
+            /// The input as a resident stream of tokens, a chunk at a
+            /// time: the cursor, the memo of where walks lead nowhere and
+            /// a sticky error, all the source's own; the tokens go into
+            /// the caller's [`Structural`], emptied and filled again each
+            /// call. [`next_chunk`] scans up to [`Self::CHUNK`] tokens by
+            /// [`next_token`], the pull form, so gives the tokens and the
+            /// errors [`structural`] does, one token's scan at a time.
+            #[derive(Debug)]
+            pub struct TokenSource<'i> {
+                bytes: &'i [u8],
+                pos: usize,
+                failed: #runtime::ir::Failed,
+                error: ::core::option::Option<#runtime::lex::LexError>,
+            }
+
+            impl<'i> TokenSource<'i> {
+                /// How many tokens one [`next_chunk`](Self::next_chunk) scans at most.
+                pub const CHUNK: usize = 64;
+
+                /// At the start of `input`.
+                pub fn new(input: &'i str) -> Self {
+                    TokenSource {
+                        bytes: input.as_bytes(),
+                        pos: 0,
+                        failed: #runtime::ir::Failed::default(),
+                        error: ::core::option::Option::None,
+                    }
+                }
+
+                /// At the start of `input` again, on the same source: the
+                /// memo the last input taught is dropped, being of its
+                /// bytes alone, and a sticky error is forgotten.
+                pub fn reset(&mut self, input: &'i str) {
+                    self.bytes = input.as_bytes();
+                    self.pos = 0;
+                    self.failed = #runtime::ir::Failed::default();
+                    self.error = ::core::option::Option::None;
+                }
+
+                /// Up to [`Self::CHUNK`] tokens into `out`, emptied first;
+                /// its capacity is kept, so a buffer filled once is not
+                /// allocated in again. [`Chunk::More`] where the input
+                /// goes on, [`Chunk::End`] where it ended (no modes to
+                /// be open). An error is sticky: a scan that fails after
+                /// the chunk has tokens gives them with `More`, the
+                /// error on the next call; one that fails before any
+                /// gives the error now; and every call after gives the
+                /// same error and no tokens.
+                pub fn next_chunk(
+                    &mut self,
+                    out: &mut Structural,
+                ) -> ::core::result::Result<Chunk, #runtime::lex::LexError> {
+                    self.next_chunk_with_limit(out, Self::CHUNK)
+                }
+
+                /// [`next_chunk`](Self::next_chunk) with a bound of the
+                /// caller's, one token at least: what the tests cut an
+                /// input at every size with.
+                #[doc(hidden)]
+                pub fn next_chunk_with_limit(
+                    &mut self,
+                    out: &mut Structural,
+                    limit: usize,
+                ) -> ::core::result::Result<Chunk, #runtime::lex::LexError> {
+                    ::core::assert!(limit > 0, "a chunk scans at least one token");
+                    out.spans.clear();
+                    out.kinds.clear();
+                    if let ::core::option::Option::Some(e) = &self.error {
+                        return ::core::result::Result::Err(e.clone());
+                    }
+                    let (bytes, pos, failed) = (self.bytes, &mut self.pos, &mut self.failed);
+                    let mut scanned = 0usize;
+                    while scanned < limit {
+                        match next_token(bytes, pos, failed) {
+                            ::core::result::Result::Ok(
+                                ::core::option::Option::Some((kind, start, len)),
+                            ) => {
+                                out.kinds.push(kind);
+                                out.spans.push((start as u32, (start + len) as u32));
+                                scanned += 1;
+                            }
+                            ::core::result::Result::Ok(
+                                ::core::option::Option::None,
+                            ) => return ::core::result::Result::Ok(Chunk::End(0)),
+                            ::core::result::Result::Err(e) => {
+                                self.error = ::core::option::Option::Some(e.clone());
+                                return match scanned == 0 {
+                                    true => ::core::result::Result::Err(e),
+                                    false => ::core::result::Result::Ok(Chunk::More),
+                                };
+                            }
+                        }
+                    }
+                    // A full chunk that used the input up ends it in this
+                    // call, past the whitespace after its last token as
+                    // the next call would have passed it.
+                    #pull_ws_skip
+                    ::core::result::Result::Ok(match *pos < bytes.len() {
+                        true => Chunk::More,
+                        false => Chunk::End(0),
+                    })
+                }
+            }
+
             /// [`structural`] and how many modes the input ends inside,
             /// which for a lexer with none is none: what a lexer with
             /// modes has under this name, so that one caller serves both.

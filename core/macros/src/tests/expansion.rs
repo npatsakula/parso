@@ -150,9 +150,11 @@ fn what_is_emitted_is_named_by_the_grammar() {
         assert!(out.contains(name), "{name} in {out}");
     }
     assert!(out.contains("\"an atom\"") && out.contains("toks :: S_Plus"), "{out}");
-    // Left recursion is the tables' alone: the fold, and no walk.
+    // Left recursion is the tables' alone: the fold beside the direct
+    // typed reduction walk, and no one-pass descent.
     let out = grammar(quote! { g { tokens toks; start e; terminal '+' = Plus; ast; rule e { e '+' Id = "add", Id = "one", } } });
-    assert!(out.contains("pub fn fold < 'i >") && !out.contains("parse_tokens_by_tape"), "{out}");
+    assert!(out.contains("pub fn fold < 'i >") && out.contains("parse_tokens_by_tape"), "{out}");
+    assert!(out.contains("__parso_reduce_kinds") && out.contains("__parso_parse_tokens_direct"), "{out}");
 }
 
 /// The named kind ABI, with modes as without: a const per token in

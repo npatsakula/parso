@@ -288,6 +288,23 @@ fn a_handle_is_extended() {
     assert_eq!(base.parse("a + b * c").unwrap().tape(), base.extend("none { }").unwrap().parse("a + b * c").unwrap().tape());
 }
 
+/// An extension can add an action when the parser it extends already has
+/// semantics: the action lowers into the union like one written there.
+#[test]
+fn an_extension_can_add_an_action_to_a_parser_with_semantics() {
+    let base = Handle::build(&text::parser(
+        r#"e { ws = [' ']; Id = ['a'..='z']+; start e; semantics; rule e { Id = "id", } }"#,
+    )
+    .unwrap())
+    .unwrap();
+    let extended = base
+        .extend(r#"more { Num = ['0'..='9']+; rule e { Num @seen = "seen", } }"#)
+        .unwrap();
+    assert!(extended.parse("1").is_ok());
+    assert!(extended.parse("a").is_ok());
+    assert!(base.parse("1").is_err());
+}
+
 /// What an extension is refused for, and that it is said of its own text.
 #[test]
 fn an_extension_is_refused() {

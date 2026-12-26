@@ -1,8 +1,17 @@
 //! The emitted LR walk: the grammar's `ParseIr`, printed as one `match`
 //! per state over dense token kinds, or past `MAX_DIRECT_STATES` baked
-//! and walked by `ParseIr::walk`. Safe Rust, a heap stack, and the same
+//! and walked by `ParseIr::step`. Safe Rust, a heap stack, and the same
 //! decisions and errors as `Lr::parse`, which stays the reference. The
 //! tables are written out as data beside it for what an error says.
+//!
+//! Either way the walk is one run, [`Parser::advance`] and the batch fold
+//! both: a caller's own parser takes a token at a time and passes each
+//! reduction to its callback as the walk makes it, and the batch gives the
+//! run the tokens itself. Direct-coded, the run is a `match` on the state
+//! the cursor keeps; from tables, it is the proved step of `ir_walk` taken
+//! from the top of the stack, the same step the interpreter's own batch
+//! folds. A refusal is said by walking the kinds again, cold: the batch has
+//! them, and a parser keeps the ones it was given.
 
 use parso_core::ir_walk::{Cell, Landing, ParseIr};
 use parso_core::lr::{Col, ExpectedTerm, Lr, Nt, RuleId, Term};
@@ -44,13 +53,57 @@ pub(super) fn direct_lr(
     // symbol that follow of themselves.
     let ir = ParseIr::of(lr)?;
     let goto_fn = |nt: usize| format_ident!("__parso_goto_{}", nt);
-    // The rules written on the way to a landing, each ending where the
-    // walk is, and the state it ends in.
-    let landed = |landing: Landing<'_>| -> TokenStream2 {
+    // Where a shift or a goto lands, as the walk takes it: the rules of
+    // one symbol on the way, and the state it ends in. The rules are said
+    // through `reduce` one by one, straight on, each where the walk makes
+    // it; where `reduce` says pause at one, the rules after it are kept
+    // (`cursor.landing`) for the step after, and the walk stops with what
+    // is left of the landing said then. A shift that lands says them
+    // itself; a goto is asked for where it lands and where it was paused,
+    // the rule that asked for it having had the say first, and says
+    // nothing (`say_rules` false) where that rule paused the walk, keeping
+    // them all for the step after.
+    let landed = |landing: Landing<'_>, shift: bool| -> TokenStream2 {
         let (rules, next) = (landing.rules, landing.state as u16);
-        quote! {
-            #(tape.push(#runtime::tape::Reduction { rule: #runtime::lr::RuleId(#rules), end: pos as u32 });)*
-            #next
+        match (rules.is_empty(), shift) {
+            (true, true) => quote! { cursor.state = #next; return Outcome::NeedInput; },
+            (true, false) => quote! { (#next, false) },
+            (false, true) => {
+                let calls = rules.iter().enumerate().map(|(i, &r)| {
+                    let rest = &rules[i + 1..];
+                    quote! {
+                        if let Control::Pause = reduce.reduce(#runtime::lr::RuleId(#r), cursor.pos as u32) {
+                            cursor.landing = &[#(#rest),*];
+                            return Outcome::Output;
+                        }
+                    }
+                });
+                quote! {
+                    cursor.state = #next;
+                    #(#calls)*
+                    return Outcome::NeedInput;
+                }
+            }
+            (false, false) => {
+                let calls = rules.iter().enumerate().map(|(i, &r)| {
+                    let rest = &rules[i + 1..];
+                    quote! {
+                        if let Control::Pause = reduce.reduce(#runtime::lr::RuleId(#r), pos as u32) {
+                            *landing = &[#(#rest),*];
+                            return (#next, true);
+                        }
+                    }
+                });
+                quote! {
+                    if !say_rules {
+                        *landing = &[#(#rules),*];
+                        (#next, true)
+                    } else {
+                        #(#calls)*
+                        (#next, false)
+                    }
+                }
+            }
         }
     };
     let kind_const = |col: usize| format_ident!("__PARSO_KIND_{}", col);
@@ -64,37 +117,49 @@ pub(super) fn direct_lr(
         }
         let (name, k) = (kind_const(c), kind_of(&term));
         Some(quote! {
-            const #name: u8 = {
+            const #name: u16 = {
                 #[allow(unused_imports)]
                 use super::*;
-                #k
+                #k as u16
             };
         })
     });
 
-    // A reduction's effect on the stack, shared by every state that
-    // reduces by this rule.
+    // A reduction as a state makes it: the rule is said, and if that
+    // paused the walk its effect is still made, the states taken off and
+    // the goto gone on from, with what the goto has to say kept for the
+    // step after. Otherwise the goto says it, and the walk goes on to
+    // look at the same token from where it landed.
     let reduce = |rule: usize| -> TokenStream2 {
         let id = rule as u16;
         let n = plan.rule_len(RuleId(id));
         let goto = goto_fn(plan.rule_lhs(RuleId(id)).0 as usize);
-        // The stack is the states under the one the walk is in.
-        let pop = if n == 0 {
-            quote! {
-                stack.push(state);
-                let top = state;
-            }
+        // The stack is the states under the one the walk is in; a rule of
+        // nothing puts that one under it instead of taking any off.
+        let (pop, top) = if n == 0 {
+            (quote! { stack.push(cursor.state); }, quote! { cursor.state })
         } else {
-            quote! {
-                let at = stack.len() - #n;
-                let top = stack[at];
-                stack.truncate(at + 1);
-            }
+            (
+                quote! {
+                    let at = stack.len() - #n;
+                    let under = stack[at];
+                    stack.truncate(at + 1);
+                },
+                quote! { under },
+            )
         };
         quote! {
-            tape.push(#runtime::tape::Reduction { rule: #runtime::lr::RuleId(#id), end: pos as u32 });
+            let paused = ::core::matches!(reduce.reduce(#runtime::lr::RuleId(#id), cursor.pos as u32), Control::Pause);
             #pop
-            state = #goto(top, pos, tape);
+            // The goto says what it has to say, and keeps the rest where the
+            // walk was paused; its `next` is a word, so the walk's state
+            // stays one of the known few to the compiler.
+            let (next, stopped) = #goto(#top, cursor.pos, reduce, !paused, &mut cursor.landing);
+            cursor.state = next;
+            if stopped || paused {
+                return Outcome::Output;
+            }
+            continue 'walk;
         }
     };
 
@@ -108,10 +173,10 @@ pub(super) fn direct_lr(
                 continue;
             }
             let pat = if matches!(plan.term(Col(c as u32)), ExpectedTerm::Eof) {
-                quote! { ::core::option::Option::None }
+                quote! { __PARSO_EOF }
             } else {
                 let k = kind_const(c);
-                quote! { ::core::option::Option::Some(#k) }
+                quote! { #k }
             };
             match by_cell.iter_mut().find(|(a, _)| *a == cell) {
                 Some((_, pats)) => pats.push(pat),
@@ -121,12 +186,13 @@ pub(super) fn direct_lr(
         let arms = by_cell.into_iter().map(|(cell, pats)| match cell {
             Cell::Refuse => unreachable!("a refusal is no arm"),
             Cell::Shift(landing) => {
-                let land = landed(landing);
+                let land = landed(landing, true);
                 quote! {
                     #(#pats)|* => {
-                        stack.push(state);
-                        pos += 1;
-                        state = { #land };
+                        stack.push(cursor.state);
+                        cursor.pos += 1;
+                        cursor.la = ::core::option::Option::None;
+                        #land
                     }
                 }
             }
@@ -134,32 +200,52 @@ pub(super) fn direct_lr(
                 let code = reduce(rule.0 as usize);
                 quote! { #(#pats)|* => { #code } }
             }
-            Cell::Accept => quote! { #(#pats)|* => break 'walk ::core::result::Result::Ok(()), },
+            Cell::Accept => quote! {
+                #(#pats)|* => {
+                    cursor.status = Status::Finished;
+                    return Outcome::Finished;
+                }
+            },
         });
         quote! {
             #sid => match kind {
                 #(#arms)*
-                _ => break 'walk ::core::result::Result::Err(__parso_error(kinds, pos)),
+                _ => {
+                    cursor.status = Status::Refused;
+                    return Outcome::Refused;
+                }
             },
         }
     });
 
     // A goto is a `match` on the state under: in each reduction that
     // asks it where the states are few, and a function of its own, for
-    // the compiler to place, where they are a language's.
+    // the compiler to place, where they are a language's. It says where
+    // the goto lands and whether the walk stopped in the landing's rules,
+    // which it keeps through `landing`; a word and a bit, in registers,
+    // so the walk's state stays a known few to the compiler.
     let inline = (states <= 256).then(|| quote! { #[inline(always)] });
     let goto_fns = (0..plan.nonterminals()).map(|nt| {
         let name = goto_fn(nt);
         let arms = (0..states).filter_map(|s| {
             ir.goto(s, Nt(nt as u32)).map(|landing| {
-                let (s, land) = (s as u16, landed(landing));
+                let (s, land) = (s as u16, landed(landing, false));
                 quote! { #s => { #land } }
             })
         });
         quote! {
             #inline
             #[allow(dead_code, unused_variables)]
-            fn #name(top: u16, pos: usize, tape: &mut ::std::vec::Vec<#runtime::tape::Reduction>) -> u16 {
+            fn #name<R>(
+                top: u16,
+                pos: usize,
+                reduce: &mut R,
+                say_rules: bool,
+                landing: &mut &'static [u16],
+            ) -> (u16, bool)
+            where
+                R: Reduce,
+            {
                 match top {
                     #(#arms)*
                     _ => ::core::unreachable!("goto exists for reachable reduction"),
@@ -261,7 +347,11 @@ pub(super) fn direct_lr(
         static __PARSO_LABELS: [&str; #rules] = [#(#labels),*];
 
         /// What could have stood at `pos`: the tokens before it walked
-        /// again and each terminal asked of the tables.
+        /// again and each terminal asked of the tables. The walk keeps no
+        /// stack of the moment it first looked at the token there, and the
+        /// reductions the token itself set off before it was refused would
+        /// say a different thing of the stack they left; the kinds, which
+        /// the batch has and a parser keeps, say it exactly.
         #[cold]
         #[inline(never)]
         fn __parso_error(
@@ -301,49 +391,526 @@ pub(super) fn direct_lr(
             }
         }
     };
-    let parse_kinds = if tabled {
-        // The IR the direct form is printed from, baked and walked.
-        if let Err(why) = ir.verify() {
-            panic!("the grammar's walk is not its tables: {why}");
-        }
-        let baked: TokenStream2 = ir.bake(&runtime.to_string()).parse().expect("an expression");
-        quote! {
-            /// This grammar's walk: its tables in cells that say a whole
-            /// step, a rule of one symbol that follows a shift or a goto
-            /// of itself written with it. Checked as the macro expanded.
-            static __PARSO_WALK: #runtime::ir_walk::ParseIr = #baked;
+    // The parser: the walk as a caller's own value, one step at a time.
+    // Its scalars are kept apart from the stack's buffer in a `Cursor`,
+    // which has no drop of its own: a value holding a buffer is one
+    // object to the compiler, kept in memory, and a run's state and
+    // position are better in registers, where the walk from tables had
+    // them. The batch fold takes the parser apart for just that and
+    // gives the run the token itself; a caller of `advance` has the
+    // parser whole, and the run is the same.
+    //
+    // Both tiers have the one session, and differ only in where the walk's
+    // state is: direct-coded, in the cursor, a word the compiler keeps in
+    // a register and knows to be one of its few, with the stack under it
+    // holding the states a symbol was taken in; from tables, on top of the
+    // stack, as `ParseIr::step` reads and leaves it, each step taken from
+    // the walk the interpreter's batch folds.
+    let (stack_elem, cursor_state, cursor_start, stack_new, stack_start, walk) = if tabled {
+        let stack_new = quote! {{
+            let mut stack = ::std::vec::Vec::with_capacity(64);
+            stack.push(#initial as u32);
+            stack
+        }};
+        (
+            quote! { u32 },
+            quote! {},
+            quote! {},
+            stack_new,
+            quote! { self.stack.push(#initial as u32); },
+            quote! {
+                /// The walk from the tables, the same run for
+                /// [`Parser::advance`] and for the batch fold: the column
+                /// of `kind` (`__PARSO_EOF` for the end of input) looked
+                /// up, and then the steps, each reduction and each rule of
+                /// a landing passed to `reduce` as it is made. Where
+                /// `reduce` says pause, at a reduction or among a landing's
+                /// rules, the walk stops with what is left of the landing
+                /// kept in the cursor, said first by the step after; the
+                /// state it goes on from is on top of the stack, where the
+                /// step put it. A kind no rule names is refused there.
+                #[inline(always)]
+                fn __parso_run<R>(cursor: &mut Cursor, stack: &mut ::std::vec::Vec<u32>, kind: u16, reduce: &mut R) -> Outcome
+                where
+                    R: Reduce,
+                {
+                    let col = if kind == __PARSO_EOF {
+                        __PARSO_WALK.eof()
+                    } else {
+                        let col = __PARSO_COL[kind as usize] as usize;
+                        if col >= __PARSO_WALK.eof() {
+                            cursor.status = Status::Refused;
+                            return Outcome::Refused;
+                        }
+                        col
+                    };
+                    loop {
+                        match __PARSO_WALK.step(stack, col) {
+                            #runtime::ir_walk::Step::Reduced { rule, landing: after } => {
+                                if let Control::Pause = reduce.reduce(rule, cursor.pos as u32) {
+                                    cursor.landing = after;
+                                    return Outcome::Output;
+                                }
+                                if let ::core::option::Option::Some(rest) = say(after, cursor.pos, reduce) {
+                                    cursor.landing = rest;
+                                    return Outcome::Output;
+                                }
+                            }
+                            #runtime::ir_walk::Step::Shifted { landing: after } => {
+                                cursor.pos += 1;
+                                cursor.la = ::core::option::Option::None;
+                                if let ::core::option::Option::Some(rest) = say(after, cursor.pos, reduce) {
+                                    cursor.landing = rest;
+                                    return Outcome::Output;
+                                }
+                                return Outcome::NeedInput;
+                            }
+                            #runtime::ir_walk::Step::Finished => {
+                                cursor.status = Status::Finished;
+                                return Outcome::Finished;
+                            }
+                            #runtime::ir_walk::Step::Refused => {
+                                cursor.status = Status::Refused;
+                                return Outcome::Refused;
+                            }
+                        }
+                    }
+                }
+            },
+        )
+    } else {
+        (
+            quote! { u16 },
+            quote! {
+                state: u16,
+            },
+            quote! {
+                state: #initial,
+            },
+            quote! { ::std::vec::Vec::with_capacity(64) },
+            quote! {},
+            quote! {
+                /// The walk from the state it is in, on the token `kind`
+                /// (`__PARSO_EOF` for the end of input): the same run for
+                /// [`Parser::advance`] and for the batch fold, which keeps
+                /// the cursor and the stack in hand and gives the token
+                /// itself.
+                #[inline(always)]
+                fn __parso_run<R>(cursor: &mut Cursor, stack: &mut ::std::vec::Vec<u16>, kind: u16, reduce: &mut R) -> Outcome
+                where
+                    R: Reduce,
+                {
+                    'walk: loop {
+                        #[allow(unreachable_patterns)]
+                        match cursor.state {
+                            #(#state_arms)*
+                            _ => ::core::unreachable!("states are closed under the tables"),
+                        }
+                    }
+                }
 
+                #(#goto_fns)*
+            },
+        )
+    };
+    // What the cursor and the parser are, said for each tier.
+    let (cursor_doc, parser_doc) = if tabled {
+        (
+            quote! {
+                /// Where the walk is between steps, apart from its stack,
+                /// whose top is the state it is in: the token it looks at
+                /// and the one it keeps, and what a landing has still to
+                /// say. No buffer of its own, so the compiler keeps it in
+                /// registers.
+            },
+            quote! {
+                /// A parse of this grammar's token kinds in progress, its
+                /// caller's to keep from one token to the next: the LR(1)
+                /// walk from its tables, holding its stack of states, the
+                /// position of the token it looks at and the one token of
+                /// lookahead it may have, and taken one step at a time by
+            },
+        )
+    } else {
+        (
+            quote! {
+                /// Where the walk is between steps: the state it is in, the token
+                /// it looks at and the one it keeps, and what a landing has still
+                /// to say. No buffer of its own, so the compiler keeps it in
+                /// registers.
+            },
+            quote! {
+                /// A parse of this grammar's token kinds in progress, its
+                /// caller's to keep from one token to the next: the direct-coded
+                /// LR(1) walk, holding its stack of states, the state it is in,
+                /// the position of the token it looks at and the one token of
+                /// lookahead it may have, and taken one step at a time by
+            },
+        )
+    };
+    let session = quote! {
+        /// What a [`Parser`] is given for the token at its position.
+        #[doc(hidden)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Input {
+            /// The kind of the token at the parser's position, as the lexer
+            /// numbers kinds and [`parse_kinds`] reads them: it is taken
+            /// by a shift. A kind no rule names is a token refused there.
+            Token(u8),
+            /// Nothing stands after the tokens so far: taken by the end of
+            /// input, which accepts the input, reduces what only the end
+            /// reduces, or is refused as any token is.
+            Eof,
+            /// No input yet: the parser goes on with what it has, and says
+            /// [`Progress::NeedInput`] if it has nothing to look at.
+            Pending,
+        }
+
+        /// What a reduction's callback says back: whether the walk goes on.
+        #[doc(hidden)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Control {
+            /// Go on: the walk makes the reduction's effect and goes on.
+            Continue,
+            /// Stop after this reduction: the step returns
+            /// [`Progress::Output`] once the reduction's effect is made,
+            /// and the next step goes on from there.
+            Pause,
+        }
+
+        /// What one [`Parser::advance`] did.
+        #[doc(hidden)]
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub enum Progress {
+            /// The token given was shifted, so [`Parser::position`] moved
+            /// on, or there was none to give and none kept: the token at
+            /// the position is needed to go on. Every reduction the walk
+            /// made on the way was passed to the callback.
+            NeedInput,
+            /// The callback said [`Control::Pause`]: the walk stopped after
+            /// that reduction, its effect made. The step after, given
+            /// [`Input::Pending`], says the rules a landing had still to
+            /// say, if it was paused in them, and goes on.
+            Output,
+            /// The input is accepted, at the end of it. The parser is
+            /// finished, and `advance` says so again, whatever it is given.
+            Finished,
+            /// The token at the position is refused, with what could have
+            /// stood there as [`parse_kinds`] says it. The parser stays at
+            /// this error, and says it again, until it is
+            /// [`reset`](Parser::reset).
+            Error(#runtime::lr::ParseError<char, &'static str>),
+        }
+
+        /// The end of input as the walk's `kind` says it: past every kind
+        /// a lexer has, so one word tells a token from the end.
+        const __PARSO_EOF: u16 = 0x100;
+
+        /// The walk's status between steps: going, or done for good.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Status {
+            Going,
+            Finished,
+            Refused,
+        }
+
+        #cursor_doc
+        struct Cursor {
+            #cursor_state
+            /// The index of the token looked at: how many have been shifted.
+            pos: usize,
+            /// The lookahead: the token at `pos` if one was given and not
+            /// yet shifted, the end of input if that was given, nothing if
+            /// neither.
+            la: ::core::option::Option<::core::option::Option<u8>>,
+            /// The rules of a landing still to say, where the walk was
+            /// paused among them; nothing otherwise.
+            landing: &'static [u16],
+            status: Status,
+        }
+
+        impl Cursor {
+            fn start() -> Cursor {
+                Cursor {
+                    #cursor_start
+                    pos: 0,
+                    la: ::core::option::Option::None,
+                    landing: &[],
+                    status: Status::Going,
+                }
+            }
+        }
+
+        #parser_doc
+        /// [`advance`](Parser::advance). Each reduction is passed to the
+        /// step's callback as it is made,
+        /// in the walk's order. The batch [`parse_kinds`] is the same run
+        /// with a callback that goes on.
+        ///
+        /// A parser is reused by [`reset`](Parser::reset), which keeps the
+        /// stack's room. It keeps nothing in any storage but itself: it is
+        /// a value, where the caller keeps it.
+        ///
+        /// A refusal is said from the kinds the parser has been given,
+        /// walked again cold as [`parse_kinds`] walks the caller's: the
+        /// stack the refused token's own reductions leave behind would say
+        /// a different thing, and keeping the stack as it stood when the
+        /// token was first looked at costs the walk a good part of its
+        /// speed. So a parser keeps its kinds, a byte a token, for that
+        /// cold path only: a diagnostic cost of this phase, not what a
+        /// bounded stream will want.
+        #[doc(hidden)]
+        pub struct Parser {
+            /// The states under the one the walk is in.
+            stack: ::std::vec::Vec<#stack_elem>,
+            cursor: Cursor,
+            /// The kinds the parser has been given, in order: what an
+            /// error is said from, cold, as [`parse_kinds`] says one.
+            kinds: ::std::vec::Vec<u8>,
+        }
+
+        impl ::core::default::Default for Parser {
+            fn default() -> Parser {
+                Parser::new()
+            }
+        }
+
+        impl Parser {
+            /// A parser at the start of an input, with room for a stack
+            /// of 64 states.
+            pub fn new() -> Parser {
+                Parser { stack: #stack_new, cursor: Cursor::start(), kinds: ::std::vec::Vec::new() }
+            }
+
+            /// Back to the start of an input, to parse another with the
+            /// same parser: the stack's room is kept.
+            pub fn reset(&mut self) {
+                self.stack.clear();
+                #stack_start
+                self.cursor = Cursor::start();
+                self.kinds.clear();
+            }
+
+            /// Where the parser is: the index, among the tokens it has
+            /// been given, of the one it looks at, which moves on by one
+            /// with every shift. An error's `pos` is this.
+            #[inline(always)]
+            pub fn position(&self) -> usize {
+                self.cursor.pos
+            }
+
+            /// Takes `input` for the token at [`position`](Parser::position)
+            /// and goes on until the walk has one thing to say. Every
+            /// reduction it makes on the way, with the rules of one symbol
+            /// a shift or a goto lands by, is passed to `reduce` as it is
+            /// made, with the position after its last token, as
+            /// [`parse_kinds`] writes a reduction to a tape; what `reduce`
+            /// says back decides whether the walk goes on:
+            ///
+            /// * [`Progress::NeedInput`]: the token given was shifted, or
+            ///   there was none to give and none kept: the token at
+            ///   `position` is needed to go on.
+            /// * [`Progress::Output`]: `reduce` said [`Control::Pause`].
+            ///   The reduction it paused at was made; the walk stopped.
+            ///   [`Input::Pending`] goes on from there.
+            /// * [`Progress::Finished`]: the input is accepted, on the end
+            ///   of input. The parser is finished.
+            /// * [`Progress::Error`]: the token at `position` is refused.
+            ///   The parser stays at this error until it is
+            ///   [`reset`](Parser::reset).
+            ///
+            /// A token or the end of input is taken only when the parser
+            /// has asked for input, nothing being kept: given otherwise,
+            /// this panics. Once the parser is finished or has refused, it
+            /// takes nothing and says [`Progress::Finished`] or the same
+            /// [`Progress::Error`] again.
+            #[inline(always)]
+            pub fn advance<R>(&mut self, input: Input, reduce: &mut R) -> Progress
+            where
+                R: ::core::ops::FnMut(#runtime::lr::RuleId, u32) -> Control,
+            {
+                let (cursor, stack, kinds) = (&mut self.cursor, &mut self.stack, &mut self.kinds);
+                if cursor.status != Status::Going {
+                    return if cursor.status == Status::Finished {
+                        Progress::Finished
+                    } else {
+                        Progress::Error(__parso_error(kinds, cursor.pos))
+                    };
+                }
+                match input {
+                    Input::Token(k) => {
+                        ::core::assert!(cursor.la.is_none() && cursor.landing.is_empty(), "a token is given only once the parser has asked for input");
+                        kinds.push(k);
+                        cursor.la = ::core::option::Option::Some(::core::option::Option::Some(k));
+                    }
+                    Input::Eof => {
+                        ::core::assert!(cursor.la.is_none() && cursor.landing.is_empty(), "the end of input is given only once the parser has asked for input");
+                        cursor.la = ::core::option::Option::Some(::core::option::Option::None);
+                    }
+                    Input::Pending => {}
+                }
+                // Paused in a landing's rules: the rest are said first.
+                if !cursor.landing.is_empty() {
+                    if let ::core::option::Option::Some(rest) = say(cursor.landing, cursor.pos, &mut Pausing(&mut *reduce)) {
+                        cursor.landing = rest;
+                        return Progress::Output;
+                    }
+                    cursor.landing = &[];
+                }
+                let kind = match cursor.la {
+                    ::core::option::Option::Some(::core::option::Option::Some(k)) => k as u16,
+                    ::core::option::Option::Some(::core::option::Option::None) => __PARSO_EOF,
+                    ::core::option::Option::None => return Progress::NeedInput,
+                };
+                match __parso_run(cursor, stack, kind, &mut Pausing(&mut *reduce)) {
+                    Outcome::NeedInput => Progress::NeedInput,
+                    Outcome::Output => Progress::Output,
+                    Outcome::Finished => Progress::Finished,
+                    Outcome::Refused => Progress::Error(__parso_error(kinds, cursor.pos)),
+                }
+            }
+        }
+
+        /// What the walk says a reduction through. A callback of the
+        /// parser's says back whether the walk goes on; the batch's is one
+        /// that says nothing, and the walk always goes on. Said through a
+        /// trait so that the batch's adapter is inlined into the walk, as
+        /// a closure shim would not be, and each reduction is one call.
+        trait Reduce {
+            #[inline(always)]
+            fn reduce(&mut self, rule: #runtime::lr::RuleId, end: u32) -> Control;
+        }
+
+        /// The batch's callback, of the kind that says nothing back: the
+        /// walk always goes on, and the walk's code for pausing is folded
+        /// away where the callback is known to go on.
+        impl<R> Reduce for &mut R
+        where
+            R: ::core::ops::FnMut(#runtime::lr::RuleId, u32),
+        {
+            #[inline(always)]
+            fn reduce(&mut self, rule: #runtime::lr::RuleId, end: u32) -> Control {
+                (**self)(rule, end);
+                Control::Continue
+            }
+        }
+
+        /// The parser's callback, of the kind that says back whether the
+        /// walk goes on, behind a name so the walk sees one kind of both.
+        struct Pausing<R>(R);
+
+        impl<R> Reduce for Pausing<R>
+        where
+            R: ::core::ops::FnMut(#runtime::lr::RuleId, u32) -> Control,
+        {
+            #[inline(always)]
+            fn reduce(&mut self, rule: #runtime::lr::RuleId, end: u32) -> Control {
+                (self.0)(rule, end)
+            }
+        }
+
+        /// Says the rules of a landing, each as the walk would; `Some` of
+        /// the rest where `reduce` says pause.
+        #[inline(always)]
+        fn say<R>(rules: &'static [u16], pos: usize, reduce: &mut R) -> ::core::option::Option<&'static [u16]>
+        where
+            R: Reduce,
+        {
+            let mut rest = rules;
+            while let [rule, after @ ..] = rest {
+                rest = after;
+                if let Control::Pause = reduce.reduce(#runtime::lr::RuleId(*rule), pos as u32) {
+                    return ::core::option::Option::Some(rest);
+                }
+            }
+            ::core::option::Option::None
+        }
+
+        /// How a run of the walk ended: waiting for the token after one it
+        /// shifted, paused by the callback, done, or refused.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Outcome {
+            NeedInput,
+            Output,
+            Finished,
+            Refused,
+        }
+
+        #walk
+    };
+    // The batch fold: the parser's stack and cursor in hand, the walk's
+    // state in registers where the cursor keeps it, and the run given each
+    // token itself, as `advance` would.
+    let sink_body = quote! {
+        let mut stack = #stack_new;
+        let mut cursor = Cursor::start();
+        let mut kind = kinds.first().map_or(__PARSO_EOF, |&k| k as u16);
+        let mut reduce = reduce;
+        loop {
+            match __parso_run(&mut cursor, &mut stack, kind, &mut reduce) {
+                Outcome::NeedInput => kind = kinds.get(cursor.pos).map_or(__PARSO_EOF, |&k| k as u16),
+                Outcome::Output => ::core::unreachable!("a callback that goes on does not pause the walk"),
+                Outcome::Finished => return ::core::result::Result::Ok(()),
+                Outcome::Refused => return ::core::result::Result::Err(__parso_error(kinds, cursor.pos)),
+            }
+        }
+    };
+    let sink_doc = if tabled {
+        quote! {
+            /// Parses dense token kinds, calling `reduce` for every reduction
+            /// as the walk from the tables makes it: the run of
+            /// [`Parser::advance`] with a callback that goes on, given each
+            /// token as it is asked for and then the end of input. This is the
+            /// reduction sink used by the typed AST and the semantics;
+            /// reductions already made before an error are callbacks too, as
+            /// they are entries in a refused input's tape.
+        }
+    } else {
+        quote! {
+            /// Parses dense token kinds, calling `reduce` for every reduction
+            /// as the direct-coded walk makes it: the run of
+            /// [`Parser::advance`] with a callback that goes on, given each
+            /// token as it is asked for and then the end of input. This is the
+            /// reduction sink used by the typed AST and the semantics;
+            /// reductions already made before an error are callbacks too, as
+            /// they are entries in a refused input's tape.
+        }
+    };
+    let sink = quote! {
+        #sink_doc
+        #[doc(hidden)]
+        pub fn __parso_reduce_kinds<R>(
+            kinds: &[u8],
+            reduce: &mut R,
+        ) -> ::core::result::Result<(), #runtime::lr::ParseError<char, &'static str>>
+        where
+            R: ::core::ops::FnMut(#runtime::lr::RuleId, u32),
+        {
+            ::core::assert!(kinds.len() <= u32::MAX as usize);
+            #sink_body
+        }
+    };
+    let parse_kinds_doc = if tabled {
+        quote! {
             /// Parses dense token kinds into a reduce tape, appending to
             /// `tape`: this grammar's LR(1) tables walked as data, with
             /// the decisions and errors of `Lr::parse`. `pos` in an error
             /// indexes `kinds`, and a kind this grammar doesn't use is an
             /// error there. Inputs past `u32::MAX` tokens panic.
             ///
-            /// What a refused input leaves in `tape` is not what the tables
-            /// would have: a rule of one symbol that always follows a shift
-            /// or a goto is written with it, before the token after it is
-            /// looked at. A caller that reads the tape after an error reads
-            /// no parse.
-            pub fn parse_kinds(
-                kinds: &[u8],
-                tape: &mut ::std::vec::Vec<#runtime::tape::Reduction>,
-            ) -> ::core::result::Result<(), #runtime::lr::ParseError<char, &'static str>> {
-                ::core::assert!(kinds.len() <= u32::MAX as usize);
-                // Room for two reductions a token, so the walk seldom grows it.
-                tape.reserve(kinds.len() * 2);
-                __PARSO_WALK.walk(kinds, &__PARSO_COL, tape).map_err(|pos| __parso_error(kinds, pos))
-            }
         }
     } else {
         quote! {
-        #(#goto_fns)*
-
-        /// Parses dense token kinds into a reduce tape, appending to
-        /// `tape`: the direct-coded form of this grammar's LR(1) tables,
-        /// with the decisions and errors of `Lr::parse`. `pos` in an error
-        /// indexes `kinds`, and a kind this grammar doesn't use is an
-        /// error there. Inputs past `u32::MAX` tokens panic.
-        ///
+            /// Parses dense token kinds into a reduce tape, appending to
+            /// `tape`: the direct-coded form of this grammar's LR(1) tables,
+            /// with the decisions and errors of `Lr::parse`. `pos` in an error
+            /// indexes `kinds`, and a kind this grammar doesn't use is an
+            /// error there. Inputs past `u32::MAX` tokens panic.
+            ///
+        }
+    };
+    let parse_kinds = quote! {
+        #parse_kinds_doc
         /// What a refused input leaves in `tape` is not what the tables
         /// would have: a rule of one symbol that always follows a shift
         /// or a goto is written with it, before the token after it is
@@ -356,26 +923,34 @@ pub(super) fn direct_lr(
             ::core::assert!(kinds.len() <= u32::MAX as usize);
             // Room for two reductions a token, so the walk seldom grows it.
             tape.reserve(kinds.len() * 2);
-            let mut stack: ::std::vec::Vec<u16> = ::std::vec::Vec::with_capacity(64);
-            let mut state: u16 = #initial;
-            let mut pos = 0usize;
-            // The tape is the walk's own while it walks, its length and
-            // its room in the walk's hands and not behind the caller's.
             let out = tape;
             let mut own = ::core::mem::take(out);
             let tape = &mut own;
-            let walked = 'walk: loop {
-                let kind = kinds.get(pos).copied();
-                #[allow(unreachable_patterns)]
-                match state {
-                    #(#state_arms)*
-                    _ => ::core::unreachable!("states are closed under the tables"),
-                }
-            };
+            let walked = __parso_reduce_kinds(kinds, &mut |rule, end| {
+                tape.push(#runtime::tape::Reduction { rule, end });
+            });
             *out = own;
             walked
         }
+    };
+    let parse_kinds = if tabled {
+        // The IR the direct form is printed from, baked and walked.
+        if let Err(why) = ir.verify() {
+            panic!("the grammar's walk is not its tables: {why}");
         }
+        let baked: TokenStream2 = ir.bake(&runtime.to_string()).parse().expect("an expression");
+        quote! {
+            /// This grammar's walk: its tables in cells that say a whole
+            /// step, a rule of one symbol that follows a shift or a goto
+            /// of itself written with it. Checked as the macro expanded,
+            /// and what [`Parser::advance`], `__parso_reduce_kinds` and
+            /// [`parse_kinds`] all take their steps from.
+            static __PARSO_WALK: #runtime::ir_walk::ParseIr = #baked;
+
+            #parse_kinds
+        }
+    } else {
+        parse_kinds
     };
 
     Some(quote! {
@@ -401,6 +976,10 @@ pub(super) fn direct_lr(
         pub fn rule_shapes() -> [#runtime::tape::RuleShape<'static, Node, Prod>; #rules] {
             ::core::array::from_fn(|r| rule_shape(#runtime::lr::RuleId(r as u16)))
         }
+
+        #session
+
+        #sink
 
         #parse_kinds
     })

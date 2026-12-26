@@ -3,7 +3,7 @@
 
 use parso_core::cfg::Sym;
 use parso_core::nu::Certificate;
-use parso_dsl::grammar::{Alt, By, Lowered, NEXT_TIER};
+use parso_dsl::grammar::{Alt, By, Lowered, Made, ACTION, NEXT_TIER};
 use parso_dsl::{text, At};
 
 fn lowered(src: &str) -> (parso_dsl::grammar::Grammar, Lowered) {
@@ -58,6 +58,38 @@ fn tiers_are_nonterminals() {
 
     let proven = lowered.prove(&grammar, &[], By::Forest).ok().unwrap();
     assert_eq!(proven.certificate, Certificate::Lr1);
+}
+
+/// The labels of generated tier steps and positioned actions are not
+/// writable: they would alias another production's typed `Prod` variant.
+#[test]
+fn synthetic_production_labels_are_reserved() {
+    for label in [NEXT_TIER, ACTION] {
+        let (_, message) = said(&format!(r#"g {{ start s; semantics; rule s {{ Id = "{label}", }} }}"#));
+        assert_eq!(message, format!("`{label}` is reserved for a production the grammar makes"));
+    }
+}
+
+/// Each `@name` is a production over the prefix so far, and its output is
+/// the symbol the next action or the written production consumes.
+#[test]
+fn positioned_actions_are_synthetic_prefix_productions() {
+    let (_, lowered) = lowered(
+        r#"g { start s; semantics; rule s { A @first B @second C = "all", } }"#,
+    );
+    assert_eq!(rows(&lowered, "s$act1"), [(ACTION.to_string(), "A".to_string())]);
+    assert_eq!(rows(&lowered, "s$act2"), [(ACTION.to_string(), "s$act1 B".to_string())]);
+    assert_eq!(rows(&lowered, "s"), [("all".to_string(), "s$act2 C".to_string())]);
+    let actions: Vec<_> = lowered
+        .sugar
+        .iter()
+        .filter(|sugar| sugar.made == Made::Action)
+        .map(|sugar| match &sugar.item {
+            parso_dsl::grammar::Item::Action(action) => (sugar.nt.as_str(), action.name.as_str()),
+            _ => unreachable!("an action's sugar holds its name"),
+        })
+        .collect();
+    assert_eq!(actions, [("s$act1", "first"), ("s$act2", "second")]);
 }
 
 /// `x?`, `x*`, `x+`, `(a | b)` and `sep(x, ',')` are nonterminals named

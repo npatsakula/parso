@@ -41,6 +41,67 @@ pub fn events(input: &str) -> Events<'_> {
     Events::new(input, Limits::DEFAULT.depth_u32())
 }
 
+/// The event walk through the grammar's semantics, the batch prototype
+/// ([`grammar::events`](crate::grammar::events)) as a pull reader: the same
+/// events and refusals as [`Events`], each made as the grammar's action for
+/// it reduces, the session kept from one [`SemanticEvents::next_event`] to
+/// the next. Held to `Events` by the differential tests and timed beside
+/// it; whether it is the public walk is a question of speed, not of
+/// reading. Construct through [`semantic_events`].
+pub struct SemanticEvents<'a> {
+    session: crate::grammar::events::Session<'a>,
+}
+
+/// The document's events through the grammar's semantics under the default
+/// nesting limit; for the tests and benches that hold the two walks
+/// together, not a reader's entry point.
+pub fn semantic_events(input: &str) -> SemanticEvents<'_> {
+    SemanticEvents::new(input, Limits::DEFAULT.depth_u32())
+}
+
+/// [`semantic_events`] under an explicit nesting limit, as
+/// [`Xml::with_limits`](crate::Xml::with_limits).events` is to [`events`].
+pub fn semantic_events_with(input: &str, max_depth: u32) -> SemanticEvents<'_> {
+    SemanticEvents::new(input, max_depth)
+}
+
+/// [`semantic_events_with`], a step of the walk stopping after `budget`
+/// committed events: one is a stop an event; the default is
+/// [`COMMIT_BUDGET`]. The tests hold every budget to the walk, and the
+/// benches measure them.
+pub fn semantic_events_budgeted(input: &str, max_depth: u32, budget: u32) -> SemanticEvents<'_> {
+    SemanticEvents { session: crate::grammar::events::Session::with_budget(input, max_depth, budget) }
+}
+
+/// The commits a step of [`semantic_events`] makes before it stops.
+pub const COMMIT_BUDGET: u32 = crate::grammar::events::COMMIT_BUDGET;
+
+impl<'a> SemanticEvents<'a> {
+    pub(crate) fn new(input: &'a str, max_depth: u32) -> Self {
+        SemanticEvents { session: crate::grammar::events::Session::new(input, max_depth) }
+    }
+
+    /// The next token's byte offset, the walk's cursor: [`Events::byte_offset`].
+    pub fn byte_offset(&self) -> usize {
+        self.session.byte_offset()
+    }
+
+    /// [`Events::skip_blank`].
+    pub(crate) fn skip_blank(&mut self) -> Result<(), Error> {
+        self.session.skip_blank()
+    }
+
+    /// [`Events::source_from`].
+    pub(crate) fn source_from(&self, at: usize) -> Option<&str> {
+        self.session.source_from(at)
+    }
+
+    /// One event, [`Events::next_event`]; a refusal once made is said again.
+    pub fn next_event(&mut self) -> Result<Option<Event<'a>>, Error> {
+        self.session.next_event()
+    }
+}
+
 /// One streaming event. Text is the run's exact bytes, and borrows when it has no
 /// entities; attribute values borrow when the body has no entities and no
 /// tabs/newlines.
@@ -96,8 +157,9 @@ pub struct Events<'a> {
 /// first; with modes, a tag's bad shape can stand before a later stuck
 /// byte. An input that ends inside modes keeps its tokens: the walk
 /// says which element was left open, where the scan could only count
-/// them.
-fn tokens(input: &str) -> Batch<'_> {
+/// them. The batch prototype over the grammar's semantics
+/// (`grammar::events`) reads the same batch.
+pub(crate) fn tokens(input: &str) -> Batch<'_> {
     let Some(bom) = bom_len(input.as_bytes()).filter(|&len| len > 0) else {
         return match xmllex::structural_open(input) {
             Ok((scan, _open)) => Batch::new(input, scan.spans, scan.kinds),
@@ -278,9 +340,11 @@ impl<'a> Events<'a> {
     }
 
     /// `'<' tag` from after the `<`: `Name attrs close`, up to the `>` that
-    /// opens the content or the `/>` that ends the element.
+    /// opens the content or the `/>` that ends the element. The grammar's
+    /// `@opened` stands over the name and the attributes and `@start`/`@empty`
+    /// over the close: the walk enters `@opened`'s rule to read them itself.
     fn start_tag(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
-        let (name_span, (_, after_name)) = accept!(self, st::begin_tag().only(), self.next_token()?);
+        let (name_span, (_, after_name)) = accept!(self, st::begin_tag().only().enter().only(), self.next_token()?);
         let name = self.text(name_span);
         let mut attrs: Vec<Attr<'a>> = Vec::new();
         // Before the attributes that are left, which is where each one
@@ -290,7 +354,7 @@ impl<'a> Events<'a> {
             let t = self.next_token()?;
             match before.choose(kind(t)) {
                 Ok(st::Choice_attrs::cons(attr)) => {
-                    let (s, (_, eq)) = accept!(self, attr.enter().only(), t);
+                    let (s, (_, eq)) = accept!(self, attr.enter().only().enter().only(), t);
                     let attr_name = self.text(s);
                     if checks::among_first(&attrs, attr_name) {
                         return Err(Error::at(s.start, checks::duplicate(attr_name)));
@@ -307,9 +371,9 @@ impl<'a> Events<'a> {
                     before = rest.enter();
                 }
                 Ok(st::Choice_attrs::nil(close)) => match close.enter().choose(kind(t)) {
-                    Ok(st::Choice_close::pair(gt)) => break Some(accept!(self, gt, t).1),
+                    Ok(st::Choice_close::pair(gt)) => break Some(accept!(self, gt.enter().only().enter().only(), t).1),
                     Ok(st::Choice_close::empty(slash)) => {
-                        let _whole: st::Root = accept!(self, slash, t).1;
+                        let _whole: st::Root = accept!(self, slash.enter().only(), t).1;
                         break None;
                     }
                     Err(refused) => return Err(self.refused(refused.words, t)),
@@ -433,6 +497,26 @@ pub(crate) fn expand_entity(tok: &str, offset: usize) -> Result<char> {
 #[cold]
 fn no_character(offset: usize, tok: &str) -> Error {
     Error::syntax(offset, "a reference to a character", Found::Text(tok.to_string()))
+}
+
+/// Checks an attribute value without constructing its decoded form.
+pub(crate) fn check_attr_value(quoted: &str, offset: usize) -> Result<(), Error> {
+    let body = &quoted[1..quoted.len() - 1];
+    let bytes = body.as_bytes();
+    let mut from = 0;
+    loop {
+        let amp = parso_core::scan::find_any_of::<2>(bytes, from, &[b'&']);
+        if amp == bytes.len() {
+            return Ok(());
+        }
+        let end = bytes[amp..]
+            .iter()
+            .position(|&b| b == b';')
+            .map(|p| amp + p)
+            .expect("the token regex closes every entity");
+        expand_entity(&body[amp..=end], offset + amp)?;
+        from = end + 1;
+    }
 }
 
 /// Decodes an attribute value: strip the quotes, expand entities, and

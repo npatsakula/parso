@@ -48,6 +48,7 @@ parso-dsl = { path = "../../core/dsl" }
 parso-jit-cranelift = { path = "../../core/jit-cranelift" }
 parso-macros = { path = "../../core/macros" }
 libc = "0.2"
+mimalloc = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # `overlapped-lists`: children of one name with others between them, which an SVG is.

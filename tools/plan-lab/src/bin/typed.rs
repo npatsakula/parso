@@ -3,8 +3,11 @@
 //!
 //! The stages nest: `scan` finds tokens, `walk` adds the cursor and skips every
 //! value, `typed` adds building them. So `walk - scan` is the cursor and
-//! `typed - walk` is values. The structs read part of each document, as an
-//! application would, and every pair of readers is checked to agree first.
+//! `typed - walk` is values. XML's grammar rows are cumulative too: spans add
+//! the `Spanned` conversion, `map-tokens` the payload facade, `grammar-walk`
+//! the LR driver, and `grammar` the semantic checks. The structs read part of
+//! each document, as an application would, and every pair of readers is checked
+//! to agree first.
 //! They leave out fields that can be null, which `Option` fields reject by design.
 //!
 //! usage: `typed CORPORA_DIR [PASSES]`
@@ -18,6 +21,9 @@ use parso_xml::{ReadXml, Typed};
 use serde::Deserialize;
 use std::hint::black_box;
 use std::time::Instant;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 
 /// A child read and thrown away. `ReadXml` takes children in document order, so a child
@@ -482,6 +488,16 @@ where
     let tokens = parso_xml::grammar::xmllex::structural(text).unwrap().spans.len();
     let n = text.len();
     b.row(name, "scan-struct", n, tokens, || { black_box(parso_xml::grammar::xmllex::structural(black_box(text)).unwrap()); });
+    b.row(name, "scan-spans", n, tokens, || { black_box(parso_xml::grammar::lex(black_box(text)).unwrap()); });
+    b.row(name, "map-tokens", n, tokens, || {
+        let spans = parso_xml::grammar::lex(black_box(text)).unwrap();
+        black_box(by_grammar.map_tokens(black_box(text), &spans).unwrap());
+    });
+    b.row(name, "grammar-walk", n, tokens, || {
+        let spans = parso_xml::grammar::lex(black_box(text)).unwrap();
+        let kinds: Vec<u8> = spans.iter().map(|s| s.kind as u8).collect();
+        black_box(parso_xml::grammar::xml_grammar::__parso_reduce_kinds(&kinds, &mut |_, _| {}).unwrap());
+    });
     b.row(name, "events", n, tokens, || {
         let mut ev = xml.events(black_box(text));
         let mut c = 0usize;

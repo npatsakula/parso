@@ -221,7 +221,8 @@ lang;                            the language it reads, as `LANG`
 
 A rule is a list of productions, each `symbols = "label",`. The label names
 the production in the tree and in errors. A rule with one production may
-leave out its label.
+leave out its label. The labels `$next` and `$action` are reserved for
+productions the grammar generates.
 
 Symbols:
 
@@ -236,6 +237,7 @@ Symbols:
 | `sep_trailing(x, ",")`, `sep1_trailing(x, ",")` | the same, a separator after the last allowed |
 | `( a \| b )` | a choice; `( a = "plus" \| b = "minus" )` names its alternatives |
 | `name:x` | a named field in the tree |
+| `@name` | with `semantics;`, a typed action after the symbols before it |
 
 ### Operators
 
@@ -526,6 +528,244 @@ fn main() {
 
 Without `ast;`, a grammar gives `parse_kinds`, which writes the reductions
 to a tape, for a reader that builds its own values.
+
+## Values with semantics of your own
+
+`semantics;` on a `grammar!` or `parser!` emits a `semantics` module with a
+`Semantics` trait and parse entry points. The trait has an associated type per
+rule, inline group, and positioned action, and a fallible method per production
+or action. Payloads borrow from the input; exact terminals have no argument;
+options and lists arrive as `Option` and `Vec` in input order. Methods take
+`&mut self`, so the implementor can also hold an arena, a cache, or validation
+state. No cloning, equality, or hashing is required of the values.
+
+```rust
+parso::parser! {
+    calc {
+        ws = [' '];
+        Num = ['0'..='9']+;
+        start sum;
+        semantics;
+        rule sum { sum "+" Num = "add", Num = "num" }
+    }
+}
+
+struct Eval;
+impl<'i> calc::semantics::Semantics<'i> for Eval {
+    type Error = std::num::ParseIntError;
+    type Sum = u64;
+
+    fn sum_num(
+        &mut self,
+        _span: calc::semantics::Span,
+        text: &str,
+    ) -> Result<u64, Self::Error> {
+        text.parse()
+    }
+
+    fn sum_add(
+        &mut self,
+        _span: calc::semantics::Span,
+        left: u64,
+        right: &str,
+    ) -> Result<u64, Self::Error> {
+        Ok(left + right.parse::<u64>()?)
+    }
+}
+
+assert_eq!(calc::semantics::parse("1 + 2 + 3", &mut Eval).unwrap(), 6);
+```
+
+A method's error is `semantics::Error::Semantic`; lexing, syntax, and nesting
+failures are `Error::Syntax`. A rule whose associated type is `()` validates
+without constructing a value.
+
+Direct-coded LR grammars call methods as productions reduce, without a tape.
+If later input has a syntax error, earlier actions are **not rolled back**;
+the syntax error still takes priority. `parse_tokens_by_tape` recognizes the
+whole input before calling any action and is the reference path.
+`semantics::fold` applies the same actions to an existing successful tape.
+Direct-coded and tabled grammars both deliver reductions directly to the semantic
+callback; neither needs a temporary tape for ordinary semantic parsing.
+
+For incremental work, `semantics::Parser` is an explicit, caller-owned session.
+`Parser::new(input, spans)` accepts tokens one at a time through
+`advance(Input, &mut state)`. `Parser::scan(input)` instead owns the generated
+lexer's chunked `TokenSource`, so `advance_scan(&mut state)` drives scanning and
+parsing together:
+
+```rust,ignore
+let mut parser = calc::semantics::Parser::scan("1 + 2 + 3");
+let mut eval = Eval;
+let value = loop {
+    match parser.advance_scan(&mut eval) {
+        calc::semantics::Progress::Finished => break parser.take_root(),
+        calc::semantics::Progress::Output => {}
+        calc::semantics::Progress::Error => panic!("{:?}", parser.take_error()),
+        calc::semantics::Progress::NeedInput => unreachable!(),
+    }
+};
+assert_eq!(value, 6);
+```
+
+By default, a positioned action produces one `Output` pause after its method and
+value-stack effects complete; an `output` directive narrows the stops to its named
+methods. Resuming never replays an action. Session semantic errors are
+fail-fast, unlike the batch syntax-priority policy. `reset` and `reset_scan`
+retain parser and semantic allocations for reuse. Scanning sessions keep the
+whole input, diagnostic token kinds, and semantic spans: this is incremental
+scanning of resident input, not bounded-memory windowed streaming.
+
+`output name, name;` beside `semantics;` names the methods a session stops
+after: each is a method of the grammar, an action's or a production's, and
+a stop comes after none other. The other methods run where they reduce,
+inside the steps that say the named ones, and the batch entry points are the
+same as without the directive. A reader that wants an event per element of a
+document and none per attribute makes the element's methods its `output`.
+Where one token decides every production, the session is written in regions
+between the stops: the productions that hold no stop run in one straight
+walk with what they collect in locals, and only a production still open at a
+stop is kept on the stack.
+
+```rust,ignore
+parso::parser! {
+    log {
+        ws = [' '];
+        Line = ['a'..='z']+;
+        start log;
+        semantics;
+        output line;
+        rule log { = "nil", Line @line log = "cons" }
+    }
+}
+```
+
+### Actions inside a production
+
+Write `@name` between symbols to run a typed action at that position. An action
+may have an empty prefix and may stand at the end of its production or of an
+inline group alternative. Actions are not permitted inside optional, repeated,
+or separated lists. Each marker adds an associated type, `@head` becoming
+`Head`, and a fallible method, `@head` becoming `head`. Action names share the
+trait's type and method namespaces; a collision with another action, rule,
+group, production, or `Error` is a compile error. Keyword-shaped names written
+as raw identifiers, such as `rule r#match` or `@r#fn`, are accepted. `self`,
+`Self`, `super`, and `crate` cannot be raw identifiers and are compile errors.
+
+The marker is normalized to a synthetic production over the completed prefix.
+Its method receives every value in that prefix, from the production's start
+through the marker, in input order. Exact terminals contribute no argument.
+Its return value becomes a nonterminal at the marker's position. The enclosing
+production therefore receives that action output followed by the suffix's
+values; the original prefix values have been moved into the action and are not
+passed again. No `Clone` is required.
+
+With several markers, each later action receives the preceding action's output
+too, together with the symbols between them. The final production method
+receives the last action's output and the remaining suffix. An action at the
+end leaves only its output for the enclosing method. An action's span covers
+the whole completed prefix; an empty prefix is empty at the current token
+boundary. Actions do not add levels to AST nesting limits.
+
+```rust
+parso::parser! {
+    staged {
+        ws = [' '];
+        Num = ['0'..='9']+;
+        start value;
+        semantics;
+        rule value {
+            left { value "+" @head Num = "add" }
+            Num = "num",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Move(String);
+
+struct Staged;
+impl<'i> staged::semantics::Semantics<'i> for Staged {
+    type Error = ();
+    type Value = Move;
+    type Head = Move;
+
+    fn value_num(
+        &mut self,
+        _span: staged::semantics::Span,
+        text: &str,
+    ) -> Result<Move, ()> {
+        Ok(Move(text.to_string()))
+    }
+
+    // This runs when the `value "+"` prefix is complete, before the right
+    // `Num` is shifted or consumed. The action replaces the move-only prefix.
+    fn head(
+        &mut self,
+        _span: staged::semantics::Span,
+        lhs: Move,
+    ) -> Result<Move, ()> {
+        Ok(lhs)
+    }
+
+    // The final method receives Head, not the original prefix values.
+    fn value_add(
+        &mut self,
+        _span: staged::semantics::Span,
+        head: Move,
+        rhs: &str,
+    ) -> Result<Move, ()> {
+        Ok(Move(format!("{}{rhs}", head.0)))
+    }
+}
+
+assert_eq!(
+    staged::semantics::parse("1 + 2", &mut Staged).unwrap(),
+    Move("12".to_string())
+);
+```
+
+The typed `ast` entry points keep the original production's shape: action
+outputs exist only in `semantics`, not in typed AST values. The generic
+reduction tape, `rule_shape`/`rule_shapes`, and `Tree` still expose the
+synthetic `$action` productions used by the LR machinery. As with
+end-of-production methods, the first semantic error stops later semantic
+actions. A later direct LR syntax error still takes priority over actions
+already run; `parse_tokens_by_tape` recognizes the whole input before running
+any action.
+
+Every generated action method is required, so an omitted implementation does not
+compile:
+
+```rust,compile_fail
+parso::parser! {
+    bad {
+        ws = [' '];
+        Num = ['0'..='9']+;
+        start r#match;
+        semantics;
+        rule r#match { Num @r#fn = "done" }
+    }
+}
+
+struct Missing;
+impl<'i> bad::semantics::Semantics<'i> for Missing {
+    type Error = ();
+    type Match = ();
+    type Fn = u8;
+
+    // `fn r#fn` is missing.
+    fn match_done(
+        &mut self,
+        _span: bad::semantics::Span,
+        _action: u8,
+    ) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+fn main() {}
+```
 
 ## Including a parser
 

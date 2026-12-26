@@ -108,6 +108,7 @@ fn items(items: &[Item], own: Option<(&str, &str, &str)>, out: &mut String) {
                 _ => out.push_str(name),
             },
             Item::Tier(nt) => out.push_str(nt),
+            Item::Action(..) => {}
             Item::Opt(inner) => {
                 group(inner, out);
                 out.push('?');

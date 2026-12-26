@@ -146,3 +146,42 @@ fn what_is_refused_is_said_at_its_byte() {
     assert_eq!(refused("p { ws = ' '; start e; rule e { \"a\" = \"x\" } A = 'b' }", &parser), said("this statement has no `;` to end it", "A = 'b"));
     assert_eq!(refused("1 p { ws = ' '; }", &parser), said("expected `name { … }` or `pub name { … }`", ""));
 }
+
+/// `output` names the methods a session stops after: read where it stands,
+/// printed as it was read, nothing where it was not written; refused where
+/// it stands without `semantics;`, is declared twice, names one method
+/// twice, or stands in an extension, whose stops are the parser's own.
+#[test]
+fn output_names_are_read_printed_and_refused() {
+    let src = r#"g { start e; semantics; output head, tail; rule e { @head A @tail = "x", A = "y", } }"#;
+    let grammar = text::grammar(src).unwrap();
+    let (at, names) = grammar.output.as_ref().expect("`output` is read");
+    assert_eq!(names.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["head", "tail"]);
+    assert!(src[at.at as usize..].starts_with("output"));
+    assert!(src[names[1].pos.at as usize..].starts_with("tail"));
+    let printed = print::grammar(&grammar);
+    assert!(printed.contains("output head, tail;"), "{printed}");
+    assert_eq!(text::grammar(&printed).unwrap(), grammar);
+    assert_eq!(print::grammar(&text::grammar(&printed).unwrap()), printed);
+    assert!(text::grammar(r#"g { start e; semantics; rule e { A = "y", } }"#).unwrap().output.is_none());
+
+    let refused = |src: &str| {
+        let e = text::grammar(src).and_then(|g| g.lower()).unwrap_err();
+        (e.message, src[e.at.at as usize..].chars().take(6).collect::<String>())
+    };
+    let said = |message: &str, at: &str| (message.to_string(), at.to_string());
+    assert_eq!(refused(r#"g { start e; output head; rule e { A = "y", } }"#).0, "`output` names the methods a session stops after: say `semantics;`");
+    assert_eq!(
+        refused(r#"g { start e; semantics; output head; output tail; rule e { @head A @tail = "x", } }"#),
+        said("`output` is declared twice", "output")
+    );
+    assert_eq!(
+        refused(r#"g { start e; semantics; output head, head; rule e { @head A = "x", } }"#),
+        said("`output` names `head` twice", "head; ")
+    );
+    assert_eq!(refused(r#"g { start e; semantics; output; rule e { A = "y", } }"#), said("expected identifier", "; rule"));
+    let parser = text::parser(r#"e { ws = [' ']; Id = ['a'..='z']+; start e; semantics; output id; rule e { Id = "id", } }"#).unwrap();
+    let extended = text::extension(r#"more { output id; rule e { Id Id = "two", } }"#).unwrap_err();
+    assert_eq!(extended.message, "`output;` is the parser's: an extension adds rules to a parser whose stops are its own");
+    let _ = parser;
+}

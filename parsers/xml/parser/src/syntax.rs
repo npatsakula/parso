@@ -26,15 +26,18 @@ use parso_core::source::{Kinds, Tok, Toks, TK_END};
 
 pub(crate) use crate::grammar::xml_grammar::steps as st;
 
-/// Inside an open element, before its content: what a start tag that
-/// isn't empty leaves and what the element's end tag has to be given to
-/// be read at all. The walks keep one for each open element beside its
-/// name, and it is no bytes.
-pub(crate) type Open = st::At_close_pair_1<st::Root>;
+/// Inside an open element, after its `>`: what a start tag that isn't
+/// empty leaves and what the element's end tag has to be given to be
+/// read at all. The walks keep one for each open element beside its
+/// name, and it is no bytes. The place is in the grammar's `@end`, the
+/// semantics' rule for an end tag (`close$act3` is how the lowering
+/// names it; the `>` is `@start`'s own rule, `close$act2`): the walk
+/// enters both to read the `>`, and is here once it has.
+pub(crate) type Open = st::At_close_act3__action_1<st::Root>;
 
 /// After an open element's content, before its `</`: where [`Open`]
 /// leads once the content is read.
-pub(crate) type Closing = st::At_close_pair_2<st::Root>;
+pub(crate) type Closing = st::At_close_act3__action_2<st::Root>;
 
 /// One token a walk fetched, as the cursor a step pulls it from. The
 /// walks fetch for themselves, since a fetch can fail or want more input,
@@ -277,16 +280,21 @@ mod tests {
             // Inside a tag, on the steps: after the name an attribute's
             // name, `>` or `/>`; in an attribute `=` and a quoted value;
             // in an end tag a name and `>`. Each refusal is the grammar's
-            // words for the place.
-            let after_name = || st::begin_tag().only().accept(held(Some(K_Name))).expect("a name").1.enter();
+            // words for the place. The markers (`@opened`, `@dup`,
+            // `@start`, `@empty`, `@end`) are the semantics' rules, each
+            // over what stands before it: the walk enters one to read
+            // that itself, and passes over the `@start` and the `@end`
+            // with `delegated()`.
+            let tag_name = || st::begin_tag().only().enter().only();
+            let after_name = || tag_name().accept(held(Some(K_Name))).expect("a name").1.enter();
             match (k, after_name().choose(k)) {
                 (K_Name, Ok(st::Choice_attrs::cons(_))) => {}
                 (K_Enter | K_Empty, Ok(st::Choice_attrs::nil(close))) => match (k, close.enter().choose(k)) {
                     (K_Enter, Ok(st::Choice_close::pair(gt))) => {
-                        let _inside: Open = gt.accept(held(Some(k))).expect("`>`");
+                        let _inside: Open = gt.enter().only().enter().only().accept(held(Some(k))).expect("`>`");
                     }
                     (K_Empty, Ok(st::Choice_close::empty(slash))) => {
-                        let _whole: st::Root = slash.accept(held(Some(k))).expect("`/>`");
+                        let _whole: st::Root = slash.enter().only().accept(held(Some(k))).expect("`/>`");
                     }
                     _ => panic!("kind {k} closes a tag as something else"),
                 },
@@ -295,9 +303,9 @@ mod tests {
                 }
                 _ => panic!("kind {k} after a tag's name"),
             }
-            let name = st::begin_tag().only().accept(held(Some(k)));
+            let name = tag_name().accept(held(Some(k)));
             assert_eq!(name.as_ref().err().map(|(refused, _)| refused.words), (k != K_Name).then_some("a name"), "kind {k}");
-            let attr = || st::begin_attr().only().accept(held(Some(K_Name))).expect("a name").1;
+            let attr = || st::begin_attr().only().enter().only().accept(held(Some(K_Name))).expect("a name").1;
             let eq = attr().accept(held(Some(k)));
             assert_eq!(
                 eq.as_ref().err().map(|(refused, _)| refused.words),
@@ -319,11 +327,13 @@ mod tests {
             assert_eq!(named.as_ref().err().map(|(refused, _)| refused.words), (k != K_EndName).then_some("a name"), "kind {k}");
             let end = end_name().accept(held(Some(K_EndName))).expect("a name").1.accept(held(Some(k)));
             assert_eq!(end.as_ref().err().map(|(refused, _)| refused.words), (k != K_End).then_some(">"), "kind {k}");
+            // The end tag's `>` is the last of `@end`'s rule: the whole end tag is read.
+            let _whole: st::Root = end_name().accept(held(Some(K_EndName))).expect("a name").1.accept(held(Some(K_End))).expect("`>`");
             assert_eq!(run_goes_on(k), matches!(k, K_Text | K_Entity), "kind {k}");
             assert_eq!(is_entity(k), k == K_Entity, "kind {k}");
         }
         // The end of input is a token no position reads.
-        let (refused, _) = st::begin_tag().only().accept(held(None)).err().expect("the end is no name");
+        let (refused, _) = st::begin_tag().only().enter().only().accept(held(None)).err().expect("the end is no name");
         assert_eq!(refused.words, "a name");
     }
 }

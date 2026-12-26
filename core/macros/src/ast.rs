@@ -1,7 +1,7 @@
 //! The typed tree: what `ast;` in `grammar!` emits. An enum per rule
-//! with a variant per production, and a fold that builds it from the
-//! reduce tape, so any grammar the LR tier takes gets a tree in its own
-//! types and nobody writes the walk from `Tree` to them.
+//! with a variant per production, built by the LR tier's reductions or
+//! folded from their tape, so any grammar the LR tier takes gets a tree in
+//! its own types and nobody writes the walk from `Tree` to them.
 //!
 //! What a symbol becomes: an exact terminal nothing, a payload terminal
 //! its text, a rule that rule's enum. Sugar reads as what it means: `x?`
@@ -17,7 +17,7 @@ use proc_macro2::{Ident, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 
 use crate::descent::MacroPlan;
-use parso_dsl::grammar::{Lowered, Made, NEXT_TIER};
+use parso_dsl::grammar::{Lowered, Made, ACTION, NEXT_TIER};
 
 /// What a nonterminal is, as the lowering says it ([`Made`]), a group's
 /// number aside.
@@ -33,6 +33,10 @@ enum Class {
     /// separator between them and one after the last if it likes,
     /// `empty`, `one: x`, `last: x s`, `more: x s self`.
     Trail,
+    /// The synthetic production of a positioned semantic action. It is
+    /// transparent to the tree: the enclosing production consumes the
+    /// action's output, while the tree reads the action's prefix.
+    Action,
     /// A tier of a rule that has them: no type of its own, its
     /// productions being the rule's.
     Tier,
@@ -45,10 +49,37 @@ fn class_of(made: Made) -> Class {
         Made::Opt => Class::Opt,
         Made::Rep => Class::Rep,
         Made::Trail => Class::Trail,
+        Made::Action => Class::Action,
         Made::Sep => Class::Sep,
         Made::Tail => Class::Tail,
         Made::Tier => Class::Tier,
     }
+}
+
+/// The symbols a production had before its actions were made synthetic
+/// nonterminals. Each action expands to the prefix it consumed, including
+/// any earlier action's output in the same position.
+pub(super) fn surface_syms(plan: &MacroPlan<'_>, lowered: &Lowered, r: u32) -> Vec<PlanSym> {
+    fn walk(plan: &MacroPlan<'_>, lowered: &Lowered, sym: PlanSym, out: &mut Vec<PlanSym>) {
+        if let PlanSym::Nt(b) = sym {
+            let name = plan.nonterminals()[b as usize];
+            if lowered.sugar.iter().any(|s| s.nt == name && s.made == Made::Action) {
+                let action = (1..plan.rules() as u32)
+                    .find(|&r| plan.rule_lhs(r) == b && plan.rule_prod(r).is_some_and(|p| *p == ACTION))
+                    .expect("an action nonterminal has its synthetic production");
+                for sym in plan.rule_syms(action) {
+                    walk(plan, lowered, sym, out);
+                }
+                return;
+            }
+        }
+        out.push(sym);
+    }
+    let mut out = Vec::new();
+    for sym in plan.rule_syms(r) {
+        walk(plan, lowered, sym, &mut out);
+    }
+    out
 }
 
 /// `members_rest` → `MembersRest`, `true` → `True`, `alt0` → `Alt0`.
@@ -103,6 +134,9 @@ struct Cx<'a, 'g> {
 pub(super) struct NameSpans<'a> {
     pub rules: &'a [(String, proc_macro2::Span)],
     pub labels: &'a [(String, proc_macro2::Span)],
+    /// Each positioned action's synthetic nonterminal and where `@name`
+    /// is written.
+    pub actions: &'a [(String, proc_macro2::Span)],
     /// The grammar lowered: what each nonterminal is and of which rule
     /// (`Lowered::origin`), and what the symbols of each production that
     /// names them are named (`Lowered::fields`).
@@ -135,7 +169,7 @@ enum Place {
 impl Cx<'_, '_> {
     /// A production's symbols, a tier named by its rule.
     fn syms(&self, r: u32) -> Vec<PlanSym> {
-        let mut syms = self.plan.rule_syms(r);
+        let mut syms = surface_syms(self.plan, self.spans.lowered, r);
         for sym in &mut syms {
             if let PlanSym::Nt(b) = sym {
                 *b = self.canon[*b as usize];
@@ -239,6 +273,7 @@ impl Cx<'_, '_> {
             Class::Rule | Class::Group => Place::In(a),
             Class::Rep | Class::Sep | Class::Tail | Class::Trail => Place::Heap,
             Class::Opt => self.place_in(self.parent[a as usize].expect("an option has a parent")),
+            Class::Action => unreachable!("an action has no place in the tree"),
             Class::Tier => unreachable!("a tier is named by its rule"),
         }
     }
@@ -286,6 +321,7 @@ impl Cx<'_, '_> {
             Class::Rule | Class::Group => true,
             Class::Opt => self.syms(self.rule_named(a, "some")).iter().any(|s| self.sym_holds_span(s)),
             Class::Rep | Class::Sep | Class::Tail | Class::Trail => self.list_item(a).iter().any(|s| self.sym_holds_span(s)),
+            Class::Action => unreachable!("an action holds no tree span"),
             Class::Tier => unreachable!("a tier is named by its rule"),
         }
     }
@@ -368,6 +404,7 @@ impl Cx<'_, '_> {
                 let body = self.seq_ty(&item, Place::Heap);
                 quote! { ::std::vec::Vec<#body> }
             }
+            Class::Action => unreachable!("an action has no tree type"),
             Class::Tier => unreachable!("a tier is named by its rule"),
         }
     }
@@ -445,16 +482,16 @@ fn stack(a: u32) -> Ident {
 }
 
 /// A rule's production complete, as the method its reduction calls,
-/// `r7` the seventh rule's: the fold calls it for a reduction and the
-/// descent where it finishes the production, so the two build one tree
-/// by one piece of code.
+/// `r7` the seventh rule's: the tape fold, the direct reduction sink and
+/// the descent call it where the production finishes, so all build one
+/// tree by one piece of code.
 fn action(r: u32) -> Ident {
     format_ident!("r{}", r)
 }
 
 /// What the fold's emission is: the value stacks the `Build` holds, a
-/// field of each, the arms the reduce tape matches, and the action
-/// methods a reduction calls.
+/// field of each, the arms shared by the tape and direct reduction walks,
+/// and the action methods a reduction calls.
 struct FoldOut {
     stacks: Vec<Ident>,
     stack_fields: Vec<TokenStream2>,
@@ -503,9 +540,12 @@ impl<'a, 'g> AstModel<'a, 'g> {
     let mut parent = vec![None; n];
     for r in 1..plan.rules() as u32 {
         let lhs = canon[plan.rule_lhs(r) as usize];
-        for sym in plan.rule_syms(r) {
+        if class[lhs as usize] == Class::Action {
+            continue;
+        }
+        for sym in surface_syms(plan, &spans.lowered, r) {
             if let PlanSym::Nt(b) = sym {
-                if b != lhs && !matches!(class[b as usize], Class::Rule | Class::Tier) {
+                if b != lhs && !matches!(class[b as usize], Class::Rule | Class::Action | Class::Tier) {
                     parent[b as usize] = Some(lhs);
                 }
             }
@@ -521,7 +561,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
             let nt = &nts[plan.rule_lhs(r) as usize];
             let Some(label) = plan.rule_prod(r) else { continue };
             let Some((_, _, fields)) = spans.lowered.fields.iter().find(|(n, l, _)| n == nt && l == label) else { continue };
-            for (sym, name) in plan.rule_syms(r).iter().zip(fields) {
+            for (sym, name) in surface_syms(plan, &spans.lowered, r).iter().zip(fields) {
                 if let (PlanSym::Nt(b), Some(name)) = (sym, name)
                     && class[*b as usize] == Class::Group
                 {
@@ -611,7 +651,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
                             out.insert(b);
                         }
                         Class::Opt => held(cx, b, out),
-                        Class::Rep | Class::Sep | Class::Tail | Class::Trail | Class::Tier => {}
+                        Class::Action | Class::Rep | Class::Sep | Class::Tail | Class::Trail | Class::Tier => {}
                     }
                 }
             }
@@ -887,7 +927,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
     let pop_depth = nesting.map(|_| quote! { deep = deep.max(depths.pop().expect("one depth per value")); });
 
     // A tier's values are its rule's, on its rule's stack.
-    let own = |a: &u32| cx.class[*a as usize] != Class::Tier;
+    let own = |a: &u32| !matches!(cx.class[*a as usize], Class::Action | Class::Tier);
     let stacks: Vec<Ident> = (0..n as u32).filter(own).map(stack).collect();
     let stack_fields: Vec<TokenStream2> = (0..n as u32).filter(own).map(|a| {
         let s = stack(a);
@@ -901,6 +941,11 @@ impl<'a, 'g> AstModel<'a, 'g> {
     for r in 1..plan.rules() as u32 {
         let a = cx.lhs(r);
         let syms = cx.syms(r);
+        if cx.class[a as usize] == Class::Action {
+            let id = r as u16;
+            arms.push(quote! { #id => {} });
+            continue;
+        }
         if cx.is_next(r) {
             let (id, act) = (r as u16, action(r));
             arms.push(quote! { #id => {} });
@@ -1002,6 +1047,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
         };
         let label = plan.rule_prod(r).expect("no nonterminal owns rule 0");
         let value = match cx.class[a as usize] {
+            Class::Action => unreachable!("an action is transparent to the tree"),
             Class::Tier => unreachable!("a tier is named by its rule"),
             Class::Rule | Class::Group => {
                 let (e, k, v) = (cx.enum_ident(a), cx.kind_ident(a), cx.variant(label));
@@ -1069,7 +1115,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
             }
         };
         let (id, s, act) = (r as u16, stack(a), action(r));
-        arms.push(quote! { #id => b.#act(red.end), });
+        arms.push(quote! { #id => b.#act(end), });
         let depths_field = nesting.map(|_| quote! { depths, too_deep, });
         // An enum is a level of the tree; a list or an option is in its holder's.
         let open_depth = nesting.map(|_| quote! { let mut deep = 0u32; });
@@ -1146,7 +1192,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
     };
     let mut leaf_fns = Vec::new();
     for a in 0..n as u32 {
-        if cx.class[a as usize] == Class::Tier {
+        if matches!(cx.class[a as usize], Class::Action | Class::Tier) {
             continue;
         }
         let (f, t) = (leaf_fn(a), cx.ty(a));
@@ -1227,7 +1273,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
                 }
             }
             // A tail is read through its list.
-            Class::Tail | Class::Tier => continue,
+            Class::Action | Class::Tail | Class::Tier => continue,
         };
         let generics = match cx.holds_span(a) {
             true => {
@@ -1294,14 +1340,30 @@ impl<'a, 'g> AstModel<'a, 'g> {
 
     // A tree too deep is the parse's error, with nothing expected: the
     // token it is at ends the production that was a level too many.
+    let too_deep_error = quote! {
+        #runtime::lr::ParseError {
+            pos: (end as usize).saturating_sub(1),
+            expected: ::std::vec::Vec::new(),
+        }
+    };
     let folded = match nesting {
         None => quote! { ::core::result::Result::Ok(fold(input, spans, &tape)) },
-        Some(_) => quote! {
-            try_fold(input, spans, &tape).map_err(|end| #runtime::lr::ParseError {
-                pos: (end as usize).saturating_sub(1),
-                expected: ::std::vec::Vec::new(),
-            })
-        },
+        Some(_) => quote! { try_fold(input, spans, &tape).map_err(|end| #too_deep_error) },
+    };
+    let by_tape = quote! {
+        /// [`parse_tokens`] by the reduce tape and [`fold`]: the same tree
+        /// in two passes, kept to hold the typed reduction walk to.
+        #[cold]
+        pub fn parse_tokens_by_tape #fgen(
+            input: &'i Text,
+            spans: &[(u32, u32)],
+            kinds: &[u8],
+        ) -> ::core::result::Result<#root_use, #runtime::lr::ParseError<char, &'static str>> {
+            ::core::assert_eq!(spans.len(), kinds.len(), "one span per kind");
+            let mut tape = ::std::vec::Vec::new();
+            super::parse_kinds(kinds, &mut tape)?;
+            #folded
+        }
     };
     let parse_tokens = if one_pass {
         quote! {
@@ -1311,8 +1373,8 @@ impl<'a, 'g> AstModel<'a, 'g> {
             /// built in one pass over the kinds, each production's value
             /// made where the production ends, with no tape between. The
             /// error is the LR tier's, its `pos` an index into `kinds`:
-            /// an input this pass refuses is parsed again by the tables
-            /// for what they say of it.
+            /// an input this pass refuses is parsed again by the LR tier
+            /// for what it says of it.
             pub fn #pt #fgen(
                 input: &'i Text,
                 spans: &[(u32, u32)],
@@ -1325,38 +1387,28 @@ impl<'a, 'g> AstModel<'a, 'g> {
                 if super::__parso_ast_descend(&mut s, &mut stack, &mut b).is_ok() && s.at == kinds.len() {
                     return ::core::result::Result::Ok(b.root());
                 }
-                parse_tokens_by_tape(input, spans, kinds)
+                __parso_parse_tokens_direct(input, spans, kinds)
             }
 
-            /// [`parse_tokens`] by the reduce tape and [`fold`]: the same
-            /// tree in two passes, kept to hold the one pass to.
-            #[cold]
-            pub fn parse_tokens_by_tape #fgen(
-                input: &'i Text,
-                spans: &[(u32, u32)],
-                kinds: &[u8],
-            ) -> ::core::result::Result<#root_use, #runtime::lr::ParseError<char, &'static str>> {
-                ::core::assert_eq!(spans.len(), kinds.len(), "one span per kind");
-                let mut tape = ::std::vec::Vec::new();
-                super::parse_kinds(kinds, &mut tape)?;
-                ::core::result::Result::Ok(fold(input, spans, &tape))
-            }
+            #by_tape
         }
     } else {
         quote! {
             /// Parses tokens into the tree: `kinds` decide the parse and
-            /// `spans` find each payload's text in `input`. The error is
-            /// the LR tier's, its `pos` an index into `kinds`.
+            /// `spans` find each payload's text in `input`. Each production's
+            /// value is made where the LR tier reduces it, with no tape or
+            /// generic tree between. The error is the LR tier's, its `pos`
+            /// an index into `kinds`.
             pub fn #pt #fgen(
                 input: &'i Text,
                 spans: &[(u32, u32)],
                 kinds: &[u8],
             ) -> ::core::result::Result<#root_use, #runtime::lr::ParseError<char, &'static str>> {
                 ::core::assert_eq!(spans.len(), kinds.len(), "one span per kind");
-                let mut tape = ::std::vec::Vec::new();
-                super::parse_kinds(kinds, &mut tape)?;
-                #folded
+                __parso_parse_tokens_direct(input, spans, kinds)
             }
+
+            #by_tape
         }
     };
     let (depth_fields, depth_news, depth_stop) = match nesting {
@@ -1370,6 +1422,37 @@ impl<'a, 'g> AstModel<'a, 'g> {
             },
         ),
         None => (TokenStream2::new(), TokenStream2::new(), TokenStream2::new()),
+    };
+    let direct_depth_stop = match nesting {
+        Some(_) => quote! {
+            if let ::core::option::Option::Some(end) = b.too_deep {
+                return ::core::result::Result::Err(#too_deep_error);
+            }
+        },
+        None => TokenStream2::new(),
+    };
+    let direct_depth_gate = nesting.map(|_| quote! {
+        if b.too_deep.is_some() {
+            return;
+        }
+    });
+    let direct_parse = quote! {
+        fn __parso_parse_tokens_direct #fgen(
+            input: &'i Text,
+            spans: &[(u32, u32)],
+            kinds: &[u8],
+        ) -> ::core::result::Result<#root_use, #runtime::lr::ParseError<char, &'static str>> {
+            let mut b = Build::new(input, spans);
+            super::__parso_reduce_kinds(kinds, &mut |rule, end| {
+                #direct_depth_gate
+                match rule.0 {
+                    #(#arms)*
+                    _ => ::core::unreachable!("a reduction names this grammar's rules"),
+                }
+            })?;
+            #direct_depth_stop
+            ::core::result::Result::Ok(b.root())
+        }
     };
     let too_deep_said = nesting.map(|limit| {
         let limit = limit as usize;
@@ -1395,6 +1478,9 @@ impl<'a, 'g> AstModel<'a, 'g> {
             false => (quote! { ast::Build<'_, '_> }, TokenStream2::new()),
         };
         let done = |r: u32| {
+            if self.cx.class[self.cx.lhs(r) as usize] == Class::Action {
+                return TokenStream2::new();
+            }
             let act = action(r);
             quote! { b.#act(s.at as u32); }
         };
@@ -1550,7 +1636,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
         ///
         /// The tree is boxed where a rule holds itself, so dropping,
         /// comparing or printing one nested very deeply recurses that
-        /// deep; the fold that builds it does not.
+        /// deep; the builder that makes it does not.
         pub mod ast {
             #[allow(unused_imports)]
             mod lexed {
@@ -1641,6 +1727,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
             ) -> ::core::result::Result<#root_use, u32> {
                 let mut b = Build::new(input, spans);
                 for red in tape {
+                    let end = red.end;
                     match red.rule.0 {
                         #(#arms)*
                         _ => ::core::unreachable!("a tape holds this grammar's rules"),
@@ -1700,6 +1787,8 @@ impl<'a, 'g> AstModel<'a, 'g> {
             pub fn leaves #fgen(root: &#root_use, out: &mut dyn ::core::ops::FnMut(Leaf<'i>)) {
                 #root_leaves(root, out)
             }
+
+            #direct_parse
 
             #parse_tokens
 

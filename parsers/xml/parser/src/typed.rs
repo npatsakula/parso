@@ -75,6 +75,21 @@ impl<'a> EventSource for Events<'a> {
     }
 }
 
+impl<'a> EventSource for crate::events::SemanticEvents<'a> {
+    fn next_event(&mut self) -> Result<Option<Event<'_>>, Error> {
+        crate::events::SemanticEvents::next_event(self)
+    }
+    fn skip_blank(&mut self) -> Result<(), Error> {
+        crate::events::SemanticEvents::skip_blank(self)
+    }
+    fn offset(&self) -> usize {
+        self.byte_offset()
+    }
+    fn source_from(&self, at: usize) -> Option<&str> {
+        crate::events::SemanticEvents::source_from(self, at)
+    }
+}
+
 impl<R: std::io::Read> EventSource for crate::ReaderEvents<R> {
     fn next_event(&mut self) -> Result<Option<Event<'_>>, Error> {
         crate::ReaderEvents::next_event(self)

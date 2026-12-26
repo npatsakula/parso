@@ -91,7 +91,7 @@
 //! where, and the event walks ask it at every token (`syntax.rs`, through
 //! the `choose_*` functions `grammar!` emits), so they refuse what it
 //! refuses. What a CFG cannot say is in `checks.rs`, once, for the walks
-//! as they go and for [`grammar::XmlGrammar::validate`] over the parsed AST: matching
+//! as they go and for [`grammar::XmlGrammar::validate`] over the parse's reductions: matching
 //! end-tag names, unique attributes, a processing instruction's target,
 //! references that name a character, a nesting limit.
 
@@ -134,6 +134,7 @@ pub use write::{write, write_into, WriteValue, WriteXml, Writer};
 pub mod __private {
     pub use crate::typed::{NsFound, NsWalk, children_meet, tag_in, tag_of};
     pub use crate::write::shown;
+    pub use crate::events::{COMMIT_BUDGET, SemanticEvents, semantic_events, semantic_events_budgeted, semantic_events_with};
 }
 
 /// The XML reader: [`Xml::events`] walks a document as events,

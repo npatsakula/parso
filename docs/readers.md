@@ -190,14 +190,16 @@ the LR parser on three grammars.
 
 ## The typed tree
 
-`ast;` (always on in `parser!`) emits `pub mod ast`: a type per rule and the
-fold that builds the tree from the LR parser's reduction tape; the mapping
-from symbols to types is in `docs/dsl.md`. Where every rule is LL(1) the
-tree is built in one pass with no tape, by the `skip` recognizer calling
-each rule's constructor where its production ends; `parse_tokens_by_tape`
-is then also emitted, and the tests hold the two to the same trees
-(`tests/ast.rs`). `leaves` gives the tree's tokens back in input order, the
-fixed ones included, which is what the tests compare a tree with.
+`ast;` (always on in `parser!`) emits `pub mod ast`: a type per rule and
+constructors that build the tree where the LR parser reduces each production;
+the mapping from symbols to types is in `docs/dsl.md`. Direct-coded LR
+grammars need neither a reduction tape nor a generic tree between the parser
+and the typed values. Where every rule is LL(1), a predictive one-pass reader
+runs first; the direct LR walk is its fallback. `parse_tokens_by_tape` is the
+reference path on every grammar, and the tests hold it to the same trees
+(`tests/ast.rs`). Tabled grammars keep a tape internally. `leaves` gives the
+tree's tokens back in input order, the fixed ones included, which is what the
+tests compare a tree with.
 
 Limits:
 
@@ -207,7 +209,7 @@ Limits:
   productions with the same start.
 - An input the one pass refuses is parsed again by the tables, whose error
   names more of what was expected.
-- A grammar of more than 2,048 LR states gets no tree.
+- A grammar of more than 2,048 LR states uses the tabled, tape-backed fallback.
 
 ## The lossless tree
 

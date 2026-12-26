@@ -25,6 +25,7 @@ mod lr_arms;
 mod parser;
 mod paths;
 mod reader;
+mod semantics;
 mod spans;
 mod steps;
 mod stub;

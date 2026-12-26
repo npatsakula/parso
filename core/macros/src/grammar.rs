@@ -54,13 +54,17 @@ use crate::dump::{dumping, explaining};
 use crate::lexer::dsl_const;
 use crate::paths::resolve_runtime;
 use crate::spans::Spans;
-use crate::{ast, descent, file, lr_arms, reader, steps, stub, Refused};
+use crate::{ast, descent, file, lr_arms, reader, semantics, steps, stub, Refused};
 
 pub(crate) struct GrammarInput {
     name: Ident,
     /// `ast;` — the grammar gets a tree in types of its own, which a
     /// `parser!` has always (see `by_parser`).
     pub(crate) ast: Option<proc_macro2::Span>,
+    /// `semantics;` — the grammar gets a `Semantics` trait of its own,
+    /// a type per rule, group and positioned action, and a method per
+    /// production or action, which a user implements.
+    pub(crate) semantics: Option<proc_macro2::Span>,
     /// Written as a `parser!`, which has no tree but the tables'.
     pub(crate) by_parser: bool,
     /// `reader;`: a cursor of the grammar's own for a reader by hand.
@@ -89,6 +93,7 @@ impl GrammarInput {
         GrammarInput {
             name: spans.ident(&model.name, model.pos),
             ast: model.ast.map(|at| spans.span(at)),
+            semantics: model.semantics.map(|at| spans.span(at)),
             reader: model.reader.map(|at| spans.span(at)),
             by_parser: false,
             spelling: Vec::new(),
@@ -102,7 +107,7 @@ impl GrammarInput {
 fn collect_ref_spans(items: &[SeqItem], spans: &Spans, out: &mut Vec<(String, proc_macro2::Span)>) {
     for item in items {
         match item {
-            SeqItem::Char(..) | SeqItem::Tier(_) | SeqItem::Text(..) => {}
+            SeqItem::Char(..) | SeqItem::Tier(_) | SeqItem::Text(..) | SeqItem::Action(..) => {}
             SeqItem::Ref(id, pos) => {
                 if !out.iter().any(|(n, _)| id == n) {
                     out.push((id.clone(), spans.span(*pos)));
@@ -256,13 +261,17 @@ pub(crate) fn expand_grammar(
     {
         eprint!("{report}");
     }
-    // A tree folded from the tables' tape wants the tables.
-    let by = match parsed.ast {
-        Some(_) => By::Tables(match parsed.by_parser {
+    // A tree or a semantics folded from the tables' tape wants the tables.
+    let by = match (parsed.ast, parsed.semantics) {
+        (Some(_), _) => By::Tables(match parsed.by_parser {
             true => "a `parser!` builds its tree by LR(1) tables only",
             false => "a `grammar!` without `ast` parses it by the forest engine",
         }),
-        None => By::Forest,
+        (None, Some(_)) => By::Tables(match parsed.by_parser {
+            true => "a `parser!` runs its semantics by LR(1) tables only",
+            false => "a `grammar!` without `semantics` parses it by the forest engine",
+        }),
+        (None, None) => By::Forest,
     };
     let proven = match lowered.prove(&parsed.model, &parsed.spelling, by) {
         Ok(proven) => proven,
@@ -294,8 +303,9 @@ pub(crate) fn expand_grammar(
         }
         _ => {}
     }
-    // The LR(1) tables, the proof's own: the direct tier's.
-    let lr = proven.tables();
+    // The LR(1) tables, the proof's own: the direct tier's. A tier's step
+    // to the next makes nothing, so the tables do it in none.
+    let lr = proven.tables().map(|lr| lr.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER)));
 
     // ---- the typed vocabulary --------------------------------------
     // One enum for the node AND nonterminal namespaces (they coincide:
@@ -548,9 +558,7 @@ pub(crate) fn expand_grammar(
     // of the grammar (see `handle`).
     let mut kept: Option<String> = None;
     let direct_tier = if strict_bridge {
-        lr.and_then(|lr| {
-            // A tier's step to the next makes nothing, so the tables do it in none.
-            let lr = lr.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
+        lr.as_ref().and_then(|lr| {
             if tables {
                 kept = Some(parso_dsl::baked::encode(&lr.to_parts()));
             }
@@ -587,6 +595,9 @@ pub(crate) fn expand_grammar(
         .map(|i| i.span())
         .or(steps)
         .or(parsed.reader);
+    // Whether the lexer's kinds are named in the grammar's module already,
+    // for a semantics that descends to read them by the same names.
+    let mut kinds_named = false;
     if let Some(first) = first_descent {
         let Some(path) = tokens_path.as_ref().filter(|_| strict_bridge) else {
             return Err(syn::Error::new(
@@ -597,6 +608,7 @@ pub(crate) fn expand_grammar(
             .into());
         };
         descent_tier.extend(descent::kind_consts(&plan, &kind_of));
+        kinds_named = true;
         let prod_ident = |p: &str| {
             prod_vocab
                 .iter()
@@ -701,7 +713,23 @@ pub(crate) fn expand_grammar(
         }
     }
     // ---- the typed tree: an enum per rule and a fold from the reduce
-    // tape, so it goes where the direct tier goes.
+    // tape, so it goes where the direct tier goes; and the semantics,
+    // a trait the user implements, folded from the same tape.
+    let rule_spans: Vec<(String, proc_macro2::Span)> = lowered
+        .rules
+        .iter()
+        .map(|(rule, pos, _)| (rule.clone(), parsed.spans.span(*pos)))
+        .collect();
+    let action_spans: Vec<(String, proc_macro2::Span)> = lowered
+        .sugar
+        .iter()
+        .filter_map(|sugar| match &sugar.item {
+            parso_dsl::grammar::Item::Action(action) => Some((sugar.nt.clone(), parsed.spans.span(action.pos))),
+            _ => None,
+        })
+        .collect();
+    let name_spans = ast::NameSpans { rules: &rule_spans, labels: &label_spans, actions: &action_spans, lowered: &lowered };
+    let ignored: Vec<Ident> = ignores.iter().map(|id| Ident::new(&format!("K_{id}"), id.span())).collect();
     let ast_tier = match parsed.ast {
         None => TokenStream2::new(),
         Some(span) if direct_tier.is_none() => {
@@ -725,31 +753,58 @@ pub(crate) fn expand_grammar(
             let one_pass = plan.is_ll1();
             if one_pass && first_descent.is_none() {
                 descent_tier.extend(descent::kind_consts(&plan, &kind_of));
+                kinds_named = true;
             }
             let tokens = tokens_path.as_ref().expect("the direct tier has `tokens`");
-            let rule_spans: Vec<(String, proc_macro2::Span)> = lowered
-                .rules
-                .iter()
-                .map(|(rule, pos, _)| (rule.clone(), parsed.spans.span(*pos)))
-                .collect();
-            let spans = ast::NameSpans {
-                rules: &rule_spans,
-                labels: &label_spans,
-                lowered: &lowered,
-            };
-            let ignored: Vec<Ident> = ignores
-                .iter()
-                .map(|id| Ident::new(&format!("K_{id}"), id.span()))
-                .collect();
             // A limit on nesting is counted by the fold, so the tree is
             // built from the tape where one is said.
             let one_pass = one_pass && nesting.is_none();
             match ast::ast_mod(
-                &plan, start_ix, &runtime, one_pass, tokens, &spans, &ignored, nesting, ast_spans,
+                &plan, start_ix, &runtime, one_pass, tokens, &name_spans, &ignored, nesting, ast_spans,
             ) {
                 Ok(m) => m,
                 Err(why) => return Err(syn::Error::new(span, why).into()),
             }
+        }
+    };
+    // `output name, …;`: the methods a session stops after, each where
+    // it is written, that a name no method has is refused at its place.
+    let output: Vec<(String, Span)> = parsed
+        .model
+        .output
+        .as_ref()
+        .map(|(_, names)| names.iter().map(|named| (named.name.clone(), parsed.spans.span(named.pos))).collect())
+        .unwrap_or_default();
+    // ---- the semantics: the direct LR tier's tape, folded into the
+    // user's types by the user's methods. No predictive walk, even where
+    // one token decides every production: a method runs once per
+    // reduction, and never on a speculative pass.
+    let semantics_tier = match parsed.semantics {
+        None => TokenStream2::new(),
+        Some(span) if direct_tier.is_none() => {
+            return Err(syn::Error::new(
+                span,
+                "`semantics` folds the tape of the direct LR tier, which this grammar doesn't have: \
+                 it needs `tokens`, a `terminal` declaration for every exact terminal, and \
+                 to be LR(1)",
+            )
+            .into());
+        }
+        Some(_) => {
+            let start_ix = plan
+                .nonterminals()
+                .iter()
+                .position(|n| *n == start_nt)
+                .expect("the start is a rule") as u32;
+            let tokens = tokens_path.as_ref().expect("the direct tier has `tokens`");
+            // A descent reads the kinds by the names the other tiers gave
+            // them, or gives them here, where the tables say one thing of
+            // every reduction a descent would make where the walk does.
+            let descent = lr.as_ref().and_then(|lr| descent::schedule(&plan, lr, &|_| true));
+            if descent.is_some() && !kinds_named {
+                descent_tier.extend(descent::kind_consts(&plan, &kind_of));
+            }
+            semantics::semantics_mod(&plan, start_ix, &runtime, tokens, &name_spans, &ignored, nesting, lr.as_ref(), output.as_slice())?
         }
     };
     // ---- how each exact terminal is written: its token's one spelling,
@@ -886,6 +941,7 @@ pub(crate) fn expand_grammar(
             #direct_tier
             #descent_tier
             #ast_tier
+            #semantics_tier
         }
     };
     Ok(GrammarOut { module: expanded, tables: kept })

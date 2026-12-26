@@ -10,6 +10,7 @@
 
 #![cfg(feature = "macros")]
 
+use parso::tape::Reduction;
 use parso_core::compat::Term;
 use proptest::prelude::*;
 
@@ -58,6 +59,53 @@ parso::grammar! {
             Id = "id",
             '(' expr ')' = "paren",
             '-' atom = "neg",
+        }
+    }
+}
+
+// The calculator from tables, with the typed reduction sink hiding the
+// tabled tier's local tape.
+parso::grammar! {
+    tabled_calc {
+        tokens words;
+        start expr;
+        tables;
+        terminal '+' = Plus;
+        terminal '-' = Minus;
+        terminal '*' = Star;
+        terminal '(' = Open;
+        terminal ')' = Close;
+        ast;
+        rule expr {
+            expr '+' term = "add",
+            expr '-' term = "sub",
+            term = "term",
+        }
+        rule term {
+            term '*' atom = "mul",
+            atom = "atom",
+        }
+        rule atom {
+            Num = "num",
+            Id = "id",
+            '(' expr ')' = "paren",
+            '-' atom = "neg",
+        }
+    }
+}
+
+// A nesting limit counted while the direct LR walk builds the tree.
+parso::grammar! {
+    bounded {
+        tokens words;
+        start expr;
+        terminal '(' = Open;
+        terminal ')' = Close;
+        ast;
+        nesting 8;
+        rule expr {
+            '(' expr ')' = "paren",
+            Id = "id",
         }
     }
 }
@@ -193,7 +241,7 @@ macro_rules! tree_of {
         match (tree, tape) {
             (Ok(tree), Ok(())) => {
                 // However it was built, in one pass where one token
-                // decides or by the tape, it is the tape's fold.
+                // decides or by the typed reduction sink, it is the tape's fold.
                 assert_eq!(tree, $g::ast::fold(text, &scan.spans, &reductions), "{text}");
                 let mut leaves = Vec::new();
                 $g::ast::leaves(&tree, &mut |l| leaves.push(l));
@@ -206,6 +254,23 @@ macro_rules! tree_of {
             }
             (tree, tape) => panic!("{text}: typed {:?}, tape {:?}", tree.is_ok(), tape.is_ok()),
         }
+    }};
+}
+
+/// The reusable reduction sink sees exactly the entries `parse_kinds`
+/// appends, including those a shift lands on and those before an error.
+macro_rules! sink_matches {
+    ($g:ident, $text:expr) => {{
+        let text: &str = $text;
+        let scan = words::structural(text).expect("lexes");
+        let mut tape = Vec::new();
+        let expected = $g::parse_kinds(&scan.kinds, &mut tape);
+        let mut reduced = Vec::new();
+        let got = $g::__parso_reduce_kinds(&scan.kinds, &mut |rule, end| {
+            reduced.push(Reduction { rule, end });
+        });
+        assert_eq!(got, expected, "{text}");
+        assert_eq!(reduced, tape, "{text}");
     }};
 }
 
@@ -335,6 +400,49 @@ proptest! {
     }
 }
 
+#[test]
+fn the_reduction_sink_matches_the_tape_on_success_and_error() {
+    for text in ["1 + 2 * (x - 3)", "", "1 + * 2", "((7))"] {
+        sink_matches!(calc, text);
+    }
+    for text in ["[1, (a: 2!)]", "[ ]", "[ 1 , ]", "( )"] {
+        sink_matches!(data, text);
+    }
+    for text in ["x + ; [ [ ] ]", "", "] ;", "* ;"] {
+        sink_matches!(zoo, text);
+        sink_matches!(park, text);
+    }
+    for text in ["1 + 2 * (x - 3)", "", "1 + * 2", "((7))"] {
+        sink_matches!(tabled_calc, text);
+        let scan = words::structural(text).expect("lexes");
+        assert_eq!(
+            tabled_calc::ast::parse_tokens(text, &scan.spans, &scan.kinds),
+            tabled_calc::ast::parse_tokens_by_tape(text, &scan.spans, &scan.kinds),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn nesting_limits_and_syntax_errors_match_the_tape_fold() {
+    for depth in 0..=12 {
+        let text = format!("{}x{}", "(".repeat(depth), ")".repeat(depth));
+        let scan = words::structural(&text).expect("lexes");
+        let direct = bounded::ast::parse_tokens(&text, &scan.spans, &scan.kinds);
+        let taped = bounded::ast::parse_tokens_by_tape(&text, &scan.spans, &scan.kinds);
+        assert_eq!(direct, taped, "depth {depth}");
+        assert_eq!(direct.is_ok(), depth < 8, "depth {depth}");
+    }
+    // The LR error wins while the tape still parses, before the fold can
+    // find the limit; the direct sink has the same priority.
+    let text = format!("{}*", "(".repeat(20));
+    let scan = words::structural(&text).expect("lexes");
+    let direct = bounded::ast::parse_tokens(&text, &scan.spans, &scan.kinds);
+    let taped = bounded::ast::parse_tokens_by_tape(&text, &scan.spans, &scan.kinds);
+    assert_eq!(direct, taped);
+    assert_eq!(direct.unwrap_err().pos, 20);
+}
+
 /// The types, written out: this compiling is the claim about what each
 /// symbol becomes and where the boxes are.
 #[test]
@@ -402,10 +510,9 @@ fn building_does_not_recurse() {
 }
 
 /// Which grammar builds how. `data` and `park` are decided by one token
-/// throughout and build in one pass, which is why they have the two-pass
-/// parse beside it to be held to; `calc` is left-recursive and `zoo` has
-/// `x+`, they have only the tape, and a `calc::ast::parse_tokens_by_tape`
-/// would not compile.
+/// throughout and build in one pass; `calc` and `zoo` build during LR
+/// reductions. Every grammar has the two-pass parse beside it to be held
+/// to, including the tabled tier through its local tape.
 #[test]
 fn one_pass_where_one_token_decides() {
     for text in ["[ 1 ! , ( a : [ ] , b : x ) ]", "[ 1 , ]", "( )", "", "[ ] ]", "x y"] {

@@ -169,7 +169,7 @@ fn said(items: &[Item], out: &mut Vec<String>) {
     for item in items {
         match item {
             Item::Ref(name, _) | Item::Tier(name) => out.push(name.clone()),
-            Item::Char(..) | Item::Text(..) => {}
+            Item::Char(..) | Item::Text(..) | Item::Action(..) => {}
             Item::Opt(inner) | Item::Rep { items: inner, .. } => said(inner, out),
             Item::Group(choices) => choices.iter().for_each(|choice| said(&choice.items, out)),
             Item::Named(_, inner) => said(std::slice::from_ref(&**inner), out),
@@ -303,6 +303,7 @@ impl<'a> Walk<'a> {
             // for it, a superset of the tier's and what is tighter.
             Item::Tier(name) => self.named(name.split('$').next().unwrap_or(name)).unwrap_or_else(|| Re::Empty),
             Item::Text(text, _) => Re::string(text.chars()),
+            Item::Action(..) => Re::Empty,
             Item::Opt(inner) => self.items(inner).opt(),
             Item::Rep { items: inner, plus } => match *plus {
                 true => self.items(inner).plus(),

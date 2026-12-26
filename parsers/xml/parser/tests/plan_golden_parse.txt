@@ -38,14 +38,24 @@ parse plan: start document, predictive
     '<' -> root
   child: predictive
     '(' -> child
+  tag_act1: predictive
+    "Name" -> _action
   tag: predictive
     "Name" -> tag
+  close_act2: predictive
+    '>' -> _action
+  close_act3: predictive
+    '>' -> _action
   close: predictive
     '>' -> pair
     '?' -> empty
+  close_act4: predictive
+    '?' -> _action
   attrs: predictive
     '>' '?' -> nil
     "Name" -> cons
+  attr_act5: predictive
+    "Name" -> _action
   attr: predictive
     "Name" -> attr
   value: predictive
@@ -56,6 +66,10 @@ parse plan: start document, predictive
     "Text" -> text
     "Entity" -> entity
     '(' "Cdata" "Comment" "PI" -> markup
+  content_act6: predictive
+    "Text" -> _action
+  content_act7: predictive
+    "Entity" -> _action
   after: predictive
     '\\' -> nil
     '(' "Cdata" "Comment" "PI" -> markup

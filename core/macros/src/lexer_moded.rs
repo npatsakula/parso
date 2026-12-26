@@ -88,8 +88,10 @@ impl ir_arms::Site for ModeSite<'_> {
 /// The emitted scan of a moded lexer, or nothing if some mode has no code: its whitespace
 /// no set of bytes, its automaton past the cap of states, or a token of no bytes. Each
 /// mode's automaton is printed as code, [`ir_arms`], in a function of its own that runs
-/// until a token changes the mode, so a mode that never changes pays nothing for the
-/// others, and the stack changes only between those functions.
+/// until a token changes the mode, `stop` tokens are scanned (`CHUNKED`), or the input
+/// ends, so a mode that never changes pays nothing for the others, and the stack changes
+/// only between those functions. The same code scans the whole input and a chunk of it,
+/// the bound compiled into the chunked instance of each function alone.
 fn moded_structural_code(
     ir: &parso_core::ir::LexIr,
     leaves: &[Vec<bool>],
@@ -118,20 +120,26 @@ fn moded_structural_code(
         let f = format_ident!("__mode_{}", m);
         fns.push(quote! {
             #[allow(unused_labels, unused_variables, unused_mut, unused_assignments, unreachable_code)]
-            fn #f(
+            fn #f<const CHUNKED: bool>(
                 bytes: &[u8],
                 from: usize,
                 scan: &mut __Scan<'_>,
+                stop: usize,
             ) -> ::core::result::Result<usize, #runtime::lex::LexError> {
                 // The memo through `scan` where it is asked or added to,
                 // which is seldom: not a pointer more held by the loop.
-                let (out, kinds) = (&mut scan.out, &mut scan.kinds);
+                let (out, kinds) = (&mut *scan.out, &mut *scan.kinds);
                 #[allow(non_upper_case_globals, dead_code)]
                 const WS: [bool; 256] = [#(#ws_table),*];
                 #[allow(dead_code)]
                 const LEAVES: [bool; 256] = [#(#leave_table),*];
                 let mut i = from;
                 'outer: while i < bytes.len() {
+                    // The chunk's bound: code in the chunked instance
+                    // alone, so the whole input's scan pays nothing for it.
+                    if CHUNKED && kinds.len() >= stop {
+                        break;
+                    }
                     #ws_skip
                     if i >= bytes.len() {
                         break;
@@ -142,7 +150,7 @@ fn moded_structural_code(
                 ::core::result::Result::Ok(i)
             }
         });
-        calls.push(quote! { #m => #f(bytes, i, &mut scan), });
+        calls.push(quote! { #m => #f::<CHUNKED>(bytes, i, scan, stop), });
     }
     Some(quote! {
         /// One scan's tokens: spans and flat kinds, side by side.
@@ -152,16 +160,161 @@ fn moded_structural_code(
             pub kinds: ::std::vec::Vec<u8>,
         }
 
-        /// What the scan of one input fills, and what it learns of it, lent
-        /// to each mode's scan: one pointer.
+        /// How a call of [`TokenSource::next_chunk`] ended.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[must_use]
+        pub enum Chunk {
+            /// The chunk's bound was reached, and the input goes on.
+            More,
+            /// The input ended, `depth` modes still open: what
+            /// [`structural_open`] reports as its depth, and no error.
+            End(usize),
+        }
+
+        /// The input as a resident stream of tokens, a chunk at a time:
+        /// the cursor, the memo of where walks lead nowhere, the stack of
+        /// modes and a sticky error, all the source's own; the tokens go
+        /// into the caller's [`Structural`], emptied and filled again
+        /// each call. [`next_chunk`] scans up to [`Self::CHUNK`] tokens
+        /// by the same code [`structural`] scans the whole input with.
+        #[derive(Debug)]
+        pub struct TokenSource<'i> {
+            bytes: &'i [u8],
+            pos: usize,
+            failed: #runtime::ir::Failed,
+            stack: #runtime::modes::ModeStack,
+            error: ::core::option::Option<#runtime::modes::ModedLexError>,
+        }
+
+        impl<'i> TokenSource<'i> {
+            /// How many tokens one [`next_chunk`](Self::next_chunk) scans at most.
+            pub const CHUNK: usize = 64;
+
+            /// At the start of `input`, in the top mode.
+            pub fn new(input: &'i str) -> Self {
+                TokenSource {
+                    bytes: input.as_bytes(),
+                    pos: 0,
+                    failed: #runtime::ir::Failed::default(),
+                    stack: #runtime::modes::ModeStack::new(),
+                    error: ::core::option::Option::None,
+                }
+            }
+
+            /// At the start of `input` again, on the same source: the
+            /// memo the last input taught is dropped, being of its bytes
+            /// alone, the stack is back at the base in the top mode, its
+            /// allocation kept, and a sticky error is forgotten.
+            pub fn reset(&mut self, input: &'i str) {
+                self.bytes = input.as_bytes();
+                self.pos = 0;
+                self.failed = #runtime::ir::Failed::default();
+                // Popped to the base, which a goto may have moved: back
+                // to the top mode there, the stack's own buffer kept.
+                while self.stack.depth() > 0 {
+                    let _ = self.stack.apply(#runtime::modes::Transition::Pop);
+                }
+                let _ = self.stack.apply(#runtime::modes::Transition::Goto(0));
+                self.error = ::core::option::Option::None;
+            }
+
+            /// Up to [`Self::CHUNK`] tokens into `out`, emptied first;
+            /// its capacity is kept, so a buffer filled once is not
+            /// allocated in again. [`Chunk::More`] where the input goes
+            /// on, [`Chunk::End`] where it ended, with how many modes it
+            /// ends inside. An error is sticky: a scan that fails after
+            /// the chunk has tokens gives them with `More`, the error on
+            /// the next call; one that fails before any gives the error
+            /// now; and every call after gives the same error and no
+            /// tokens.
+            pub fn next_chunk(
+                &mut self,
+                out: &mut Structural,
+            ) -> ::core::result::Result<Chunk, #runtime::modes::ModedLexError> {
+                self.next_chunk_with_limit(out, Self::CHUNK)
+            }
+
+            /// [`next_chunk`](Self::next_chunk) with a bound of the
+            /// caller's, one token at least: what the tests cut an input
+            /// at every size with.
+            #[doc(hidden)]
+            pub fn next_chunk_with_limit(
+                &mut self,
+                out: &mut Structural,
+                limit: usize,
+            ) -> ::core::result::Result<Chunk, #runtime::modes::ModedLexError> {
+                ::core::assert!(limit > 0, "a chunk scans at least one token");
+                out.spans.clear();
+                out.kinds.clear();
+                if let ::core::option::Option::Some(e) = &self.error {
+                    return ::core::result::Result::Err(e.clone());
+                }
+                let mut scan = __Scan { out: &mut out.spans, kinds: &mut out.kinds, failed: &mut self.failed };
+                match scan_chunk::<true>(self.bytes, self.pos, &mut scan, &mut self.stack, limit) {
+                    ::core::result::Result::Ok(pos) => self.pos = pos,
+                    ::core::result::Result::Err(e) => {
+                        self.error = ::core::option::Option::Some(e.clone());
+                        return match out.kinds.is_empty() {
+                            true => ::core::result::Result::Err(e),
+                            false => ::core::result::Result::Ok(Chunk::More),
+                        };
+                    }
+                }
+                ::core::result::Result::Ok(match self.pos < self.bytes.len() {
+                    true => Chunk::More,
+                    false => Chunk::End(self.stack.depth()),
+                })
+            }
+        }
+
+        /// What one scan fills and what it learns of it, lent to each
+        /// mode's scan: the caller's buffers and the source's memo.
         #[doc(hidden)]
-        pub struct __Scan<'f> {
-            out: ::std::vec::Vec<(u32, u32)>,
-            kinds: ::std::vec::Vec<u8>,
-            failed: &'f mut #runtime::ir::Failed,
+        pub struct __Scan<'a> {
+            out: &'a mut ::std::vec::Vec<(u32, u32)>,
+            kinds: &'a mut ::std::vec::Vec<u8>,
+            failed: &'a mut #runtime::ir::Failed,
         }
 
         #(#fns)*
+
+        /// The scan loop, of the whole input and of a chunk: each mode's
+        /// function runs from `i` until a token changes the mode, the
+        /// kinds reach `stop` (`CHUNKED`), or the input ends, and the
+        /// transition of the token that ended it is applied before the
+        /// next function is called — whichever made it return, that
+        /// token is the last it pushed, and one that stays is no change
+        /// to apply. Where the scan stands is returned; an error says
+        /// nothing of it.
+        #[inline(never)]
+        fn scan_chunk<const CHUNKED: bool>(
+            bytes: &[u8],
+            from: usize,
+            scan: &mut __Scan<'_>,
+            stack: &mut #runtime::modes::ModeStack,
+            stop: usize,
+        ) -> ::core::result::Result<usize, #runtime::modes::ModedLexError> {
+            const THEN: [#runtime::modes::Transition; #transition_count] = [#(#transitions),*];
+            let mut i = from;
+            while i < bytes.len() {
+                let mark = scan.kinds.len();
+                i = match stack.current() {
+                    #(#calls)*
+                    _ => ::core::unreachable!("the stack holds modes the macro numbered"),
+                }
+                .map_err(#runtime::modes::ModedLexError::Stuck)?;
+                if scan.kinds.len() > mark {
+                    let start = scan.out[scan.out.len() - 1].0 as usize;
+                    stack
+                        .apply(THEN[scan.kinds[scan.kinds.len() - 1] as usize])
+                        .map_err(|_| #runtime::modes::ModedLexError::PopAtBase { offset: start })?;
+                }
+                if CHUNKED && scan.kinds.len() >= stop {
+                    break;
+                }
+            }
+            ::core::result::Result::Ok(i)
+        }
 
         /// Scans the whole input, the tokens and verdict of [`IR`]'s `spans`, as
         /// emitted code with each mode's own arms.
@@ -191,30 +344,15 @@ fn moded_structural_code(
             input: &str,
             failed: &mut #runtime::ir::Failed,
         ) -> ::core::result::Result<(Structural, usize), #runtime::modes::ModedLexError> {
-            const THEN: [#runtime::modes::Transition; #transition_count] = [#(#transitions),*];
             let bytes = input.as_bytes();
-            let mut scan = __Scan {
-                out: ::std::vec::Vec::with_capacity(bytes.len() / 3 + 1),
-                kinds: ::std::vec::Vec::with_capacity(bytes.len()),
-                failed,
-            };
+            let (mut spans, mut kinds) = (
+                ::std::vec::Vec::with_capacity(bytes.len() / 3 + 1),
+                ::std::vec::Vec::with_capacity(bytes.len()),
+            );
+            let mut scan = __Scan { out: &mut spans, kinds: &mut kinds, failed };
             let mut stack = #runtime::modes::ModeStack::new();
-            let mut i = 0usize;
-            while i < bytes.len() {
-                let mark = scan.kinds.len();
-                i = match stack.current() {
-                    #(#calls)*
-                    _ => ::core::unreachable!("the stack holds modes the macro numbered"),
-                }
-                .map_err(#runtime::modes::ModedLexError::Stuck)?;
-                if scan.kinds.len() > mark {
-                    let start = scan.out[scan.out.len() - 1].0 as usize;
-                    stack
-                        .apply(THEN[scan.kinds[scan.kinds.len() - 1] as usize])
-                        .map_err(|_| #runtime::modes::ModedLexError::PopAtBase { offset: start })?;
-                }
-            }
-            ::core::result::Result::Ok((Structural { spans: scan.out, kinds: scan.kinds }, stack.depth()))
+            scan_chunk::<false>(bytes, 0, &mut scan, &mut stack, usize::MAX)?;
+            ::core::result::Result::Ok((Structural { spans, kinds }, stack.depth()))
         }
     })
 }

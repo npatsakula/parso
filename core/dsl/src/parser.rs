@@ -304,6 +304,7 @@ impl Included<'_> {
                 }
                 Item::Sep { item, sep, plus, trailing } => Item::Sep { item: self.items(item), sep: self.items(sep), plus: *plus, trailing: *trailing },
                 Item::Char(c, at) => Item::Char(*c, self.place(*at)),
+                Item::Action(action) => Item::Action(Named { name: action.name.clone(), pos: self.place(action.pos) }),
                 Item::Tier(_) => item.clone(),
             })
             .collect()
@@ -327,7 +328,7 @@ fn said<'a>(items: &'a [Item], names: &mut Vec<&'a str>, texts: &mut Vec<&'a str
                 said(item, names, texts);
                 said(sep, names, texts);
             }
-            Item::Char(..) | Item::Tier(_) => {}
+            Item::Char(..) | Item::Tier(_) | Item::Action(..) => {}
         }
     }
 }
@@ -476,6 +477,8 @@ impl Parser {
             tables: false,
             ast: None,
             ast_spans: false,
+            semantics: None,
+            output: None,
             steps: None,
             reader: None,
             lang: None,
@@ -622,7 +625,7 @@ impl<'a> Rewrite<'a> {
                     let item = self.items(item);
                     Item::Sep { item, sep: self.items(sep), plus: *plus, trailing: *trailing }
                 }
-                Item::Text(..) | Item::Char(..) | Item::Tier(_) => item.clone(),
+                Item::Text(..) | Item::Char(..) | Item::Tier(_) | Item::Action(..) => item.clone(),
             });
         }
         out

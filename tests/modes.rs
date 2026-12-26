@@ -414,6 +414,262 @@ fn the_emitted_scan_matches_the_byte_engine() {
     }
 }
 
+// ---- the chunked source: `structural_open`'s tokens, depth and errors, a
+// bound of tokens at a time into the caller's buffer ----
+
+/// The chunk sizes the sources are cut at: around the default's 64 and
+/// past it.
+const CHUNK_SIZES: [usize; 13] = [1, 2, 3, 7, 31, 32, 63, 64, 65, 127, 128, 200, 1000];
+
+/// `$lexer` on `$doc`, read in chunks of `$size` tokens into one buffer
+/// and collected to the end: the tokens of every chunk and the depth the
+/// last one ended at — or the error a chunk gave, as `structural_open`
+/// gives it with the tokens it had scanned dropped.
+macro_rules! chunked {
+    ($lexer:ident, $doc:expr, $size:expr) => {{
+        let mut src = $lexer::TokenSource::new($doc);
+        let mut out = $lexer::Structural { spans: vec![], kinds: vec![] };
+        let (mut spans, mut kinds) = (vec![], vec![]);
+        loop {
+            match src.next_chunk_with_limit(&mut out, $size) {
+                Ok($lexer::Chunk::More) => {
+                    assert!(!out.spans.is_empty() && out.spans.len() <= $size, "a chunk before the end has one token at least and {} at most", $size);
+                    spans.extend_from_slice(&out.spans);
+                    kinds.extend_from_slice(&out.kinds);
+                }
+                Ok($lexer::Chunk::End(depth)) => {
+                    assert!(out.spans.len() <= $size);
+                    spans.extend_from_slice(&out.spans);
+                    kinds.extend_from_slice(&out.kinds);
+                    break Ok((spans, kinds, depth));
+                }
+                Err(e) => break Err(e),
+            }
+        }
+    }};
+}
+
+/// `$lexer` on `$doc` in chunks of every size in `$sizes` is
+/// `structural_open` on it, tokens, depth and error.
+macro_rules! chunks_agree {
+    ($lexer:ident, $doc:expr, $sizes:expr) => {{
+        let doc: &str = $doc;
+        let whole = $lexer::structural_open(doc).map(|(s, depth)| (s.spans, s.kinds, depth));
+        for size in $sizes {
+            assert_eq!(chunked!($lexer, doc, size), whole, "{} on {doc:?} in chunks of {size}", stringify!($lexer));
+        }
+    }};
+}
+
+/// Every shape a stack of modes exists for — nested comments, a raw text
+/// with interpolations that push the top mode and pop back into it, a
+/// quote with substitutions, an element whose modes goto each other —
+/// at every chunk size: the tokens and open depth of `structural_open`,
+/// or its error, a stuck byte, a pop at the base, a token that ends
+/// inside a mode being the end at that depth. And every size to one past
+/// a document's token count, so every place a chunk's bound can fall on
+/// does: on a token that changes the mode as much as anywhere else.
+#[test]
+fn moded_chunks_agree_with_structural_open_at_every_size() {
+    for doc in ["a /* b /* c */ d */ e", "/* open /* more */", "*/", "a", "", " ", "/", "a /* b *", "ü", "a */", "/* a /* b", "/*a*/", "*", "/* / */"] {
+        chunks_agree!(comments, doc, CHUNK_SIZES);
+    }
+    for doc in ["`a ${ { x } } b${`in ${y}`}$c`", "`", "`${", "}", "`a$", "{ { }", "x }", "$", "`a`", "", "a `b` c", "`a ${}`"] {
+        chunks_agree!(tpl, doc, CHUNK_SIZES);
+    }
+    for doc in [r#""a $(echo "b c" (d)) e""#, "\"", "\"a", "\"$(x", ")", "", "\"a\" b", "\"$(a)"] {
+        chunks_agree!(sh, doc, CHUNK_SIZES);
+    }
+    for doc in ["<a> x 'y' > <b/>z<c>w</c>\n</a> !note <d/>", "<a", "<a>", "</a>", ">", "<a>é</a>", "<a/></", "<a></a> <", "<a>t</a>", "", " "] {
+        chunks_agree!(markup, doc, CHUNK_SIZES);
+    }
+    for size in 1..=13 {
+        chunks_agree!(comments, "a /* b */ c", [size]);
+        chunks_agree!(tpl, "`a ${x} b`", [size]);
+        chunks_agree!(sh, "\"a$(b)c\"", [size]);
+    }
+    for size in 1..=10 {
+        chunks_agree!(markup, "<a>t</a>", [size]);
+    }
+}
+
+/// A pop at the base and a stuck byte: the error after the chunk's tokens
+/// gives them first with `More`, the error on the next call, the same one
+/// on every call after and no tokens with it; one before any token is the
+/// call's own.
+#[test]
+fn moded_errors_are_sticky_and_follow_their_tokens() {
+    let mut src = tpl::TokenSource::new("x }");
+    let mut out = tpl::Structural { spans: vec![], kinds: vec![] };
+    assert_eq!(src.next_chunk(&mut out), Ok(tpl::Chunk::More));
+    assert_eq!((out.spans.clone(), out.kinds.clone()), (vec![(0, 1), (2, 3)], vec![tpl::K_Ident, tpl::K_RBrace]));
+    let pop = ModedLexError::PopAtBase { offset: 2 };
+    assert_eq!(tpl::structural_open("x }"), Err(pop.clone()));
+    assert_eq!(src.next_chunk(&mut out), Err(pop.clone()));
+    assert!(out.spans.is_empty() && out.kinds.is_empty(), "no tokens with the error");
+    assert_eq!(src.next_chunk(&mut out), Err(pop));
+    assert!(out.spans.is_empty());
+    // One token a chunk: the pop alone is a chunk, its error the next call's.
+    let mut src = tpl::TokenSource::new("x }");
+    assert_eq!(src.next_chunk_with_limit(&mut out, 1), Ok(tpl::Chunk::More));
+    assert_eq!(out.spans.clone(), vec![(0, 1)]);
+    assert_eq!(src.next_chunk_with_limit(&mut out, 1), Ok(tpl::Chunk::More));
+    assert_eq!(out.spans.clone(), vec![(2, 3)]);
+    assert_eq!(src.next_chunk_with_limit(&mut out, 1), Err(ModedLexError::PopAtBase { offset: 2 }));
+    assert!(out.spans.is_empty());
+    // The pop alone: its token is the chunk's, the error the next call's,
+    // as after any token; a stuck byte alone is the call's own.
+    let mut src = tpl::TokenSource::new("}");
+    assert_eq!(src.next_chunk(&mut out), Ok(tpl::Chunk::More));
+    assert_eq!(out.spans.clone(), vec![(0, 1)]);
+    assert_eq!(src.next_chunk(&mut out), Err(ModedLexError::PopAtBase { offset: 0 }));
+    assert!(out.spans.is_empty());
+    let mut src = comments::TokenSource::new("*/");
+    let mut out = comments::Structural { spans: vec![], kinds: vec![] };
+    let stuck = comments::structural_open("*/").unwrap_err();
+    assert!(matches!(stuck, ModedLexError::Stuck(_)));
+    assert_eq!(src.next_chunk(&mut out), Err(stuck.clone()));
+    assert!(out.spans.is_empty());
+    assert_eq!(src.next_chunk(&mut out), Err(stuck));
+    let mut src = comments::TokenSource::new("a */");
+    assert_eq!(src.next_chunk(&mut out), Ok(comments::Chunk::More));
+    assert_eq!(out.spans.clone(), vec![(0, 1)]);
+    let stuck = comments::structural_open("a */").unwrap_err();
+    assert_eq!(src.next_chunk(&mut out), Err(stuck.clone()));
+    assert_eq!(src.next_chunk(&mut out), Err(stuck));
+    // Stuck inside a mode, after its tokens.
+    let mut src = markup::TokenSource::new("<a/></");
+    let mut out = markup::Structural { spans: vec![], kinds: vec![] };
+    assert_eq!(src.next_chunk(&mut out), Ok(markup::Chunk::More));
+    assert_eq!(out.spans.clone(), vec![(0, 1), (1, 2), (2, 4), (4, 5)]);
+    let stuck = markup::structural_open("<a/></").unwrap_err();
+    assert_eq!(src.next_chunk(&mut out), Err(stuck.clone()));
+    assert_eq!(src.next_chunk(&mut out), Err(stuck));
+}
+
+/// `$lexer` on `$doc`, three tokens a chunk: the chunks make the whole
+/// scan's tokens, the last is the end at `$depth` and no error, and the
+/// end comes again at the same depth with no tokens.
+macro_rules! ends_open {
+    ($lexer:ident, $doc:expr, $depth:expr) => {{
+        let mut src = $lexer::TokenSource::new($doc);
+        let mut out = $lexer::Structural { spans: vec![], kinds: vec![] };
+        let (mut spans, mut kinds, mut chunks) = (vec![], vec![], 0);
+        loop {
+            match src.next_chunk_with_limit(&mut out, 3).unwrap() {
+                $lexer::Chunk::More => {
+                    chunks += 1;
+                    spans.extend_from_slice(&out.spans);
+                    kinds.extend_from_slice(&out.kinds);
+                }
+                $lexer::Chunk::End(depth) => {
+                    assert_eq!(depth, $depth, "{} on {:?}", stringify!($lexer), $doc);
+                    spans.extend_from_slice(&out.spans);
+                    kinds.extend_from_slice(&out.kinds);
+                    break;
+                }
+            }
+        }
+        let (whole, open) = $lexer::structural_open($doc).unwrap();
+        assert_eq!(open, $depth);
+        assert_eq!((spans, kinds), (whole.spans, whole.kinds));
+        assert_eq!(src.next_chunk(&mut out), Ok($lexer::Chunk::End($depth)));
+        assert!(out.spans.is_empty() && out.kinds.is_empty());
+        chunks
+    }};
+}
+
+/// An input ending inside modes is the end at that depth, however the
+/// chunks fall: what `structural_open` reports, and `structural`'s error
+/// is the caller's to make of it. The count is the chunks before the end.
+#[test]
+fn an_input_ending_inside_modes_ends_at_that_depth() {
+    assert_eq!(ends_open!(comments, "/* a /* b", 2), 1);
+    assert_eq!(ends_open!(tpl, "`${", 2), 0);
+    assert_eq!(ends_open!(tpl, "`", 1), 0);
+    assert_eq!(ends_open!(sh, "\"a $(b", 2), 1);
+    assert_eq!(ends_open!(markup, "<a>", 1), 0);
+    assert_eq!(ends_open!(markup, "<a>t", 1), 1);
+    assert_eq!(ends_open!(markup, "<a></a>", 0), 1);
+    assert_eq!(ends_open!(comments, "/* a /* b */ c */", 0), 2);
+}
+
+/// `reset` is the start of the next input with nothing of the last left:
+/// the stack back at the top mode after an input that ended inside one,
+/// a sticky error forgotten, the buffer's capacity kept; the default
+/// bound holds on a long document, a full chunk that used the input up
+/// is the end in that call, and deep nesting streams a chunk at a time.
+#[test]
+fn a_moded_source_resets_its_stack_and_error() {
+    // The stack: an input that ended inside a mode, then one of the top mode's.
+    let mut src = markup::TokenSource::new("<a>");
+    let mut out = markup::Structural { spans: vec![], kinds: vec![] };
+    assert_eq!(src.next_chunk(&mut out), Ok(markup::Chunk::End(1)));
+    // In the content mode the whole of this would be one `Text`.
+    src.reset("!x !y");
+    assert_eq!(src.next_chunk(&mut out), Ok(markup::Chunk::End(0)));
+    assert_eq!(out.kinds.clone(), vec![markup::K_Note, markup::K_Note]);
+    assert_eq!(src.next_chunk(&mut out), Ok(markup::Chunk::End(0)));
+    assert!(out.spans.is_empty());
+    let (cap_spans, cap_kinds) = (out.spans.capacity(), out.kinds.capacity());
+    // The default bound, on a long document of the same lexer's.
+    let long = "<a>t</a>".repeat(100);
+    src.reset(&long);
+    let (mut calls, mut total) = (0, 0);
+    loop {
+        match src.next_chunk(&mut out).unwrap() {
+            markup::Chunk::More => {
+                assert_eq!(out.spans.len(), markup::TokenSource::CHUNK);
+                calls += 1;
+            }
+            markup::Chunk::End(depth) => {
+                assert_eq!(depth, 0);
+                break;
+            }
+        }
+        total += out.spans.len();
+    }
+    total += out.spans.len();
+    let whole = markup::structural_open(&long).unwrap().0.spans.len();
+    assert_eq!(total, whole);
+    assert_eq!(calls, whole / markup::TokenSource::CHUNK);
+
+    // The error: a pop at the base, then the same lexer's tokens read right.
+    let mut src = tpl::TokenSource::new("x }");
+    let mut out = tpl::Structural { spans: vec![], kinds: vec![] };
+    assert_eq!(src.next_chunk(&mut out), Ok(tpl::Chunk::More));
+    assert!(src.next_chunk(&mut out).is_err());
+    src.reset("`a`");
+    assert_eq!(src.next_chunk_with_limit(&mut out, 3), Ok(tpl::Chunk::End(0)));
+    assert_eq!(out.kinds.clone(), vec![tpl::K_Tick, tpl::K_Chars, tpl::K_End]);
+    // An empty input, and the capacity kept.
+    src.reset("");
+    assert_eq!(src.next_chunk(&mut out), Ok(tpl::Chunk::End(0)));
+    assert!(out.spans.is_empty() && out.kinds.is_empty());
+    assert!(out.spans.capacity() >= cap_spans && out.kinds.capacity() >= cap_kinds, "the capacity is kept");
+
+    // Deep nesting, seven tokens a chunk, to the base again.
+    let deep = format!("{}{}", "/*".repeat(300), "*/".repeat(300));
+    let mut src = comments::TokenSource::new(&deep);
+    let mut out = comments::Structural { spans: vec![], kinds: vec![] };
+    let (mut total, mut most) = (0, 0);
+    loop {
+        match src.next_chunk_with_limit(&mut out, 7).unwrap() {
+            comments::Chunk::More => {
+                assert!(out.spans.len() <= 7);
+                total += out.spans.len();
+                most += 1;
+            }
+            comments::Chunk::End(depth) => {
+                assert_eq!(depth, 0);
+                total += out.spans.len();
+                break;
+            }
+        }
+    }
+    assert_eq!((total, most), (600, 600 / 7));
+}
+
 // ---- goto ----
 
 #[test]

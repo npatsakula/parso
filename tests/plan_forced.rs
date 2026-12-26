@@ -16,6 +16,36 @@ struct Surfaces {
     lex: fn(&str) -> Out,
     pull: fn(&str) -> Out,
     structural: fn(&str) -> Out,
+    /// The chunked source, its default bound, collected to the end.
+    chunks: fn(&str) -> Out,
+}
+
+/// `$module`'s tokens by `TokenSource`, a chunk at a time into one buffer
+/// reused across them, to the end; an error drops what came before it, as
+/// `structural` does.
+macro_rules! by_chunks {
+    ($module:ident) => {
+        (|t: &str| {
+            let mut src = $module::TokenSource::new(t);
+            let mut out = $module::Structural { spans: vec![], kinds: vec![] };
+            let (mut spans, mut kinds) = (vec![], vec![]);
+            loop {
+                match src.next_chunk(&mut out)? {
+                    $module::Chunk::More => {
+                        assert!(!out.spans.is_empty() && out.spans.len() <= $module::TokenSource::CHUNK);
+                    }
+                    $module::Chunk::End(_) => {
+                        assert!(out.spans.len() <= $module::TokenSource::CHUNK);
+                        spans.extend_from_slice(&out.spans);
+                        kinds.extend_from_slice(&out.kinds);
+                        return Ok((spans, kinds));
+                    }
+                }
+                spans.extend_from_slice(&out.spans);
+                kinds.extend_from_slice(&out.kinds);
+            }
+        }) as fn(&str) -> Out
+    };
 }
 
 macro_rules! surfaces {
@@ -34,6 +64,7 @@ macro_rules! surfaces {
                 Ok((spans, kinds))
             },
             structural: |t| $module::structural(t).map(|s| (s.spans, s.kinds)),
+            chunks: by_chunks!($module),
         }
     };
 }
@@ -357,10 +388,11 @@ fn truncations(s: &str) -> impl Iterator<Item = &str> {
 
 /// The first document where a surface of `b` differs from `a`.
 fn first_divergence(a: &Surfaces, b: &Surfaces, docs: &[String]) -> Option<String> {
-    let surfaces: [(&str, fn(&str) -> Out, fn(&str) -> Out); 3] = [
+    let surfaces: [(&str, fn(&str) -> Out, fn(&str) -> Out); 4] = [
         ("lex", a.lex, b.lex),
         ("pull", a.pull, b.pull),
         ("structural", a.structural, b.structural),
+        ("chunks", a.chunks, b.chunks),
     ];
     for doc in docs {
         for t in truncations(doc).step_by(1 + doc.len() / 8) {
@@ -382,6 +414,14 @@ fn first_divergence(a: &Surfaces, b: &Surfaces, docs: &[String]) -> Option<Strin
         }
     }
     None
+}
+
+/// The first document where `a`'s chunked source is not its `structural`
+/// and its `lex`: every forced budget is held to the default's chunked
+/// scan beside, so each is held to the default whole.
+fn first_chunk_divergence(a: &Surfaces, docs: &[String]) -> Option<String> {
+    let chunked = Surfaces { name: "chunks", lex: a.chunks, pull: a.chunks, structural: a.chunks, chunks: a.chunks };
+    first_divergence(a, &chunked, docs)
 }
 
 fn corpus(seed: u64, token: fn(&mut Rng, &mut String), n: usize) -> Vec<String> {
@@ -414,6 +454,9 @@ fn every_forced_budget_matches_the_default_on_rich_tokens() {
     }
     assert!(ok > 40 && err > 40, "the corpus must exercise both paths: {ok} ok, {err} err");
     assert!(long_runs > 25, "long runs must cross word boundaries: {long_runs}");
+    if let Some(d) = first_chunk_divergence(&base, &docs) {
+        panic!("{d}");
+    }
     for v in rich_variants() {
         if let Some(d) = first_divergence(&base, &v, &docs) {
             panic!("{d}");
@@ -427,6 +470,9 @@ fn every_forced_budget_matches_the_default_on_other_ranges() {
     let base = surfaces!(otherdefault);
     let ok = docs.iter().filter(|d| (base.structural)(d).is_ok()).count();
     assert!(ok > 40 && ok < 260, "both paths: {ok} of {}", docs.len());
+    if let Some(d) = first_chunk_divergence(&base, &docs) {
+        panic!("{d}");
+    }
     for v in [surfaces!(other1), surfaces!(other2), surfaces!(other4)] {
         if let Some(d) = first_divergence(&base, &v, &docs) {
             panic!("{d}");
@@ -440,6 +486,9 @@ fn every_forced_budget_matches_the_default_on_words() {
     let base = surfaces!(wordsdefault);
     let ok = docs.iter().filter(|d| (base.structural)(d).is_ok()).count();
     assert!(ok > 40 && ok < 260, "both paths: {ok} of {}", docs.len());
+    if let Some(d) = first_chunk_divergence(&base, &docs) {
+        panic!("{d}");
+    }
     for v in [surfaces!(words1), surfaces!(words2), surfaces!(words3)] {
         if let Some(d) = first_divergence(&base, &v, &docs) {
             panic!("{d}");
@@ -453,6 +502,9 @@ fn every_forced_budget_matches_the_default_on_markup() {
     let base = surfaces!(markupdefault);
     let ok = docs.iter().filter(|d| (base.structural)(d).is_ok()).count();
     assert!(ok > 40 && ok < 260, "both paths: {ok} of {}", docs.len());
+    if let Some(d) = first_chunk_divergence(&base, &docs) {
+        panic!("{d}");
+    }
     for v in [surfaces!(markup1), surfaces!(markup3), surfaces!(markup6), surfaces!(markup10), surfaces!(markup16)] {
         if let Some(d) = first_divergence(&base, &v, &docs) {
             panic!("{d}");
@@ -495,6 +547,9 @@ fn every_forced_budget_matches_the_default_on_knots() {
     assert!(ok > 100 && ok < 3900, "both paths: {ok} of {}", docs.len());
     let long = docs.iter().filter_map(|d| (base.structural)(d).ok()).flat_map(|(spans, _)| spans).filter(|(s, e)| e - s >= 6).count();
     assert!(long > 20, "tokens that go round the knot: {long}");
+    if let Some(d) = first_chunk_divergence(&base, &docs) {
+        panic!("{d}");
+    }
     for v in [surfaces!(knot1), surfaces!(knot2), surfaces!(knot4)] {
         if let Some(d) = first_divergence(&base, &v, &docs) {
             panic!("{d}");
@@ -504,6 +559,9 @@ fn every_forced_budget_matches_the_default_on_knots() {
     let base = surfaces!(againdefault);
     let ok = docs.iter().filter(|d| (base.structural)(d).is_ok()).count();
     assert!(ok > 100 && ok < 1900, "both paths: {ok} of {}", docs.len());
+    if let Some(d) = first_chunk_divergence(&base, &docs) {
+        panic!("{d}");
+    }
     if let Some(d) = first_divergence(&base, &surfaces!(again1), &docs) {
         panic!("{d}");
     }
@@ -533,9 +591,28 @@ fn every_forced_budget_matches_the_default_on_modes() {
         6000,
     );
     let base = open!(modeddefault);
+    let chunked: fn(&str) -> Open = |t| {
+        let mut src = modeddefault::TokenSource::new(t);
+        let mut out = modeddefault::Structural { spans: vec![], kinds: vec![] };
+        let (mut spans, mut kinds) = (vec![], vec![]);
+        loop {
+            match src.next_chunk(&mut out).map_err(|e| format!("{e:?}")) {
+                Ok(modeddefault::Chunk::More) => {
+                    spans.extend_from_slice(&out.spans);
+                    kinds.extend_from_slice(&out.kinds);
+                }
+                Ok(modeddefault::Chunk::End(depth)) => {
+                    spans.extend_from_slice(&out.spans);
+                    kinds.extend_from_slice(&out.kinds);
+                    return Ok((spans, kinds, depth));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
     let (ok, deep) = (docs.iter().filter(|d| base(d).is_ok()).count(), docs.iter().filter(|d| matches!(base(d), Ok((_, _, depth)) if depth > 0)).count());
     assert!(ok > 300 && ok < 5700 && deep > 100, "both paths, and inputs that end inside a mode: {ok} and {deep} of {}", docs.len());
-    for (name, other) in [("the IR", by_ir), ("1", open!(moded1)), ("2", open!(moded2)), ("4", open!(moded4))] {
+    for (name, other) in [("the IR", by_ir), ("chunks", chunked), ("1", open!(moded1)), ("2", open!(moded2)), ("4", open!(moded4))] {
         for doc in &docs {
             for t in truncations(doc) {
                 assert_eq!(base(t), other(t), "{name} on {t:?}");

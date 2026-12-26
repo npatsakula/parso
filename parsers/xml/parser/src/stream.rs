@@ -396,7 +396,7 @@ impl StreamEvents {
         last: bool,
     ) -> PResult<EventStep<'b>> {
         let (name_tok, (_, after_name)) =
-            accept!(self, st::begin_tag().only(), self.fetch(window, base, last)?, window, base);
+            accept!(self, st::begin_tag().only().enter().only(), self.fetch(window, base, last)?, window, base);
         let name = wstr(window, base, name_tok.start, name_tok.end)?;
         let mut attrs: Vec<Attr<'b>> = Vec::new();
         let mut before = after_name.enter();
@@ -404,7 +404,7 @@ impl StreamEvents {
             let t = self.fetch(window, base, last)?;
             match before.choose(kind(t)) {
                 Ok(st::Choice_attrs::cons(attr)) => {
-                    let (t, (_, eq)) = accept!(self, attr.enter().only(), t, window, base);
+                    let (t, (_, eq)) = accept!(self, attr.enter().only().enter().only(), t, window, base);
                     let aname = wstr(window, base, t.start, t.end)?;
                     if checks::among_first(&attrs, aname) {
                         return Err(Halt::Err(Error::at(t.start as usize, checks::duplicate(aname))));
@@ -422,9 +422,9 @@ impl StreamEvents {
                     before = rest.enter();
                 }
                 Ok(st::Choice_attrs::nil(close)) => match close.enter().choose(kind(t)) {
-                    Ok(st::Choice_close::pair(gt)) => break Some(accept!(self, gt, t, window, base).1),
+                    Ok(st::Choice_close::pair(gt)) => break Some(accept!(self, gt.enter().only().enter().only(), t, window, base).1),
                     Ok(st::Choice_close::empty(slash)) => {
-                        let _whole: st::Root = accept!(self, slash, t, window, base).1;
+                        let _whole: st::Root = accept!(self, slash.enter().only(), t, window, base).1;
                         break None;
                     }
                     Err(refused) => return Err(self.refused(refused.words, t, window, base)),

@@ -48,7 +48,10 @@ use crate::stub;
 
 /// The module both halves go in, with the tree and `parse` at its top.
 /// `export` is the description's, where one was read: the macro beside
-/// the module's other names.
+/// the module's other names. `semantics` is the parser's `semantics;`:
+/// its module, in the grammar's, is re-exported here as it is in a
+/// `grammar!`'s.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wrap(
     vis: &TokenStream2,
     name: &Ident,
@@ -56,6 +59,7 @@ pub(crate) fn wrap(
     grammar: TokenStream2,
     whole: bool,
     reader: bool,
+    semantics: bool,
     dsl: Option<&str>,
     export: Option<TokenStream2>,
 ) -> TokenStream2 {
@@ -67,11 +71,17 @@ pub(crate) fn wrap(
             #[allow(unused_imports)]
             pub use self::grammar::Reader;
         });
+        let semantics = semantics.then(|| quote_spanned! { name.span() =>
+            #[doc(inline)]
+            #[allow(unused_imports)]
+            pub use self::grammar::semantics;
+        });
         quote_spanned! { name.span() =>
             #[doc(inline)]
             #[allow(unused_imports)]
             pub use self::grammar::ast::*;
             #reader
+            #semantics
         }
     } else {
         TokenStream2::new()
@@ -222,7 +232,7 @@ pub(crate) fn expand_parser(input: TokenStream2, fetches: &include::State) -> Re
             if let Some((vis, name, body)) = head {
                 let lexer = stub::lexer(quote! { pub Token { #body } }, resolve_runtime().ok());
                 let grammar = stub::grammar(quote! { grammar { #body } });
-                refused.stayed = wrap(&vis, &name, lexer, grammar, false, false, None, None);
+                refused.stayed = wrap(&vis, &name, lexer, grammar, false, false, false, None, None);
                 refused.out.extend(refused.stayed.clone());
             }
             return Err(refused);
@@ -251,6 +261,9 @@ pub(crate) fn expand_parser(input: TokenStream2, fetches: &include::State) -> Re
     };
 
     // The grammar: what `split` made of it, said again for the emission.
+    // Its `semantics;` is the parser's own: the module is re-exported at
+    // the parser's root, as a `grammar!`'s is reached through its own.
+    let semantics = split.semantics.is_some();
     let here = Span::call_site();
     let mut grammar = GrammarInput::of(split, spans.clone());
     grammar.ast = Some(here);
@@ -318,7 +331,7 @@ pub(crate) fn expand_parser(input: TokenStream2, fetches: &include::State) -> Re
                             let names: Vec<Ident> = known.iter().map(|name| Ident::new(name, here)).collect();
                             let token_names = || stub::lexer_module(&quote! { pub }, &token_enum, &names, resolve_runtime().ok());
                             let grammar_names = || stub::grammar_module(&Ident::new("grammar", here), &nodes, &prods);
-                            refused.stayed = wrap(&vis, &name, token_names(), grammar_names(), false, false, None, export.clone());
+                            refused.stayed = wrap(&vis, &name, token_names(), grammar_names(), false, false, false, None, export.clone());
                             refused.out.extend(refused.stayed.clone());
                             return Err(refused);
                         }
@@ -330,7 +343,7 @@ pub(crate) fn expand_parser(input: TokenStream2, fetches: &include::State) -> Re
                 _ => TokenStream2::new(),
             };
             let grammar = grammar.module;
-            Ok(wrap(&vis, &name, lexer.module, quote! { #grammar #handle #lang }, true, reader, Some(&dsl), export))
+            Ok(wrap(&vis, &name, lexer.module, quote! { #grammar #handle #lang }, true, reader, semantics, Some(&dsl), export))
         }
         (lexer, grammar) => {
             // A half refused keeps its names, and the other, whole, would
@@ -356,10 +369,10 @@ pub(crate) fn expand_parser(input: TokenStream2, fetches: &include::State) -> Re
                     half
                 }
             };
-            let out = wrap(&vis, &name, lexer_half, grammar_half, false, false, None, export.clone());
+            let out = wrap(&vis, &name, lexer_half, grammar_half, false, false, false, None, export.clone());
             let stayed = match &lexer {
-                Ok(out) => wrap(&vis, &name, out.module.clone(), grammar_names(), false, false, None, export.clone()),
-                Err(_) => wrap(&vis, &name, token_names(), grammar_names(), false, false, None, export),
+                Ok(out) => wrap(&vis, &name, out.module.clone(), grammar_names(), false, false, false, None, export.clone()),
+                Err(_) => wrap(&vis, &name, token_names(), grammar_names(), false, false, false, None, export),
             };
             Err(Refused { out, stayed })
         }

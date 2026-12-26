@@ -301,6 +301,10 @@ fn items(items: &[Item], out: &mut String) {
             Item::Ref(name, _) => out.push_str(name),
             // No rule can say a tier but by its name, which a model has.
             Item::Tier(nt) => out.push_str(nt),
+            Item::Action(action) => {
+                out.push('@');
+                out.push_str(&action.name);
+            }
             Item::Opt(inner) => {
                 out.push('[');
                 self::items(inner, out);
@@ -398,11 +402,28 @@ fn grammar_statements(grammar: &Grammar, whole: bool, out: &mut String) {
     }
     names("choose", &grammar.chooses, out);
     let ast = if grammar.ast_spans { "ast spans" } else { "ast" };
-    let flags = [("tables", grammar.tables, true), ("steps", grammar.steps.is_some(), true), (ast, grammar.ast.is_some(), whole), ("reader", grammar.reader.is_some(), whole), ("lang", grammar.lang.is_some(), true)];
+    let flags = [
+        ("tables", grammar.tables, true),
+        ("steps", grammar.steps.is_some(), true),
+        (ast, grammar.ast.is_some(), whole),
+        ("semantics", grammar.semantics.is_some(), true),
+        ("reader", grammar.reader.is_some(), whole),
+        ("lang", grammar.lang.is_some(), true),
+    ];
     for (word, set, said) in flags {
         if set && said {
             writeln!(out, "{INDENT}{word};").unwrap();
         }
+    }
+    if let Some((_, names)) = &grammar.output {
+        write!(out, "{INDENT}output ").unwrap();
+        for (i, named) in names.iter().enumerate() {
+            if i > 0 {
+                out.write_str(", ").unwrap();
+            }
+            out.write_str(&named.name).unwrap();
+        }
+        writeln!(out, ";").unwrap();
     }
     for rule in &grammar.rules {
         writeln!(out, "{INDENT}rule {} {{", rule.name).unwrap();

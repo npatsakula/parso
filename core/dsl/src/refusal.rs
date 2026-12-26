@@ -233,6 +233,7 @@ impl Said<'_> {
             Item::Ref(name, _) => name.clone(),
             Item::Text(text, _) => format!("{text:?}"),
             Item::Tier(nt) => self.rule_of(nt).to_string(),
+            Item::Action(action) => format!("@{}", action.name),
             Item::Opt(items) => inner(items, "?"),
             Item::Rep { items, plus } => inner(items, if *plus { "+" } else { "*" }),
             Item::Group(alts) => format!("( {} )", alts.iter().map(|alt| self.items(&alt.items)).collect::<Vec<_>>().join(" | ")),

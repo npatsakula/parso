@@ -136,7 +136,7 @@ impl Tree {
     }
 
     /// The root.
-    pub(crate) fn root(&self) -> Child {
+    pub fn root(&self) -> Child {
         unpack(self.root)
     }
 
@@ -145,20 +145,23 @@ impl Tree {
         self.nodes.len()
     }
 
-    /// The rule that built `node`.
-    pub(crate) fn rule(&self, node: u32) -> RuleId {
-        self.nodes[node as usize].0
+    /// The rule that built `node`, or `None` for an index outside this tree.
+    pub fn rule(&self, node: u32) -> Option<RuleId> {
+        self.nodes.get(node as usize).map(|n| n.0)
     }
 
-    /// The children of `node`, left to right.
-    pub(crate) fn children(&self, node: u32) -> impl ExactSizeIterator<Item = Child> + '_ {
+    /// The children of `node`, left to right, or `None` for an index outside this tree.
+    pub fn children(
+        &self,
+        node: u32,
+    ) -> Option<impl DoubleEndedIterator<Item = Child> + ExactSizeIterator + '_> {
         let i = node as usize;
-        let start = self.nodes[i].1 as usize;
+        let start = self.nodes.get(i)?.1 as usize;
         let end = self
             .nodes
             .get(i + 1)
             .map_or(self.kids.len(), |n| n.1 as usize);
-        self.kids[start..end].iter().map(|&v| unpack(v))
+        Some(self.kids[start..end].iter().map(|&v| unpack(v)))
     }
 
     /// Folds every node into a value, children before parents, with no
@@ -174,7 +177,7 @@ impl Tree {
         let mut args: Vec<T> = Vec::new();
         for id in 0..self.nodes.len() as u32 {
             args.clear();
-            for c in self.children(id) {
+            for c in self.children(id).expect("each post-order id names a node") {
                 args.push(match c {
                     Child::Token(t) => token(t),
                     Child::Node(n) => values[n as usize]
@@ -182,7 +185,10 @@ impl Tree {
                         .expect("each node has one parent"),
                 });
             }
-            let v = node(self.rule(id), &mut args);
+            let v = node(
+                self.rule(id).expect("each post-order id names a node"),
+                &mut args,
+            );
             values.push(Some(v));
         }
         match self.root() {

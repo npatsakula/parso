@@ -124,6 +124,24 @@ fn count_events_xml(xml: &Xml, input: &str) -> usize {
     n
 }
 
+/// The same count through the grammar's semantics, the pull reader the
+/// batch prototype became: one `next_event` a committed event, a step of
+/// the walk stopping after its budget of them.
+fn count_events_pull(input: &str) -> usize {
+    count_events_budgeted(input, parso_xml::__private::COMMIT_BUDGET)
+}
+
+/// [`count_events_pull`] with a step stopping after `budget` commits: the
+/// budgets beside each other, to choose the default from.
+fn count_events_budgeted(input: &str, budget: u32) -> usize {
+    let mut events = parso_xml::__private::semantic_events_budgeted(input, parso_xml::Limits::DEFAULT.depth_u32(), budget);
+    let mut n = 0usize;
+    while events.next_event().unwrap().is_some() {
+        n += 1;
+    }
+    n
+}
+
 fn count_events_quick(input: &str) -> usize {
     use quick_xml::events::Event as Q;
     let mut reader = quick_xml::Reader::from_str(input);
@@ -254,9 +272,35 @@ fn bench_xml(c: &mut Criterion) {
     group.finish();
 }
 
+/// The specialized walk against the semantic pull reader over the real
+/// documents (the plan-lab corpora, where they are checked out): the same
+/// events, counted, MB/s each. The reader is held to the walk by the tests;
+/// whether it is the public walk is a question of what this says.
+fn bench_pull(c: &mut Criterion) {
+    let xml = Xml::new();
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tools/plan-lab/corpora/xml");
+    let mut group = c.benchmark_group("events/pull");
+    for name in ["sample_rss.xml", "rpm_primary.xml", "large.plist", "huge.xml", "gigantic.svg"] {
+        let Ok(text) = std::fs::read_to_string(format!("{dir}/{name}")) else { continue };
+        let walked = count_events_xml(&xml, &text);
+        assert_eq!(count_events_pull(&text), walked, "{name}");
+        group.throughput(Throughput::Bytes(text.len() as u64));
+        group.bench_function(format!("walk/{name}"), |b| b.iter(|| count_events_xml(&xml, black_box(&text))));
+        group.bench_function(format!("pull/{name}"), |b| b.iter(|| count_events_pull(black_box(&text))));
+        // The candidate budgets, where they are asked for by name: the
+        // default is chosen from them, and re-measured the same way.
+        if std::env::var_os("PARSO_BUDGETS").is_some() {
+            for budget in [1u32, 2, 4, 8, 16, 32] {
+                group.bench_function(format!("budget{budget}/{name}"), |b| b.iter(|| count_events_budgeted(black_box(&text), budget)));
+            }
+        }
+    }
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = gperf::config();
-    targets = bench_xml
+    targets = bench_xml, bench_pull
 }
 criterion_main!(benches);

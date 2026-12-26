@@ -10,6 +10,10 @@ use parso_core::lex::Spanned;
 use parso_macros::{grammar, lexer};
 
 mod ast;
+/// The batch prototype over the grammar's semantics, held to the walks by
+/// the tests; not a reader's entry point.
+#[doc(hidden)]
+pub mod events;
 pub use ast::{XmlGrammar, XmlTok};
 
 lexer! {
@@ -73,7 +77,7 @@ lexer! {
 // The element-structure grammar over the modes' tokens. The modes already know a name
 // from text and a top-level `<` from a child's, so the grammar gets them apart. The end
 // tag's name is a token like any other: a CFG can't compare it to the start tag's, so
-// the AST check does that afterwards.
+// the semantic check does that afterwards.
 grammar! {
     xml_grammar {
         tokens xmllex;
@@ -117,6 +121,16 @@ grammar! {
         // The same rules as positions, for what a walk reads inside one event: a
         // tag's name, its attributes and how it closes, and an end tag.
         steps;
+        // The same rules as the semantics `validate` folds: a method per
+        // production, run by the direct LR walk as the production reduces,
+        // over the scanner's raw spans and kinds.
+        semantics;
+        // The methods the event walk stops after, each an event as it is
+        // made: a start, an empty tag, an end tag, a run of text or of a
+        // reference, and a comment, a CDATA section or a processing
+        // instruction at either level. `@opened` and `@dup` are the walk's
+        // own: they find, they emit nothing, and run inside the walk.
+        output start, empty, end, run_text, run_entity, mitem_comment, mitem_pi, markup_comment, markup_cdata, markup_pi;
         label '=' = "'=' after an attribute name";
         label attrs = "'>' or an attribute";
         label value = "a quoted value";
@@ -124,6 +138,18 @@ grammar! {
         // One token decides every production: a DOCTYPE is an optional part of the
         // prolog and not a second shape of the document, and a tag is its name and
         // attributes before it is known to be empty or not.
+        //
+        // The positioned actions are where an event is made, each named for
+        // the one the walks emit there: `@opened` once a tag's name and
+        // attributes are read (its duplicates are found there), `@dup` at
+        // an attribute's name, `@start` and `@empty` once the `>` or the
+        // `/>` says which it is, `@end` once an end tag's `>` is read, and
+        // `@run_text`/`@run_entity` once a run of text is whole. An action
+        // of more than one symbol reduces on the token after its prefix,
+        // so its event is made as the next token is looked at, never after
+        // it: a start tag before its first child, a run before the markup
+        // that ends it. One of a single symbol (`@dup`, `@start`, `@empty`)
+        // the walk reduces as that symbol is shifted, whatever stands after.
         rule document {
             misc prolog element misc = "document",
         }
@@ -175,18 +201,18 @@ grammar! {
             '(' tag = "child",
         }
         rule tag {
-            Name attrs close = "tag",
+            Name attrs @opened close = "tag",
         }
         rule close {
-            '>' content '\\' EndName ')' = "pair",
-            '?'                           = "empty",
+            '>' @start content '\\' EndName ')' @end = "pair",
+            '?' @empty                           = "empty",
         }
         rule attrs {
                      = "nil",
             attr attrs = "cons",
         }
         rule attr {
-            Name '=' value = "attr",
+            Name @dup '=' value = "attr",
         }
         rule value {
             AttrDq = "dq",
@@ -197,10 +223,10 @@ grammar! {
         // end tag, never another run. The pieces are written into the productions
         // and not given a rule of their own, which would be a reduction for each.
         rule content {
-                              = "nil",
-            Text more after   = "text",
-            Entity more after = "entity",
-            markup content    = "markup",
+                                      = "nil",
+            Text more @run_text after     = "text",
+            Entity more @run_entity after = "entity",
+            markup content                = "markup",
         }
         rule after {
                            = "nil",
