@@ -421,9 +421,19 @@ impl<'a> Lines<'a> {
         let bytes = &self.src[start..end.max(start)];
         bytes.strip_suffix(b"\r").unwrap_or(bytes)
     }
-    /// A line as it is drawn: tabs four wide, a byte not UTF-8 `�`.
+    /// A line as it is drawn: tabs four wide, a byte not UTF-8 `�`, and
+    /// a character a terminal would act on `�` one for one, so the
+    /// columns keep.
     fn text(&self, line: usize) -> String {
-        String::from_utf8_lossy(self.bytes(line)).replace('\t', &" ".repeat(TAB))
+        let mut out = String::new();
+        for c in String::from_utf8_lossy(self.bytes(line)).chars() {
+            match c {
+                '\t' => out.extend([' '; TAB]),
+                c if crate::error::hidden(c) => out.push('\u{FFFD}'),
+                c => out.push(c),
+            }
+        }
+        out
     }
     /// The column of byte `offset` of `line`, drawn: the characters
     /// wholly before it, or with `up` those begun before it.
@@ -899,6 +909,33 @@ mod tests {
         })
         .with_span(3..3);
         assert_eq!(open.labels(), [Label::new(0..3, "element `a` opened here")]);
+    }
+
+    #[test]
+    fn control_and_bidi_characters_are_not_drawn_and_keep_the_caret() {
+        let e = |src: &str| {
+            let at = src.find(']').unwrap();
+            let e = Error::syntax(at, Expected::Names(vec!["'}'".into()]), Found::Text("]".into())).with_span(at..at + 1);
+            render(&e, src, "in", &Config::ascii())
+        };
+        let (hostile, plain) = (e("{\"a\x1b[2J\0\u{202E}\u{2066}\": 1]"), e("{\"a-[2J---\": 1]"));
+        assert!(!hostile.contains(['\x1b', '\0', '\u{202E}', '\u{2066}']), "{hostile}");
+        let caret = |s: &str| s.lines().find(|l| l.contains('^')).map(|l| l.find('^'));
+        assert_eq!(caret(&hostile), caret(&plain), "{hostile}\n{plain}");
+        assert_eq!(hostile.replace("\u{FFFD}[2J\u{FFFD}\u{FFFD}\u{FFFD}", "-[2J---"), plain);
+    }
+
+    #[test]
+    fn a_long_name_is_quoted_clipped() {
+        let name = "x".repeat(1 << 20);
+        let said = Error::unknown_among(0, "field", &name, &["a"]).to_string();
+        assert!(said.len() < 400, "{} bytes", said.len());
+        assert!(said.contains(&format!("{}… (1048576 bytes)", "x".repeat(64))), "{said}");
+        let ErrorKind::Unknown { name: kept, .. } = Error::unknown(0, "field", &name).kind().clone() else { unreachable!() };
+        assert_eq!(kept.len(), 1 << 20);
+        assert!(Error::duplicate(0, "key", &name).to_string().len() < 400);
+        let found = Error::syntax(0, Expected::Token, Found::Text(name.clone().into())).to_string();
+        assert!(found.len() < 400 && !Error::syntax(0, Expected::Token, Found::Text("\x1b".into())).to_string().contains('\x1b'));
     }
 
     #[test]

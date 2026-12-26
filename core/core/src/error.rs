@@ -187,8 +187,8 @@ impl fmt::Display for Found {
         match self {
             Found::End => f.write_str("end of input"),
             Found::Byte(b) => write!(f, "`{}`", crate::lex::escape_byte(*b)),
-            Found::Text(text) => write!(f, "`{text}`"),
-            Found::Named(name) => f.write_str(name),
+            Found::Text(text) => write!(f, "`{}`", clip(text)),
+            Found::Named(name) => f.write_str(&clip(name)),
         }
     }
 }
@@ -604,13 +604,14 @@ impl Error {
             ErrorKind::Missing { field } => format!("missing field `{field}`"),
             ErrorKind::Unknown { what, name, nearest, of } => {
                 let of_enum = of.filter(|(e, _)| !e.is_empty()).map(|(e, _)| format!(" of `{e}`")).unwrap_or_default();
+                let name = clip(name);
                 match (nearest, of) {
                     (Some(near), _) => format!("unknown {what} `{name}`{of_enum}, perhaps `{near}`"),
                     (None, Some((_, among @ [_, ..]))) => format!("unknown {what} `{name}`{of_enum}, expected {}", listed(among)),
                     (None, _) => format!("unknown {what} `{name}`{of_enum}"),
                 }
             }
-            ErrorKind::Duplicate { what, name, .. } => format!("{what} `{name}` given twice"),
+            ErrorKind::Duplicate { what, name, .. } => format!("{what} `{}` given twice", clip(name)),
             ErrorKind::Limit { what, limit } => format!("{what} past the limit of {limit}"),
             ErrorKind::Io { message, .. } => message.clone(),
             ErrorKind::Custom { message } => message.clone(),
@@ -636,6 +637,27 @@ impl ErrorKind {
     pub fn unknown_variant(name: &str, of: &'static str, among: &'static [&'static str]) -> ErrorKind {
         ErrorKind::Unknown { what: "variant", name: name.to_string(), nearest: nearest(name, among).map(Cow::Borrowed), of: Some((of, among)) }
     }
+}
+
+/// Text from the input as a message quotes it: a character a terminal
+/// would act on as `\u{FFFD}`, and past 64 characters the first 64, `…`
+/// and the length. The error keeps the text whole.
+fn clip(text: &str) -> Cow<'_, str> {
+    let long = text.chars().nth(64).is_some();
+    if !long && !text.chars().any(hidden) {
+        return Cow::Borrowed(text);
+    }
+    let mut out: String = text.chars().take(64).map(|c| if hidden(c) { '\u{FFFD}' } else { c }).collect();
+    if long {
+        out += &format!("… ({} bytes)", text.len());
+    }
+    Cow::Owned(out)
+}
+
+/// A character a terminal would act on rather than draw: a control
+/// character but tab, or a bidi embedding, override or isolate.
+pub(crate) fn hidden(c: char) -> bool {
+    (c.is_control() && c != '\t') || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Names as a list says them: `` `a`, `b` or `c` ``, the first eight of
