@@ -518,7 +518,7 @@ fn an_object_id_is_bson_s() {
     let before = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
     let (a, b) = (ObjectId::new(), ObjectId::new());
     assert_ne!(a, b);
-    assert_eq!(a.bytes()[..9], b.bytes()[..9], "one second, one process");
+    assert_eq!(a.bytes()[4..9], b.bytes()[4..9], "one process");
     let count = |id: ObjectId| u32::from_be_bytes([0, id.0[9], id.0[10], id.0[11]]);
     assert_eq!(count(b), (count(a) + 1) & 0xFF_FFFF);
     assert!(a.timestamp() >= before && a.timestamp() <= std::time::SystemTime::now());

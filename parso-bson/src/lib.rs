@@ -37,10 +37,12 @@
 //!   a document its elements in their order.
 //! * [`ObjectId`], [`DateTime`], [`Timestamp`], [`Binary`],
 //!   [`Decimal128`], [`Regex`] and [`Uuid`] are the values that are
-//!   BSON's own, as fields of a struct: an id made (`ObjectId::new`) and
-//!   read for its time and hex, a date to and from `SystemTime` and RFC
-//!   3339, a decimal to and from its text as the spec has it, a UUID as
-//!   bytes of subtype 4.
+//!   BSON's own, as fields of a struct: an id made (`ObjectId::new`, laid
+//!   out as the spec has it) and read for its time and hex, a date to and
+//!   from `SystemTime` and RFC 3339, a decimal to and from its text as the
+//!   spec has it, a UUID as bytes of subtype 4. An id or a UUID made here
+//!   is unique and not unguessable: its bits are not from a generator
+//!   made for secrets, so neither is a token, a session id or a key.
 //! * [`doc!`] and [`bson!`] write a [`Value`] as JSON is written.
 //! * [`project`] reads some fields of a document, borrowed from it as
 //!   [`read`] borrows, the rest passed over by their lengths and the walk

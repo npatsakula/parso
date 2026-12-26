@@ -11,16 +11,43 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Sixty-four bits no one can guess ahead from what the standard library
-/// has: its hasher's keys, which it draws from the system once and then
-/// steps, over the time and a count. Not for keys or secrets.
+/// Sixty-four bits for an id that is to differ from every other: the
+/// standard library's hasher, keyed by what it draws from the system
+/// once a thread and steps each time, over a count, the time and the
+/// process's id. Not from a generator made for secrets, and nothing is
+/// promised of them but that they differ: never a key, a token, or
+/// anything else whose safety is that it can't be guessed.
 fn random() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u64(COUNT.fetch_add(1, Ordering::Relaxed));
     h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    h.write_u32(std::process::id());
     h.finish()
+}
+
+/// An id's five bytes of its process, drawn once a process: drawn
+/// again where the process is not the one that drew them, a child
+/// `fork` made, which has its parent's memory and is to have bytes of
+/// its own (the spec's test plan). Kept as the bytes over the low
+/// twenty-four bits of the id of the process that drew them, in one
+/// word, so that it is swapped whole and no lock is held across a fork.
+fn process_bytes() -> [u8; 5] {
+    static PROCESS: AtomicU64 = AtomicU64::new(0);
+    const PID: u64 = (1 << 24) - 1;
+    let pid = u64::from(std::process::id()) & PID;
+    let mut kept = PROCESS.load(Ordering::Acquire);
+    // No process is 0, so neither is a word kept: 0 is none yet.
+    while kept == 0 || kept & PID != pid {
+        let drawn = random() << 24 | pid;
+        kept = match PROCESS.compare_exchange(kept, drawn, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => drawn,
+            // Another thread of this process drew first: its bytes.
+            Err(now) => now,
+        };
+    }
+    (kept >> 24).to_be_bytes()[3..].try_into().expect("five")
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -45,18 +72,26 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
 // ObjectId.
 
 impl ObjectId {
-    /// A new id, as the BSON spec makes one: the seconds since 1970 in
-    /// four bytes, five bytes drawn once for the process, and a count in
-    /// three, from a number drawn once, all high byte first.
+    /// A new id, as the BSON spec makes one (`bson-objectid`): the
+    /// seconds since 1970 in four bytes, high byte first, as an unsigned
+    /// number (to 2106); five bytes drawn once for the process, and drawn
+    /// again in a child `fork` made; and a count in three, high byte
+    /// first, from a number drawn once, one more for each id made in the
+    /// process and back to zero past `0xFFFFFF`.
+    ///
+    /// Unique, not unguessable: its time and count are there to be read
+    /// and the bytes of its process are the same in every id the process
+    /// makes, and none of it is drawn from a generator made for secrets.
+    /// It names a document; it is no token, key or password.
     pub fn new() -> ObjectId {
-        static PROCESS: std::sync::OnceLock<[u8; 5]> = std::sync::OnceLock::new();
         static COUNT: std::sync::OnceLock<AtomicU32> = std::sync::OnceLock::new();
-        let process = PROCESS.get_or_init(|| random().to_be_bytes()[..5].try_into().expect("five"));
+        // The count is kept in 32 bits and its low 24 written: 2^32 is a
+        // multiple of 2^24, so they go round as the spec has them.
         let count = COUNT.get_or_init(|| AtomicU32::new(random() as u32)).fetch_add(1, Ordering::Relaxed);
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as u32;
         let mut id = [0; 12];
         id[..4].copy_from_slice(&secs.to_be_bytes());
-        id[4..9].copy_from_slice(process);
+        id[4..9].copy_from_slice(&process_bytes());
         id[9..].copy_from_slice(&count.to_be_bytes()[1..]);
         ObjectId(id)
     }
@@ -440,8 +475,12 @@ impl FromStr for Decimal128 {
 pub struct Uuid(pub [u8; 16]);
 
 impl Uuid {
-    /// A new one of version 4, its bits drawn as [`ObjectId::new`]'s
-    /// are: unique, and not for a secret.
+    /// A new one of version 4 (RFC 9562 §5.4), its 122 bits drawn as
+    /// [`ObjectId::new`]'s five are: from the standard library's hasher,
+    /// not from a generator made for secrets. Unique, not unguessable:
+    /// it names a record, and is no session id, token or key, for which
+    /// the bits are to come from the system's secure generator (the
+    /// `getrandom` or `uuid` crates).
     pub fn new() -> Uuid {
         let mut b = [0; 16];
         b[..8].copy_from_slice(&random().to_le_bytes());
