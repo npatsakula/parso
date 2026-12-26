@@ -1565,6 +1565,48 @@ fn a_container_default_is_made_only_for_a_missing_field() {
     assert_eq!(DEFAULTS.load(SeqCst), 1);
 }
 
+/// A `None` round-trips beside a `default`: an `Option` field with a
+/// `default` of its own, or under the container's, keeps its `None` —
+/// written as null, not left out — for a `None` left out is an absent
+/// field, and an absent field reads back as the default. Before, the
+/// write left the `None` out and the read filled it in: `None` came
+/// back as `Some(3)` (the probe v03_none).
+#[test]
+fn a_none_round_trips_beside_a_default() {
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    struct V03None {
+        #[parso(default = Some(3))]
+        a: Option<u8>,
+    }
+    for a in [None, Some(5)] {
+        let v = V03None { a };
+        let text = parso_json::write(&v).unwrap();
+        assert_eq!(text, if a.is_some() { r#"{"a":5}"# } else { r#"{"a":null}"# });
+        assert_eq!(read::<V03None>(&text).unwrap(), v, "the write reads back");
+    }
+    // An absent field is still the default, not `None`.
+    assert_eq!(read::<V03None>(r#"{}"#).unwrap(), V03None { a: Some(3) });
+
+    // The container's `default` is the same story one level up: the
+    // field's `None` is kept beside it, and absent fields still take
+    // from the type's `Default`.
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    #[parso(default)]
+    struct Patched {
+        a: Option<u8>,
+    }
+    impl Default for Patched {
+        fn default() -> Self {
+            Patched { a: Some(3) }
+        }
+    }
+    let none = Patched { a: None };
+    let text = parso_json::write(&none).unwrap();
+    assert_eq!(text, r#"{"a":null}"#);
+    assert_eq!(read::<Patched>(&text).unwrap(), none);
+    assert_eq!(read::<Patched>(r#"{}"#).unwrap(), Patched { a: Some(3) });
+}
+
 #[derive(parso_json::ReadJson, Debug, PartialEq)]
 #[parso(untagged)]
 enum IntOrFloat {

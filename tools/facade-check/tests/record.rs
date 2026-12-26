@@ -56,7 +56,11 @@ maps! {
     }
 }
 
-/// The same shapes, written by position: MessagePack's `rmp_serde::to_vec`.
+/// The same shapes with `Point` written by position, as MessagePack's
+/// `rmp_serde::to_vec` writes a struct. `array` on the enum is refused
+/// (an enum has no fields of its own to write in order — the record
+/// derive alone wrote each struct variant's fields as an array under
+/// it, where JSON ignored the key), so a variant's fields are a map's.
 mod compact {
     use super::*;
 
@@ -70,7 +74,6 @@ mod compact {
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[derive(parso::msgpack::ReadMsgpack, parso::msgpack::WriteMsgpack)]
-    #[parso(array)]
     pub enum Shape {
         Empty,
         Dot(Point),
@@ -213,8 +216,9 @@ proptest! {
         prop_assert_eq!(&rmp_serde::from_slice::<Record>(&ours).expect("reads"), &rec);
         // By position, as `rmp-serde` writes by default: refused, a struct
         // read from an array only under `array` (the review's pb-B1;
-        // `a_shape_is_what_each_serde_crate_writes` below holds the other
-        // side, `compact::Shape` reading both its forms).
+        // `a_shape_is_what_each_serde_crate_writes` below holds the
+        // other side, `compact::Shape`'s fields a map's and its
+        // `Point` positional, which `rmp-serde` reads).
         let placed = rmp_serde::to_vec(&rec).expect("writes");
         prop_assert!(parso::msgpack::read::<Record>(&placed).is_err());
 
@@ -259,15 +263,16 @@ proptest! {
         prop_assert_eq!(&read_canonical::<Shape>(&ours).expect("reads"), &shape);
         prop_assert_eq!(&parso::cbor::read::<Shape>(&ours).expect("reads"), &shape);
         prop_assert_eq!(&ciborium_read::<Shape>(&ours).expect("reads"), &shape);
-        // MessagePack under `array` is `rmp-serde`'s default, and reads
-        // its named form too.
+        // MessagePack: each variant's fields are a map's and `Point`,
+        // under `array`, is positional — `rmp-serde` reads it back. Before,
+        // `array` on the enum wrote the struct variant's fields as an
+        // array too, matching `rmp_serde::to_vec` byte for byte, and read
+        // its named form; the key is refused on an enum now, so a
+        // variant's fields are always a map's.
         let Some(shape) = compacted(&shape) else { return Ok(()) };
         let ours = parso::msgpack::write(&shape).expect("writes");
-        prop_assert_eq!(&ours, &rmp_serde::to_vec(&shape).expect("writes"));
         prop_assert_eq!(&parso::msgpack::read::<compact::Shape>(&ours).expect("reads"), &shape);
         prop_assert_eq!(&rmp_serde::from_slice::<compact::Shape>(&ours).expect("reads"), &shape);
-        let named = rmp_serde::to_vec_named(&shape).expect("writes");
-        prop_assert_eq!(&parso::msgpack::read::<compact::Shape>(&named).expect("reads"), &shape);
     }
 
     /// Cut anywhere or hit anywhere, a record is read or refused and

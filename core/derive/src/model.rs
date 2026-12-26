@@ -1214,8 +1214,29 @@ fn parse_field(
     if let Some(span) = validate_at.filter(|_| field.with.is_some() || field.bytes || flatten || rest || skip) {
         return Err(syn::Error::new(span, "`validate` checks a value read by its type, `from` or `try_from`: a `with` module checks its own, and a `flatten`, `rest`, `skip` or `bytes` field is not read so"));
     }
+    if field.skip_if.is_some() && (flatten || rest) {
+        let span = field.said.get("skip_if").map(|s| s.span).unwrap_or(field.span);
+        return Err(syn::Error::new(
+            span,
+            "`skip_if` is not said of a `flatten` or `rest` field: those write many pairs of their own, and no one pair is the field's to leave out",
+        ));
+    }
+    if field.with.is_some() && flatten {
+        let span = field.said.get("with").map(|s| s.span).unwrap_or(field.span);
+        return Err(syn::Error::new(
+            span,
+            "a field is read and written by its `with` module, or flattened into its parent's keys, not both",
+        ));
+    }
     if field.with.is_some() && (field.from.is_some() || field.into.is_some()) {
         return Err(syn::Error::new_spanned(&field.ty, "a field is read and written by its `with` module, or `from` and `into` another type, not both"));
+    }
+    if fmt.by_name() && f.ident.is_none() && field.default.is_some() && !skip {
+        let span = field.said.get("default").map(|s| s.span).unwrap_or(field.span);
+        return Err(syn::Error::new(
+            span,
+            "`default` is said of a field read by its name or key, which can be absent: a field read by its place is always there, the array's count being exact",
+        ));
     }
     if field.nested() && field.with.is_none() {
         if !fmt.has_null() {
@@ -1233,6 +1254,20 @@ fn parse_field(
         if !fmt.has_null() {
             return Err(syn::Error::new(span, format!("{} has no null to write a `None` as", fmt.shown())));
         }
+    }
+    // An `Option` field with a `default` keeps its `None`, written as
+    // null and not left out: a `None` left out is an absent field, and
+    // an absent field reads back as the default. A format with no null
+    // to write it as refuses the combination at the `default` key.
+    if fmt.by_name() && field.optional() && field.default.is_some() && !(skip || flatten || rest) {
+        if !fmt.has_null() {
+            let span = field.said.get("default").map(|s| s.span).unwrap_or(field.span);
+            return Err(syn::Error::new(
+                span,
+                format!("{} has no null: `None` beside a `default` would read back as the default", fmt.shown()),
+            ));
+        }
+        field.keep_none = true;
     }
     field.role = match (skip, flatten, rest) {
         (false, false, false) => Role::Keyed,
@@ -1320,6 +1355,11 @@ fn parse_variant(
         }
     }
     let shape = parse_fields(&v.fields, fields_naming, fmt, own)?;
+    // A variant's `rename_all` names its fields; one of fields by place
+    // has none.
+    if let (Shape::Tuple(_), Some(s)) = (&shape, said.get("rename_all")) {
+        return Err(syn::Error::new(s.span, "`rename_all` on a variant names its fields: a variant of fields by place has none"));
+    }
     for f in shape.fields() {
         if f.rest() {
             return Err(syn::Error::new(f.span, "`flatten` and `rest` are said of a struct's fields, not a variant's"));
@@ -1477,6 +1517,22 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
             if let Some(span) = c.transparent {
                 return Err(syn::Error::new(span, "`transparent` is said of a struct of one field"));
             }
+            // `array` and `default` say what a struct's fields are: an
+            // enum has none of its own, its variants told apart another
+            // way (a variant's own `default` is what a map without the
+            // `tag` reads as).
+            if let Some(span) = c.array {
+                return Err(syn::Error::new(
+                    span,
+                    "`array` writes a struct as an array of its fields in order: it is said of a struct, not an enum",
+                ));
+            }
+            if let Some(s) = c.said.get("default") {
+                return Err(syn::Error::new(
+                    s.span,
+                    "`default` on a container is the `Default` a struct's absent fields take from: an enum has no fields of its own (a variant's `default` is what a map without the `tag` reads as)",
+                ));
+            }
             let fields_naming = Naming::of(rename_all_fields.map_or((None, None), |(c, _)| c), None);
             Body::Enum(e.variants.iter().map(|v| parse_variant(v, Naming::of(rename_all, alias_all), fields_naming, fmt, own)).collect::<syn::Result<_>>()?)
         }
@@ -1512,6 +1568,27 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
 /// What cannot be read back as written is refused, and the untagged
 /// pairs found ([`crate::untagged::pairs`]).
 fn check(c: &mut Container) -> syn::Result<()> {
+    // An `Option` field under the container's `default` keeps its
+    // `None`, written as null and not left out: left out, it is an
+    // absent field, and an absent field reads back as the default. A
+    // format with no null to write it as refuses the combination at
+    // the `default` key. Set before the untagged pairs are found, for
+    // a kept `None` is a key always written.
+    if c.default.is_some()
+        && let Body::Struct(shape) = &mut c.body
+        && shape.fields().iter().any(|f| f.optional() && f.is_keyed())
+    {
+        if !c.fmt.has_null() {
+            let span = c.said.get("default").map(|s| s.span).unwrap_or_else(|| c.ident.span());
+            return Err(syn::Error::new(
+                span,
+                format!("{} has no null: `None` beside a `default` would read back as the default", c.fmt.shown()),
+            ));
+        }
+        for f in shape.fields_mut().iter_mut().filter(|f| f.optional() && f.is_keyed()) {
+            f.keep_none = true;
+        }
+    }
     // A read and a write count places each on its own side, so a field
     // skipped one way alone would move the places after it the other.
     let shapes: Vec<&Shape> = match &c.body {
@@ -1535,6 +1612,21 @@ fn check(c: &mut Container) -> syn::Result<()> {
                 && c.only_field().is_none()
             {
                 return Err(syn::Error::new(span, "`transparent` is said of a struct of one field (others `skip`ped)"));
+            }
+            // `transparent` stands alone: the struct is read and written
+            // as its one field, and nothing the container says beside it
+            // holds of it.
+            if c.transparent.is_some() {
+                for (key, why) in [
+                    ("array", "the struct would be written as an array of its fields and as its one field, and it cannot be both"),
+                    ("rename_all", "the struct is read and written as its one field, so no key of its own is there to rename"),
+                    ("deny_unknown", "the struct is read and written as its one field, so no key of its own is there to be unknown"),
+                    ("default", "the struct is read and written as its one field, so no field of its own is left absent to fill"),
+                ] {
+                    if let Some(s) = c.said.get(key) {
+                        return Err(syn::Error::new(s.span, format!("`{key}` is beside `transparent`: {why}")));
+                    }
+                }
             }
             let rests = shape.fields().iter().filter(|f| f.rest()).count();
             if rests > 1 {
@@ -2015,6 +2107,26 @@ mod tests {
                 "#[parso(rename_all_fields(read = \"UPPERCASE\", write = \"camelCase\"), tag = \"kind\")] enum E { V { kind: u8 } }",
                 "the tag key `kind` collides with a field of variant `V`",
             ),
+            // `array` and `default` are a struct's, a container's.
+            ("#[parso(array)] enum E { A }", "`array` writes a struct as an array of its fields in order"),
+            ("#[parso(default)] enum E { A }", "`default` on a container is the `Default` a struct's absent fields take from"),
+            // `transparent` stands alone: the struct is its one field.
+            ("#[parso(transparent, array)] struct S { a: u8 }", "`array` is beside `transparent`"),
+            ("#[parso(transparent, rename_all = \"camelCase\")] struct S { a: u8 }", "`rename_all` is beside `transparent`"),
+            ("#[parso(transparent, deny_unknown)] struct S { a: u8 }", "`deny_unknown` is beside `transparent`"),
+            ("#[parso(transparent, default)] struct S { a: u8 }", "`default` is beside `transparent`"),
+            // A field is its `with` module's, or its parent's keys'.
+            ("struct S { #[parso(with = w, flatten)] a: Flat }", "a field is read and written by its `with` module, or flattened into its parent's keys, not both"),
+            // A field read by its place is always there: the count is exact.
+            ("struct S(#[parso(default)] u8);", "`default` is said of a field read by its name or key"),
+            // A variant of fields by place has no fields to rename.
+            ("enum E { #[parso(rename_all = \"camelCase\")] V(u8) }", "`rename_all` on a variant names its fields"),
+            // `skip_if` leaves one pair out; a `flatten` or `rest` field
+            // writes pairs of its own.
+            ("struct S { #[parso(skip_if = f, flatten)] a: Flat }", "`skip_if` is not said of a `flatten` or `rest` field"),
+            // TOML has no null to keep a `None` beside a `default` as.
+            ("struct S { #[parso(default = 1)] a: Option<u8> }", "TOML has no null: `None` beside a `default` would read back as the default"),
+            ("#[parso(default)] struct S { a: Option<u8> }", "TOML has no null: `None` beside a `default` would read back as the default"),
         ] {
             let got = refusal(src, Fmt::Toml);
             assert!(got.contains(want), "{src}: {got}");
@@ -2028,6 +2140,15 @@ mod tests {
         ] {
             let got = refusal(src, fmt);
             assert!(got.contains("an `other` that holds the name is read where the tag is text, not an `index`"), "{src}: {got}");
+        }
+        // A `rest` field is JSON's, MessagePack's, CBOR's and BSON's:
+        // `skip_if` beside one is refused where one can stand.
+        for (src, fmt, want) in [
+            ("struct S { #[parso(skip_if = f, rest)] a: Rest }", Fmt::Json, "`skip_if` is not said of a `flatten` or `rest` field"),
+            ("struct S { #[parso(with = w, flatten)] a: Flat }", Fmt::Json, "a field is read and written by its `with` module, or flattened into its parent's keys, not both"),
+        ] {
+            let got = refusal(src, fmt);
+            assert!(got.contains(want), "{src}: {got}");
         }
     }
 

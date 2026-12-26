@@ -42,27 +42,27 @@ the key, with the nearest valid key suggested.
 | `rename_all = "…"` | struct, enum, variant | a naming convention, below; `rename_all(read = "…", write = "…")` one each way |
 | `rename_all_fields = "…"` | enum | the convention for the fields of every struct variant; or one each way |
 | `alias_all = "…"` | struct, enum, variant | each field (of an enum, each variant) is read by its name in this convention too |
-| `default`, `default = expr` | field | an absent field is `Default::default()` or `expr` |
+| `default`, `default = expr` | field | an absent field is `Default::default()` or `expr`; an `Option` field with one (or under the struct's `default`) keeps its `None`, written as null, so it reads back; not on a field read by its place, which is always there |
 | `default` | struct | absent fields are taken from the type's `Default` value |
 | `skip` | field | neither read nor written; it gets its default |
 | `skip_read`, `skip_write` | field | not read (it gets its default), or not written; not of a field read by its place (`array`, a tuple), which is `skip`ped both ways or not at all |
-| `skip_if = path` | field | not written when `path(&field)` returns `true` |
+| `skip_if = path` | field | not written when `path(&field)` returns `true`; not beside `flatten` or `rest`, whose pairs are not the field's one |
 | `keep_none` | field | a `None` is written as null instead of left out |
 | `required` | `Option` field | a missing key is an error; a `None` is written as null |
 | `flatten`, `prefix = "…"` | field | the field's own fields are read and written as the parent's; of an `Option`, `None` where none of them is there; a map takes the keys left |
 | `rest` | field | keeps the pairs no field took, and writes them back |
-| `with = module` | field | read by `module::read(cur)`, written by `module::write(&v, out)`; of an `Option`, what it holds, a null `None` |
+| `with = module` | field | read by `module::read(cur)`, written by `module::write(&v, out)`; of an `Option`, what it holds, a null `None`; not beside `flatten`, whose keys are the parent's |
 | `validate = path` | struct, enum, field | once read, `path(&value)` checks it, and its `Err(e)` refuses it at its span, under its path (``at `listeners[1].port`: …``); of a field `from` or `try_from` another type, the converted value; of an `Option`, what it holds |
 | `key = n` | field | an integer key; in protobuf, the field number |
 | `bytes` | field | written as a byte string, not an array of numbers (MessagePack, CBOR, BSON) |
 | `deny_unknown` | struct | an unknown key is an error naming the nearest field |
-| `transparent` | struct | a struct of one field is read and written as that field |
+| `transparent` | struct | a struct of one field is read and written as that field; said alone: `array`, `rename_all`, `deny_unknown` and `default` are refused beside it |
 | `from = T`, `try_from = T`, `into = T` | struct, enum, field | read as `T` and converted; converted and written as `T` (a field's `into` converts a clone); of an `Option` field, what it holds |
 | `bound = "T: Trait"` | struct, enum | the impl's where clause, replacing the inferred bounds (each type parameter a field read or written names) |
 | `read_bound = "…"`, `write_bound = "…"` | struct, enum | `bound` of the `Read` impl alone, or of the `Write` impl |
 | `crate = path` | struct, enum | the format's crate as the emitted code reaches it, `crate = "my::json"`, where it is a re-export — said in the format's own namespace (`#[json(crate = …)]`): one format's crate is not every format's, so `#[parso(...)]` refuses it |
 | `expecting = "…"` | struct, enum | what an error says was expected where the value is of a kind the type does not read: ``expected a point, found `[` `` |
-| `array` | struct | written as an array of its fields in order |
+| `array` | struct | written as an array of its fields in order; refused on an enum, which has no fields of its own |
 | `tag = "…"`, `content = "…"`, `untagged` | enum | how variants are told apart, below |
 | `tag_alias = "…"`, `content_alias = "…"` | enum | one more key the tag, or the content, is read by; repeatable |
 | `repr` | enum of unit variants | read and written as its discriminant, `Level::High as i64` |
@@ -104,7 +104,7 @@ is `{"80": "http"}`. The traits are `parso::format::TextKey` and
 MessagePack's encoding, so the other derives ignore it in
 `#[parso(...)]` and refuse it in their own namespace (`#[json(ext = 7)]`
 is an error). Keys that change what data is read or written are refused
-where a format cannot honour them: `keep_none` and `required` in TOML (no null, nor a variant whose one value is an `Option` but under a `tag`), `rest`
+where a format cannot honour them: `keep_none` and `required` in TOML (no null, nor a `default` beside an `Option`, which would read a left-out `None` back as it, nor a variant whose one value is an `Option` but under a `tag`), `rest`
 in TOML, XML, DER and protobuf, `bytes` in JSON and TOML (no byte
 string), `index` outside MessagePack, CBOR and a tagged JSON enum; say such a key in the namespace of the format that reads
 it (`#[cbor(index = 1)]`) when other formats derive the type too. XML reads only `name`, `rename_all`,
@@ -120,7 +120,8 @@ Fields and variants are written under their Rust names unless
 `camelCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `kebab-case`,
 `SCREAMING-KEBAB-CASE`, converted exactly as serde converts them. On an
 enum, `rename_all` names the variants, not their fields; the fields are
-named by `rename_all_fields` on the enum or `rename_all` on the variant.
+named by `rename_all_fields` on the enum or `rename_all` on the variant
+(a variant of fields by place has none: the key is refused there).
 `name` always wins over a convention. A direction takes a name once:
 two fields of one struct or variant read by one name are an error, and
 so are two written by one, under a `rename_all(read = …, write = …)`
