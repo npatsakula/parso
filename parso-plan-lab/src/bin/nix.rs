@@ -119,6 +119,7 @@ fn main() {
         };
         const PUT: &[u8] = b"{}()[];:=.,\"'$ \n+-?@!/ax1#";
         let (mut same, mut ours, mut theirs, mut printed) = (0usize, 0usize, 0usize, 0usize);
+        let mut recovered = (0usize, 0usize, 0usize, 0usize);
         for text in both.iter().filter(|t| !t.is_empty()) {
             for _ in 0..damage {
                 let mut bytes = text.as_bytes().to_vec();
@@ -131,6 +132,20 @@ fn main() {
                 }
                 let Ok(damaged) = String::from_utf8(bytes) else { continue };
                 let we = parso_nix::parse(&damaged);
+                if we.is_err() {
+                    // Going on past the errors: every byte kept where each is repaired.
+                    let r = parso_nix::parse_recovering(&damaged);
+                    recovered.0 += 1;
+                    recovered.1 += r.errors.len();
+                    match &r.lossless {
+                        Some(tree) => {
+                            recovered.2 += 1;
+                            assert_eq!(tree.print(), damaged.as_bytes(), "a repaired tree prints back its text");
+                            recovered.3 += r.tree.is_some() as usize;
+                        }
+                        None => {}
+                    }
+                }
                 let they = rnix::Root::parse(&damaged).errors().is_empty();
                 match (we, they) {
                     (Ok(_), true) | (Err(_), false) => same += 1,
@@ -155,6 +170,10 @@ fn main() {
             }
         }
         eprintln!("damaged: {same} alike, {ours} we refuse alone, {theirs} rnix refuses alone");
+        eprintln!(
+            "recovered: of {} refused, {} errors said, {} repaired whole (lossless printed back), {} with a typed tree",
+            recovered.0, recovered.1, recovered.2, recovered.3
+        );
         return;
     }
 

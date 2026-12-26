@@ -350,6 +350,25 @@ pub(super) fn direct_lr(
             #runtime::lr::Walk::frames(&rows, #cols, pos, |i: usize| __PARSO_COL[kinds[i] as usize] as usize)
         }
 
+        /// The tables as data, the lexer's kinds as their columns and
+        /// each column as an error says it: what a parse that goes on
+        /// past its errors, and a catalogue of messages, walk. Cold.
+        #[doc(hidden)]
+        #[allow(dead_code)]
+        pub fn __parso_tables() -> #runtime::recover::Tables<'static> {
+            #runtime::recover::Tables {
+                rows: #runtime::lr::Rows {
+                    actions: &__PARSO_ACTIONS,
+                    gotos: &__PARSO_GOTOS,
+                    cols: #cols,
+                    nts: #nts,
+                    initial: #initial_rows,
+                },
+                col: &__PARSO_COL,
+                terms: &__PARSO_TERMS,
+            }
+        }
+
         /// Of the columns `expected` at `pos`, the rules that stand for
         /// them, each with the columns it covers. Cold, as the frames are.
         #[cold]

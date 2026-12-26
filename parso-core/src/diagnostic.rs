@@ -240,6 +240,9 @@ impl Diagnostic for Error {
     }
 
     fn help(&self) -> Option<Cow<'_, str>> {
+        if let Some(help) = self.help_text() {
+            return Some(Cow::Borrowed(help));
+        }
         match self.kind() {
             ErrorKind::Unknown { nearest: Some(near), .. } => Some(Cow::Owned(format!("did you mean `{near}`?"))),
             ErrorKind::Syntax { found: Found::End, .. } | ErrorKind::Eof { .. } => None,

@@ -31,11 +31,24 @@ pub enum Element {
 }
 
 /// A stretch of trivia: a token the rules don't see, by its kind, or
-/// bytes no token covers (`kind: None`), the layout a lexer skips.
+/// bytes no token covers (`kind: None`), the layout a lexer skips; or,
+/// `skipped`, a token a repair left out (see [`crate::recover`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Piece {
     pub kind: Option<u8>,
     pub span: Span,
+    pub skipped: bool,
+}
+
+/// What a token of the scan is to the tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// A token the rules see.
+    Token,
+    /// Trivia: a token no rule sees.
+    Trivia,
+    /// Trivia too: a token the rules would see that a repair left out.
+    Skipped,
 }
 
 const NONE: u32 = u32::MAX;
@@ -85,14 +98,18 @@ impl std::error::Error for Mismatch {}
 
 impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
     /// The tree of `input` from the lexer's whole scan (`kinds`, `spans`
-    /// in order, the ones the rules don't see among them), `seen` saying
-    /// which kinds the rules see, and the `tape` a successful
-    /// `parse_kinds` wrote over the seen ones.
+    /// in order, the ones the rules don't see among them), `role` saying
+    /// what each is by its index and kind, and the `tape` a successful
+    /// `parse_kinds` wrote over the [`Role::Token`]s.
+    ///
+    /// A token a repair put in is one of an empty span, where it would
+    /// stand; a lexer makes no empty token, so [`Lossless::missing`] says
+    /// it.
     pub fn build(
         input: &'i [u8],
         kinds: &[u8],
         spans: &[(u32, u32)],
-        seen: impl Fn(u8) -> bool,
+        role: impl Fn(usize, u8) -> Role,
         tape: &[Reduction],
         shape: fn(u16) -> RuleShape<'static, Nd, Pr>,
     ) -> Result<Self, Mismatch> {
@@ -103,18 +120,17 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
         let mut tokens = Vec::with_capacity(kinds.len());
         let mut trivia = Vec::new();
         let mut at = 0u32;
-        for (&kind, &(from, to)) in kinds.iter().zip(spans) {
+        for (i, (&kind, &(from, to))) in kinds.iter().zip(spans).enumerate() {
             if from < at || to < from || to as usize > input.len() {
                 return Err(Mismatch("spans out of order"));
             }
             if from > at {
-                trivia.push(Piece { kind: None, span: Span::new(at, from) });
+                trivia.push(Piece { kind: None, span: Span::new(at, from), skipped: false });
             }
             at = to;
-            if seen(kind) {
-                tokens.push(TokenData { kind, span: Span::new(from, to), parent: NONE, trivia: 0 });
-            } else {
-                trivia.push(Piece { kind: Some(kind), span: Span::new(from, to) });
+            match role(i, kind) {
+                Role::Token => tokens.push(TokenData { kind, span: Span::new(from, to), parent: NONE, trivia: 0 }),
+                role => trivia.push(Piece { kind: Some(kind), span: Span::new(from, to), skipped: role == Role::Skipped }),
             }
         }
         // `trivia` is in order: a token's leading trivia are the pieces
@@ -133,7 +149,7 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
             token.trivia = start;
         }
         if (at as usize) < input.len() {
-            trivia.push(Piece { kind: None, span: Span::new(at, input.len() as u32) });
+            trivia.push(Piece { kind: None, span: Span::new(at, input.len() as u32), skipped: false });
         }
 
         // The fold, every symbol a child.
@@ -253,6 +269,11 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
     /// The lexer's kind of token `token`.
     pub fn token_kind(&self, token: u32) -> u8 {
         self.tokens[token as usize].kind
+    }
+
+    /// Whether `token` is one a repair put in, of no bytes.
+    pub fn missing(&self, token: u32) -> bool {
+        self.tokens[token as usize].span.is_empty()
     }
 
     /// The bytes of `token`, no trivia.
@@ -389,7 +410,7 @@ mod tests {
             Reduction { rule: 2, end: 3 },
             Reduction { rule: 0, end: 3 },
         ];
-        let tree = Lossless::build(input, &kinds, &spans, |k| k != 9, &tape, shape).unwrap();
+        let tree = Lossless::build(input, &kinds, &spans, |_, k| if k == 9 { Role::Trivia } else { Role::Token }, &tape, shape).unwrap();
         assert_eq!(tree.print(), input);
         assert_eq!(tree.sexp(), "(e:add\n  (n:num\n    \"1\")\n  \"+\"\n  (n:num\n    \"2\"))");
         let Element::Node(root) = tree.root() else { panic!() };
@@ -397,9 +418,9 @@ mod tests {
         assert_eq!(tree.parent(Element::Token(1)), Some(root));
         assert_eq!(tree.parent(tree.root()), None);
         // The comment and the newline before `2` are its; the space at the end the tree's.
-        assert_eq!(tree.leading(2), &[Piece { kind: None, span: Span::new(4, 5) }, Piece { kind: Some(9), span: Span::new(5, 7) }, Piece { kind: None, span: Span::new(7, 8) }]);
-        assert_eq!(tree.leading(0), &[Piece { kind: None, span: Span::new(0, 1) }]);
-        assert_eq!(tree.trailing(), &[Piece { kind: None, span: Span::new(9, 10) }]);
+        assert_eq!(tree.leading(2), &[Piece { kind: None, span: Span::new(4, 5), skipped: false }, Piece { kind: Some(9), span: Span::new(5, 7), skipped: false }, Piece { kind: None, span: Span::new(7, 8), skipped: false }]);
+        assert_eq!(tree.leading(0), &[Piece { kind: None, span: Span::new(0, 1), skipped: false }]);
+        assert_eq!(tree.trailing(), &[Piece { kind: None, span: Span::new(9, 10), skipped: false }]);
         let Element::Node(two) = tree.children(root)[2] else { panic!() };
         assert_eq!(tree.parent(Element::Node(two)), Some(root));
         assert_eq!(tree.parent(Element::Token(2)), Some(two));
@@ -410,6 +431,6 @@ mod tests {
         let kinds = [0u8];
         let spans = [(0, 1)];
         let tape = [Reduction { rule: 0, end: 1 }];
-        assert!(Lossless::build(b"1", &kinds, &spans, |_| true, &tape, shape).is_err());
+        assert!(Lossless::build(b"1", &kinds, &spans, |_, _| Role::Token, &tape, shape).is_err());
     }
 }

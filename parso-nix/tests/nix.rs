@@ -226,10 +226,11 @@ fn an_error_says_where_and_what_could_stand_there() {
     let said = |text: &str| parse(text).unwrap_err().to_string();
     // A refusal inside a binding says so, and the expression it is in.
     let missing = said("{ a = 1 }");
-    assert!(missing.starts_with("syntax error at byte 8: expected `expr`, ") && missing.ends_with("found `}` while parsing `set` (`bind`)"), "{missing}");
+    // The catalogue's help after it.
+    assert!(missing.starts_with("syntax error at byte 8: expected `expr`, ") && missing.ends_with("found `}` while parsing `set` (`bind`); a binding ends with `;`: `{ a = 1; }`"), "{missing}");
     assert!(said("{ x = f (g 1; }").ends_with("found `;` while parsing `paren` (`expr`) in `bind`"), "{}", said("{ x = f (g 1; }"));
     // At the end, inside the binding `a` began.
-    assert_eq!(said("let a = 1; a"), "expected '.' or '=', found end of input inside `bind` at byte 12");
+    assert_eq!(said("let a = 1; a"), "expected '.' or '=', found end of input inside `bind` at byte 12; a `let` ends with `in` and the body its bindings are for: `let a = 1; in a`");
     let cut = parse("let a = 1; a").unwrap_err();
     let parso_nix::ErrorKind::Eof { open: Some(open), .. } = cut.kind() else { panic!("{cut:?}") };
     assert_eq!((&*open.what, open.at.clone()), ("`bind`", Some(11..11)));
@@ -325,4 +326,39 @@ fn the_lossless_tree_prints_back_what_was_written() {
     let dump = tree.sexp();
     assert!(dump.starts_with("(expr"), "{dump}");
     assert!(parso_nix::lossless("{ a = 1 }").is_err());
+}
+
+#[test]
+fn the_catalogue_reaches_its_states() {
+    assert_eq!(parso_nix::messages::check(), Vec::<String>::new());
+    assert_eq!(parso_nix::messages::catalogue().len(), parso_nix::messages::ENTRIES.len());
+}
+
+#[test]
+fn a_let_with_no_in_says_so() {
+    let text = "let a = 1; a";
+    let e = parso_nix::parse(text).unwrap_err();
+    let shown = parso_core::diagnostic::render(&e, text, "a.nix", &parso_core::diagnostic::Config { color: false, unicode: false });
+    println!("{e}\n{shown}");
+    assert!(e.help_text().unwrap().contains("`in`"), "{e}");
+    assert!(shown.contains("`in`"), "{shown}");
+    // Elsewhere as deep in a `let`, the same.
+    let e = parso_nix::parse("let x = { y = 2; }; y").unwrap_err();
+    assert!(e.help_text().is_some_and(|h| h.contains("`in`")), "{e}");
+}
+
+#[test]
+fn a_damaged_file_says_each_of_its_errors() {
+    let text = "{\n  a = 1\n  b = [ 1 2 ;\n  c = x: x;\n  d = if a then b;\n}\n";
+    let r = parso_nix::parse_recovering(text);
+    let shown = r.errors.render(text, "damaged.nix", &parso_core::diagnostic::Config { color: false, unicode: false });
+    println!("{shown}");
+    assert!(r.errors.len() >= 3, "{shown}");
+    let lossless = r.lossless.expect("every error repaired");
+    assert_eq!(lossless.print(), text.as_bytes());
+    assert!((0..lossless.tokens() as u32).any(|t| lossless.missing(t)));
+    assert!(r.tree.is_some());
+    // A text `parse` takes is read with no errors.
+    let r = parso_nix::parse_recovering("{ a = 1; }");
+    assert!(r.errors.is_empty() && r.tree.is_some());
 }

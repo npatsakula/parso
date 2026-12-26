@@ -210,6 +210,9 @@ struct Inner {
     span: Option<Range<usize>>,
     /// Outermost first.
     path: Vec<Segment>,
+    /// What to do about it, where a grammar's catalogue of messages
+    /// says: [`Error::with_help`].
+    help: Option<Cow<'static, str>>,
 }
 
 /// `Result` with [`Error`].
@@ -219,7 +222,7 @@ impl Error {
     /// An error of `kind` at no byte of the input.
     #[cold]
     pub fn new(kind: ErrorKind) -> Error {
-        Error(Box::new(Inner { kind, span: None, path: Vec::new() }))
+        Error(Box::new(Inner { kind, span: None, path: Vec::new(), help: None }))
     }
 
     /// An error of `kind` at the byte `offset`.
@@ -378,6 +381,21 @@ impl Error {
     #[cold]
     pub fn io(e: std::io::Error) -> Error {
         Error::new(ErrorKind::Io { kind: e.kind(), message: e.to_string() })
+    }
+
+    /// The error with `help`, what a person would do about it: a
+    /// grammar's catalogue says it of the state the error was found in.
+    /// [`Display`](fmt::Display) puts it after the message.
+    #[cold]
+    pub fn with_help(mut self, help: impl Into<Cow<'static, str>>) -> Error {
+        self.0.help = Some(help.into());
+        self
+    }
+
+    /// What [`Error::with_help`] gave; [`Diagnostic::help`](crate::diagnostic::Diagnostic::help)
+    /// says it, or else a help of the kind's own.
+    pub fn help_text(&self) -> Option<&str> {
+        self.0.help.as_deref()
     }
 
     /// The same error with `span` for where it is.
@@ -643,6 +661,10 @@ impl fmt::Display for Error {
             (_, Some(at)) if pathed => write!(f, "{message} (byte {at})"),
             (_, Some(at)) => write!(f, "{message} at byte {at}"),
             (_, None) => f.write_str(&message),
+        }?;
+        match &self.0.help {
+            Some(help) => write!(f, "; {help}"),
+            None => Ok(()),
         }
     }
 }
@@ -653,6 +675,9 @@ impl fmt::Debug for Error {
         d.field("kind", &self.0.kind).field("span", &self.0.span);
         if !self.0.path.is_empty() {
             d.field("path", &self.path_text());
+        }
+        if let Some(help) = &self.0.help {
+            d.field("help", help);
         }
         d.finish()
     }

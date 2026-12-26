@@ -182,6 +182,51 @@ Error[parso::refused]: the grammar is ambiguous: `'not' Id 'and' Id` parses to t
 
 (`parso-dsl/tests/handle.rs` `a_refusal_is_drawn_over_the_description`.)
 
+## Going on past an error, and a catalogue of messages
+
+`parso::recover` parses on past each error from a grammar's tables
+alone, as an emitted parser has them (`__parso_tables()`, cold and
+emitted for every LR grammar). Where the tables refuse a token the
+repair is the fewest edits there, each putting in a token the state
+takes or leaving out the one refused, after which the next three tokens
+are taken: CPCT+'s search cut to edits at the error, at most three edits
+and 20,000 ways tried; inserting is tried before deleting. Where none is
+found the parse stops there. Nothing of it runs for an input the tables
+take: a parse that succeeds never calls it, and one refused calls it
+after.
+
+`Tables::catalogue` is Menhir's `.messages`: each entry an example
+sentence, refused at its end, and a message said of every error found
+in the state that sentence is refused in. It is checked as it is built:
+an entry taken whole, refused before its end, or refused in the state of
+an entry before it is said and left out, and a test holds the list of
+such to nothing. The message is the error's `help` (`Error::with_help`),
+which `Display` puts after the message and a diagnostic draws as its
+help.
+
+Nix has both. `parso_nix::parse("let a = 1; a")`:
+
+```text
+Error[parso::eof]: expected '.' or '=', found end of input inside `bind`
+   ,-[a.nix:1:13]
+ 1 | let a = 1; a
+   |            ^^
+   |            |`-- expected '.' or '='
+   |            `-- `bind` opened here
+   | Help: a `let` ends with `in` and the body its bindings are for: `let a = 1; in a`
+```
+
+`parso_nix::parse_recovering(text)` gives every error, 32 at most, in
+`Diagnostics`, each with the catalogue's help or the repair (`the parse
+went on as if: insert ']' here`), and where every one was repaired the
+typed tree and the lossless tree of the text as repaired: a token put in
+is there of no bytes where it would stand (`Lossless::missing`), one
+left out is trivia marked `skipped`, so the lossless tree still prints
+back the text. The typed tree has no error node of its own: a token put
+in is a payload of `""`. Over nixpkgs with one random edit a file, of
+11,816 files refused 6,542 are repaired whole, 13,110 errors said, each
+repaired tree printing back its text.
+
 ## The diagnostic layer
 
 ```rust
