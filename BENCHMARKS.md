@@ -3453,3 +3453,52 @@ before.
 Not done: a counted byte lexer (MessagePack) has its own engine and is not probed; the
 edge of a buffer is not answered, the probe reading whole inputs; an error is where no
 token starts and not its words.
+
+## JSON's scanner written from the rows of its automaton, beside the one emitted from shapes (2026-11-16, M4 Max, parso-plan-lab)
+
+Rung J2 of the IR plan, the gate before the emitter is rewritten to print the IR: can
+Rust said from the automaton's rows alone be what the planner's shapes emit today?
+`parso-plan-lab/src/derived.rs`, written by hand as a printer would have it: the start
+row a `match` on the first byte; the punctuation, final states on that byte, by one
+table; the string's body `find_any_of`, an escape after an escape taken without going
+back to it; a number's states one block after another, a fraction's and an exponent's
+digits by `range_run_end::<4>` and the integer's a byte a step, which is the planner's
+`RunWalk` as it stands; the literals one compare each; a token written where its state
+ends it. Held to `jsontoken::structural` by kinds and spans on the 14 documents and by
+the byte it is refused at on 5,600 of them cut short. `accel 9 derived`:
+
+| document | instructions a byte | emitted | | cycles a byte, three runs | emitted |
+|---|---:|---:|---:|---:|---:|
+| `apache_builds.json` | 7.04 | 7.29 | −3.5% | 1.31–1.37 | 1.31 |
+| `canada.json` | 10.64 | 10.35 | +2.8% | 1.32–1.38 | 1.39–1.42 |
+| `citm_catalog.json` | 8.37 | 8.46 | −1.0% | 1.45–1.53 | 1.41–1.47 |
+| `github_events.json` | 5.76 | 5.98 | −3.7% | 1.13–1.18 | 1.11–1.14 |
+| `gsoc-2018.json` | 2.83 | 2.94 | −3.6% | 0.55–0.57 | 0.55–0.56 |
+| `instruments.json` | 9.41 | 9.67 | −2.7% | 1.66–1.73 | 1.60–1.71 |
+| `marine_ik.json` | 14.91 | 14.99 | −0.5% | 2.33–2.43 | 2.33–2.46 |
+| `mesh.json` | 14.13 | 14.18 | −0.3% | 1.94–2.03 | 1.93–2.11 |
+| `mesh.pretty.json` | 9.49 | 9.48 | +0.2% | 1.57–1.69 | 1.50–1.76 |
+| `numbers.json` | 9.90 | 9.87 | +0.3% | 1.34–1.37 | 1.69–1.74 |
+| `random.json` | 9.68 | 10.14 | −4.6% | 1.69–1.83 | 1.70–1.80 |
+| `twitter.json` | 6.65 | 6.95 | −4.3% | 1.25–1.29 | 1.23–1.30 |
+| `twitterescaped.json` | 7.48 | 9.19 | −18.6% | 1.25–1.31 | 1.41–1.52 |
+| `update-center.json` | 6.82 | 7.16 | −4.8% | 1.42–1.49 | 1.42–1.50 |
+
+By instructions no document is more than 0.3 percent over but `canada.json`, 2.8, whose
+cycles are under the emitted scanner's in each run. The cycles of one document move 8
+percent between runs on this machine, the emitted scanner's own as much, and inside
+that the two are one, but for `numbers.json`, a fifth fewer, and `twitterescaped.json`,
+a tenth. The gate is passed: the emitter can print the IR, and the shapes need not be
+kept beside it.
+
+What the first writing lost, and what the rows had to carry for it: digits a byte a
+step were 23 percent more instructions on `canada.json` and 27 on `numbers.json`, so a
+loop state says how it is walked, bytes or four bytes and then words, as `RunWalk`
+decides now; one branch a punctuation mark was the table's 3 percent; an escape that
+went back to the kernel each time was 31 percent more cycles on `twitterescaped.json`.
+All three are a state's own facts, a lead and a first-byte table, and the IR has a
+place for each.
+
+Not shown: that a printer derives this. The number's blocks in a row are the automaton
+having no way back, which a printer has to find, and where a join is not so plain it
+copies a block or walks the table. One grammar, and the one the shapes were tuned on.

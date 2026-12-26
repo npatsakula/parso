@@ -10,6 +10,8 @@
 //! needles over UTF-8, the search kernel, a byte looked at before it,
 //! loops by a range and paths added one after another, and the emitted
 //! scanner.
+//! `accel PASSES derived` is rung J2 alone: JSON's scanner written by
+//! hand as it would be printed from the rows, beside the emitted one.
 //! `LAB_MBS=1` prints MB/s by the least time instead, `LAB_CYC=1` cycles
 //! a byte on a performance core.
 
@@ -234,11 +236,53 @@ fn parts(name: &str, handle: &Handle, emitted: [&dyn Fn(&str) -> usize; 2], docs
     }
 }
 
+/// Rung J2: JSON's scanner written as it would be printed from the rows
+/// (`derived.rs`), held to the emitted scanner on every document and on
+/// every document cut short, then beside it by instructions and by
+/// cycles a byte.
+fn derived(docs: &[(String, String)], passes: usize) {
+    use parso_json::grammar::jsontoken;
+    use parso_plan_lab::derived;
+    let agree = |doc: &str| match (derived::structural(doc), jsontoken::structural(doc)) {
+        (Ok((spans, kinds)), Ok(scan)) => assert!(spans == scan.spans && kinds == scan.kinds, "the tokens differ"),
+        (Err(at), Err(e)) => assert!(at == e.offset, "refused at {at} and at {}", e.offset),
+        (ours, theirs) => panic!("one takes it and one does not: {} {}", ours.is_ok(), theirs.is_ok()),
+    };
+    let (mut cut, mut seed) = (0, 0x9E37_79B9_7F4A_7C15u64);
+    for (_, doc) in docs {
+        agree(doc);
+        for _ in 0..400 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let mut at = (seed % doc.len() as u64) as usize;
+            while !doc.is_char_boundary(at) {
+                at -= 1;
+            }
+            agree(&doc[..at]);
+            cut += 1;
+        }
+    }
+    println!("\njson, Rust written from the rows: held to the emitted scanner on {} documents and {cut} cut short", docs.len());
+    println!("{:24} {:>8} {:>8} {:>7} {:>8} {:>8} {:>7}", "", "ins", "emitted", "", "cycles", "emitted", "");
+    for (name, doc) in docs {
+        let docs = [doc.as_str()];
+        let ours = |doc: &str| derived::structural(doc).map_or(0, |(_, kinds)| kinds.len());
+        let theirs = |doc: &str| jsontoken::structural(doc).map_or(0, |scan| scan.kinds.len());
+        let (a, b) = (cost(passes, 0, &docs, &ours), cost(passes, 0, &docs, &theirs));
+        let (c, d) = (cost(passes, 2, &docs, &ours), cost(passes, 2, &docs, &theirs));
+        println!("{name:24} {a:8.2} {b:8.2} {:+6.1}% {c:8.2} {d:8.2} {:+6.1}%", (a / b - 1.0) * 100.0, (c / d - 1.0) * 100.0);
+    }
+}
+
 fn main() {
     prefer_p_core();
     let passes = std::env::args().nth(1).and_then(|passes| passes.parse().ok()).unwrap_or(5);
     let mode = if std::env::var_os("LAB_MBS").is_some() { 1 } else if std::env::var_os("LAB_CYC").is_some() { 2 } else { 0 };
     println!("{}", ["instructions a byte, less is better", "MB/s, more is better", "cycles a byte on a performance core, less is better"][mode as usize]);
+    if std::env::args().nth(2).as_deref() == Some("derived") {
+        return derived(&files("json", &[".json"]), passes);
+    }
     fn each(docs: &[(String, String)]) -> Vec<(String, Vec<&str>)> {
         docs.iter().map(|(name, doc)| (name.clone(), vec![doc.as_str()])).collect()
     }

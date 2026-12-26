@@ -2,6 +2,7 @@
 
 pub mod accel;
 pub mod counters;
+pub mod derived;
 pub mod docs;
 pub mod logs;
 pub mod profile;
