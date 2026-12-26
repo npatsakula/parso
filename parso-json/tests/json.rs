@@ -350,3 +350,69 @@ fn typed_reader_agrees_with_the_serde_path() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// The decode table pinned to the DSL's own recognizer: `unescape`
+// doubles as the read-time validator under the mask tier's lazy
+// contract (feature `simd` — string bodies validate when READ), so
+// the escape set must agree with the Str automaton the DSL describes.
+// For every escape byte: `"\X"` lexes as one token IFF unescape
+// accepts `\X`. No hand-written list on either side — the automaton
+// drives the whole enumeration.
+#[test]
+fn unescape_agrees_with_the_str_automaton() {
+    let json = json();
+    let engine = json.lexer().compile_bytes().unwrap();
+
+    let lexes_one = |doc: &str| -> bool {
+        engine
+            .lex_str(doc)
+            .map(|t| t.len() == 1)
+            .unwrap_or(false)
+    };
+
+    // every ASCII byte as the escape continuation
+    for b in 0u8..0x80 {
+        let c = char::from_u32(b as u32).unwrap();
+        let doc = format!("\"\\{c}\"");
+        let body = format!("\\{c}");
+        let dfa_ok = lexes_one(&doc);
+        let dec = parso_json::unescape_value(&body);
+        assert_eq!(
+            dfa_ok,
+            dec.is_ok(),
+            "escape \\{c:?}: automaton={dfa_ok}, decode={dec:?}"
+        );
+    }
+
+    // the \u form: hex accepted by both, truncated/non-hex by neither
+    // — EXCEPT the deliberate layering below (form vs character), so
+    // the table carries the two verdicts separately.
+    for (form, dfa_ok, dec_ok) in [
+        ("\\u0041", true, true),
+        ("\\u00e9", true, true),
+        ("\\ud83d", true, false), // lone leading surrogate: form yes, character no
+        ("\\u00g0", false, false),
+        ("\\u0", false, false),
+    ] {
+        assert_eq!(
+            lexes_one(&format!("\"{form}\"")),
+            dfa_ok,
+            "automaton on {form}"
+        );
+        assert_eq!(
+            parso_json::unescape_value(form).is_ok(),
+            dec_ok,
+            "decode on {form}"
+        );
+    }
+
+    // The one deliberate layering, documented: the automaton validates
+    // the FORM (4 hex digits — `\ud800` scans on every source); the
+    // decode layer validates the CHARACTER (a lone leading surrogate
+    // is not a scalar value) — at READ, on every source, because the
+    // batch read path unescapes too. Not a divergence between sources.
+    assert!(lexes_one("\"\\ud800\""));
+    assert!(parso_json::unescape_value("\\ud800").is_err());
+    assert!(parso_json::unescape_value("\\ud800\\udc00").is_ok());
+}
