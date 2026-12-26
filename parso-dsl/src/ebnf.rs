@@ -54,30 +54,8 @@ fn member(c: char, out: &mut String) {
     }
 }
 
-fn level(expr: &Expr) -> u8 {
-    match expr.kind {
-        ExprKind::Sym(_) | ExprKind::Str(_) | ExprKind::Fold(_) | ExprKind::Class(..) | ExprKind::Named(_) => 0,
-        ExprKind::Star(_) | ExprKind::Plus(_) | ExprKind::Opt(_) => 1,
-        ExprKind::Concat(_) => 2,
-        ExprKind::Diff(_) => 3,
-        ExprKind::Alt(_) => 4,
-    }
-}
-
 fn expr(expr: &Expr, under: u8, out: &mut String) {
-    let open = level(expr) >= under;
-    if open {
-        out.push('(');
-    }
-    let joined = |parts: &[Expr], between: &str, under: u8, out: &mut String| {
-        for (i, part) in parts.iter().enumerate() {
-            if i > 0 {
-                out.push_str(between);
-            }
-            self::expr(part, under, out);
-        }
-    };
-    match &expr.kind {
+    expr.print(under, out, &|kind, out| match kind {
         ExprKind::Sym(c) => quoted(&c.to_string(), out),
         ExprKind::Str(s) => quoted(s, out),
         // In any case, as a regular expression's flag says it.
@@ -100,21 +78,8 @@ fn expr(expr: &Expr, under: u8, out: &mut String) {
             }
             out.push(']');
         }
-        ExprKind::Concat(parts) => joined(parts, " ", 2, out),
-        ExprKind::Diff(parts) => joined(parts, " - ", 3, out),
-        ExprKind::Alt(parts) => joined(parts, " | ", 4, out),
-        ExprKind::Star(inner) | ExprKind::Plus(inner) | ExprKind::Opt(inner) => {
-            self::expr(inner, 2, out);
-            out.push(match expr.kind {
-                ExprKind::Star(_) => '*',
-                ExprKind::Plus(_) => '+',
-                _ => '?',
-            });
-        }
-    }
-    if open {
-        out.push(')');
-    }
+        _ => unreachable!("no atom"),
+    });
 }
 
 /// A sequence of a production; `own` is what the rule's own name is at

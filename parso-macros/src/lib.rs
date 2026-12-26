@@ -649,15 +649,11 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     if let Err(e) = parsed.lowered.fits_a_byte() {
         return parsed.spans.error(&e).to_compile_error();
     }
-    if !parsed.modes.is_empty()
-        || parsed.thens.iter().any(|t| !matches!(t, Then::Stay))
-    {
-        return expand_moded_lexer(parsed, &runtime);
-    }
     // The checked lexer, built once: the construction checks run here,
     // and its IR is of the same instance.
-    let parso_dsl::lexer::Plain { ws_chars, checked, .. } = match parsed.lowered.plain() {
-        Ok(plain) => plain,
+    let parso_dsl::lexer::Plain { ws_chars, checked } = match parsed.lowered.build() {
+        Ok(parso_dsl::lexer::Built::Plain(plain)) => plain,
+        Ok(parso_dsl::lexer::Built::Moded(moded)) => return expand_moded_lexer(parsed, moded, &runtime),
         Err(e) => return parsed.spans.error(&e).to_compile_error(),
     };
     let ws_out = *ws_chars.iter().min().expect("ws_chars is nonempty");
@@ -1281,7 +1277,7 @@ fn moded_structural_code(
     })
 }
 
-fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream2 {
+fn expand_moded_lexer(parsed: LexerInput, moded: parso_dsl::lexer::Moded, runtime: &TokenStream2) -> TokenStream2 {
     struct Lowered<'a> {
         ws: Option<&'a Expr>,
         tokens: Vec<(&'a Ident, &'a Expr, &'a Then)>,
@@ -1301,12 +1297,6 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
             tokens: mode.tokens.iter().map(|(n, e, t)| (n, e, t)).collect(),
         });
     }
-    // Compile-time checking: the modes' names, a token in one mode only,
-    // the kind ABI's cap, and the real construction checks.
-    let moded = match parsed.lowered.moded() {
-        Ok(moded) => moded,
-        Err(e) => return parsed.spans.error(&e).to_compile_error(),
-    };
     let ir = parso_core::ir::LexIr::of_modes(&moded.checked).ok();
     let variants: Vec<&Ident> =
         modes.iter().flat_map(|m| m.tokens.iter().map(|t| t.0)).collect();

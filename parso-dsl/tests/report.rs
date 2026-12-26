@@ -23,7 +23,7 @@ fn a_parser_is_explained() {
     )
     .unwrap();
     let report = report::parser(&parser).unwrap();
-    let lexer = report.lexer.as_ref().unwrap();
+    let parso_dsl::report::TokensReport::Text(lexer) = &report.tokens else { panic!("a lexer over text") };
     assert_eq!(lexer.modes.len(), 1);
     assert_eq!(lexer.modes[0].emitted, Ok(()));
     let names: Vec<&str> = lexer.modes[0].tokens.iter().map(|token| token.name.as_str()).collect();

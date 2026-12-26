@@ -7,7 +7,7 @@
 //! error calls it by.
 
 use crate::bytes::{Action, Bytes};
-use crate::grammar::{Alt, Assoc, Choice, Grammar, Item, Named, Terminal};
+use crate::grammar::{Alt, Choice, Grammar, Item, Named, Terminal};
 use crate::lexer::{Comment, Expr, ExprKind, Let, Mode, Then, Token};
 use crate::{Error, At};
 
@@ -115,12 +115,7 @@ impl Parser {
                     return Err(Error::new(name.pos, format!("`{}` has no tier `{}`", rule.name, name.name)));
                 };
                 if into.assoc != tier.assoc {
-                    let side = match into.assoc {
-                        Assoc::Left => "left",
-                        Assoc::Right => "right",
-                        Assoc::None => "none",
-                    };
-                    return Err(Error::new(name.pos, format!("tier `{}` of `{}` is `{side}`", name.name, rule.name)));
+                    return Err(Error::new(name.pos, format!("tier `{}` of `{}` is `{}`", name.name, rule.name, into.assoc.word())));
                 }
                 into.alts.extend(tier.alts.iter().cloned());
             }

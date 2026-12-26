@@ -7,7 +7,7 @@
 //! them out would make another description of it.
 
 use crate::bytes::{Action, Bytes};
-use crate::grammar::{Alt, Assoc, Grammar, Item};
+use crate::grammar::{Alt, Grammar, Item};
 use crate::lexer::{Expr, ExprKind, Then, Token};
 use crate::parser::{Parser, Tokens};
 use parso_core::counted::{Count, CountFrom, Written};
@@ -17,39 +17,9 @@ const INDENT: &str = "    ";
 
 // ---- a lexer over text
 
-/// How tightly an expression holds together: an atom, a postfix, a
-/// sequence, a difference, a choice.
-fn level(expr: &Expr) -> u8 {
-    match expr.kind {
-        ExprKind::Sym(_) | ExprKind::Str(_) | ExprKind::Fold(_) | ExprKind::Class(..) | ExprKind::Named(_) => 0,
-        ExprKind::Star(_) | ExprKind::Plus(_) | ExprKind::Opt(_) => 1,
-        ExprKind::Concat(_) => 2,
-        ExprKind::Diff(_) => 3,
-        ExprKind::Alt(_) => 4,
-    }
-}
-
-/// `expr` where only what holds tighter than `under` stands bare.
-fn expr_under(expr: &Expr, under: u8, out: &mut String) {
-    if level(expr) >= under {
-        out.push('(');
-        expr_top(expr, out);
-        out.push(')');
-    } else {
-        expr_top(expr, out);
-    }
-}
-
+/// `expr` bare, its atoms as the description writes them.
 fn expr_top(expr: &Expr, out: &mut String) {
-    let joined = |parts: &[Expr], between: &str, under: u8, out: &mut String| {
-        for (i, part) in parts.iter().enumerate() {
-            if i > 0 {
-                out.push_str(between);
-            }
-            expr_under(part, under, out);
-        }
-    };
-    match &expr.kind {
+    expr.print(5, out, &|kind, out| match kind {
         ExprKind::Sym(c) => write!(out, "{c:?}").unwrap(),
         ExprKind::Str(s) => write!(out, "{s:?}").unwrap(),
         ExprKind::Fold(s) => write!(out, "{s:?}i").unwrap(),
@@ -70,20 +40,8 @@ fn expr_top(expr: &Expr, out: &mut String) {
             }
             out.push(']');
         }
-        // A part of its own kind is in parentheses: bare, it would be
-        // more parts of this one.
-        ExprKind::Concat(parts) => joined(parts, " ", 2, out),
-        ExprKind::Diff(parts) => joined(parts, " - ", 3, out),
-        ExprKind::Alt(parts) => joined(parts, " | ", 4, out),
-        ExprKind::Star(inner) | ExprKind::Plus(inner) | ExprKind::Opt(inner) => {
-            expr_under(inner, 2, out);
-            out.push(match expr.kind {
-                ExprKind::Star(_) => '*',
-                ExprKind::Plus(_) => '+',
-                _ => '?',
-            });
-        }
-    }
+        _ => unreachable!("no atom"),
+    });
 }
 
 fn text_token(token: &Token, indent: &str, out: &mut String) {
@@ -447,11 +405,7 @@ fn grammar_statements(grammar: &Grammar, whole: bool, out: &mut String) {
         writeln!(out, "{INDENT}rule {} {{", rule.name).unwrap();
         let inner = format!("{INDENT}{INDENT}");
         for tier in &rule.tiers {
-            let word = match tier.assoc {
-                Assoc::Left => "left",
-                Assoc::Right => "right",
-                Assoc::None => "none",
-            };
+            let word = tier.assoc.word();
             match &tier.name {
                 Some(name) => writeln!(out, "{inner}{word} {} {{", name.name).unwrap(),
                 None => writeln!(out, "{inner}{word} {{").unwrap(),

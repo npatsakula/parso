@@ -38,6 +38,57 @@ pub enum ExprKind {
     Named(String),
 }
 
+impl Expr {
+    /// How tightly it holds together: an atom, a postfix, a sequence, a
+    /// difference, a choice.
+    fn level(&self) -> u8 {
+        match self.kind {
+            ExprKind::Sym(_) | ExprKind::Str(_) | ExprKind::Fold(_) | ExprKind::Class(..) | ExprKind::Named(_) => 0,
+            ExprKind::Star(_) | ExprKind::Plus(_) | ExprKind::Opt(_) => 1,
+            ExprKind::Concat(_) => 2,
+            ExprKind::Diff(_) => 3,
+            ExprKind::Alt(_) => 4,
+        }
+    }
+
+    /// The expression printed, in parentheses where it holds no tighter
+    /// than `under` (5: bare), its atoms by `atom`: the description's
+    /// text and EBNF say only those apart.
+    pub(crate) fn print(&self, under: u8, out: &mut String, atom: &dyn Fn(&ExprKind, &mut String)) {
+        let open = self.level() >= under;
+        if open {
+            out.push('(');
+        }
+        // A part of its own kind is in parentheses: bare, it would be
+        // more parts of this one.
+        let joined = |parts: &[Expr], between: &str, under: u8, out: &mut String| {
+            for (i, part) in parts.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(between);
+                }
+                part.print(under, out, atom);
+            }
+        };
+        match &self.kind {
+            ExprKind::Concat(parts) => joined(parts, " ", 2, out),
+            ExprKind::Diff(parts) => joined(parts, " - ", 3, out),
+            ExprKind::Alt(parts) => joined(parts, " | ", 4, out),
+            ExprKind::Star(inner) | ExprKind::Plus(inner) | ExprKind::Opt(inner) => {
+                inner.print(2, out, atom);
+                out.push(match self.kind {
+                    ExprKind::Star(_) => '*',
+                    ExprKind::Plus(_) => '+',
+                    _ => '?',
+                });
+            }
+            leaf => atom(leaf, out),
+        }
+        if open {
+            out.push(')');
+        }
+    }
+}
+
 /// A token's `=> push x`, `=> goto x` or `=> pop`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Then {
@@ -326,12 +377,18 @@ pub struct Lowered {
     pub modes: Vec<LoweredMode>,
 }
 
+/// A lexer built of its description and held to the construction
+/// checks: one with no modes, or one with modes or a token that changes
+/// one.
+pub enum Built {
+    Plain(Plain),
+    Moded(Moded),
+}
+
 /// A lexer with no modes, checked.
 pub struct Plain {
     /// The characters of whitespace, as written.
     pub ws_chars: Vec<char>,
-    /// The tokens' languages, in their order.
-    pub regexes: Vec<Re<char>>,
     pub checked: Checked<char>,
 }
 
@@ -401,13 +458,22 @@ impl Lexer {
 }
 
 impl Lowered {
-    /// Whether the lexer has modes, or a token that changes one.
-    /// The lexer's IR, of the lexer built and so held to the
-    /// construction checks; or why it has none, the lexer being sound.
+    /// The lexer built, and so held to the construction checks: an
+    /// error of one with no modes under the later of the two tokens it
+    /// is about.
+    pub fn build(&self) -> Result<Built, Error> {
+        match self.modes.len() > 1 || self.modes[0].tokens.iter().any(|t| t.then != Then::Stay) {
+            false => self.plain().map(Built::Plain),
+            true => self.moded().map(Built::Moded),
+        }
+    }
+
+    /// The lexer's IR, of the lexer built; or why it has none, the
+    /// lexer being sound.
     pub fn ir(&self) -> Result<Result<LexIr, NoIr>, Error> {
-        Ok(match self.is_moded() {
-            false => LexIr::of_text(&self.plain()?.checked),
-            true => LexIr::of_modes(&self.moded()?.checked),
+        Ok(match self.build()? {
+            Built::Plain(plain) => LexIr::of_text(&plain.checked),
+            Built::Moded(moded) => LexIr::of_modes(&moded.checked),
         })
     }
 
@@ -430,20 +496,14 @@ impl Lowered {
         Ok(())
     }
 
-    pub fn is_moded(&self) -> bool {
-        self.modes.len() > 1 || self.modes[0].tokens.iter().any(|t| t.then != Then::Stay)
-    }
-
-    /// The lexer with no modes, built and so held to the construction
-    /// checks, an error under the later of the two tokens it is about.
-    pub fn plain(&self) -> Result<Plain, Error> {
+    fn plain(&self) -> Result<Plain, Error> {
         let main = &self.modes[0];
         let ws = main.ws.as_ref().expect("the top level has whitespace");
         let regexes: Vec<Re<char>> = main.tokens.iter().map(|t| t.expr.re()).collect();
         let ws_chars = ws.ws_chars()?;
         let ws_out = *ws_chars.iter().min().expect("ws_chars is nonempty");
-        match Checked::new(ws_out, ws.re(), regexes.clone()) {
-            Ok(checked) => Ok(Plain { ws_chars, regexes, checked }),
+        match Checked::new(ws_out, ws.re(), regexes) {
+            Ok(checked) => Ok(Plain { ws_chars, checked }),
             Err(e) => Err(self.ctor_error(&e)),
         }
     }
@@ -481,9 +541,7 @@ impl Lowered {
         Error::new(at, format!("the lexer fails construction: {what}"))
     }
 
-    /// The lexer with modes, built and so held to the construction
-    /// checks.
-    pub fn moded(&self) -> Result<Moded, Error> {
+    fn moded(&self) -> Result<Moded, Error> {
         for (i, mode) in self.modes.iter().enumerate().skip(1) {
             if self.modes[..i].iter().any(|before| before.name == mode.name) {
                 return Err(Error::new(

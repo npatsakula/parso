@@ -2,6 +2,7 @@
 //! it is refused for and where.
 
 use parso_dsl::lexer::{Expr, ExprKind, Let, Lexer, Mode, Then, Token};
+use parso_dsl::lexer::Built;
 use parso_dsl::At;
 
 fn at(pos: u32, kind: ExprKind) -> Expr {
@@ -48,7 +49,7 @@ fn a_name_is_what_it_was_given() {
     assert_eq!(lowered.modes[0].tokens[0].expr, at(1, letters()));
     assert_eq!(lowered.modes[0].tokens[0].expr.pos.0, 1);
     assert_eq!(lowered, lexer(vec![token("Id", 1, letters())]).lower().unwrap());
-    let plain = lowered.plain().unwrap();
+    let Built::Plain(plain) = lowered.build().unwrap() else { panic!("a lexer of no modes") };
     assert_eq!(plain.ws_chars, vec![' ']);
     assert_eq!(plain.checked.lex("ab  c".chars()).map(|tokens| tokens.len()), Ok(2));
 }
@@ -82,14 +83,14 @@ fn keywords_are_taken_out_of_the_tokens_that_match_them() {
         token("Plus", 3, ExprKind::Sym('+')),
     ];
     let mut with = lexer(tokens);
-    assert!(with.lower().unwrap().plain().is_err());
+    assert!(with.lower().unwrap().build().is_err());
     with.keywords = true;
     let lowered = with.lower().unwrap();
     let id = &lowered.modes[0].tokens[1].expr;
     assert_eq!(id.kind, ExprKind::Diff(vec![at(2, letters()), at(1, ExprKind::Str("let".to_string()))]));
     assert_eq!(lowered.modes[0].tokens[2].expr.kind, ExprKind::Sym('+'));
-    let plain = lowered.plain().unwrap();
-    assert!(plain.regexes[1].matches("lets".chars()) && !plain.regexes[1].matches("let".chars()));
+    let Built::Plain(plain) = lowered.build().unwrap() else { panic!("a lexer of no modes") };
+    assert!(plain.checked.regexes()[1].matches("lets".chars()) && !plain.checked.regexes()[1].matches("let".chars()));
 }
 
 /// A refusal is under the later of the two tokens it is about, by their
@@ -97,13 +98,13 @@ fn keywords_are_taken_out_of_the_tokens_that_match_them() {
 #[test]
 fn a_refusal_names_its_tokens_and_stands_at_the_later() {
     let overlap = lexer(vec![token("Let", 1, ExprKind::Str("let".to_string())), token("Id", 2, letters())]);
-    let e = overlap.lower().unwrap().plain().err().unwrap();
+    let e = overlap.lower().unwrap().build().err().unwrap();
     assert_eq!(e.at.0, 2);
     assert!(e.message.starts_with("the lexer fails construction: tokens `Let` and `Id` both match some text"), "{e}");
 
     let mut ws = lexer(vec![token("Id", 1, letters())]);
     ws.ws = at(9, ExprKind::Str("  ".to_string()));
-    let e = ws.lower().unwrap().plain().err().unwrap();
+    let e = ws.lower().unwrap().build().err().unwrap();
     assert_eq!((e.at.0, e.message.as_str()), (9, "`ws` must be a plain character set (literals, classes, `|`)"));
 }
 
@@ -125,25 +126,24 @@ fn modes_are_named_and_checked() {
     let mut moded = lexer(vec![open("string"), token("Id", 12, letters())]);
     moded.modes.push(string.clone());
     let lowered = moded.lower().unwrap();
-    assert!(lowered.is_moded());
     assert_eq!(lowered.modes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["main", "string"]);
-    let built = lowered.moded().unwrap();
+    let Built::Moded(built) = lowered.build().unwrap() else { panic!("a lexer of modes") };
     assert_eq!(built.seps, [Some(' '), None]);
     use parso_core::modes::Transition;
     assert_eq!(built.transitions, [Transition::Push(1), Transition::Stay, Transition::Stay, Transition::Pop]);
 
     let mut nowhere = lexer(vec![open("text"), token("Id", 12, letters())]);
     nowhere.modes.push(string.clone());
-    let e = nowhere.lower().unwrap().moded().err().unwrap();
+    let e = nowhere.lower().unwrap().build().err().unwrap();
     assert_eq!((e.at.0, e.message.as_str()), (11, "no mode is named `text`"));
 
     let mut twice = moded.clone();
     twice.modes.push(Mode { pos: At(30), tokens: Vec::new(), ..string.clone() });
-    let e = twice.lower().unwrap().moded().err().unwrap();
+    let e = twice.lower().unwrap().build().err().unwrap();
     assert_eq!((e.at.0, e.message.as_str()), (30, "mode `string` is declared twice (`main` is the top level)"));
 
     let mut shared = moded.clone();
     shared.modes[0].tokens.push(token("Id", 23, ExprKind::Sym('x')));
-    let e = shared.lower().unwrap().moded().err().unwrap();
+    let e = shared.lower().unwrap().build().err().unwrap();
     assert_eq!((e.at.0, e.message.as_str()), (23, "duplicate token name: a token belongs to exactly one mode"));
 }

@@ -22,11 +22,10 @@ use std::hint::black_box;
 use std::path::Path;
 use std::time::Instant;
 
-use parso_core::ir::LexIr;
 use parso_core::lex::Spanned;
 use parso_core::modes::mode_automaton;
 use parso_dsl::handle::Handle;
-use parso_dsl::lexer::Lexer;
+use parso_dsl::lexer::{Built, Lexer};
 use parso_dsl::parser::{Tokens, split};
 use parso_dsl::text;
 use parso_plan_lab::accel::{Accel, Moded, Opts};
@@ -41,12 +40,13 @@ impl Probe {
     fn new(lexer: &Lexer, opts: Opts) -> Probe {
         let lowered = lexer.lower().unwrap();
         let ascii = |chars: Vec<char>| chars.into_iter().map(|c| u8::try_from(c).expect("whitespace is ASCII")).collect::<Vec<u8>>();
-        if !lowered.is_moded() {
-            let plain = lowered.plain().unwrap();
+        let built = lowered.build().unwrap();
+        if let Built::Plain(plain) = built {
             let data = plain.checked.compile_bytes().unwrap().merged_automaton_data().unwrap();
             return Probe::Plain(Accel::new(&data, &ascii(plain.ws_chars), opts));
         }
-        let then = lowered.moded().unwrap().transitions;
+        let Built::Moded(moded) = built else { unreachable!() };
+        let then = moded.transitions;
         let (mut modes, mut first) = (Vec::new(), 0);
         for mode in &lowered.modes {
             let ws = mode.ws.as_ref().map(|ws| ws.ws_chars().unwrap());
@@ -95,10 +95,7 @@ impl Probe {
 /// The engine a handle has today, the IR, to its vector of spans.
 fn engine(lexer: &Lexer) -> Box<dyn Fn(&str) -> Option<(Vec<Spanned>, usize)>> {
     let lowered = lexer.lower().unwrap();
-    let ir = match lowered.is_moded() {
-        false => LexIr::of_text(&lowered.plain().unwrap().checked).unwrap(),
-        true => LexIr::of_modes(&lowered.moded().unwrap().checked).unwrap(),
-    };
+    let ir = lowered.ir().unwrap().unwrap();
     Box::new(move |doc| ir.spans_open(doc).ok())
 }
 

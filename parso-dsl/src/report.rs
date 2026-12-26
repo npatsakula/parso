@@ -109,9 +109,15 @@ pub struct GrammarReport {
 /// A parser's two halves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
-    pub lexer: Option<LexerReport>,
-    pub bytes: Option<BytesReport>,
+    pub tokens: TokensReport,
     pub grammar: GrammarReport,
+}
+
+/// What a parser's lexer costs: one over text, or one over bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokensReport {
+    Text(LexerReport),
+    Bytes(BytesReport),
 }
 
 fn mode(name: &str, names: Vec<String>, facts: Option<TokenFacts>, ascii_ws: bool) -> ModeReport {
@@ -139,26 +145,27 @@ pub fn lexer(lexer: &lexer::Lexer) -> Result<LexerReport, Error> {
     let names = |mode: &lexer::LoweredMode| mode.tokens.iter().map(|token| token.name.clone()).collect::<Vec<_>>();
     let mut modes = Vec::new();
     // The lexer held to its checks once, and its IR of what they built.
-    let ir = if !lowered.is_moded() {
-        let plain = lowered.plain()?;
-        let facts = TokenFacts::analyze(&plain.checked);
-        modes.push(mode("main", names(&lowered.modes[0]), facts, plain.ws_chars.iter().all(char::is_ascii)));
-        LexIr::of_text(&plain.checked)
-    } else {
-        let moded = lowered.moded()?;
-        for each in &lowered.modes {
-            let regexes: Vec<Re<char>> = each.tokens.iter().map(|token| token.expr.re()).collect();
-            let chars = match &each.ws {
-                Some(ws) => ws.ws_chars()?,
-                None => Vec::new(),
-            };
-            let facts = match &each.ws {
-                Some(ws) => TokenFacts::of_regexes(&ws.re(), &regexes),
-                None => TokenFacts::of_tokens(&regexes),
-            };
-            modes.push(mode(&each.name, names(each), facts, chars.iter().all(char::is_ascii)));
+    let ir = match lowered.build()? {
+        lexer::Built::Plain(plain) => {
+            let facts = TokenFacts::analyze(&plain.checked);
+            modes.push(mode("main", names(&lowered.modes[0]), facts, plain.ws_chars.iter().all(char::is_ascii)));
+            LexIr::of_text(&plain.checked)
         }
-        LexIr::of_modes(&moded.checked)
+        lexer::Built::Moded(moded) => {
+            for each in &lowered.modes {
+                let regexes: Vec<Re<char>> = each.tokens.iter().map(|token| token.expr.re()).collect();
+                let chars = match &each.ws {
+                    Some(ws) => ws.ws_chars()?,
+                    None => Vec::new(),
+                };
+                let facts = match &each.ws {
+                    Some(ws) => TokenFacts::of_regexes(&ws.re(), &regexes),
+                    None => TokenFacts::of_tokens(&regexes),
+                };
+                modes.push(mode(&each.name, names(each), facts, chars.iter().all(char::is_ascii)));
+            }
+            LexIr::of_modes(&moded.checked)
+        }
     };
     // A lexer with modes has a scanner of all of them or of none.
     if let Some(why) = modes.iter().find_map(|mode| mode.emitted.clone().err()) {
@@ -255,11 +262,11 @@ pub fn grammar(grammar: &Grammar, spelling: &[(char, String)]) -> Result<Grammar
 /// What a parser costs, its lexer and its grammar.
 pub fn parser(parser: &Parser) -> Result<Report, Error> {
     let halves = split(parser)?;
-    let (lexer, bytes) = match &halves.tokens {
-        Tokens::Text(tokens) => (Some(lexer(tokens)?), None),
-        Tokens::Bytes(tokens) => (None, Some(self::bytes(tokens)?)),
+    let tokens = match &halves.tokens {
+        Tokens::Text(tokens) => TokensReport::Text(lexer(tokens)?),
+        Tokens::Bytes(tokens) => TokensReport::Bytes(self::bytes(tokens)?),
     };
-    Ok(Report { lexer, bytes, grammar: grammar(&halves.grammar, &halves.spelling)? })
+    Ok(Report { tokens, grammar: grammar(&halves.grammar, &halves.spelling)? })
 }
 
 impl fmt::Display for LexerReport {
@@ -343,11 +350,9 @@ impl fmt::Display for GrammarReport {
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(lexer) = &self.lexer {
-            lexer.fmt(f)?;
-        }
-        if let Some(bytes) = &self.bytes {
-            bytes.fmt(f)?;
+        match &self.tokens {
+            TokensReport::Text(lexer) => lexer.fmt(f)?,
+            TokensReport::Bytes(bytes) => bytes.fmt(f)?,
         }
         self.grammar.fmt(f)
     }

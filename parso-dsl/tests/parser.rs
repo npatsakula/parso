@@ -98,7 +98,7 @@ fn text_is_a_token_a_terminal_and_a_label() {
     assert_eq!(rows, [&vec![r("e"), c('+'), r("e")], &vec![c('-'), r("e")], &vec![c('\u{e002}'), c('+'), c('-'), c('1')], &vec![r("Num")]]);
 
     // What it is split into is a lexer and a grammar the engine takes.
-    assert!(lexer.lower().unwrap().plain().is_ok());
+    assert!(lexer.lower().unwrap().build().is_ok());
     assert!(grammar.lower().is_ok());
 }
 

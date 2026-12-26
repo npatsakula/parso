@@ -1,6 +1,7 @@
 //! A description read from text while a program runs.
 
 use parso_core::nu::Certificate;
+use parso_dsl::lexer::Built;
 use parso_dsl::bytes::{Action, Bytes};
 use parso_dsl::grammar::{Assoc, Item};
 use parso_dsl::lexer::ExprKind;
@@ -63,7 +64,7 @@ fn a_parser_is_read_from_text() {
 
     let halves = split(&parser).unwrap();
     let Tokens::Text(tokens) = &halves.tokens else { panic!("a lexer over text") };
-    let plain = tokens.lower().unwrap().plain().unwrap();
+    let Built::Plain(plain) = tokens.lower().unwrap().build().unwrap() else { panic!("a lexer of no modes") };
     assert_eq!(plain.checked.lex("let x = f(1, 2.5) ^ 2".chars()).map(|tokens| tokens.len()), Ok(11));
     let lowered = halves.grammar.lower().unwrap();
     assert_eq!(lowered.built().unwrap().certify(&"expr"), Certificate::Lr1);

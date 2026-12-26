@@ -48,6 +48,17 @@ pub enum Assoc {
     None,
 }
 
+impl Assoc {
+    /// The word a tier is said with.
+    pub fn word(self) -> &'static str {
+        match self {
+            Assoc::Left => "left",
+            Assoc::Right => "right",
+            Assoc::None => "none",
+        }
+    }
+}
+
 /// `items = "label"`, or `items` alone where it is its rule's only
 /// production: the label is then empty, and the rule's type in a tree a
 /// struct.
@@ -322,136 +333,145 @@ fn check_names(items: &[Item], own: bool) -> Result<(), Error> {
 /// productions that name any.
 pub type Fields = Vec<(String, String, Vec<Option<String>>)>;
 
-fn fresh(counter: &mut usize) -> usize {
-    *counter += 1;
-    *counter
+/// What the lowering of a grammar's productions gathers: the rows, the
+/// nonterminals the sugar makes, the tokens named, the symbols' names,
+/// and the count the made nonterminals are numbered by.
+struct Lowering<'a> {
+    rule_names: &'a BTreeSet<String>,
+    rows: Vec<Row>,
+    sugar: Vec<Sugar>,
+    token_refs: Vec<String>,
+    counter: usize,
+    fields: Fields,
 }
 
-/// Lowers one sequence, emitting fresh-nt rows into `rows`.
-#[allow(clippy::too_many_arguments)]
-fn lower_seq(
-    items: &[Item],
-    rule: &str,
-    owner: &(String, String),
-    rows: &mut Vec<Row>,
-    sugar: &mut Vec<Sugar>,
-    rule_names: &BTreeSet<String>,
-    token_refs: &mut Vec<String>,
-    counter: &mut usize,
-    fields: &mut Fields,
-) -> Vec<Sym<char, String, String>> {
-    let made = |nt: &String, item: &Item, kind: Made, sugar: &mut Vec<Sugar>| {
-        sugar.push(Sugar { nt: nt.clone(), item: item.clone(), owner: owner.clone(), rule: rule.to_string(), made: kind })
-    };
-    let mut syms = Vec::new();
-    for item in items {
-        match item {
-            Item::Named(_, inner) => {
-                syms.extend(lower_seq(std::slice::from_ref(&**inner), rule, owner, rows, sugar, rule_names, token_refs, counter, fields));
-            }
-            Item::Char(c) => syms.push(Sym::Exact(*c)),
-            Item::Tier(nt) => syms.push(Sym::NonTerm(nt.clone())),
-            Item::Text(text, _) => unreachable!("{text:?} in a grammar: `lower` refuses it"),
-            Item::Ref(name, _) => {
-                if rule_names.contains(name) {
-                    syms.push(Sym::NonTerm(name.clone()));
-                } else {
-                    token_refs.push(name.clone());
-                    syms.push(Sym::Payload(name.clone()));
+impl Lowering<'_> {
+    fn fresh(&mut self) -> usize {
+        self.counter += 1;
+        self.counter
+    }
+
+    /// A row of a nonterminal: its production and symbols.
+    fn row(&mut self, nt: &str, prod: &str, syms: Vec<Sym<char, String, String>>) {
+        self.rows.push((nt.to_string(), nt.to_string(), Some(prod.to_string()), syms));
+    }
+
+    /// Lowers one sequence of `rule`, written in the production `owner`,
+    /// its sugar made rows.
+    fn seq(&mut self, items: &[Item], rule: &str, owner: &(String, String)) -> Vec<Sym<char, String, String>> {
+        let made = |nt: &String, item: &Item, kind: Made, sugar: &mut Vec<Sugar>| {
+            sugar.push(Sugar { nt: nt.clone(), item: item.clone(), owner: owner.clone(), rule: rule.to_string(), made: kind })
+        };
+        let mut syms = Vec::new();
+        for item in items {
+            match item {
+                Item::Named(_, inner) => {
+                    syms.extend(self.seq(std::slice::from_ref(&**inner), rule, owner));
                 }
-            }
-            Item::Opt(inner) => {
-                let nt = format!("{rule}$opt{}", fresh(counter));
-                made(&nt, item, Made::Opt, sugar);
-                let body = lower_seq(inner, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
-                rows.push((nt.clone(), nt.clone(), Some("empty".into()), vec![]));
-                rows.push((nt.clone(), nt.clone(), Some("some".into()), body));
-                syms.push(Sym::NonTerm(nt));
-            }
-            Item::Rep { items: inner, plus } => {
-                let nt = format!("{rule}$rep{}", fresh(counter));
-                made(&nt, item, Made::Rep, sugar);
-                let body = lower_seq(inner, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
-                let mut more = body.clone();
-                more.push(Sym::NonTerm(nt.clone()));
-                if *plus {
-                    rows.push((nt.clone(), nt.clone(), Some("one".into()), body));
-                } else {
-                    rows.push((nt.clone(), nt.clone(), Some("empty".into()), vec![]));
-                }
-                rows.push((nt.clone(), nt.clone(), Some("more".into()), more));
-                syms.push(Sym::NonTerm(nt));
-            }
-            Item::Sep { item, sep, plus, trailing: true } => {
-                // `x`, `x s` or `x s self`, right to left: after a
-                // separator an item or the list's end, which one token
-                // tells apart. `sep_trailing` may be nothing and has no
-                // `x s`, which `x s self` with nothing after is.
-                let nt = format!("{rule}$trail{}", fresh(counter));
-                made(&nt, &Item::Sep { item: item.clone(), sep: sep.clone(), plus: *plus, trailing: true }, Made::Trail, sugar);
-                let body = lower_seq(item, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
-                let between = lower_seq(sep, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
-                let mut last = body.clone();
-                last.extend(between);
-                let mut more = last.clone();
-                more.push(Sym::NonTerm(nt.clone()));
-                match plus {
-                    true => rows.push((nt.clone(), nt.clone(), Some("last".into()), last)),
-                    false => rows.push((nt.clone(), nt.clone(), Some("empty".into()), vec![])),
-                }
-                rows.push((nt.clone(), nt.clone(), Some("one".into()), body));
-                rows.push((nt.clone(), nt.clone(), Some("more".into()), more));
-                syms.push(Sym::NonTerm(nt));
-            }
-            Item::Sep { item, sep, plus, trailing: false } => {
-                // `x (s x)*` behind one nonterminal, the tail behind
-                // another: after a separator an item has to follow, so
-                // no trailing separator, and one token of lookahead
-                // tells every production apart.
-                let n = fresh(counter);
-                let nt = format!("{rule}$sep{n}");
-                let tail = format!("{rule}$tail{n}");
-                let whole = Item::Sep { item: item.clone(), sep: sep.clone(), plus: *plus, trailing: false };
-                made(&nt, &whole, Made::Sep, sugar);
-                made(&tail, &whole, Made::Tail, sugar);
-                let body = lower_seq(item, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
-                let between = lower_seq(sep, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
-                let mut more = between;
-                more.extend(body.iter().cloned());
-                more.push(Sym::NonTerm(tail.clone()));
-                rows.push((tail.clone(), tail.clone(), Some("empty".into()), vec![]));
-                rows.push((tail.clone(), tail.clone(), Some("more".into()), more));
-                let mut some = body;
-                some.push(Sym::NonTerm(tail));
-                if !*plus {
-                    rows.push((nt.clone(), nt.clone(), Some("empty".into()), vec![]));
-                }
-                rows.push((nt.clone(), nt.clone(), Some("some".into()), some));
-                syms.push(Sym::NonTerm(nt));
-            }
-            Item::Group(alts) => {
-                // A group wraps in a fresh nonterminal with one
-                // `alt{i}` production per alternative: the core model
-                // keys productions by (node, prod), so two symbol
-                // sequences cannot share the enclosing rule's prod
-                // name.
-                let n = fresh(counter);
-                let nt = format!("{rule}$grp{n}");
-                made(&nt, item, Made::Group(n), sugar);
-                for (i, alt) in alts.iter().enumerate() {
-                    let body = lower_seq(&alt.items, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
-                    let label = alt.label.as_ref().map_or_else(|| format!("alt{i}"), |label| label.name.clone());
-                    let names = names_of(&alt.items);
-                    if !names.is_empty() {
-                        fields.push((nt.clone(), label.clone(), names));
+                Item::Char(c) => syms.push(Sym::Exact(*c)),
+                Item::Tier(nt) => syms.push(Sym::NonTerm(nt.clone())),
+                Item::Text(text, _) => unreachable!("{text:?} in a grammar: `lower` refuses it"),
+                Item::Ref(name, _) => {
+                    if self.rule_names.contains(name) {
+                        syms.push(Sym::NonTerm(name.clone()));
+                    } else {
+                        self.token_refs.push(name.clone());
+                        syms.push(Sym::Payload(name.clone()));
                     }
-                    rows.push((nt.clone(), nt.clone(), Some(label), body));
                 }
-                syms.push(Sym::NonTerm(nt));
+                Item::Opt(inner) => {
+                    let nt = format!("{rule}$opt{}", self.fresh());
+                    made(&nt, item, Made::Opt, &mut self.sugar);
+                    let body = self.seq(inner, rule, owner);
+                    self.row(&nt, "empty", vec![]);
+                    self.row(&nt, "some", body);
+                    syms.push(Sym::NonTerm(nt));
+                }
+                Item::Rep { items: inner, plus } => {
+                    let nt = format!("{rule}$rep{}", self.fresh());
+                    made(&nt, item, Made::Rep, &mut self.sugar);
+                    let body = self.seq(inner, rule, owner);
+                    let mut more = body.clone();
+                    more.push(Sym::NonTerm(nt.clone()));
+                    if *plus {
+                        self.row(&nt, "one", body);
+                    } else {
+                        self.row(&nt, "empty", vec![]);
+                    }
+                    self.row(&nt, "more", more);
+                    syms.push(Sym::NonTerm(nt));
+                }
+                Item::Sep { item, sep, plus, trailing: true } => {
+                    // `x`, `x s` or `x s self`, right to left: after a
+                    // separator an item or the list's end, which one token
+                    // tells apart. `sep_trailing` may be nothing and has no
+                    // `x s`, which `x s self` with nothing after is.
+                    let nt = format!("{rule}$trail{}", self.fresh());
+                    made(&nt, &Item::Sep { item: item.clone(), sep: sep.clone(), plus: *plus, trailing: true }, Made::Trail, &mut self.sugar);
+                    let body = self.seq(item, rule, owner);
+                    let between = self.seq(sep, rule, owner);
+                    let mut last = body.clone();
+                    last.extend(between);
+                    let mut more = last.clone();
+                    more.push(Sym::NonTerm(nt.clone()));
+                    match plus {
+                        true => self.row(&nt, "last", last),
+                        false => self.row(&nt, "empty", vec![]),
+                    }
+                    self.row(&nt, "one", body);
+                    self.row(&nt, "more", more);
+                    syms.push(Sym::NonTerm(nt));
+                }
+                Item::Sep { item, sep, plus, trailing: false } => {
+                    // `x (s x)*` behind one nonterminal, the tail behind
+                    // another: after a separator an item has to follow, so
+                    // no trailing separator, and one token of lookahead
+                    // tells every production apart.
+                    let n = self.fresh();
+                    let nt = format!("{rule}$sep{n}");
+                    let tail = format!("{rule}$tail{n}");
+                    let whole = Item::Sep { item: item.clone(), sep: sep.clone(), plus: *plus, trailing: false };
+                    made(&nt, &whole, Made::Sep, &mut self.sugar);
+                    made(&tail, &whole, Made::Tail, &mut self.sugar);
+                    let body = self.seq(item, rule, owner);
+                    let between = self.seq(sep, rule, owner);
+                    let mut more = between;
+                    more.extend(body.iter().cloned());
+                    more.push(Sym::NonTerm(tail.clone()));
+                    self.row(&tail, "empty", vec![]);
+                    self.row(&tail, "more", more);
+                    let mut some = body;
+                    some.push(Sym::NonTerm(tail));
+                    if !*plus {
+                        self.row(&nt, "empty", vec![]);
+                    }
+                    self.row(&nt, "some", some);
+                    syms.push(Sym::NonTerm(nt));
+                }
+                Item::Group(alts) => {
+                    // A group wraps in a fresh nonterminal with one
+                    // `alt{i}` production per alternative: the core model
+                    // keys productions by (node, prod), so two symbol
+                    // sequences cannot share the enclosing rule's prod
+                    // name.
+                    let n = self.fresh();
+                    let nt = format!("{rule}$grp{n}");
+                    made(&nt, item, Made::Group(n), &mut self.sugar);
+                    for (i, alt) in alts.iter().enumerate() {
+                        let body = self.seq(&alt.items, rule, owner);
+                        let label = alt.label.as_ref().map_or_else(|| format!("alt{i}"), |label| label.name.clone());
+                        let names = names_of(&alt.items);
+                        if !names.is_empty() {
+                            self.fields.push((nt.clone(), label.clone(), names));
+                        }
+                        self.row(&nt, &label, body);
+                    }
+                    syms.push(Sym::NonTerm(nt));
+                }
             }
         }
+        syms
     }
-    syms
 }
 
 impl Grammar {
@@ -640,11 +660,7 @@ impl Grammar {
         }
 
         // Lower every rule, distributing groups first.
-        let mut rows: Vec<Row> = Vec::new();
-        let mut token_refs: Vec<String> = Vec::new();
-        let mut sugar: Vec<Sugar> = Vec::new();
-        let mut counter = 0usize;
-        let mut fields: Fields = Vec::new();
+        let mut lowering = Lowering { rule_names: &rule_names, rows: Vec::new(), sugar: Vec::new(), token_refs: Vec::new(), counter: 0, fields: Vec::new() };
         for (rule, pos, alts) in &rules {
             let mut seen_prods = BTreeSet::new();
             for (items, prod) in alts {
@@ -652,12 +668,12 @@ impl Grammar {
                     return Err(Error::new(*pos, format!("duplicate production `{prod}` in rule `{rule}`")));
                 }
                 let owner = (rule.clone(), prod.clone());
-                let syms = lower_seq(items, rule, &owner, &mut rows, &mut sugar, &rule_names, &mut token_refs, &mut counter, &mut fields);
+                let syms = lowering.seq(items, rule, &owner);
                 let names = names_of(items);
                 if !names.is_empty() {
-                    fields.push((rule.clone(), prod.clone(), names));
+                    lowering.fields.push((rule.clone(), prod.clone(), names));
                 }
-                rows.push((rule.clone(), rule.clone(), Some(prod.clone()), syms));
+                lowering.row(rule, prod, syms);
             }
         }
         // The tiers of a rule are nonterminals of their own, and what sugar
@@ -665,14 +681,15 @@ impl Grammar {
         for (nt, rule, alts) in &tiers {
             for (items, prod) in alts {
                 let owner = (nt.clone(), prod.clone());
-                let syms = lower_seq(items, rule, &owner, &mut rows, &mut sugar, &rule_names, &mut token_refs, &mut counter, &mut fields);
+                let syms = lowering.seq(items, rule, &owner);
                 let names = names_of(items);
                 if !names.is_empty() {
-                    fields.push((nt.clone(), prod.clone(), names));
+                    lowering.fields.push((nt.clone(), prod.clone(), names));
                 }
-                rows.push((nt.clone(), nt.clone(), Some(prod.clone()), syms));
+                lowering.row(nt, prod, syms);
             }
         }
+        let Lowering { rows, sugar, token_refs, fields, .. } = lowering;
         // Where each production is written: a tier's are its
         // nonterminal's, as `tiers` names them.
         let mut places = Vec::new();

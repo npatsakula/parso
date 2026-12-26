@@ -75,7 +75,7 @@ pub fn grammar_in(trees: &[Tree], end: At) -> Result<Grammar, Error> {
     tree::read(trees, end, |input| {
         let (name, at) = input.ident()?;
         let (mut content, _) = input.group(Delim::Brace)?;
-        grammar_body(&mut content, name, at, false, false)
+        grammar_body(&mut content, name, at, Body::Grammar)
     })
 }
 
@@ -95,7 +95,7 @@ pub fn parser_in(trees: &[Tree], end: At) -> Result<Parser, Error> {
                 false => Tokens::Text(lexer_body(content, "Token".to_string(), name_at)?),
             })
         })?;
-        let grammar = tree::read(directives, close, |content| grammar_body(content, name.to_string(), name_at, true, false))?;
+        let grammar = tree::read(directives, close, |content| grammar_body(content, name.to_string(), name_at, Body::Parser))?;
         Ok(Parser { tokens, grammar })
     })
 }
@@ -114,11 +114,11 @@ pub fn extension(src: &str) -> Result<Extension, Error> {
         if let (true, Some(first)) = (is_bytes, tokens.first()) {
             return Err(Error::new(first.at, "a lexer over bytes is not extended: an extension of one is rules alone"));
         }
-        let (lets, ws, tokens, modes, keywords, comments) = tree::read(tokens, close, lexer_parts)?;
+        let LexerParts { lets, ws, tokens, modes, keywords, comments } = tree::read(tokens, close, lexer_parts)?;
         if let Some(ws) = ws {
             return Err(Error::new(ws.pos, "an extension says no `ws`: it is the parser's"));
         }
-        let grammar = tree::read(directives, close, |content| grammar_body(content, name.to_string(), name_at, true, true))?;
+        let grammar = tree::read(directives, close, |content| grammar_body(content, name.to_string(), name_at, Body::Extension))?;
         Ok(Extension { pos: name_at, lets, tokens, modes, keywords, comments, grammar })
     })
 }
@@ -204,7 +204,7 @@ struct LexerReader {
 }
 
 fn lexer_body(content: &mut Cursor<'_>, name: String, at: At) -> Result<lexer::Lexer, Error> {
-    let (lets, ws, tokens, modes, keywords, comments) = lexer_parts(content)?;
+    let LexerParts { lets, ws, tokens, modes, keywords, comments } = lexer_parts(content)?;
     let Some(ws) = ws else {
         return Err(Error::new(at, "the lexer must define `ws = …` (whitespace)"));
     };
@@ -214,7 +214,14 @@ fn lexer_body(content: &mut Cursor<'_>, name: String, at: At) -> Result<lexer::L
 /// The statements of a lexer: its `let`s, `ws` if it is said, the
 /// tokens of the top level, the modes, whether `keywords` is said, and
 /// the comments.
-type LexerParts = (Vec<lexer::Let>, Option<Expr>, Vec<lexer::Token>, Vec<lexer::Mode>, bool, Vec<lexer::Comment>);
+struct LexerParts {
+    lets: Vec<lexer::Let>,
+    ws: Option<Expr>,
+    tokens: Vec<lexer::Token>,
+    modes: Vec<lexer::Mode>,
+    keywords: bool,
+    comments: Vec<lexer::Comment>,
+}
 
 fn lexer_parts(content: &mut Cursor<'_>) -> Result<LexerParts, Error> {
     let mut cx = LexerReader { lets: Vec::new() };
@@ -264,7 +271,7 @@ fn lexer_parts(content: &mut Cursor<'_>) -> Result<LexerParts, Error> {
             tokens.push(lexer::Token { name: ident, pos: ident_at, expr, then });
         }
     }
-    Ok((cx.lets, ws, tokens, modes, keywords, comments))
+    Ok(LexerParts { lets: cx.lets, ws, tokens, modes, keywords, comments })
 }
 
 impl LexerReader {
@@ -947,9 +954,18 @@ fn path(input: &mut Cursor<'_>) -> Result<String, Error> {
     }
 }
 
-/// `text` is whether a rule may say text as itself, and `partial`
-/// whether a rule may be tiers alone, more of a rule there already is.
-fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, text: bool, partial: bool) -> Result<Grammar, Error> {
+/// Whose statements a grammar's body is: a grammar's, a parser's, whose
+/// rules may say text as itself, or an extension's, whose rule may be
+/// tiers alone, more of a rule there already is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Body {
+    Grammar,
+    Parser,
+    Extension,
+}
+
+fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, body: Body) -> Result<Grammar, Error> {
+    let (text, partial) = (body != Body::Grammar, body == Body::Extension);
     let mut out = Grammar {
         name,
         pos: at,

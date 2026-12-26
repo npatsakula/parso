@@ -21,6 +21,7 @@ use parso_core::lr::Lr;
 use parso_dsl::grammar::{Grammar, NEXT_TIER};
 use parso_dsl::handle::Handle;
 use parso_dsl::parser::{Tokens, split};
+use parso_dsl::lexer::Built;
 use parso_dsl::{lexer, text};
 
 /// The least of `passes` runs, in ms; under `LAB_INS`, in millions of
@@ -42,29 +43,19 @@ fn least(passes: usize, mut run: impl FnMut()) -> f64 {
 fn stages(name: &str, passes: usize, read: &dyn Fn() -> (lexer::Lexer, Grammar), whole: &dyn Fn() -> Handle) {
     let (lexer, grammar) = read();
     let lowered = lexer.lower().unwrap();
-    let moded = lowered.is_moded();
     let grammar_lowered = grammar.lower().unwrap();
     let built = grammar_lowered.built().unwrap();
     let start = grammar_lowered.start.as_str();
     let row = [
         least(passes, || drop(black_box(read()))),
-        least(passes, || match moded {
-            true => drop(black_box(lexer.lower().unwrap().moded().unwrap().seps)),
-            false => drop(black_box(lexer.lower().unwrap().plain().unwrap().ws_chars)),
-        }),
-        match moded {
-            true => {
-                let checked = lowered.moded().unwrap().checked;
-                least(passes, || {
-                    black_box(checked.compile_bytes().is_some());
-                })
-            }
-            false => {
-                let checked = lowered.plain().unwrap().checked;
-                least(passes, || {
-                    black_box(checked.compile_bytes().is_some());
-                })
-            }
+        least(passes, || drop(black_box(lexer.lower().unwrap().build().is_ok()))),
+        match lowered.build().unwrap() {
+            Built::Moded(moded) => least(passes, || {
+                black_box(moded.checked.compile_bytes().is_some());
+            }),
+            Built::Plain(plain) => least(passes, || {
+                black_box(plain.checked.compile_bytes().is_some());
+            }),
         },
         least(passes, || {
             black_box(grammar.lower().unwrap().built().is_ok());
