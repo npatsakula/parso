@@ -111,4 +111,21 @@ proptest! {
         }
     }
 
+    /// The byte-level fast path agrees with both char engines on random
+    /// configurations (our regex strategies use ASCII leaves only, so
+    /// `compile_bytes` is always licensed).
+    #[test]
+    fn byte_engine_agrees_with_char_engines(
+        ws in re_strat(), regexes in collection::vec(re_strat(), 0..4), input in input_strat(),
+    ) {
+        let sep = 'a';
+        let Ok(lexer) = Lexer::new(sep, ws, regexes) else { return Ok(()) };
+        let Some(byte) = lexer.compile_bytes() else {
+            panic!("compile_bytes declined an all-ASCII configuration")
+        };
+        prop_assert_eq!(
+            lexer.lex_spans(input.iter().cloned()),
+            byte.lex_str(&input.into_iter().collect::<String>())
+        );
+    }
 }

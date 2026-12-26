@@ -106,6 +106,8 @@ enum Engine<T> {
     Reference,
 }
 
+pub use crate::bytes::ByteLexer;
+
 /// A reversible lexer over `T` symbols, built from a whitespace regex, the
 /// separator symbol used when printing, and token regexes.
 #[derive(Debug)]
@@ -345,6 +347,17 @@ impl<T: Probe> Lexer<T> {
             out.extend(text.iter().cloned());
         }
         Some(out)
+    }
+}
+
+impl Lexer<char> {
+    /// Compiles a byte-level fast lexer over UTF-8 input
+    /// ([`ByteLexer::lex_str`]), for *any* token set — non-ASCII
+    /// symbols included (their UTF-8 encodings are baked into the
+    /// automata). Returns `None` only if an automaton exceeds the
+    /// state limit.
+    pub fn compile_bytes(&self) -> Option<ByteLexer> {
+        crate::bytes::compile(self)
     }
 }
 

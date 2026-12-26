@@ -10,5 +10,6 @@
 pub mod cfg;
 pub mod re;
 
+mod bytes;
 mod lr;
 pub mod lex;

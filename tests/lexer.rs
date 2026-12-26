@@ -395,3 +395,145 @@ fn dfa_engine_matches_reference() {
     }
 }
 
+// ---------------------------------------------------------------------
+// Byte-level fast lexer
+
+#[test]
+fn byte_lexer_matches_char_lexer() {
+    // Every *leaf* is ASCII, so the byte path is licensed. Non-ASCII
+    // input (é) lands in the shared "other" class: no token matches it,
+    // so both engines get stuck there — at different offsets, since
+    // byte offsets count UTF-8 continuation bytes and char offsets do
+    // not.
+    let letters = Re::union_all(('a'..='z').map(Re::sym));
+    let mut ident = letters.clone().plus();
+    for kw in ["let", "if"] {
+        ident = ident.inter(string(kw).complement());
+    }
+    let regexes = vec![
+        string("let"),
+        string("if"),
+        ident,
+        string("=="),
+        string("="),
+        sym('+'),
+        sym(';'),
+    ];
+    let ws = sym(' ').union(sym('\n'));
+    let lexer = Lexer::new(' ', ws.clone(), regexes).unwrap();
+    let byte = lexer.compile_bytes().expect("all leaves are ASCII");
+
+    let inputs = [
+        "let xx == y ;",
+        "abc == q ;",
+        "if if +",
+        "let @", // stuck after keyword
+        "aé x",  // stuck at é: byte offset 2, char offset 1
+        "@",
+        "",
+        "                  ", // whitespace runs across SWAR chunks
+        "abcdefghijklmnop",   // 16 bytes with no whitespace at all
+        "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz",
+    ];
+    for input in inputs {
+        let char_spans = lexer.lex_spans(input.chars());
+        let byte_spans = byte.lex_str(input);
+        match (&char_spans, &byte_spans) {
+            (Err(e1), Err(e2)) => {
+                // Offsets agree when the prefix is ASCII; inputs with
+                // multi-byte chars before the error differ by design.
+                if input.is_ascii() {
+                    assert_eq!(e1, e2, "byte/char error divergence on {input:?}");
+                }
+            }
+            (Ok(cs), Ok(bs)) => {
+                assert_eq!(cs.len(), bs.len(), "token count divergence on {input:?}");
+                for (c, b) in cs.iter().zip(bs.iter()) {
+                    assert_eq!(c.kind, b.kind);
+                    let text = &input[b.start..b.start + b.len];
+                    let char_text: String = input.chars().skip(c.start).take(c.len).collect();
+                    assert_eq!(text, char_text, "span text divergence on {input:?}");
+                }
+            }
+            (a, b) => panic!("byte/char result divergence on {input:?}: {a:?} vs {b:?}"),
+        }
+    }
+}
+
+#[test]
+fn byte_lexer_handles_non_ascii_leaves() {
+    // é and 汉/按 (which share the E6 lead byte) as leaves: their UTF-8
+    // encodings go into the trie, and the byte engine matches the char
+    // engine exactly.
+    let lexer = Lexer::new(
+        ' ',
+        sym(' '),
+        vec![sym('a').plus(), sym('é').plus(), string("汉"), string("按")],
+    )
+    .unwrap();
+    let byte = lexer.compile_bytes().expect("non-ASCII leaves are supported");
+
+    for input in ["aé éé 汉 按", "汉按 a", "aé汉", "é汉按", "x"] {
+        let char_spans = lexer.lex_spans(input.chars());
+        let byte_spans = byte.lex_str(input);
+        match (&char_spans, &byte_spans) {
+            (Ok(cs), Ok(bs)) => {
+                assert_eq!(cs.len(), bs.len(), "token count on {input:?}");
+                for (c, b) in cs.iter().zip(bs.iter()) {
+                    assert_eq!(c.kind, b.kind);
+                    let text = &input[b.start..b.start + b.len];
+                    let char_text: String = input.chars().skip(c.start).take(c.len).collect();
+                    assert_eq!(text, char_text, "span text on {input:?}");
+                }
+            }
+            (Err(_), Err(_)) => {} // both stuck (offsets differ by design)
+            (a, b) => panic!("divergence on {input:?}: {a:?} vs {b:?}"),
+        }
+    }
+}
+
+#[test]
+fn byte_lexer_unicode_identifiers_via_not_set() {
+    // The layer-1 payoff: "any char except space and ;" accepts Unicode
+    // letters without enumerating them — and the byte engine walks it.
+    let ident = Re::not_set([' ', ';']).plus();
+    let lexer = Lexer::new(' ', sym(' '), vec![ident, sym(';')]).unwrap();
+    let byte = lexer.compile_bytes().unwrap();
+
+    let input = "aé;汉x;λ;";
+    let char_tokens = lexer.lex(input.chars()).unwrap();
+    let byte_spans = byte.lex_str(input).unwrap();
+    let texts: Vec<&str> = byte_spans
+        .iter()
+        .map(|s| &input[s.start..s.start + s.len])
+        .collect();
+    let char_texts: Vec<String> = char_tokens
+        .iter()
+        .map(|(_k, t)| t.iter().collect::<String>())
+        .collect();
+    assert_eq!(byte_spans.iter().map(|s| s.kind).collect::<Vec<_>>(), char_tokens.iter().map(|(k, _)| *k).collect::<Vec<_>>());
+    assert_eq!(texts, char_texts);
+    assert_eq!(texts, vec!["aé", ";", "汉x", ";", "λ", ";"]);
+}
+
+#[test]
+fn byte_lexer_whitespace_dfa_path() {
+    // Block comments cannot use the run-skip fast path; the byte engine
+    // must still agree with the char engine.
+    let comment = string("/*").concat(Re::any().star()).concat(string("*/"));
+    let ws = comment.union(sym(' '));
+    let lexer = Lexer::new(' ', ws, vec![string("a").plus()]).unwrap();
+    let byte = lexer.compile_bytes().unwrap();
+    for input in ["/* ab */ a", "a /* x */ a", "/* unterminated", "a  a"] {
+        let char_spans = lexer.lex_spans(input.chars());
+        let byte_spans = byte.lex_str(input);
+        let project = |r: Result<Vec<parso::lex::Spanned>, parso::lex::LexError>| {
+            r.map(|v| v.into_iter().map(|t| (t.kind, t.start, t.len)).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            project(char_spans),
+            project(byte_spans),
+            "divergence on {input:?}"
+        );
+    }
+}
