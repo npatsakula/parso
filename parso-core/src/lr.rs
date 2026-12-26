@@ -854,9 +854,19 @@ where
         grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
         start: &Nt,
     ) -> Option<Lr<Ex, Pn, Pr, Nd>> {
-        let (mut lr, cores) = Self::canonical(grammar, start).ok()?;
+        Self::compile(grammar, start).ok().map(|(lr, _)| lr)
+    }
+
+    /// [`Lr::try_compile`]'s tables and the number of canonical states
+    /// they are merged from, or [`Lr::diagnose`]'s refusal: the
+    /// construction run once for all three.
+    pub fn compile<Nt: Ord + Clone>(
+        grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
+        start: &Nt,
+    ) -> Result<(Lr<Ex, Pn, Pr, Nd>, usize), Refusal<Ex, Pn, Nt>> {
+        let (mut lr, cores) = Self::canonical(grammar, start)?;
         lr.merge(&cores);
-        Some(lr)
+        Ok((lr, cores.len()))
     }
 
     /// Why [`Lr::try_compile`] gives no tables, where it gives none:

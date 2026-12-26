@@ -2633,13 +2633,18 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         eprint!("{report}");
     }
     let start_nt = start_str.as_str();
+    // The parse plan, made once where a tier asks for it.
+    let plan_once = std::cell::OnceCell::new();
+    let plan = || plan_once.get_or_init(|| grammar.parse_plan(&start_nt));
     if dump {
         // What one token decides top-down, beside the verdict below.
         // Nonterminals print in name order here: this grammar is the
         // macro's own, over strings.
-        eprint!("grammar {}: {}", parsed.name, grammar.parse_plan(&start_nt).dump());
+        eprint!("grammar {}: {}", parsed.name, plan().dump());
     }
-    let certificate = grammar.certify(&start_nt);
+    // The LR(1) tables built once: the proof first, the direct tier's after.
+    let lr = parso_core::lr::Lr::try_compile(&grammar, &start_nt);
+    let certificate = grammar.certify_given(&start_nt, lr.is_some());
     if let Some(e) = lowered.refusal(&grammar, &certificate, &parsed.spelling) {
         return parsed.spans.error(&e).to_compile_error();
     }
@@ -2878,7 +2883,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     // lexer's dense kinds. Needs the strict bridge for those kinds; other
     // grammars stay on `Lr::parse` or the forest.
     let direct_tier = if strict_bridge {
-        parso_core::lr::Lr::try_compile(&grammar, &start_nt).and_then(|lr| {
+        lr.and_then(|lr| {
             // A tier's step to the next makes nothing, so the tables do it in none.
             let lr = lr.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
             handle::stash(&lr);
@@ -2930,7 +2935,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             )
             .to_compile_error();
         };
-        let plan = grammar.parse_plan(&start_nt);
+        let plan = plan();
         let exact_ids = &parsed.terminals;
         let kind_of = |t: &parso_core::lr::ExpectedTerm<char, &str>| {
             let id = match t {
@@ -3053,7 +3058,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             .to_compile_error();
         }
         Some(span) => {
-            let plan = grammar.parse_plan(&start_nt);
+            let plan = plan();
             let start_ix = plan
                 .nonterminals()
                 .iter()

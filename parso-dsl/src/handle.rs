@@ -250,13 +250,15 @@ impl Handle {
             return Err(unknown);
         }
         let built = lowered.built()?;
-        if let Some(refusal) = lowered.refusal(&built, &built.certify(&lowered.start.as_str()), spelling) {
-            return Err(refusal);
-        }
-        // The tables, of the same rows in the same order as the macro's.
+        // The tables, of the same rows in the same order as the macro's,
+        // built once: the proof is that they are.
         let rows: Vec<Row> = lowered.rows.clone();
         let owned = parso_core::cfg::Grammar::from_prods(rows).expect("built once already");
-        let Some(lr) = Lr::try_compile(&owned, &lowered.start) else {
+        let lr = Lr::try_compile(&owned, &lowered.start);
+        if let Some(refusal) = lowered.refusal(&built, &built.certify_given(&lowered.start.as_str(), lr.is_some()), spelling) {
+            return Err(refusal);
+        }
+        let Some(lr) = lr else {
             return Err(Error::new(grammar.pos, "the grammar is not LR(1), and a handle parses by LR(1) tables"));
         };
         let lr = lr.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));

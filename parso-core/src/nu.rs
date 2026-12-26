@@ -160,10 +160,20 @@ where
     where
         Pn: PartialEq,
     {
+        self.certify_given(start, Lr::diagnose(self, start).is_none())
+    }
+
+    /// [`Grammar::certify`] of a grammar whose LR(1) construction was
+    /// run already, by the caller that keeps the tables: `lr1` is
+    /// whether it gave them.
+    pub fn certify_given(&self, start: &Nt, lr1: bool) -> Certificate<Ex, Pn, Nt>
+    where
+        Pn: PartialEq,
+    {
         if self.language_is_empty(start) {
             return Certificate::EmptyLanguage;
         }
-        if Lr::try_compile(self, start).is_some() {
+        if lr1 {
             return Certificate::Lr1;
         }
         let mut conflict = None;

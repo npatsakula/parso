@@ -206,18 +206,19 @@ pub fn grammar(grammar: &Grammar, spelling: &[(char, String)]) -> Result<Grammar
     let undecided: Vec<String> =
         plan.nonterminals().iter().enumerate().filter(|(nt, _)| !plan.predictive(*nt as u32)).map(|(_, name)| name.to_string()).collect();
 
-    let tables = match Lr::diagnose(&built, &start) {
-        None => {
-            let canonical = Lr::try_compile_canonical(&built, &start).expect("no refusal").plan().states();
-            let merged = Lr::try_compile(&built, &start).expect("no refusal");
-            let (merged, columns) = (merged.plan().states(), merged.plan().cols());
-            let walked = Lr::try_compile(&built, &start).expect("no refusal").without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
+    // The construction once: the counts, the proof and the refusal.
+    let built_tables = Lr::compile(&built, &start);
+    let lr1 = built_tables.is_ok();
+    let tables = match built_tables {
+        Ok((merged, canonical)) => {
+            let (columns, merged_states) = (merged.plan().cols(), merged.plan().states());
+            let walked = merged.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
             let ir = parso_core::ir_walk::ParseIr::of(&walked).map(|ir| ir.census());
             let walked = walked.plan().states();
-            Ok(Tables { canonical, merged, walked, columns, cells: walked * (columns + nonterminals), ir })
+            Ok(Tables { canonical, merged: merged_states, walked, columns, cells: walked * (columns + nonterminals), ir })
         }
-        Some(Refusal::States(states)) => Err(format!("the canonical construction was stopped at {states} states")),
-        Some(Refusal::Conflict(conflict)) => {
+        Err(Refusal::States(states)) => Err(format!("the canonical construction was stopped at {states} states")),
+        Err(Refusal::Conflict(conflict)) => {
             let token = match &conflict.lookahead {
                 ExpectedTerm::Exact(c) => exact(c),
                 ExpectedTerm::Payload(name) => name.to_string(),
@@ -236,7 +237,7 @@ pub fn grammar(grammar: &Grammar, spelling: &[(char, String)]) -> Result<Grammar
             Err(format!("{after}, {token} does not decide: {} or {}", moves[0], moves[1]))
         }
     };
-    let certificate = built.certify(&start);
+    let certificate = built.certify_given(&start, lr1);
     let certificate = match (&certificate, lowered.refusal(&built, &certificate, spelling)) {
         (_, Some(refusal)) => Err(refusal.message),
         (Certificate::Noncanonical { lookahead }, _) => {
