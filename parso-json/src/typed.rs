@@ -419,6 +419,13 @@ impl<T: WriteJson> WriteJson for Vec<T> {
     }
 }
 
+impl<T: WriteJson + ?Sized> WriteJson for Box<T> {
+    #[inline]
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        (**self).write(out)
+    }
+}
+
 // ---------------------------------------------------------------------
 // The driver: pulls for hand readers + raw accessors for the lowering.
 
@@ -1113,6 +1120,16 @@ impl<'i, T: ReadJson<'i>> ReadJson<'i> for Vec<T> {
                 return Ok(out);
             }
         }
+    }
+}
+
+/// Recursive types need indirection; `Box` is transparent (serde
+/// treats it the same way).
+impl<'i, T: ReadJson<'i> + ?Sized> ReadJson<'i> for Box<T> {
+    fn read<S: JsonSource<'i>>(
+        cur: &mut JsonTyped<'i, S>,
+    ) -> Result<Self, Error> {
+        Ok(Box::new(T::read(cur)?))
     }
 }
 

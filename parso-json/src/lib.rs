@@ -1446,12 +1446,19 @@ impl<'de, 'a> serde::de::VariantAccess<'de> for NewtypeVariant<'de, 'a> {
         _len: usize,
         visitor: V,
     ) -> Result<V::Value> {
-        // The variant's value is an array: `{"V": [a, b]}`.
+        // The variant's value is an array: `{"V": [a, b]}`. A
+        // length-aware visitor (serde's tuple derive) polls exactly
+        // its arity and never asks for the end, so the `]` may still
+        // be pending here — consume it if present (a polling visitor
+        // — seq-shaped — already ate it).
         self.stream.expect_kind(K_LBRACKET, "expected '['")?;
         let value = visitor.visit_seq(SeqStream {
             stream: self.stream,
             at_start: true,
         })?;
+        if self.stream.peek_kind() == Some(K_RBRACKET) {
+            self.stream.skip();
+        }
         self.stream.expect_kind(K_RBRACE, "expected '}'")?;
         Ok(value)
     }

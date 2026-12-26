@@ -512,3 +512,201 @@ mod write_roundtrip_props {
         }
     }
 }
+
+// ---------------------------------------------------------------------
+// Enums (externally tagged): the derived read vs the serde path —
+// value parity over both spellings per kind, whitespace-tolerant and
+// escaped variant names, composition, the full trap table with
+// exact messages, and the depth guard through variant recursion
+// (the tag object's frame is what makes `E::N(Box<E>)` safe).
+#[derive(
+    parso_json::ReadJson,
+    parso_json::WriteJson,
+    serde::Deserialize,
+    serde::Serialize,
+    Clone,
+    Debug,
+    PartialEq,
+)]
+enum Shape {
+    Circle(f64),
+    Rect { w: u64, h: u64 },
+    Unit,
+    Pair(i32, String),
+}
+
+#[test]
+fn enum_reads_match_the_serde_path() {
+    let json = parso_json::Json::new().unwrap();
+    let docs = [
+        "\"Unit\"".to_string(),
+        r#"{"Circle":2.5}"#.to_string(),
+        r#"{ "Circle" : 1.5 }"#.to_string(),
+        r#"{"Circle":-0.0}"#.to_string(),
+        r#"{"Pair":[-1,"x\"y"]}"#.to_string(),
+        r#"{"Pair":[0,""]}"#.to_string(),
+        r#"{"Rect":{"w":3,"h":4}}"#.to_string(),
+        r#"{"Rect":{"h":4,"w":3}}"#.to_string(), // order-free
+        // escaped variant spellings
+        r#""\u0055nit""#.to_string(),
+        r#"{"\u0043ircle":2.5}"#.to_string(),
+    ];
+    for doc in &docs {
+        let ours = parso_json::read::<Shape>(doc);
+        let theirs = json.parse::<Shape>(doc);
+        assert_eq!(
+            ours.unwrap(),
+            theirs.unwrap_or_else(|e| panic!("serde path on {doc}: {e}")),
+            "value on {doc}"
+        );
+    }
+
+    // composition: struct fields, Vec, Option
+    #[derive(
+        parso_json::ReadJson,
+        serde::Deserialize,
+        Clone,
+        Debug,
+        PartialEq,
+    )]
+    struct Wrapped {
+        shape: Shape,
+        list: Vec<Shape>,
+        maybe: Option<Shape>,
+    }
+    let doc = r#"{"shape":"Unit","list":["Unit",{"Circle":1.0}],"maybe":{"Rect":{"w":1,"h":2}}}"#;
+    let a = parso_json::read::<Wrapped>(doc).unwrap();
+    let b = json.parse::<Wrapped>(doc).unwrap();
+    assert_eq!(a, b);
+}
+
+#[test]
+fn enum_traps_are_rejected_with_reasons() {
+    let json = parso_json::Json::new().unwrap();
+    // (doc, expected substring of OUR message)
+    let traps: &[(&str, &str)] = &[
+        ("42", "expected an enum"),
+        ("[1]", "expected an enum"),
+        ("", "expected a value, found end of input"),
+        ("{}", "expected a variant name"),
+        (r#"{"Circle"}"#, "expected ':' after variant name"),
+        // non-unit name in the bare-string form
+        (r#""Circle""#, "expected a unit variant"),
+        (r#""Rect""#, "expected a unit variant"),
+        // unit name in the object form
+        (r#"{"Unit":null}"#, "expected a newtype variant"),
+        // multi-entry objects die at the comma
+        (
+            r#"{"Circle":1,"Rect":{"w":1,"h":2}}"#,
+            "expected '}'",
+        ),
+        // tuple payload kind and arity
+        (r#"{"Pair":1}"#, "expected '['"),
+        (r#"{"Pair":[]}"#, "invalid length 0, expected 2 elements"),
+        (r#"{"Pair":[1]}"#, "invalid length 1, expected 2 elements"),
+        (r#"{"Pair":[1 2]}"#, "expected ',' or ']'"),
+        (r#"{"Pair":[1,"x",3]}"#, "expected ']'"),
+        // struct payload kind
+        (r#"{"Rect":[]}"#, "expected '{'"),
+        // unknown variants, both forms
+        (r#""Nope""#, "unknown variant `Nope`"),
+        (
+            r#"{"Nope":1}"#,
+            "unknown variant `Nope`, expected one of",
+        ),
+        // struct-variant body traps ride the shared walk
+        (r#"{"Rect":{"w":1}}"#, "missing field `h`"),
+        (r#"{"Rect":{"w":1,"w":2,"h":3}}"#, "duplicate field `w`"),
+        // payload type mismatches
+        (r#"{"Circle":"x"}"#, "expected a number"),
+        (r#"{"Pair":["x","y"]}"#, "expected a number"),
+    ];
+    for (doc, want) in traps {
+        let err = parso_json::read::<Shape>(doc)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(want),
+            "on {doc}: got {err:?}, wanted {want:?}"
+        );
+        // verdict parity with the serde path where it also rejects
+        // (not all rows — serde's messages differ on in-house rows)
+        let theirs = json.parse::<Shape>(doc);
+        let in_house_only = matches!(
+            *want,
+            "unknown variant `Nope`"
+                | "unknown variant `Nope`, expected one of"
+                | "invalid length 0, expected 2 elements"
+                | "invalid length 1, expected 2 elements"
+                | "expected ']'"
+        );
+        if !in_house_only {
+            assert!(
+                theirs.is_err(),
+                "serde path should also reject {doc}"
+            );
+        }
+    }
+}
+
+#[test]
+fn enum_recursion_is_depth_guarded() {
+    // The tag object's frame is the guard: without it, newtype-only
+    // recursion never bumps depth and a deep document overflows the
+    // stack before any limit fires (the round's safety finding).
+    #[derive(parso_json::ReadJson, Debug)]
+    enum Deep {
+        N(Box<Deep>),
+    }
+    let doc = format!("{}{}", "{\"N\":".repeat(200), "1".repeat(0));
+    let doc = format!("{doc}{}", "}".repeat(200));
+    let err = parso_json::read::<Deep>(&doc).unwrap_err().to_string();
+    assert!(
+        err.contains("nesting limit"),
+        "depth guard must fire through variant recursion: {err}"
+    );
+
+    // the ordinary recursive tree through tuple variants
+    #[derive(parso_json::ReadJson, Debug, PartialEq)]
+    enum Tree {
+        Leaf,
+        Node(Box<Tree>, Box<Tree>),
+    }
+    let doc = r#"{"Node":[{"Node":["Leaf","Leaf"]},"Leaf"]}"#;
+    let t = parso_json::read::<Tree>(doc).unwrap();
+    assert_eq!(
+        t,
+        Tree::Node(
+            Box::new(Tree::Node(
+                Box::new(Tree::Leaf),
+                Box::new(Tree::Leaf)
+            )),
+            Box::new(Tree::Leaf),
+        )
+    );
+    let deep = format!("{}{}", "{\"Node\":[".repeat(200), "0");
+    let deep = format!("{deep}{}", "]}".repeat(200));
+    let err = parso_json::read::<Tree>(&deep)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("nesting limit"), "tree depth: {err}");
+}
+
+#[test]
+fn enum_variant_names_carry_in_paths() {
+    // The tag frame keys the path: `.shape.Rect.w` — the maintained
+    // (fused) and reconstructed (batch) paths agree.
+    #[derive(parso_json::ReadJson, Debug)]
+    struct Holder {
+        shape: Shape,
+    }
+    let err = parso_json::read::<Holder>(
+        r#"{"shape": {"Rect": {"w": "x", "h": 1}}}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("(path: .shape.Rect.w)"),
+        "variant name in path: {err}"
+    );
+}
