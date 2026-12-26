@@ -130,7 +130,7 @@ fn array_paths_carry_indices() {
 fn unknown_fields_skip_at_the_token_level() {
     #[derive(Debug, PartialEq, ReadJson)]
     struct Small {
-        #[field = "the_id"]
+        #[parso(name = "the_id")]
         id: u64,
     }
     let v: Small = read(
@@ -268,7 +268,7 @@ mod write_roundtrip_props {
         Debug,
         PartialEq,
     )]
-    #[tag = "kind"]
+    #[parso(tag = "kind")]
     enum Marked {
         Dot,
         Box { w: i64, h: i64 },
@@ -604,7 +604,7 @@ fn tuple_fields_round_trip_and_trap() {
     Debug,
     PartialEq,
 )]
-#[untagged]
+#[parso(untagged)]
 enum IntOrStr {
     Int(i64),
     Text(String),
@@ -620,8 +620,8 @@ enum IntOrStr {
 // `Nested` is opaque to the derive-time analysis (one macro cannot
 // see another's payloads) — the user knows `{"k":9}` never reads as
 // f64 or a Vec, so the opt-out carries that knowledge explicitly.
-#[untagged]
-#[allow_undecided]
+#[parso(untagged)]
+#[parso(allow_undecided)]
 enum Many {
     Num(f64),
     List(Vec<IntOrStr>),
@@ -724,13 +724,13 @@ fn rename_all_aliases_defaults_and_strict_mode() {
         Debug,
         PartialEq,
     )]
-    #[rename_all = "camelCase"]
+    #[parso(rename_all = "camelCase")]
     struct Image {
         image_url: String,
         created_at: u64,
-        #[default]
+        #[parso(default)]
         cache_tag: String,
-        #[alias = "legacyName"]
+        #[parso(alias = "legacyName")]
         name: String,
     }
     // casing round-trips through the camelCase spellings
@@ -766,10 +766,10 @@ fn rename_all_aliases_defaults_and_strict_mode() {
     // (underscore-only segmentation: `content_type` → content-type;
     // `ContentType` would lowercase to `contenttype` — serde's
     // documented rule, ours for determinism)
-    #[rename_all = "kebab-case"]
+    #[parso(rename_all = "kebab-case")]
     enum Header {
         Content_type(String),
-        #[field = "empty"]
+        #[parso(name = "empty")]
         Nothing {},
     }
     let h = Header::Content_type("json".into());
@@ -784,7 +784,7 @@ fn rename_all_aliases_defaults_and_strict_mode() {
     );
     // strict mode: unknown fields are errors, not skips
     #[derive(parso_json::ReadJson, Debug, PartialEq)]
-    #[deny_unknown]
+    #[parso(deny_unknown)]
     struct Strict {
         a: u8,
     }
@@ -805,7 +805,7 @@ fn rename_all_aliases_defaults_and_strict_mode() {
 }
 
 // ---------------------------------------------------------------------
-// #[tag = "…"] internally tagged enums: the tag key names the
+// #[parso(tag = "…")] internally tagged enums: the tag key names the
 // variant inside the object (serde's most common enum mode). Read =
 // one checkpoint, a scan pass that finds the tag (values skipped at
 // the token level), a rewind, then the variant's own object walk
@@ -827,7 +827,7 @@ fn internally_tagged_enums() {
         Debug,
         PartialEq,
     )]
-    #[tag = "type"]
+    #[parso(tag = "type")]
     #[serde(tag = "type")]
     enum Figure {
         Rect { w: i64, h: i64 },
@@ -936,8 +936,8 @@ fn internally_tagged_enums() {
         Debug,
         PartialEq,
     )]
-    #[tag = "kind"]
-    #[rename_all = "kebab-case"]
+    #[parso(tag = "kind")]
+    #[parso(rename_all = "kebab-case")]
     // (underscore-only segmentation: `key_press` → key-press)
     #[allow(non_camel_case_types)]
     enum Ev {
@@ -968,12 +968,12 @@ fn internally_tagged_enums() {
         Debug,
         PartialEq,
     )]
-    #[tag = "t"]
+    #[parso(tag = "t")]
     enum Cfg {
         Old {
-            #[alias = "legacy"]
+            #[parso(alias = "legacy")]
             v: u8,
-            #[default]
+            #[parso(default)]
             pad: u8,
         },
     }
@@ -988,8 +988,8 @@ fn internally_tagged_enums() {
 
     // strict mode: the tag key never errors, everything else does
     #[derive(parso_json::ReadJson, Debug, PartialEq)]
-    #[deny_unknown]
-    #[tag = "t"]
+    #[parso(deny_unknown)]
+    #[parso(tag = "t")]
     enum Strict {
         A { x: u8 },
     }
@@ -1370,10 +1370,10 @@ fn readers_one_after_another_and_at_once_read_alike() {
 #[test]
 fn write_alone_takes_the_read_attributes() {
     #[derive(parso_json::WriteJson)]
-    #[deny_unknown]
+    #[parso(deny_unknown)]
     struct OnlyWritten {
-        #[default]
-        #[alias = "n"]
+        #[parso(default)]
+        #[parso(alias = "n")]
         name: String,
     }
     assert_eq!(parso_json::write(&OnlyWritten { name: "a".into() }).unwrap(), r#"{"name":"a"}"#);
@@ -1404,7 +1404,7 @@ fn a_key_of_a_fields_first_byte_and_length_is_not_that_field() {
         port: u16,
     }
     #[derive(ReadJson, Debug, PartialEq)]
-    #[deny_unknown]
+    #[parso(deny_unknown)]
     struct Strict {
         host: String,
         port: u16,
@@ -1434,7 +1434,7 @@ fn a_key_of_a_fields_first_byte_and_length_is_not_that_field() {
     #[derive(ReadJson, Debug, PartialEq)]
     struct Short {
         ab: u8,
-        #[default]
+        #[parso(default)]
         long_name: u8,
     }
     assert_eq!(read::<Short>(r#"{"ab":1}"#).unwrap(), Short { ab: 1, long_name: 0 });

@@ -9,7 +9,7 @@ mod read;
 /// `#[derive(ReadXml)]` — docs/typed.md rung 4: the ceremony-hider,
 /// generating straight-line monomorphized reads on the `Typed`
 /// cursor (attribute syntax in `read.rs`).
-#[proc_macro_derive(ReadXml, attributes(attr, tag, text, deny_unknown))]
+#[proc_macro_derive(ReadXml, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_read_xml(input: TokenStream) -> TokenStream {
     parso_derive::with_stand_in(input.into(), |input| read::expand(input.into()).into(), stand_in).into()
 }

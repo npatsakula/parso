@@ -25,6 +25,7 @@ pub type Items = usize;
 /// A cursor over a document's values. `'t` is the document's lifetime: a
 /// `&'t str` read from it borrows the document, and so the input where
 /// the string stands whole in it.
+#[derive(Clone)]
 pub struct Reader<'t> {
     /// The value to be read next, where it is not the next of the
     /// innermost array: the root, and a table's value after its key.
@@ -35,6 +36,7 @@ pub struct Reader<'t> {
     at: usize,
 }
 
+#[derive(Clone)]
 enum Open<'t> {
     Table(std::collections::btree_map::Iter<'t, Cow<'t, str>, Node<'t>>),
     Array(std::slice::Iter<'t, Node<'t>>),
@@ -178,13 +180,13 @@ impl<'t> Reader<'t> {
     /// An enum's variant: its name, and whether it holds a value, which
     /// is then read next. A variant of no fields is its name, a string;
     /// any other a table of one key, its name.
-    pub fn begin_variant(&mut self) -> Result<(&'t str, bool), Error> {
+    pub fn begin_variant(&mut self) -> Result<(Key<'t>, bool), Error> {
         let node = self.take()?;
         match &node.what {
-            What::String(name) => Ok((name, false)),
+            What::String(name) => Ok((Key::Text(name.as_bytes()), false)),
             What::Table(table) if table.len() == 1 => {
                 self.enter_table(table);
-                Ok((self.key_str()?, true))
+                Ok((Key::Text(self.key_str()?.as_bytes()), true))
             }
             _ => Err(Self::unexpected(node, "a variant's name, or a table of one key, its name")),
         }

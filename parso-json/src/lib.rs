@@ -73,4 +73,22 @@ pub mod __private {
     pub use crate::string::{unescape, write_json_string};
     pub use crate::write::RECORD_HINT;
     pub use parso_core::error::nearest;
+    pub use parso_core::format::{Fields, Key, Rest, WriteFields};
+
+    /// A kept pair, `"key": value` as it stood, written back after the
+    /// comma it is owed.
+    pub fn write_raw(out: &mut String, raw: &[u8]) {
+        if !out.ends_with('{') {
+            out.push(',');
+        }
+        out.push_str(std::str::from_utf8(raw).expect("a kept pair is the input's text"));
+    }
+
+    /// The comma before a pair, where the object has one before it.
+    #[inline]
+    pub fn comma(out: &mut String) {
+        if !out.ends_with('{') {
+            out.push(',');
+        }
+    }
 }

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e621696291637e426077ac0e195a08dda681a442c917015b13d346e3140ea860 # shrinks to rec = Record { record_id: 0, name: "", score: None, tags: [], shapes: [], by_name: {}, pair: (0, false), type: 0 }

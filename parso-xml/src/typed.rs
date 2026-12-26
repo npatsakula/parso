@@ -127,7 +127,7 @@ impl<'e> ElementHead<'e> {
 /// Attribute-value parsing — the primitive side of the head phase.
 pub trait HeadValue: Sized {
     fn parse_attr(value: &str) -> Result<Self, Error>;
-    /// The same from text a reader already owns, an element's `#[text]`
+    /// The same from text a reader already owns, an element's `#[xml(text)]`
     /// gathered over its runs, so a `String` is that buffer and not a copy.
     fn from_text(text: String) -> Result<Self, Error> {
         Self::parse_attr(&text)

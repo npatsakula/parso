@@ -188,3 +188,17 @@ tuple_json!(T0 0, T1 1, T2 2, T3 3, T4 4);
 tuple_json!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5);
 tuple_json!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5, T6 6);
 tuple_json!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5, T6 6, T7 7);
+
+/// A value's text as it was read, written as it stood.
+impl Write<Json> for parso_core::format::Raw<'_> {
+    #[inline]
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        match std::str::from_utf8(self.0) {
+            Ok(text) => {
+                out.push_str(text);
+                Ok(())
+            }
+            Err(e) => Err(Error::custom(e)),
+        }
+    }
+}

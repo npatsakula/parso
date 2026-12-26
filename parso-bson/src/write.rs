@@ -101,6 +101,17 @@ impl Writer {
         }
     }
 
+    /// A whole element, its type, name and value, as it was read: what a
+    /// struct's `rest` keeps and writes back.
+    pub fn raw_element(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        match self.open.last() {
+            Some(open) if !open.array && self.owed == NOWHERE => {}
+            _ => return Err(Error::custom("an element's bytes are written where a document is owed a name")),
+        }
+        self.out.extend_from_slice(bytes);
+        self.done()
+    }
+
     /// Bytes of the value being written.
     #[inline]
     pub fn push(&mut self, bytes: &[u8]) {

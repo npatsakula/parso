@@ -52,7 +52,7 @@ pub enum ErrorKind {
     Missing { field: Cow<'static, str> },
     /// A `what` (field, variant, element, ...) of a `name` the type has
     /// none of, `nearest` the one it may have meant.
-    Unknown { what: &'static str, name: String, nearest: Option<&'static str> },
+    Unknown { what: &'static str, name: String, nearest: Option<Cow<'static, str>> },
     /// A `what` of `name` given twice, `first` where the first one is
     /// when the reader knows.
     Duplicate { what: &'static str, name: String, first: Option<Range<usize>> },
@@ -325,6 +325,18 @@ impl Error {
         Error::at(offset, ErrorKind::Missing { field: field.into() })
     }
 
+    /// As [`missing`](Self::missing), of a field read after `prefix`,
+    /// a flattened one's: the name said is the prefixed one.
+    #[cold]
+    #[inline(never)]
+    pub fn missing_after(offset: usize, prefix: &str, field: &'static str) -> Error {
+        if prefix.is_empty() {
+            Error::missing(offset, field)
+        } else {
+            Error::missing(offset, format!("{prefix}{field}"))
+        }
+    }
+
     /// A `what` of a `name` the type has none of: `unknown field `x``.
     #[cold]
     pub fn unknown(offset: usize, what: &'static str, name: impl fmt::Display) -> Error {
@@ -335,7 +347,16 @@ impl Error {
     /// to `name`, if one is near enough to be what was meant.
     #[cold]
     pub fn unknown_among(offset: usize, what: &'static str, name: &str, among: &[&'static str]) -> Error {
-        Error::at(offset, ErrorKind::Unknown { what, name: name.to_string(), nearest: nearest(name, among) })
+        Error::at(offset, ErrorKind::Unknown { what, name: name.to_string(), nearest: nearest(name, among).map(Cow::Borrowed) })
+    }
+
+    /// As [`unknown_among`](Self::unknown_among), among names made
+    /// while reading: a flattened field's, after its prefix.
+    #[cold]
+    pub fn unknown_near(offset: usize, what: &'static str, name: &str, among: &[String]) -> Error {
+        let among: Vec<&str> = among.iter().map(String::as_str).collect();
+        let near = nearest(name, &among).map(|n| Cow::Owned(n.to_owned()));
+        Error::at(offset, ErrorKind::Unknown { what, name: name.to_string(), nearest: near })
     }
 
     /// A `what` of `name` given a second time at `offset`.
@@ -548,7 +569,7 @@ impl Error {
 
 /// The name of `among` nearest to `name` by edits, if it is near enough
 /// to be what was meant: a third of its letters at most, and one at least.
-pub fn nearest(name: &str, among: &[&'static str]) -> Option<&'static str> {
+pub fn nearest<'a>(name: &str, among: &[&'a str]) -> Option<&'a str> {
     let most = (name.chars().count() / 3).max(1);
     among
         .iter()
@@ -699,7 +720,7 @@ impl fmt::Display for Rendered<'_> {
 
 #[cfg(feature = "serde")]
 mod with_serde {
-    use super::{nearest, Error, ErrorKind};
+    use super::{nearest, Cow, Error, ErrorKind};
     use std::fmt::Display;
 
     impl serde::de::Error for Error {
@@ -725,12 +746,12 @@ mod with_serde {
 
         #[cold]
         fn unknown_variant(variant: &str, expected: &'static [&'static str]) -> Self {
-            Error::new(ErrorKind::Unknown { what: "variant", name: variant.to_string(), nearest: nearest(variant, expected) })
+            Error::new(ErrorKind::Unknown { what: "variant", name: variant.to_string(), nearest: nearest(variant, expected).map(Cow::Borrowed) })
         }
 
         #[cold]
         fn unknown_field(field: &str, expected: &'static [&'static str]) -> Self {
-            Error::new(ErrorKind::Unknown { what: "field", name: field.to_string(), nearest: nearest(field, expected) })
+            Error::new(ErrorKind::Unknown { what: "field", name: field.to_string(), nearest: nearest(field, expected).map(Cow::Borrowed) })
         }
 
         #[cold]

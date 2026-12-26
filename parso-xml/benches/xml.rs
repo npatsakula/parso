@@ -179,13 +179,13 @@ fn bench_xml(c: &mut Criterion) {
         #[derive(ReadXml)]
         #[allow(dead_code)]
         struct BenchBook {
-            #[attr]
+            #[xml(attr)]
             id: u64,
             title: String,
             author: String,
             pages: u64,
             note: Cdata,
-            #[tag = "abstract"]
+            #[parso(name = "abstract")]
             abstract_text: String,
         }
         #[derive(ReadXml)]

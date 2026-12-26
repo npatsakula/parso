@@ -1,9 +1,9 @@
-//! The `#[rename_all]` conventions, shared by every derive.
+//! The `rename_all` conventions, shared by every derive.
 //!
 //! Segments are cut at underscores only, with no guessing at acronyms,
 //! so that two fields coming to one spelling is arithmetic and the gates
 //! for duplicate names, which run on the computed names, catch it. An
-//! explicit `#[field = "…"]` always wins.
+//! explicit `#[parso(name = "…")]` always wins.
 
 #[derive(Clone, Copy, Debug)]
 pub enum Case {
@@ -17,51 +17,20 @@ pub enum Case {
     ScreamingKebab,
 }
 
-pub fn parse_rename_all(
-    attrs: &[syn::Attribute],
-) -> Result<Option<Case>, syn::Error> {
-    for a in attrs {
-        if !a.path().is_ident("rename_all") {
-            continue;
-        }
-        let s = match &a.meta {
-            syn::Meta::NameValue(syn::MetaNameValue {
-                value:
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(s),
-                        ..
-                    }),
-                ..
-            }) => s.value(),
-            _ => {
-                return Err(syn::Error::new(
-                    proc_macro2::Span::call_site(),
-                    "expected #[rename_all = \"camelCase\"]",
-                ))
-            }
-        };
-        let case = match s.as_str() {
-            "lowercase" => Case::Lower,
-            "UPPERCASE" => Case::Upper,
-            "PascalCase" => Case::Pascal,
-            "camelCase" => Case::Camel,
-            "snake_case" => Case::Snake,
-            "SCREAMING_SNAKE_CASE" => Case::ScreamingSnake,
-            "kebab-case" => Case::Kebab,
-            "SCREAMING-KEBAB-CASE" => Case::ScreamingKebab,
-            _ => {
-                return Err(syn::Error::new(
-                    proc_macro2::Span::call_site(),
-                    "unknown rename_all convention (expected \
-                     lowercase, UPPERCASE, PascalCase, camelCase, \
-                     snake_case, SCREAMING_SNAKE_CASE, kebab-case, \
-                     SCREAMING-KEBAB-CASE)",
-                ))
-            }
-        };
-        return Ok(Some(case));
-    }
-    Ok(None)
+/// The convention `rename_all = "…"` names, or `None` for a name that
+/// is none of them.
+pub fn parse_case(s: &str) -> Option<Case> {
+    Some(match s {
+        "lowercase" => Case::Lower,
+        "UPPERCASE" => Case::Upper,
+        "PascalCase" => Case::Pascal,
+        "camelCase" => Case::Camel,
+        "snake_case" => Case::Snake,
+        "SCREAMING_SNAKE_CASE" => Case::ScreamingSnake,
+        "kebab-case" => Case::Kebab,
+        "SCREAMING-KEBAB-CASE" => Case::ScreamingKebab,
+        _ => return None,
+    })
 }
 
 /// Converts an identifier by the convention. `None` when the

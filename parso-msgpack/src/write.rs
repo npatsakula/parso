@@ -138,3 +138,12 @@ macro_rules! tuples {
     )*};
 }
 tuples! { (1: A 0) (2: A 0, B 1) (3: A 0, B 1, C 2) (4: A 0, B 1, C 2, D 3) }
+
+/// A value's bytes as they were read, written as they stood.
+impl Write<Msgpack> for parso_core::format::Raw<'_> {
+    #[inline]
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        out.extend_from_slice(self.0);
+        Ok(())
+    }
+}

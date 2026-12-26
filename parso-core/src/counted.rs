@@ -852,6 +852,7 @@ const COUNTED_MOST: u64 = u64::MAX >> 1;
 
 /// The tokens of an input, pulled. Holds the frames: for each open
 /// container the items it is still owed and where it opened.
+#[derive(Clone)]
 pub struct Cursor<'a, H> {
     headers: &'a H,
     /// The input up to where the innermost container that says its
@@ -1324,6 +1325,7 @@ impl Token {
 /// A counted lexer with one token lexed ahead: what a reader stands
 /// on, [`crate::read::Reader`]. A lexing error waits in it for whoever
 /// asks for the token that was not lexed.
+#[derive(Clone)]
 pub struct Ahead<'i, H> {
     input: &'i [u8],
     cursor: Cursor<'i, H>,

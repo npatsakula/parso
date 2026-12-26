@@ -26,7 +26,7 @@
 //! ```
 //!
 //! A type of your own derives both. A struct is a map of its fields by
-//! name, or under `#[array]` an array of them in order, and is read
+//! name, or under `#[parso(array)]` an array of them in order, and is read
 //! from either; an enum is a variant's name and what it holds. That is
 //! how `serde` has them, so a type that derives both ways reads what
 //! `ciborium` wrote and writes what it reads.
@@ -37,7 +37,7 @@
 //! #[derive(Debug, PartialEq, ReadCbor, WriteCbor)]
 //! struct Player<'a> {
 //!     name: &'a str,
-//!     #[field = "pts"]
+//!     #[parso(name = "pts")]
 //!     points: u32,
 //!     team: Option<Team>,
 //! }
@@ -55,10 +55,13 @@
 //! # Ok::<(), parso_cbor::Error>(())
 //! ```
 //!
-//! The attributes: `#[field = "name"]` on a field or a variant,
-//! `#[alias = "name"]` for another name a field is read by, `#[default]`
-//! for a field that may be absent, and on the type `#[rename_all =
-//! "camelCase"]`, `#[array]` and `#[deny_unknown]`.
+//! The attributes are every format's, `#[parso(...)]`, and the format's
+//! own beside them, `#[cbor(...)]`, which wins: `name = "…"`,
+//! `alias = "…"`, `default` or `default = <expr>`, `skip`, `skip_if`,
+//! `keep_none`, `with = module`, `flatten` with `prefix = "…"`,
+//! `key = 1`, `rest`, on a field; `rename_all`, `deny_unknown`, `array`,
+//! `transparent`, `from`, `into`, `tag`, `untagged` on the type; see
+//! `parso_derive::model` for the whole list.
 //!
 //! What is written is the format's preferred form: an integer or a
 //! length in the fewest bytes, a float in the narrowest of the three
@@ -116,6 +119,38 @@ impl Format for Cbor {
     type Writer = Vec<u8>;
     type Error = Error;
     type WriteError = Error;
+}
+
+/// What derived code names and nothing else should.
+#[doc(hidden)]
+pub mod __private {
+    pub use parso_core::format::{Fields, FromBytes, Rest, ToBytes, WriteFields};
+    use crate::{Error, Reader};
+
+    /// A byte string, or a null where the type has one.
+    pub fn read_bytes<'i, T: FromBytes<'i>>(cur: &mut Reader<'i>) -> Result<T, Error> {
+        let at = cur.pos();
+        if T::from_null().is_some() && cur.null_next() {
+            cur.value::<Option<()>>()?;
+            return Ok(T::from_null().expect("checked"));
+        }
+        let b = cur.bytes()?;
+        T::from_bytes(b).ok_or_else(|| Error::mismatch(at, T::wanted(), "bytes of another length, or in chunks"))
+    }
+
+    pub fn write_bytes(out: &mut Vec<u8>, bytes: Option<&[u8]>) -> Result<(), Error> {
+        match bytes {
+            Some(b) => crate::grammar::put::bytes(out, b),
+            None => crate::Write::<crate::Cbor>::write(&(), out),
+        }
+    }
+
+    /// A kept pair's bytes, written back as they were.
+    #[inline]
+    pub fn write_raw(out: &mut Vec<u8>, raw: &[u8]) -> Result<(), Error> {
+        out.extend_from_slice(raw);
+        Ok(())
+    }
 }
 
 mod error;

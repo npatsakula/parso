@@ -45,7 +45,7 @@ both behaviors pinned byte-level.
   + `pub fn write<T: WriteJson>(value: &T) -> Result<String, Error>`.
   Impls mirror `ReadJson`'s surface exactly: the 12 ints, f32/f64,
   bool, str/String/Cow/&T, Option, Vec, nested derived types.
-- `#[derive(WriteJson)]` (`#[field = "…"]` renames, shared with
+- `#[derive(WriteJson)]` (`#[parso(name = "…")]` renames, shared with
   ReadJson): direct text emission — `push('{')`, first-flag commas,
   the key through the shared escaper, values by type. No serde
   dispatch, no AST, no tree.
@@ -88,13 +88,13 @@ The four forms, byte-identical to the serde `Ser` (the three-way pin
 extends to them): unit `"Unit"`, newtype `{"Circle":2.5}`, tuple
 `{"Pair":[-1,"x"]}`, struct `{"Rect":{"w":3,"h":4}}` — every name
 through the shared escaper, `V()` writes `{"V":[]}` and `V {}`
-writes `{"V":{}}`, variant renames ride `#[field = "…"]`. The
+writes `{"V":{}}`, variant renames ride `#[parso(name = "…")]`. The
 field/object emitters are shared with structs verbatim (one
 spelling, no drift); `Option` fields inside struct variants write
 absent like struct fields, `Option<T>` inside payloads writes
 `null` at value positions.
 
-## Internally tagged enums (`#[tag = "key"]`)
+## Internally tagged enums (`#[parso(tag = "key")]`)
 
 The write twin of the read mode: the tag pair first, then the
 variant's fields — `{"type":"Rect","w":3,"h":4}`, a unit variant

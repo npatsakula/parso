@@ -5,11 +5,12 @@
 //! stands on: an ordinary library, so that a format outside this
 //! repository derives the way the ones inside it do.
 //!
-//! - [`model`] reads a type: a field's name, aliases and default, a
-//!   variant's name and kind, the container's attributes, `#[field]`,
-//!   `#[alias]`, `#[default]`, `#[tag]`, `#[untagged]`, `#[deny_unknown]`.
-//!   A derive emits from that and parses nothing.
-//! - [`names`] is `#[rename_all = "camelCase"]` and its conventions.
+//! - [`model`] reads a type: the container, its fields or variants, and
+//!   what `#[parso(...)]` and the format's own `#[json(...)]`,
+//!   `#[cbor(...)]` … say of each, in one shape. A derive emits from
+//!   that and parses nothing; a mistake in an attribute is a compile
+//!   error under it, in the same words for every format.
+//! - [`names`] is `rename_all = "camelCase"` and its conventions.
 //! - [`with_stand_in`] keeps a refused derive to one error.
 //! - [`record`] is a whole derive, for a format whose structs are maps
 //!   or arrays as MessagePack's and CBOR's are: say the crate and its
@@ -18,38 +19,34 @@
 //! A format's derive crate is then its emission and little else:
 //!
 //! ```
-//! use parso_derive::model::{parse_fields, trait_lifetime};
-//! use parso_derive::names::parse_rename_all;
+//! use parso_derive::model::{self, Fmt};
 //! use quote::quote;
 //!
-//! // What `#[proc_macro_derive(ReadIni, attributes(field, rename_all))]`
-//! // would call with its input.
+//! // What `#[proc_macro_derive(ReadIni, attributes(parso, toml))]`
+//! // would call with its input, a format reusing TOML's namespace.
 //! fn expand(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
 //!     let input: syn::DeriveInput = match syn::parse2(input) {
 //!         Ok(input) => input,
 //!         Err(e) => return e.to_compile_error(),
 //!     };
-//!     let syn::Data::Struct(syn::DataStruct { fields: syn::Fields::Named(named), .. }) = &input.data else {
-//!         return syn::Error::new_spanned(&input.ident, "ReadIni is for structs of named fields").to_compile_error();
-//!     };
-//!     let fields = match parse_rename_all(&input.attrs).and_then(|case| parse_fields(named, case)) {
-//!         Ok(fields) => fields,
+//!     let c = match model::parse(&input, Fmt::Toml, &[]) {
+//!         Ok(c) => c,
 //!         Err(e) => return e.to_compile_error(),
 //!     };
-//!     let (name, life) = (&input.ident, trait_lifetime(&input.generics));
-//!     let (idents, keys): (Vec<_>, Vec<_>) = fields.iter().map(|f| (&f.ident, &f.name)).unzip();
+//!     let name = &c.ident;
+//!     let (members, keys): (Vec<_>, Vec<_>) = c.fields().iter().map(|f| (&f.member, &f.name)).unzip();
 //!     quote! {
-//!         impl<#life> ::my_ini::ReadIni<#life> for #name {
-//!             fn read(section: &::my_ini::Section<#life>) -> ::core::result::Result<Self, ::my_ini::Error> {
-//!                 ::core::result::Result::Ok(#name { #( #idents: section.get(#keys)?, )* })
+//!         impl ::my_ini::ReadIni for #name {
+//!             fn read(section: &::my_ini::Section) -> ::core::result::Result<Self, ::my_ini::Error> {
+//!                 ::core::result::Result::Ok(#name { #( #members: section.get(#keys)?, )* })
 //!             }
 //!         }
 //!     }
 //! }
 //!
 //! let out = expand(quote! {
-//!     #[rename_all = "kebab-case"]
-//!     struct Server { listen_on: String, #[field = "max"] max_clients: u32 }
+//!     #[parso(rename_all = "kebab-case")]
+//!     struct Server { listen_on: String, #[toml(name = "max")] max_clients: u32 }
 //! });
 //! let out = out.to_string();
 //! assert!(out.contains("\"listen-on\"") && out.contains("\"max\""));

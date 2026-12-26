@@ -223,3 +223,93 @@ mod derive_tests {
         assert_eq!(parso::protobuf::read::<InProto>(&parso::protobuf::write(&p)).unwrap(), p);
     }
 }
+
+/// What the derives refuse, each a compile error at the attribute that
+/// says it (`tests/matrix.rs` holds what they take).
+///
+/// What the shared attributes say compiles in every map format:
+///
+/// ```
+/// #[derive(parso::json::ReadJson, parso::toml::ReadToml, parso::msgpack::ReadMsgpack)]
+/// #[parso(deny_unknown)]
+/// struct Server {
+///     #[parso(name = "server-name", alias = "name")]
+///     name: String,
+///     #[parso(default = 8080)]
+///     port: u16,
+///     #[parso(flatten, prefix = "db_")]
+///     db: Db,
+/// }
+/// #[derive(parso::json::ReadJson, parso::toml::ReadToml, parso::msgpack::ReadMsgpack)]
+/// struct Db {
+///     host: String,
+/// }
+/// let s: Server = parso::json::read(r#"{"name":"a","db_host":"h"}"#).unwrap();
+/// assert_eq!((s.port, s.db.host.as_str()), (8080, "h"));
+/// ```
+///
+/// TOML has no null, so a `None` cannot be kept:
+///
+/// ```compile_fail
+/// #[derive(parso::toml::WriteToml)]
+/// struct A { #[parso(keep_none)] a: Option<i64> }
+/// ```
+///
+/// A key no derive reads, with the one meant offered:
+///
+/// ```compile_fail
+/// #[derive(parso::json::ReadJson)]
+/// struct A { #[parso(nmae = "x")] a: i64 }
+/// ```
+///
+/// A format's own namespace is held to the same keys:
+///
+/// ```compile_fail
+/// #[derive(parso::json::ReadJson)]
+/// struct A { #[json(name = 3)] a: i64 }
+/// ```
+///
+/// `prefix` is of a `flatten`:
+///
+/// ```compile_fail
+/// #[derive(parso::json::ReadJson)]
+/// struct A { #[parso(prefix = "x_")] a: i64 }
+/// ```
+///
+/// TOML keeps no raw bytes for `rest`:
+///
+/// ```compile_fail
+/// #[derive(parso::toml::ReadToml)]
+/// struct A<'i> { #[parso(rest)] a: parso::format::Rest<'i> }
+/// ```
+///
+/// Two fields of one name:
+///
+/// ```compile_fail
+/// #[derive(parso::cbor::ReadCbor)]
+/// struct A { #[parso(name = "x")] a: i64, x: i64 }
+/// ```
+///
+/// An enum both untagged and tagged:
+///
+/// ```compile_fail
+/// #[derive(parso::msgpack::ReadMsgpack)]
+/// #[parso(untagged, tag = "t")]
+/// enum A { B(i64) }
+/// ```
+///
+/// A tagged enum's variant with no fields to write beside the tag:
+///
+/// ```compile_fail
+/// #[derive(parso::json::WriteJson)]
+/// #[parso(tag = "t")]
+/// enum A { B(i64) }
+/// ```
+///
+/// The bare attributes of before are gone:
+///
+/// ```compile_fail
+/// #[derive(parso::json::ReadJson)]
+/// struct A { #[field = "x"] a: i64 }
+/// ```
+pub mod refused {}

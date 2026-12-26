@@ -23,18 +23,19 @@ enum Shape {
     Empty,
     Dot(Point),
     Line(Point, Point),
-    Rect { at: Point, w: u32, h: Option<u32> },
+    Rect { at: Point, w: u32, #[serde(skip_serializing_if = "Option::is_none")] h: Option<u32> },
     Nested(Box<Shape>),
 }
 
 #[derive(Debug, Clone, PartialEq, ReadBson, WriteBson, Serialize, Deserialize)]
-#[rename_all = "camelCase"]
+#[parso(rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
 struct Record {
     record_id: u64,
-    #[field = "title"]
+    #[parso(name = "title")]
     #[serde(rename = "title")]
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     score: Option<f64>,
     tags: Vec<String>,
     shapes: Vec<Shape>,
@@ -118,14 +119,15 @@ fn doc(elements: &[(&'static str, Value<'static>)]) -> Vec<u8> {
 fn fields_absent_unknown_and_twice() {
     #[derive(Debug, PartialEq, ReadBson, WriteBson, Serialize)]
     struct Loose<'a> {
-        #[alias = "identifier"]
-        #[alias = "ID"]
+        #[parso(alias = "identifier")]
+        #[parso(alias = "ID")]
         id: u32,
         name: &'a str,
-        #[default]
+        #[parso(default)]
         count: u8,
-        #[default = "Three"]
+        #[parso(default = Three::default())]
         level: u8,
+        #[serde(skip_serializing_if = "Option::is_none")]
         note: Option<&'a str>,
     }
     struct Three;
@@ -157,7 +159,7 @@ fn fields_absent_unknown_and_twice() {
     assert_eq!(refusal::<Loose<'_>>(&[]), "expected a document or an array, found end of input at byte 0");
 
     #[derive(Debug, PartialEq, ReadBson)]
-    #[deny_unknown]
+    #[parso(deny_unknown)]
     struct Strict {
         a: u8,
     }
@@ -171,7 +173,7 @@ fn fields_absent_unknown_and_twice() {
     // short one leaves the rest absent and a long one is passed over.
     #[derive(Debug, PartialEq, ReadBson)]
     struct Holder<'a> {
-        #[field = "in"]
+        #[parso(name = "in")]
         held: Loose<'a>,
     }
     let short = doc(&[("in", Value::Array(vec![seven.clone(), n.clone()]))]);
@@ -191,7 +193,7 @@ fn fields_absent_unknown_and_twice() {
 #[test]
 fn under_array_a_struct_is_its_fields_in_order() {
     #[derive(Debug, PartialEq, ReadBson, WriteBson)]
-    #[array]
+    #[parso(array)]
     struct Placed<'a> {
         id: u32,
         name: &'a str,
@@ -268,11 +270,11 @@ fn variants_by_their_names() {
     assert_eq!(write(&Shape::Empty).unwrap_err().to_string(), "a document is a struct or a map, and this is a string");
 
     #[derive(Debug, PartialEq, ReadBson, WriteBson, Serialize, Deserialize)]
-    #[rename_all = "lowercase"]
+    #[parso(rename_all = "lowercase")]
     #[serde(rename_all = "lowercase")]
     enum Event {
         PageView,
-        #[field = "click"]
+        #[parso(name = "click")]
         #[serde(rename = "click")]
         ButtonPress { id: u8 },
     }
@@ -309,10 +311,10 @@ fn a_generic_type_derives() {
 #[test]
 fn write_alone_takes_the_read_attributes() {
     #[derive(WriteBson)]
-    #[deny_unknown]
+    #[parso(deny_unknown)]
     struct OnlyWritten {
-        #[default]
-        #[alias = "n"]
+        #[parso(default)]
+        #[parso(alias = "n")]
         name: String,
     }
     #[derive(Debug, PartialEq, ReadBson)]

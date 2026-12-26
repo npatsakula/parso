@@ -285,3 +285,31 @@ macro_rules! tuples {
     )*};
 }
 tuples! { (A) (A, B) (A, B, C) (A, B, C, D) }
+
+/// A value's bytes as they stood, unread: `Raw`, `Spanned` and `WithRaw`.
+impl<'i> Read<'i, Cbor> for parso_core::format::Raw<'i> {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let at = cur.pos();
+        cur.skip_value()?;
+        Ok(parso_core::format::Raw(cur.raw_since(at)))
+    }
+}
+
+impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for parso_core::format::Spanned<T> {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let at = cur.pos();
+        let value = T::read(cur)?;
+        Ok(parso_core::format::Spanned { value, span: at..cur.pos() })
+    }
+}
+
+impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for parso_core::format::WithRaw<'i, T> {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let at = cur.pos();
+        let value = T::read(cur)?;
+        Ok(parso_core::format::WithRaw { value, raw: parso_core::format::Raw(cur.raw_since(at)) })
+    }
+}

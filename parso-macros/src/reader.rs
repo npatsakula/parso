@@ -186,6 +186,17 @@ pub(super) fn reader(
         #[doc = #doc]
         pub struct Reader<'i, E = #syntax_error>(#read::Reader<'i, read_lexed::Ahead<'i>, E>);
 
+        /// A copy of the cursor where its lexer can be copied: a place
+        /// to come back to.
+        impl<'i, E> ::core::clone::Clone for Reader<'i, E>
+        where
+            #read::Reader<'i, read_lexed::Ahead<'i>, E>: ::core::clone::Clone,
+        {
+            fn clone(&self) -> Self {
+                Reader(::core::clone::Clone::clone(&self.0))
+            }
+        }
+
         impl<'i, E: ::core::convert::From<#syntax_error>> Reader<'i, E> {
             /// A cursor at the start of `input`.
             pub fn new(input: &'i read_lexed::Text) -> Self {

@@ -10,7 +10,7 @@ enum Name {
 
 #[derive(ReadDer)]
 struct Holder {
-    #[implicit = 0]
+    #[der(implicit = 0)]
     name: Name,
 }
 

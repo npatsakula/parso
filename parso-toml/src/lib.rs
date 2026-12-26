@@ -11,11 +11,11 @@
 //! use parso_toml::{ReadToml, WriteToml};
 //!
 //! #[derive(Debug, PartialEq, ReadToml, WriteToml)]
-//! #[rename_all = "kebab-case"]
+//! #[parso(rename_all = "kebab-case")]
 //! struct Package {
 //!     name: String,
 //!     edition: Option<u16>,
-//!     #[default]
+//!     #[parso(default)]
 //!     default_features: bool,
 //!     bin: Vec<Target>,
 //! }
@@ -51,10 +51,13 @@
 //! # Ok::<(), parso_toml::Error>(())
 //! ```
 //!
-//! The attributes: `#[field = "name"]` on a field or a variant,
-//! `#[alias = "name"]` for another name a field is read by, `#[default]`
-//! for a field that may be absent, and on the type `#[rename_all =
-//! "kebab-case"]` and `#[deny_unknown]`.
+//! The attributes are every format's, `#[parso(...)]`, and the format's
+//! own beside them, `#[toml(...)]`, which wins: `name = "…"`,
+//! `alias = "…"`, `default` or `default = <expr>`, `skip`, `skip_if`,
+//! `keep_none`, `with = module`, `flatten` with `prefix = "…"`,
+//! `key = 1`, on a field; `rename_all`, `deny_unknown`, `array`,
+//! `transparent`, `from`, `into`, `tag`, `untagged` on the type; see
+//! `parso_derive::model` for the whole list.
 //!
 //! A document's tables are written in pieces a file apart, so it is put
 //! together before anything is read from it. [`read`] does both and
@@ -119,6 +122,12 @@ impl Format for Toml {
     type Writer = Writer;
     type Error = Error;
     type WriteError = Error;
+}
+
+/// What derived code names and nothing else should.
+#[doc(hidden)]
+pub mod __private {
+    pub use parso_core::format::{Fields, FromBytes, Rest, ToBytes, WriteFields};
 }
 
 mod datetime;

@@ -32,7 +32,7 @@ pub trait At<'i>: Read<'i, Der> {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no tag of its own for `IMPLICIT` to replace",
     label = "a CHOICE, or ANY",
-    note = "a CHOICE or an ANY is tagged `#[explicit = N]`, a tag around it, and not `#[implicit = N]`"
+    note = "a CHOICE or an ANY is tagged `#[der(explicit = N)]`, a tag around it, and not `#[der(implicit = N)]`"
 )]
 pub trait OwnTag {}
 

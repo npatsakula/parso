@@ -1220,7 +1220,13 @@ dependencies = [
 name = "parso-facade-check"
 version = "0.0.0"
 dependencies = [
+ "bson",
+ "ciborium",
  "parso",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]

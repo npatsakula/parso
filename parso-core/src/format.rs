@@ -30,10 +30,271 @@ use std::borrow::Cow;
 pub enum Key<'i> {
     /// A text key, its bytes as they are, not held to UTF-8.
     Text(&'i [u8]),
-    /// A key of another kind, an integer or bytes, already taken: no
-    /// field is named by one, so it is skipped with its value or, where
-    /// unknown keys are refused, refused.
+    /// An integer key, as CBOR and MessagePack have them, which a field
+    /// of `#[parso(key = n)]` is named by.
+    Int(i64),
+    /// A key of another kind, bytes or an integer past 64 bits, already
+    /// taken: no field is named by one, so it is skipped with its value
+    /// or, where unknown keys are refused, refused.
     Other,
+}
+
+impl<'i> Key<'i> {
+    /// The key past `prefix`, where it is text that begins with it: what
+    /// a field flattened under a prefix is offered.
+    #[inline]
+    pub fn strip(self, prefix: &str) -> Option<Key<'i>> {
+        match self {
+            Key::Text(t) => t.strip_prefix(prefix.as_bytes()).map(Key::Text),
+            other if prefix.is_empty() => Some(other),
+            _ => None,
+        }
+    }
+
+    /// The key as a message shows it.
+    #[cold]
+    pub fn shown(self) -> String {
+        match self {
+            Key::Text(t) => String::from_utf8_lossy(t).into_owned(),
+            Key::Int(n) => n.to_string(),
+            Key::Other => "a key that is neither text nor an integer".to_owned(),
+        }
+    }
+}
+
+/// The fields of a derived struct read one key at a time, by a struct
+/// that has it `#[parso(flatten)]`: what its key loop offers each key
+/// none of its own fields takes. Derived, never written by hand.
+#[doc(hidden)]
+pub trait Fields<'i, F: Format>: Sized {
+    /// Each field's value so far.
+    type Slots;
+    /// No field read yet.
+    fn slots() -> Self::Slots;
+    /// Reads the value at the cursor into the field `key` names, if one
+    /// does, and says whether one did; the cursor is left alone where
+    /// none did. A repeated key is an error, at `at`, where the key stands.
+    fn offer(slots: &mut Self::Slots, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, F::Error>;
+    /// The struct from its fields, at the end of the map: an absent
+    /// field its default or an error at `at`, named after `prefix`.
+    fn finish(slots: Self::Slots, cur: &mut F::Reader<'i>, at: usize, prefix: &str) -> Result<Self, F::Error>;
+    /// The names of the fields, after `prefix`: for "did you mean".
+    fn names(prefix: &str, out: &mut Vec<String>);
+}
+
+/// The fields of a derived struct written into a map that is another
+/// struct's, by a struct that has it `#[parso(flatten)]`.
+#[doc(hidden)]
+pub trait WriteFields<F: Format> {
+    /// How many keys [`WriteFields::write_fields`] writes.
+    fn count(&self) -> usize;
+    /// Its keys and values, each key after `prefix`.
+    fn write_fields(&self, out: &mut F::Writer, prefix: &str) -> Result<(), F::WriteError>;
+}
+
+/// What a struct's `#[parso(rest)]` field keeps: the keys none of its
+/// fields took, each with its pair's bytes as they stood in the input,
+/// written back as they were. The bytes are the format's own: in JSON
+/// `"key": value`, in MessagePack and CBOR the key and the value, in
+/// BSON the element.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rest<'i> {
+    pairs: Vec<(&'i [u8], &'i [u8])>,
+}
+
+impl<'i> Rest<'i> {
+    pub fn new() -> Self {
+        Rest { pairs: Vec::new() }
+    }
+
+    /// Keeps a pair: its key as text and its bytes.
+    #[inline]
+    pub fn push(&mut self, key: &'i [u8], raw: &'i [u8]) {
+        self.pairs.push((key, raw));
+    }
+
+    pub fn len(&self) -> usize {
+        self.pairs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+
+    /// The bytes of the pair whose key is `key`.
+    pub fn get(&self, key: &str) -> Option<&'i [u8]> {
+        self.pairs.iter().find(|(k, _)| *k == key.as_bytes()).map(|(_, raw)| *raw)
+    }
+
+    /// The keys, as text where they are (a key that is not text is shown).
+    pub fn keys(&self) -> impl Iterator<Item = &'i [u8]> + '_ {
+        self.pairs.iter().map(|(k, _)| *k)
+    }
+
+    /// Each key with its pair's bytes.
+    pub fn iter(&self) -> impl Iterator<Item = (&'i [u8], &'i [u8])> + '_ {
+        self.pairs.iter().copied()
+    }
+}
+
+/// A byte string a derived field is, read from the format's bytes:
+/// `Vec<u8>`, `[u8; N]`, `&[u8]`, `Cow<[u8]>`, `Box<[u8]>`, and an
+/// `Option` of one, which null is `None` of.
+#[doc(hidden)]
+pub trait FromBytes<'i>: Sized {
+    /// The value from the bytes, or `None` where they are of another
+    /// length than the type's.
+    fn from_bytes(bytes: Cow<'i, [u8]>) -> Option<Self>;
+    /// What a null is, where the type has one.
+    fn from_null() -> Option<Self> {
+        None
+    }
+    /// The length the type takes, for a message.
+    fn wanted() -> &'static str {
+        "bytes"
+    }
+}
+
+/// A byte string a derived field is, written as the format's bytes:
+/// `None` where it is null.
+#[doc(hidden)]
+pub trait ToBytes {
+    fn to_bytes(&self) -> Option<&[u8]>;
+}
+
+impl<'i> FromBytes<'i> for Vec<u8> {
+    fn from_bytes(bytes: Cow<'i, [u8]>) -> Option<Self> {
+        Some(bytes.into_owned())
+    }
+}
+impl<'i> FromBytes<'i> for Box<[u8]> {
+    fn from_bytes(bytes: Cow<'i, [u8]>) -> Option<Self> {
+        Some(bytes.into_owned().into_boxed_slice())
+    }
+}
+impl<'i> FromBytes<'i> for Cow<'i, [u8]> {
+    fn from_bytes(bytes: Cow<'i, [u8]>) -> Option<Self> {
+        Some(bytes)
+    }
+}
+impl<'i> FromBytes<'i> for &'i [u8] {
+    fn from_bytes(bytes: Cow<'i, [u8]>) -> Option<Self> {
+        match bytes {
+            Cow::Borrowed(b) => Some(b),
+            Cow::Owned(_) => None,
+        }
+    }
+    fn wanted() -> &'static str {
+        "bytes in one piece, which are borrowed"
+    }
+}
+impl<'i, const N: usize> FromBytes<'i> for [u8; N] {
+    fn from_bytes(bytes: Cow<'i, [u8]>) -> Option<Self> {
+        (*bytes).try_into().ok()
+    }
+    fn wanted() -> &'static str {
+        "bytes of the array's length"
+    }
+}
+impl<'i, T: FromBytes<'i>> FromBytes<'i> for Option<T> {
+    fn from_bytes(bytes: Cow<'i, [u8]>) -> Option<Self> {
+        T::from_bytes(bytes).map(Some)
+    }
+    fn from_null() -> Option<Self> {
+        Some(None)
+    }
+    fn wanted() -> &'static str {
+        T::wanted()
+    }
+}
+impl ToBytes for Vec<u8> {
+    fn to_bytes(&self) -> Option<&[u8]> {
+        Some(self)
+    }
+}
+impl ToBytes for Box<[u8]> {
+    fn to_bytes(&self) -> Option<&[u8]> {
+        Some(self)
+    }
+}
+impl ToBytes for Cow<'_, [u8]> {
+    fn to_bytes(&self) -> Option<&[u8]> {
+        Some(self)
+    }
+}
+impl ToBytes for &[u8] {
+    fn to_bytes(&self) -> Option<&[u8]> {
+        Some(self)
+    }
+}
+impl<const N: usize> ToBytes for [u8; N] {
+    fn to_bytes(&self) -> Option<&[u8]> {
+        Some(self)
+    }
+}
+impl<T: ToBytes> ToBytes for Option<T> {
+    fn to_bytes(&self) -> Option<&[u8]> {
+        self.as_ref().and_then(T::to_bytes)
+    }
+}
+
+/// A value's bytes as they stand in the input, read whole and not
+/// looked into: read and written back as they were.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Raw<'i>(pub &'i [u8]);
+
+impl<'i> Raw<'i> {
+    pub fn as_bytes(&self) -> &'i [u8] {
+        self.0
+    }
+
+    /// The bytes as text, where the format's are (JSON's, TOML's).
+    pub fn as_str(&self) -> Option<&'i str> {
+        std::str::from_utf8(self.0).ok()
+    }
+}
+
+/// A value and where it stood in the input, its bytes' range.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Spanned<T> {
+    pub value: T,
+    pub span: std::ops::Range<usize>,
+}
+
+/// A value and its bytes as they stood in the input.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WithRaw<'i, T> {
+    pub value: T,
+    pub raw: Raw<'i>,
+}
+
+impl<T> std::ops::Deref for Spanned<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> std::ops::Deref for WithRaw<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+/// A `Spanned` and a `WithRaw` are written as the value they hold.
+impl<F: Format, T: Write<F>> Write<F> for Spanned<T> {
+    #[inline]
+    fn write(&self, out: &mut F::Writer) -> Result<(), F::WriteError> {
+        self.value.write(out)
+    }
+}
+
+impl<F: Format, T: Write<F>> Write<F> for WithRaw<'_, T> {
+    #[inline]
+    fn write(&self, out: &mut F::Writer) -> Result<(), F::WriteError> {
+        self.value.write(out)
+    }
 }
 
 /// A format: what its values are read from and written into.

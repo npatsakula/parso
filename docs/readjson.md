@@ -90,7 +90,7 @@ words (docs/parser-plan.md, "What is emitted from it").
 struct Book { id: u64, title: String, tags: Vec<String>, score: Option<f64> }
 ```
 
-`#[field = "jsonName"]` renames; an `Option<T>` field reads as `None` when
+`#[parso(name = "jsonName")]` renames; an `Option<T>` field reads as `None` when
 it's absent or a present `null`, as serde does. A repeat is still a
 duplicate, a null included.
 
@@ -156,7 +156,7 @@ protocol is a protocol change, not a derive feature — recorded);
 `#[serde(tag)]`-style configuration is a different product decision.
 
 
-## Untagged enums (`#[untagged]`, serde's reading semantics, OUR guarantees)
+## Untagged enums (`#[parso(untagged)]`, serde's reading semantics, OUR guarantees)
 
 Newtype variants only, declaration order, first match wins; the
 write side is the payload alone. The rewind machinery:
@@ -184,7 +184,7 @@ analysis over the derive's closed type inventory:
 - opaque payloads (types riding the trait fallback — including
   nested derived types, which one macro cannot see into) make a
   pair UNDECIDED: rejected unless the enum carries
-  `#[allow_undecided]`, the explicit carrier of "I know their reads
+  `#[parso(allow_undecided)]`, the explicit carrier of "I know their reads
   never overlap". A proven overlap still errors with the opt-out.
 
 The lesson that forced this gate, recorded: the first cut shipped
@@ -203,7 +203,7 @@ write side can be outright ambiguous). A future binary-format
 derive simply does not offer the arm.
 
 
-## Internally tagged enums (`#[tag = "key"]`)
+## Internally tagged enums (`#[parso(tag = "key")]`)
 
 The object carries the variant name AT a key: `{"type":"Rect","w":3,
 "h":4}`, serde's most common enum mode, on both derives. The read is
@@ -215,7 +215,7 @@ phrases; an unknown name errors at the tag value's span); a rewind
 (exact by the streaming contract's own invariant — the untagged
 rung's recording); then the chosen variant's own `object_walk` with
 the tag key in the walk's skip set — the tag is never a field and
-never an unknown-field error, even under `#[deny_unknown]`. serde
+never an unknown-field error, even under `#[parso(deny_unknown)]`. serde
 buffers the whole object into a `Content` tree to do this; the walk
 scans twice and allocates nothing. The scan pass is
 frame-honest like the walk (D4): the object pushes a frame and every
@@ -236,7 +236,7 @@ Construction gates (rejection is the API, per the untagged lesson):
 - **a field or alias colliding with the tag key** errors — the tag
   would be skipped where the field expects its value, and the write
   would emit the key twice;
-- empty tag keys and the `#[untagged]`+`#[tag]` combination error
+- empty tag keys and the `untagged` with `tag` combination error
   where they parse; duplicate variant spellings hit the standing
   duplicate-name gate.
 
@@ -247,15 +247,73 @@ One recorded divergence: extras next to a unit variant's tag
 
 ## Attributes
 
-| attribute | on | semantics | check |
-|---|---|---|---|
-| `#[field = "…"]` | field/variant | explicit name — beats every convention | duplicates error |
-| `#[rename_all = "…"]` | container | casing for fields and variants (`lowercase`, `UPPERCASE`, `PascalCase`, `camelCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `kebab-case`, `SCREAMING-KEBAB-CASE`) | underscore-only segmentation — deterministic arithmetic, no acronym magic (serde's rule; `ContentType` → `contenttype`, `content_type` → `content-type`); post-conversion collisions hit the duplicate-name gate; a name converting to nothing errors |
-| `#[alias = "…"]` | field | an extra accepted spelling on read; write stays canonical | aliases join the signature groups (collision-guarded) |
-| `#[default]` / `#[default = "path"]` | field | absent field routes to `Default::default()` or the path's fn | law-safe: write always emits, so `read(write(v))` unaffected |
-| `#[deny_unknown]` | container | unknown keys are errors, not token-level skips | the cold path errors with `unknown field \`x\`` |
-| `#[untagged]`, `#[allow_undecided]` | enum | see the untagged sections | the ambiguity gate |
-| `#[tag = "…"]` | enum | internally tagged: the key names the variant inside the object; read = scan + rewind + the variant's own walk, write = tag first | unit/struct variants only; field/alias colliding with the key errors; duplicate/missing tags are serde's phrases |
+Every derive reads one model (`parso_derive::model`): `#[parso(...)]`
+is said once for every format, and `#[json(...)]`, `#[toml(...)]`,
+`#[msgpack(...)]`, `#[cbor(...)]`, `#[bson(...)]`, `#[xml(...)]`,
+`#[der(...)]`, `#[proto(...)]` say the same keys for one format, the
+format's own winning. A derive ignores the other formats' namespaces;
+a key it does not read, or one said where it does not go, is a compile
+error at the key, with the nearest known key offered.
 
-Explicit `#[field]` always wins over `rename_all`; both derives
-compute names identically, so the section law holds by construction.
+| key | on | what it does | formats |
+|---|---|---|---|
+| `name = "…"` | field, variant | the name read and written, before every convention | all; XML's element or attribute name |
+| `alias = "…"` | field, variant | one more name read; the write keeps `name` | map formats |
+| `rename_all = "…"` | container | `lowercase`, `UPPERCASE`, `PascalCase`, `camelCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `kebab-case`, `SCREAMING-KEBAB-CASE`, underscore-only segmentation | map formats |
+| `default` | field | an absent field is `Default::default()` | map formats |
+| `default = <expr>` | field | an absent field is the expression | map formats |
+| `default` | container | absent fields are taken from the type's `Default` | map formats |
+| `skip` | field | neither read nor written; its default fills it | map formats |
+| `skip_if = path` | field | not written where `path(&field)` is true | map formats |
+| `keep_none` | field | a `None` written as null instead of left out (D2) | JSON, MessagePack, CBOR, BSON; refused in TOML |
+| `with = module` | field | read by `module::read(cur)`, written by `module::write(&v, out)` | map formats |
+| `flatten` | field | the field's own fields read and written as the parent's, no buffer | JSON, TOML, MessagePack, CBOR, BSON |
+| `prefix = "…"` | field, with `flatten` | the flattened fields' keys carry the prefix | as `flatten` |
+| `rest` | field of `Rest<'i>` | keys no field takes kept as raw borrowed values and written back | JSON, MessagePack, CBOR, BSON |
+| `key = n` | field | an integer key (a text format reads its digits); protobuf's field number | MessagePack, CBOR, protobuf |
+| `bytes` | field | a byte string, not an array; `Vec<u8>`, `[u8; N]`, `&[u8]`, `Cow<[u8]>`, `Box<[u8]>` are by their spelling | MessagePack, CBOR, BSON |
+| `deny_unknown` | container | a key no field takes is an error, naming the nearest field | map formats, XML |
+| `transparent` | container | a struct of one field is that field | map formats |
+| `from = T`, `try_from = T` | container | read as `T` and converted | map formats |
+| `into = T` | container | written as `T` (the type is `Clone`) | map formats |
+| `bound = "…"` | container | the where clause, instead of a bound per type parameter | map formats |
+| `array` | container | a struct written as an array of its fields by place | JSON, MessagePack, CBOR, BSON |
+| `tag = "…"` | enum | internally tagged: the tag key inside the variant's object | map formats |
+| `untagged` | enum | the payload alone; read by trying the variants in order | map formats |
+| `allow_undecided` | enum | JSON's untagged ambiguity gate let be | JSON |
+| `index = n` | variant | an integer name of the variant | MessagePack, CBOR |
+| `other` | variant | a unit variant read for a name no variant has | map formats |
+| `#[xml(attr)]`, `#[xml(text)]` | field | an attribute; the element's own text | XML |
+| `#[der(explicit = n)]`, `#[der(implicit = n)]` | field, variant | `[n] EXPLICIT`, `[n] IMPLICIT` | DER |
+| `#[proto(oneof)]`, `#[proto(key = n)]` | field; variant | a field holding a `oneof`; a `oneof` variant's number | protobuf |
+
+`name` always wins over `rename_all`; both derives compute names
+identically, so the section law holds by construction. In JSON
+`deny_unknown`'s cold path errors with `unknown field \`x\``, a key
+of a `tag` enum colliding with a field errors at expansion, and
+`untagged` keeps its ambiguity gate.
+
+### `flatten` without a buffer
+
+A struct a derive reads also gets a hidden `Fields` impl: its slots,
+`offer(key)` which takes a key that is one of its fields' and says so,
+and `finish`, which builds it or says the field missing with its
+prefix. A parent with a `flatten` field offers each key its own fields
+did not take, past the field's `prefix`, so
+
+```rust
+#[derive(ReadJson, WriteJson, ReadToml, WriteToml)]
+#[parso(deny_unknown)]
+struct Server<'a> { name: &'a str, #[parso(flatten, prefix = "db_")] db: Db<'a> }
+#[derive(ReadJson, WriteJson, ReadToml, WriteToml)]
+struct Db<'a> { host: &'a str, port: u16 }
+```
+
+reads `{"db_port": 5432, "name": "api", "db_host": "pg"}` in any
+order, borrowing `host` from the input, nothing held aside; a key
+neither takes is refused as `unknown field \`db_prot\``, the nearest
+being `db_port`, and the write is the pairs flat. `rest` keeps the
+pairs no field took as their bytes, written back as they stood.
+
+`Raw<'i>`, `Spanned<T>` and `WithRaw<'i, T>` read a value's bytes, its
+place, or both (JSON, MessagePack and CBOR; `Spanned` in BSON too).

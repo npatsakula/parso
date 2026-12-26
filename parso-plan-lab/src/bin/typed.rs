@@ -53,9 +53,9 @@ struct RpmPackage {
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 struct RpmVersion {
-    #[attr] #[serde(rename = "@epoch")] epoch: u64,
-    #[attr] #[serde(rename = "@ver")] ver: String,
-    #[attr] #[serde(rename = "@rel")] rel: String,
+    #[xml(attr)] #[serde(rename = "@epoch")] epoch: u64,
+    #[xml(attr)] #[serde(rename = "@ver")] ver: String,
+    #[xml(attr)] #[serde(rename = "@rel")] rel: String,
 }
 
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
@@ -63,17 +63,17 @@ struct RpmVersion {
 struct RpmOther { package: Vec<RpmOtherPackage> }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 struct RpmOtherPackage {
-    #[attr] #[serde(rename = "@pkgid")] pkgid: String,
-    #[attr] #[serde(rename = "@name")] name: String,
-    #[attr] #[serde(rename = "@arch")] arch: String,
+    #[xml(attr)] #[serde(rename = "@pkgid")] pkgid: String,
+    #[xml(attr)] #[serde(rename = "@name")] name: String,
+    #[xml(attr)] #[serde(rename = "@arch")] arch: String,
     version: RpmVersion,
     changelog: Vec<RpmChange>,
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 struct RpmChange {
-    #[attr] #[serde(rename = "@author")] author: String,
-    #[attr] #[serde(rename = "@date")] date: u64,
-    #[text] #[serde(rename = "$text")] text: String,
+    #[xml(attr)] #[serde(rename = "@author")] author: String,
+    #[xml(attr)] #[serde(rename = "@date")] date: u64,
+    #[xml(text)] #[serde(rename = "$text")] text: String,
 }
 
 // A feed: children in whatever order the generator wrote them, some of them missing
@@ -84,7 +84,7 @@ struct RpmChange {
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 #[serde(rename = "rss")]
 struct Rss {
-    #[attr] #[serde(rename = "@version")] version: String,
+    #[xml(attr)] #[serde(rename = "@version")] version: String,
     channel: RssChannel,
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
@@ -92,9 +92,9 @@ struct RssChannel {
     title: String,
     language: String,
     generator: Option<String>,
-    #[tag = "pubDate"] #[serde(rename = "pubDate")] pub_date: String,
-    #[tag = "lastBuildDate"] #[serde(rename = "lastBuildDate")] last_build: Option<String>,
-    #[tag = "managingEditor"] #[serde(rename = "managingEditor")] editor: Option<String>,
+    #[parso(name = "pubDate")] #[serde(rename = "pubDate")] pub_date: String,
+    #[parso(name = "lastBuildDate")] #[serde(rename = "lastBuildDate")] last_build: Option<String>,
+    #[parso(name = "managingEditor")] #[serde(rename = "managingEditor")] editor: Option<String>,
     item: Vec<RssItem>,
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
@@ -102,34 +102,34 @@ struct RssItem {
     title: String,
     link: String,
     description: Option<String>,
-    #[tag = "pubDate"] #[serde(rename = "pubDate")] pub_date: String,
+    #[parso(name = "pubDate")] #[serde(rename = "pubDate")] pub_date: String,
     enclosure: RssEnclosure,
     guid: RssGuid,
-    #[tag = "itunes:duration"] #[serde(rename = "duration")] duration: Option<String>,
-    #[tag = "itunes:summary"] #[serde(rename = "summary")] summary: Option<String>,
-    #[tag = "dc:creator"] #[serde(rename = "creator")] creator: Option<String>,
-    #[tag = "media:thumbnail"] #[serde(rename = "thumbnail")] thumbnail: RssThumbnail,
+    #[parso(name = "itunes:duration")] #[serde(rename = "duration")] duration: Option<String>,
+    #[parso(name = "itunes:summary")] #[serde(rename = "summary")] summary: Option<String>,
+    #[parso(name = "dc:creator")] #[serde(rename = "creator")] creator: Option<String>,
+    #[parso(name = "media:thumbnail")] #[serde(rename = "thumbnail")] thumbnail: RssThumbnail,
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 struct RssEnclosure {
-    #[attr] #[serde(rename = "@url")] url: String,
-    #[attr] #[serde(rename = "@length")] length: u64,
-    #[attr] #[tag = "type"] #[serde(rename = "@type")] kind: String,
+    #[xml(attr)] #[serde(rename = "@url")] url: String,
+    #[xml(attr)] #[serde(rename = "@length")] length: u64,
+    #[xml(attr)] #[parso(name = "type")] #[serde(rename = "@type")] kind: String,
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 struct RssGuid {
-    #[attr] #[tag = "isPermaLink"] #[serde(rename = "@isPermaLink")] permalink: Option<bool>,
-    #[text] #[serde(rename = "$text")] id: String,
+    #[xml(attr)] #[parso(name = "isPermaLink")] #[serde(rename = "@isPermaLink")] permalink: Option<bool>,
+    #[xml(text)] #[serde(rename = "$text")] id: String,
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
-struct RssThumbnail { #[attr] #[serde(rename = "@url")] url: String }
+struct RssThumbnail { #[xml(attr)] #[serde(rename = "@url")] url: String }
 
 // A property list: every value is one of seven elements, and a dict is keys and values
 // in turn, so the children are an enum and the order is the data.
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 #[serde(rename = "plist")]
 struct Plist {
-    #[attr] #[serde(rename = "@version")] version: String,
+    #[xml(attr)] #[serde(rename = "@version")] version: String,
     dict: PlistItems,
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
@@ -151,84 +151,84 @@ enum PlistValue {
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 #[serde(rename = "svg")]
 struct Svg {
-    #[attr] #[serde(rename = "@width")] width: f64,
-    #[attr] #[serde(rename = "@height")] height: f64,
-    #[tag = "linearGradient"] #[serde(rename = "linearGradient", default)] linear: Vec<SvgLinear>,
-    #[tag = "radialGradient"] #[serde(rename = "radialGradient", default)] radial: Vec<SvgRadial>,
-    #[tag = "clipPath"] #[serde(rename = "clipPath", default)] clip: Vec<SvgClip>,
+    #[xml(attr)] #[serde(rename = "@width")] width: f64,
+    #[xml(attr)] #[serde(rename = "@height")] height: f64,
+    #[parso(name = "linearGradient")] #[serde(rename = "linearGradient", default)] linear: Vec<SvgLinear>,
+    #[parso(name = "radialGradient")] #[serde(rename = "radialGradient", default)] radial: Vec<SvgRadial>,
+    #[parso(name = "clipPath")] #[serde(rename = "clipPath", default)] clip: Vec<SvgClip>,
     #[serde(default)] filter: Vec<SvgFilter>,
     #[serde(default)] path: Vec<SvgPath>,
     #[serde(default)] g: Vec<SvgGroup>,
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 struct SvgStop {
-    #[attr] #[serde(rename = "@offset")] offset: f64,
-    #[attr] #[tag = "stop-color"] #[serde(rename = "@stop-color")] color: Option<String>,
-    #[attr] #[tag = "stop-opacity"] #[serde(rename = "@stop-opacity")] opacity: Option<f64>,
+    #[xml(attr)] #[serde(rename = "@offset")] offset: f64,
+    #[xml(attr)] #[parso(name = "stop-color")] #[serde(rename = "@stop-color")] color: Option<String>,
+    #[xml(attr)] #[parso(name = "stop-opacity")] #[serde(rename = "@stop-opacity")] opacity: Option<f64>,
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 struct SvgLinear {
-    #[attr] #[serde(rename = "@id")] id: String,
-    #[attr] #[serde(rename = "@x1")] x1: Option<f64>,
-    #[attr] #[serde(rename = "@x2")] x2: Option<f64>,
-    #[attr] #[serde(rename = "@y1")] y1: Option<f64>,
-    #[attr] #[serde(rename = "@y2")] y2: Option<f64>,
-    #[attr] #[tag = "xlink:href"] #[serde(rename = "@href")] href: Option<String>,
+    #[xml(attr)] #[serde(rename = "@id")] id: String,
+    #[xml(attr)] #[serde(rename = "@x1")] x1: Option<f64>,
+    #[xml(attr)] #[serde(rename = "@x2")] x2: Option<f64>,
+    #[xml(attr)] #[serde(rename = "@y1")] y1: Option<f64>,
+    #[xml(attr)] #[serde(rename = "@y2")] y2: Option<f64>,
+    #[xml(attr)] #[parso(name = "xlink:href")] #[serde(rename = "@href")] href: Option<String>,
     #[serde(default)] stop: Vec<SvgStop>,
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 struct SvgRadial {
-    #[attr] #[serde(rename = "@id")] id: String,
-    #[attr] #[serde(rename = "@cx")] cx: f64,
-    #[attr] #[serde(rename = "@cy")] cy: f64,
-    #[attr] #[serde(rename = "@r")] r: f64,
-    #[attr] #[serde(rename = "@fx")] fx: Option<f64>,
-    #[attr] #[serde(rename = "@fy")] fy: Option<f64>,
-    #[attr] #[tag = "gradientTransform"] #[serde(rename = "@gradientTransform")] transform: Option<String>,
-    #[attr] #[tag = "xlink:href"] #[serde(rename = "@href")] href: Option<String>,
+    #[xml(attr)] #[serde(rename = "@id")] id: String,
+    #[xml(attr)] #[serde(rename = "@cx")] cx: f64,
+    #[xml(attr)] #[serde(rename = "@cy")] cy: f64,
+    #[xml(attr)] #[serde(rename = "@r")] r: f64,
+    #[xml(attr)] #[serde(rename = "@fx")] fx: Option<f64>,
+    #[xml(attr)] #[serde(rename = "@fy")] fy: Option<f64>,
+    #[xml(attr)] #[parso(name = "gradientTransform")] #[serde(rename = "@gradientTransform")] transform: Option<String>,
+    #[xml(attr)] #[parso(name = "xlink:href")] #[serde(rename = "@href")] href: Option<String>,
     #[serde(default)] stop: Vec<SvgStop>,
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 struct SvgClip {
-    #[attr] #[serde(rename = "@id")] id: String,
+    #[xml(attr)] #[serde(rename = "@id")] id: String,
     #[serde(default)] ellipse: Vec<SvgEllipse>,
     #[serde(default)] path: Vec<SvgPath>,
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 struct SvgEllipse {
-    #[attr] #[serde(rename = "@cx")] cx: f64,
-    #[attr] #[serde(rename = "@cy")] cy: f64,
-    #[attr] #[serde(rename = "@rx")] rx: f64,
-    #[attr] #[serde(rename = "@ry")] ry: f64,
-    #[attr] #[serde(rename = "@transform")] transform: Option<String>,
-    #[attr] #[serde(rename = "@fill")] fill: Option<String>,
+    #[xml(attr)] #[serde(rename = "@cx")] cx: f64,
+    #[xml(attr)] #[serde(rename = "@cy")] cy: f64,
+    #[xml(attr)] #[serde(rename = "@rx")] rx: f64,
+    #[xml(attr)] #[serde(rename = "@ry")] ry: f64,
+    #[xml(attr)] #[serde(rename = "@transform")] transform: Option<String>,
+    #[xml(attr)] #[serde(rename = "@fill")] fill: Option<String>,
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 struct SvgPath {
-    #[attr] #[serde(rename = "@d")] d: String,
-    #[attr] #[serde(rename = "@fill")] fill: Option<String>,
-    #[attr] #[serde(rename = "@stroke")] stroke: Option<String>,
-    #[attr] #[tag = "stroke-width"] #[serde(rename = "@stroke-width")] stroke_width: Option<f64>,
-    #[attr] #[tag = "fill-opacity"] #[serde(rename = "@fill-opacity")] fill_opacity: Option<f64>,
-    #[attr] #[serde(rename = "@transform")] transform: Option<String>,
-    #[attr] #[serde(rename = "@filter")] filter: Option<String>,
+    #[xml(attr)] #[serde(rename = "@d")] d: String,
+    #[xml(attr)] #[serde(rename = "@fill")] fill: Option<String>,
+    #[xml(attr)] #[serde(rename = "@stroke")] stroke: Option<String>,
+    #[xml(attr)] #[parso(name = "stroke-width")] #[serde(rename = "@stroke-width")] stroke_width: Option<f64>,
+    #[xml(attr)] #[parso(name = "fill-opacity")] #[serde(rename = "@fill-opacity")] fill_opacity: Option<f64>,
+    #[xml(attr)] #[serde(rename = "@transform")] transform: Option<String>,
+    #[xml(attr)] #[serde(rename = "@filter")] filter: Option<String>,
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 struct SvgFilter {
-    #[attr] #[serde(rename = "@id")] id: String,
-    #[attr] #[serde(rename = "@x")] x: Option<f64>,
-    #[attr] #[serde(rename = "@y")] y: Option<f64>,
-    #[attr] #[serde(rename = "@width")] width: Option<f64>,
-    #[attr] #[serde(rename = "@height")] height: Option<f64>,
-    #[tag = "feGaussianBlur"] #[serde(rename = "feGaussianBlur", default)] blur: Vec<SvgBlur>,
+    #[xml(attr)] #[serde(rename = "@id")] id: String,
+    #[xml(attr)] #[serde(rename = "@x")] x: Option<f64>,
+    #[xml(attr)] #[serde(rename = "@y")] y: Option<f64>,
+    #[xml(attr)] #[serde(rename = "@width")] width: Option<f64>,
+    #[xml(attr)] #[serde(rename = "@height")] height: Option<f64>,
+    #[parso(name = "feGaussianBlur")] #[serde(rename = "feGaussianBlur", default)] blur: Vec<SvgBlur>,
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
-struct SvgBlur { #[attr] #[tag = "stdDeviation"] #[serde(rename = "@stdDeviation")] deviation: String }
+struct SvgBlur { #[xml(attr)] #[parso(name = "stdDeviation")] #[serde(rename = "@stdDeviation")] deviation: String }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 struct SvgGroup {
-    #[attr] #[serde(rename = "@transform")] transform: Option<String>,
-    #[attr] #[tag = "clip-path"] #[serde(rename = "@clip-path")] clip_path: Option<String>,
-    #[attr] #[serde(rename = "@opacity")] opacity: Option<f64>,
+    #[xml(attr)] #[serde(rename = "@transform")] transform: Option<String>,
+    #[xml(attr)] #[parso(name = "clip-path")] #[serde(rename = "@clip-path")] clip_path: Option<String>,
+    #[xml(attr)] #[serde(rename = "@opacity")] opacity: Option<f64>,
     #[serde(default)] path: Vec<SvgPath>,
     #[serde(default)] circle: Vec<SvgCircle>,
     #[serde(default)] g: Vec<SvgGroup>,
@@ -236,11 +236,11 @@ struct SvgGroup {
 }
 #[derive(ReadXml, Deserialize, Debug, PartialEq)]
 struct SvgCircle {
-    #[attr] #[serde(rename = "@cx")] cx: f64,
-    #[attr] #[serde(rename = "@cy")] cy: f64,
-    #[attr] #[serde(rename = "@r")] r: f64,
-    #[attr] #[tag = "fill-opacity"] #[serde(rename = "@fill-opacity")] fill_opacity: Option<f64>,
-    #[attr] #[serde(rename = "@fill")] fill: Option<String>,
+    #[xml(attr)] #[serde(rename = "@cx")] cx: f64,
+    #[xml(attr)] #[serde(rename = "@cy")] cy: f64,
+    #[xml(attr)] #[serde(rename = "@r")] r: f64,
+    #[xml(attr)] #[parso(name = "fill-opacity")] #[serde(rename = "@fill-opacity")] fill_opacity: Option<f64>,
+    #[xml(attr)] #[serde(rename = "@fill")] fill: Option<String>,
 }
 
 /// Times `f`, and counts it when `k` is there.

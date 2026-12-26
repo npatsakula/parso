@@ -7,26 +7,26 @@
 //!
 //! On a struct's fields:
 //!
-//! * `#[attr]` — an attribute. `Option<T>` is one that may be missing.
-//! * `#[text]` — the element's own text, CDATA included, parsed as the
+//! * `#[xml(attr)]` — an attribute. `Option<T>` is one that may be missing.
+//! * `#[xml(text)]` — the element's own text, CDATA included, parsed as the
 //!   field's type. At most one.
 //! * `Vec<T>` — every child of that name, wherever among the others it
 //!   stands, in document order.
 //! * `Option<T>` — a child that may be missing.
 //! * anything else — one child, required. `Box<T>` is read as `T`, which
 //!   is how a type holds itself: `Option<Box<Node>>`.
-//! * `#[tag = "..."]` gives the attribute's or the element's name where
+//! * `#[parso(name = "...")]` (or `#[xml(name = …)]`) gives the attribute's or the element's name where
 //!   the field's own isn't it.
 //!
 //! A child no field names is passed over, and so is an attribute none
-//! does, unless the struct is `#[deny_unknown]`, spelled as `ReadJson`'s
+//! does, unless the struct is `#[parso(deny_unknown)]`, as `ReadJson`'s
 //! is: then either is an error that names it. `xmlns` and `xmlns:…` are
 //! let be under it, being declarations and not attributes of the element.
 //! A child that comes twice for a field that isn't a `Vec` is an error,
-//! and so is text in a struct with no `#[text]`.
+//! and so is text in a struct with no `#[xml(text)]`.
 //!
 //! On an enum, each variant is one element name, the variant's with its
-//! first letter lowered or its `#[tag]`: `Variant(T)` reads that element
+//! first letter lowered or its `name`: `Variant(T)` reads that element
 //! as `T`, and a unit variant reads it empty. A field of an enum's type
 //! takes every child any variant names, so `Vec<Shape>` is a run of
 //! circles and paths in the order they stand.
@@ -37,6 +37,7 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
+use parso_derive::model::{self, Fmt, OwnKey, Place, Value};
 use syn::{Data, DeriveInput, Fields, Ident};
 
 pub fn expand(input: TokenStream) -> TokenStream {
@@ -50,13 +51,13 @@ pub fn expand(input: TokenStream) -> TokenStream {
 fn expand_input(input: &DeriveInput) -> syn::Result<TokenStream2> {
     match &input.data {
         Data::Struct(s) => match &s.fields {
-            Fields::Named(f) => expand_struct(&input.ident, &f.named, deny_unknown(&input.attrs).is_some()),
+            Fields::Named(f) => expand_struct(&input.ident, &f.named, deny_unknown(&input.attrs)?.is_some()),
             _ => Err(syn::Error::new(input.ident.span(), "ReadXml derives on structs with named fields")),
         },
-        Data::Enum(e) => match deny_unknown(&input.attrs) {
-            Some(a) => Err(syn::Error::new_spanned(
+        Data::Enum(e) => match deny_unknown(&input.attrs)? {
+            Some(a) => Err(syn::Error::new(
                 a,
-                "`#[deny_unknown]` goes on a struct; an enum already refuses an element none of its variants names",
+                "`deny_unknown` goes on a struct; an enum already refuses an element none of its variants names",
             )),
             None => expand_enum(&input.ident, e),
         },
@@ -71,30 +72,36 @@ struct Marks {
     tag: Option<String>,
 }
 
-fn marks(attrs: &[syn::Attribute]) -> syn::Result<Marks> {
+/// The keys of `#[xml(...)]` that are XML's alone.
+const OWN: &[OwnKey] = &[
+    OwnKey { key: "attr", places: &[Place::Field], valued: false },
+    OwnKey { key: "text", places: &[Place::Field], valued: false },
+];
+
+fn marks(attrs: &[syn::Attribute], place: Place) -> syn::Result<Marks> {
     let mut m = Marks { attr: false, text: false, tag: None };
-    for a in attrs {
-        if a.path().is_ident("attr") {
-            m.attr = true;
-        } else if a.path().is_ident("text") {
-            m.text = true;
-        } else if a.path().is_ident("tag") {
-            match &a.meta {
-                syn::Meta::NameValue(syn::MetaNameValue {
-                    value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }),
-                    ..
-                }) => m.tag = Some(s.value()),
-                _ => return Err(syn::Error::new_spanned(a, "expected #[tag = \"...\"]")),
+    for s in model::said(attrs, Fmt::Xml, place, OWN)? {
+        match (s.key.as_str(), s.value) {
+            ("attr", _) => m.attr = true,
+            ("text", _) => m.text = true,
+            ("name", Value::Str(n)) => m.tag = Some(n.value()),
+            (key, _) => {
+                return Err(syn::Error::new(s.span, format!("`{key}` is not read from XML: a field is named, an attribute or the text")));
             }
         }
-        // Every other attribute belongs to someone else.
     }
     Ok(m)
 }
 
-/// `#[deny_unknown]` on the container, where it stands.
-fn deny_unknown(attrs: &[syn::Attribute]) -> Option<&syn::Attribute> {
-    attrs.iter().find(|a| a.path().is_ident("deny_unknown"))
+/// `deny_unknown` on the container, where it is said.
+fn deny_unknown(attrs: &[syn::Attribute]) -> syn::Result<Option<proc_macro2::Span>> {
+    for s in model::said(attrs, Fmt::Xml, Place::Container, OWN)? {
+        match s.key.as_str() {
+            "deny_unknown" => return Ok(Some(s.span)),
+            key => return Err(syn::Error::new(s.span, format!("`{key}` is not read from XML; `deny_unknown` is"))),
+        }
+    }
+    Ok(None)
 }
 
 /// `Wrapper<Inner>` for the named wrapper, as the field's type spells it.
@@ -140,7 +147,7 @@ fn expand_struct(
     let mut text: Option<(Ident, syn::Type)> = None;
 
     for f in fields {
-        let m = marks(&f.attrs)?;
+        let m = marks(&f.attrs, Place::Field)?;
         let field = f.ident.clone().expect("named fields have idents");
         let own = syn::ext::IdentExt::unraw(&field).to_string();
         if m.attr && m.text {
@@ -156,10 +163,10 @@ fn expand_struct(
             });
         } else if m.text {
             if text.is_some() {
-                return Err(syn::Error::new(field.span(), "an element has one text, so one `#[text]` field"));
+                return Err(syn::Error::new(field.span(), "an element has one text, so one `#[xml(text)]` field"));
             }
             if m.tag.is_some() {
-                return Err(syn::Error::new(field.span(), "`#[text]` is the element's own text and has no tag"));
+                return Err(syn::Error::new(field.span(), "`#[xml(text)]` is the element's own text and has no name"));
             }
             text = Some((field, f.ty.clone()));
         } else {
@@ -375,9 +382,9 @@ fn expand_enum(name: &Ident, data: &syn::DataEnum) -> syn::Result<TokenStream2> 
     }
     let mut variants: Vec<Variant> = Vec::new();
     for v in &data.variants {
-        let m = marks(&v.attrs)?;
+        let m = marks(&v.attrs, Place::Variant)?;
         if m.attr || m.text {
-            return Err(syn::Error::new(v.ident.span(), "a variant is an element; `#[attr]` and `#[text]` go on a struct's fields"));
+            return Err(syn::Error::new(v.ident.span(), "a variant is an element; `#[xml(attr)]` and `#[xml(text)]` go on a struct's fields"));
         }
         let ty = match &v.fields {
             Fields::Unit => None,
@@ -489,19 +496,20 @@ mod tests {
             ("struct A(u8);", "ReadXml derives on structs with named fields"),
             ("struct A;", "ReadXml derives on structs with named fields"),
             ("union A { a: u8 }", "ReadXml derives on structs and enums"),
-            ("struct A { #[attr] #[text] a: String }", "a field is an attribute or the text, not both"),
-            ("struct A { #[text] a: String, #[text] b: String }", "an element has one text, so one `#[text]` field"),
-            ("struct A { #[text] #[tag = \"t\"] a: String }", "`#[text]` is the element's own text and has no tag"),
-            ("struct A { a: String, #[tag = \"a\"] b: Vec<String> }", "two fields read the child `a`"),
-            ("struct A { #[tag(a)] a: String }", "expected #[tag = \"...\"]"),
+            ("struct A { #[xml(attr, text)] a: String }", "a field is an attribute or the text, not both"),
+            ("struct A { #[xml(text)] a: String, #[xml(text)] b: String }", "an element has one text, so one `#[xml(text)]` field"),
+            ("struct A { #[xml(text)] #[parso(name = \"t\")] a: String }", "`#[xml(text)]` is the element's own text and has no name"),
+            ("struct A { a: String, #[parso(name = \"a\")] b: Vec<String> }", "two fields read the child `a`"),
+            ("struct A { #[parso(name(a))] a: String }", "`name` takes a string: `name = …`"),
+            ("struct A { #[parso(flatten)] a: String }", "`flatten` is not read from XML: a field is named, an attribute or the text"),
             ("enum A {}", "an enum with no variants reads no element"),
             ("enum A { B { c: u8 } }", "a variant reads one element: `Variant(T)` as `T`, or a unit variant as an empty one"),
             ("enum A { B(u8, u8) }", "a variant reads one element: `Variant(T)` as `T`, or a unit variant as an empty one"),
-            ("enum A { #[attr] B(u8) }", "a variant is an element; `#[attr]` and `#[text]` go on a struct's fields"),
-            ("enum A { Bc(u8), #[tag = \"bc\"] D }", "two variants read the element `bc`"),
+            ("enum A { #[xml(text)] B(u8) }", "`text` goes on a field, not on a variant"),
+            ("enum A { Bc(u8), #[parso(name = \"bc\")] D }", "two variants read the element `bc`"),
             (
-                "#[deny_unknown] enum A { B }",
-                "`#[deny_unknown]` goes on a struct; an enum already refuses an element none of its variants names",
+                "#[parso(deny_unknown)] enum A { B }",
+                "`deny_unknown` goes on a struct; an enum already refuses an element none of its variants names",
             ),
         ];
         for (src, why) in cases {
@@ -513,7 +521,7 @@ mod tests {
     /// a child is routed by `tag_of` under the field's tag, and an enum names its tags.
     #[test]
     fn emitted_shapes() {
-        let s = expand("struct A { #[attr] a: Option<u8>, #[attr] b: u8, #[tag = \"x:c\"] c: Option<B>, d: Vec<B>, #[text] t: String }").unwrap();
+        let s = expand("struct A { #[xml(attr)] a: Option<u8>, #[xml(attr)] b: u8, #[parso(name = \"x:c\")] c: Option<B>, d: Vec<B>, #[xml(text)] t: String }").unwrap();
         for part in [
             "a : head . optional (\"a\") ?",
             "b : head . require (\"b\") ?",
@@ -530,7 +538,7 @@ mod tests {
         assert_eq!(s.matches("error_in_element (:: parso_xml :: ErrorKind :: Missing").count(), 1, "{s}");
         // Strict: the tag's attributes are held to the fields', an unasked child is
         // an error with its name, and nothing is passed over; not strict, neither.
-        let d = expand("#[deny_unknown] struct A { #[attr] a: Option<u8>, #[attr] #[tag = \"x:b\"] b: u8, c: B }").unwrap();
+        let d = expand("#[parso(deny_unknown)] struct A { #[xml(attr)] a: Option<u8>, #[xml(attr)] #[parso(name = \"x:b\")] b: u8, c: B }").unwrap();
         for part in [
             "head . only (& [\"a\" , \"x:b\"]) ?",
             "Unknown (:: std :: string :: String)",
@@ -541,7 +549,7 @@ mod tests {
         }
         assert!(!d.contains("skip_child"), "{d}");
         assert!(!s.contains("head . only") && !s.contains("ErrorKind :: Unknown"), "{s}");
-        let e = expand("enum E { LinearGradient(B), #[tag = \"true\"] True, Dict(B) }").unwrap();
+        let e = expand("enum E { LinearGradient(B), #[parso(name = \"true\")] True, Dict(B) }").unwrap();
         assert!(e.contains("Some (& [\"linearGradient\" , \"true\" , \"dict\"])"), "{e}");
     }
 }

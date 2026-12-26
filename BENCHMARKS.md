@@ -1946,7 +1946,7 @@ read, content being raw. No floor was measured. All one M4 Max.
 `#[derive(ReadXml)]` read a struct's children in declaration order, one of each or a
 `Vec` last, with no text beside attributes. Of the lab's eight documents that fit the
 two rpm files, and the other six were read only through the `Any` capture. It now takes
-children by name in whatever order they come, with `Option`, `#[text]`, attributes that
+children by name in whatever order they come, with `Option`, `#[xml(text)]`, attributes that
 may be missing, unasked children passed over, and enums by tag (docs/typed.md, rung 4).
 Three of the six read as derived structs:
 
@@ -1984,7 +1984,7 @@ link layouts a side, 3 rounds of 15 passes: `rpm_primary.xml` typed 555 → 558 
 the last commit's layouts 1.1% apart) and `rpm_other.xml` 569 → 577 (+1.4%, 0.9%), so
 the by-name loop costs them nothing. Events and the grammar path, which this commit
 doesn't touch, are within −0.5% to +2.7% on all eight. The first build of this lost
-5.8% on `rpm_other.xml`: `#[text]` gathered the text in a `String` and then parsed it
+5.8% on `rpm_other.xml`: `#[xml(text)]` gathered the text in a `String` and then parsed it
 through `HeadValue::parse_attr`, which for a `String` field is a copy; `from_text` hands
 the buffer over.
 

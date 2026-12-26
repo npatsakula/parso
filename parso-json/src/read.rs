@@ -322,3 +322,32 @@ tuple_json!(5; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4);
 tuple_json!(6; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4, T5 e5 5);
 tuple_json!(7; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4, T5 e5 5, T6 e6 6);
 tuple_json!(8; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4, T5 e5 5, T6 e6 6, T7 e7 7);
+
+/// A value's text as it stood, unread: `Raw`, `Spanned` and `WithRaw`.
+impl<'i> Read<'i, Json> for parso_core::format::Raw<'i> {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let at = cur.byte_pos();
+        cur.skip_value()?;
+        Ok(parso_core::format::Raw(cur.raw_since(at).as_bytes()))
+    }
+}
+
+impl<'i, T: Read<'i, Json>> Read<'i, Json> for parso_core::format::Spanned<T> {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let at = cur.byte_pos();
+        let value = T::read(cur)?;
+        let end = at as usize + cur.raw_since(at).len();
+        Ok(parso_core::format::Spanned { value, span: at as usize..end })
+    }
+}
+
+impl<'i, T: Read<'i, Json>> Read<'i, Json> for parso_core::format::WithRaw<'i, T> {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let at = cur.byte_pos();
+        let value = T::read(cur)?;
+        Ok(parso_core::format::WithRaw { value, raw: parso_core::format::Raw(cur.raw_since(at).as_bytes()) })
+    }
+}

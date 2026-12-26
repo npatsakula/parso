@@ -22,9 +22,8 @@
 //! A struct is a document of its fields by name, and is read from one
 //! with its elements in any order; an enum is written as `serde` writes
 //! one, a variant of no fields as its name and any other as a document
-//! of one element. The attributes are the other formats': `#[field =
-//! "name"]`, `#[alias = "old"]`, `#[default]`, on the type `#[rename_all
-//! = "camelCase"]`, `#[deny_unknown]` and `#[array]`.
+//! of one element. The attributes are the other formats':
+//! `#[parso(...)]`, and BSON's own `#[bson(...)]`, which wins.
 //!
 //! An integer is 32 bits where the type is at most that and 64 where it
 //! is wider, and is read from either; one that does not fit 64 bits
@@ -71,6 +70,40 @@ impl Format for Bson {
     type Writer = Writer;
     type Error = Error;
     type WriteError = Error;
+}
+
+/// What derived code names and nothing else should.
+#[doc(hidden)]
+pub mod __private {
+    pub use parso_core::format::{Fields, FromBytes, Rest, ToBytes, WriteFields};
+    use crate::{Error, Reader};
+
+    /// A byte string, binary of the generic subtype, or a null where
+    /// the type has one.
+    pub fn read_bytes<'i, T: FromBytes<'i>>(cur: &mut Reader<'i>) -> Result<T, Error> {
+        let at = cur.pos();
+        let bin: Option<crate::Binary<'i>> = match T::from_null() {
+            Some(_) => cur.value()?,
+            None => Some(cur.value()?),
+        };
+        match bin {
+            None => Ok(T::from_null().expect("a null read where the type has one")),
+            Some(b) => T::from_bytes(b.bytes).ok_or_else(|| Error::mismatch(at, T::wanted(), "bytes of another length")),
+        }
+    }
+
+    pub fn write_bytes(out: &mut crate::Writer, bytes: Option<&[u8]>) -> Result<(), Error> {
+        match bytes {
+            Some(b) => crate::grammar::put::binary(out, 0, b),
+            None => crate::Write::<crate::Bson>::write(&(), out),
+        }
+    }
+
+    /// A kept element's bytes, written back as they were.
+    #[inline]
+    pub fn write_raw(out: &mut crate::Writer, raw: &[u8]) -> Result<(), Error> {
+        out.raw_element(raw)
+    }
 }
 
 mod error;

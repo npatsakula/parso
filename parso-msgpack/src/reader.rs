@@ -28,6 +28,14 @@ pub enum Record {
 }
 
 impl<'i> Reader<'i> {
+    /// The input's bytes from `at` to the next token: what a value read
+    /// since `at` stood on, as a kept field's raw bytes are taken.
+    #[doc(hidden)]
+    #[inline]
+    pub fn raw_since(&self, at: usize) -> &'i [u8] {
+        &self.lexer().input()[at..self.pos()]
+    }
+
     /// Reads one value of `T`.
     #[inline]
     pub fn value<T: crate::Read<'i, crate::Msgpack>>(&mut self) -> Result<T, Error> {
@@ -74,8 +82,8 @@ impl<'i> Reader<'i> {
     }
 
     /// Takes a map's key, to be matched against names: a string as its
-    /// bytes, not held to UTF-8, and a key of any other kind taken
-    /// whole, [`Key::Other`].
+    /// bytes, not held to UTF-8, an integer as [`Key::Int`], and a key
+    /// of any other kind taken whole, [`Key::Other`].
     #[inline]
     pub fn key(&mut self) -> Result<Key<'i>, Error> {
         if self.peek_value() == Some(Prod::str) {
@@ -88,6 +96,16 @@ impl<'i> Reader<'i> {
     #[cold]
     fn other_key(&mut self) -> Result<Key<'i>, Error> {
         match self.peek_value() {
+            Some(
+                Prod::pos_fix | Prod::neg_fix | Prod::u8 | Prod::u16 | Prod::u32 | Prod::u64 | Prod::i8 | Prod::i16 | Prod::i32 | Prod::i64,
+            ) => {
+                let (prod, token) = self.next_value("a key")?;
+                Ok(match crate::read::integer(self, &prod, token) {
+                    Some(crate::read::Int::Negative(n)) => Key::Int(n),
+                    Some(crate::read::Int::Unsigned(n)) => i64::try_from(n).map_or(Key::Other, Key::Int),
+                    None => Key::Other,
+                })
+            }
             Some(_) => self.skip_value().map(|()| Key::Other),
             None => Err(self.mistyped("a key")),
         }
@@ -109,14 +127,14 @@ impl<'i> Reader<'i> {
     /// follows it, for the caller to read: a string alone is a variant
     /// that holds nothing, and a map of one pair is a name and what
     /// the variant holds.
-    pub fn begin_variant(&mut self) -> Result<(&'i str, bool), Error> {
+    pub fn begin_variant(&mut self) -> Result<(Key<'i>, bool), Error> {
         let at = self.pos();
         match self.peek_value() {
             Some(Prod::map) => match self.begin_map()? {
-                1 => Ok((self.value()?, true)),
+                1 => Ok((self.key()?, true)),
                 pairs => Err(Error::mismatch(at, format!("a map of one pair, a variant"), format!("one of {pairs}"))),
             },
-            _ => Ok((self.value()?, false)),
+            _ => Ok((self.key()?, false)),
         }
     }
 

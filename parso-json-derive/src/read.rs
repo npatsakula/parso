@@ -14,7 +14,7 @@
 //! first element. A reader of one token, a number or a string, asks
 //! `choose_value` and says what its own type wanted.
 //!
-//! Attribute syntax: `#[field = "jsonName"]` renames. An `Option<T>`
+//! Attribute syntax: `#[parso(name = "jsonName")]` renames. An `Option<T>`
 //! field is `None` where it is absent and where it is `null`; `Vec<T>`
 //! fields read repeated elements. Escaped key spellings dispatch through a
 //! cold decoded match (pull mode cannot restart an object — the
@@ -29,7 +29,7 @@
 //! before any guard), and the frame keeps the maintained path
 //! agreeing with the batch's reconstructed one (`.shape.Rect.w`).
 //!
-//! Enums (`#[tag = "key"]`, internally tagged): the object carries
+//! Enums (`#[parso(tag = "key")]`, internally tagged): the object carries
 //! the variant name AT a key. One checkpoint, a scan pass that
 //! finds the tag (values skipped at the token level, duplicate and
 //! missing tags rejected with serde's phrases), a rewind, then the
@@ -42,14 +42,12 @@
 
 use crate::KRATE;
 use parso_derive::model::{
-    echoed_params, has_deny_unknown, is_untagged, parse_field, parse_tag, parse_variant, trait_lifetime, Field, Var,
-    VarKind,
+    self, echoed_params, trait_lifetime, Body, Container, Field, Fmt, Shape as MShape, Tagging, Var,
 };
-use parso_derive::names::parse_rename_all;
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
-use syn::{Data, DeriveInput, Fields, Ident, Variant};
+use syn::{DeriveInput, Ident};
 
 /// Key-signature arms (D2): dispatch by (first content byte, quoted
 /// length), and every arm guarded by the rest of the key's bytes, so a
@@ -91,23 +89,97 @@ fn acc_ident(field: &syn::Ident) -> syn::Ident {
     quote::format_ident!("__parso_acc_{}", field)
 }
 
+/// A field's value read where it stands, an expression of its type: by
+/// its `with` module, or a present null as `None` for an `Option`, or
+/// the type's own read.
+fn field_read(life: &syn::Lifetime, f: &Field) -> TokenStream2 {
+    if let Some(with) = &f.with {
+        return quote! { #with::read(cur)? };
+    }
+    if f.optional {
+        let expr = val_expr(life, f.inner_ty.as_ref().expect("an Option's type"));
+        return quote! {
+            if ::core::matches!(#KRATE::__private::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::null)) {
+                let _ = cur.pull_raw();
+                ::core::option::Option::None
+            } else {
+                ::core::option::Option::Some(#expr)
+            }
+        };
+    }
+    val_expr(life, &f.ty)
+}
+
+/// `<ty as Fields<'i, Json>>`.
+fn fields_of(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
+    quote! { <#ty as #KRATE::__private::Fields<#life, #KRATE::Json>> }
+}
+
+/// The local a flattened field's slots are kept in.
+fn flat_ident(field: &syn::Ident) -> syn::Ident {
+    quote::format_ident!("__parso_flat_{}", field)
+}
+
+/// What a field absent from the object is: its default, the
+/// container's, `None`, or the error. `prefix` names it in the error.
+fn absent(f: &Field, container_default: bool, prefix: TokenStream2) -> TokenStream2 {
+    let member = &f.member;
+    if let Some(e) = &f.default {
+        return quote! { #e };
+    }
+    if container_default {
+        return quote! { __d.#member };
+    }
+    if f.optional {
+        return quote! { ::core::option::Option::None };
+    }
+    if f.skip {
+        return quote! { ::core::default::Default::default() };
+    }
+    let n = &f.name;
+    if prefix.to_string() == "\"\"" {
+        return quote! {
+            return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Missing {
+                field: ::std::borrow::Cow::Borrowed(#n),
+            }))
+        };
+    }
+    quote! {
+        return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Missing {
+            field: if #prefix.is_empty() {
+                ::std::borrow::Cow::Borrowed(#n)
+            } else {
+                ::std::borrow::Cow::Owned(::std::format!("{}{}", #prefix, #n))
+            },
+        }))
+    }
+}
+
 /// The object walk (D3): pull `{`, the key loop (signature dispatch,
 /// escaped cold path, unknown-key skip, duplicate/missing checks),
 /// `}`, and `Ok(#ctor)`. Shared verbatim by structs and struct
 /// variants — the subtlest emitted code in the crate has one
 /// spelling. `skip_keys` (empty everywhere except the internally
 /// tagged enum) names keys that are neither fields nor unknown:
-/// they skip even under `#[deny_unknown]` — the tag key rides this.
+/// they skip even under `deny_unknown` — the tag key rides this.
+///
+/// A key no field's own name takes is offered, past its prefix, to each
+/// `flatten` field's `Fields`, then kept by a `rest` field: the struct
+/// with neither has the walk it always had.
 fn object_walk(
     life: &syn::Lifetime,
     ctor: TokenStream2,
-    fs: &[Field],
+    all: &[Field],
     deny_unknown: bool,
     skip_keys: &[String],
+    container_default: Option<&syn::Expr>,
 ) -> TokenStream2 {
+    let fs: Vec<&Field> = all.iter().filter(|f| f.is_keyed()).collect();
+    let flats: Vec<&Field> = all.iter().filter(|f| f.flatten).collect();
+    let rest = all.iter().find(|f| f.rest);
     // Every field accumulates in an `Option` of its own type, so an `Option<T>` field
     // can tell absent from a present null and still refuse a repeat of either.
-    let acc_decls: Vec<_> = fs
+    let mut acc_decls: Vec<_> = fs
         .iter()
         .map(|f| {
             let i = acc_ident(&f.ident);
@@ -118,31 +190,19 @@ fn object_walk(
             }
         })
         .collect();
+    for f in &flats {
+        let (i, of) = (flat_ident(&f.ident), fields_of(life, &f.ty));
+        acc_decls.push(quote! { let mut #i = #of::slots(); });
+    }
+    if rest.is_some() {
+        acc_decls.push(quote! { let mut __parso_rest = #KRATE::__private::Rest::new(); });
+    }
     let entries: Vec<_> = fs
         .iter()
         .map(|f| {
             let acc = acc_ident(&f.ident);
             let n = &f.name;
-            let expr = val_expr(
-                life,
-                f.inner_ty.as_ref().unwrap_or(&f.ty),
-            );
-            // A present null reads as `None`. The outer `Some` still records that the
-            // field was seen, so a repeat stays a duplicate.
-            let store = if f.optional {
-                quote! {
-                    #acc = ::core::option::Option::Some(
-                        if ::core::matches!(#KRATE::__private::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::null)) {
-                            let _ = cur.pull_raw();
-                            ::core::option::Option::None
-                        } else {
-                            ::core::option::Option::Some(#expr)
-                        }
-                    );
-                }
-            } else {
-                quote! { #acc = ::core::option::Option::Some(#expr); }
-            };
+            let expr = field_read(life, f);
             let body = quote! {
                 if #acc.is_some() {
                     return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Duplicate {
@@ -151,86 +211,47 @@ fn object_walk(
                         first: ::core::option::Option::None,
                     }));
                 }
-                #store
+                #acc = ::core::option::Option::Some(#expr);
             };
-            let mut es = vec![(n.clone(), body.clone())];
             // aliases: same body, their own spellings (read-only —
             // write stays canonical, so the section law holds)
-            for a in &f.aliases {
-                es.push((a.clone(), body.clone()));
-            }
-            es
+            f.read_names().map(|n| (n.to_owned(), body.clone())).collect::<Vec<_>>()
         })
         .collect::<Vec<_>>()
         .concat();
-    let (arms, decoded_arms) = sig_arms(entries);
-    // skip-keys: fast-path condition over the raw content bounds and
-    // cold-path arms over the decoded spellings. Empty everywhere
-    // except tagged enums — structs splice nothing (their emission
-    // is unchanged).
-    let skip_cond: Option<TokenStream2> = {
-        let mut cond = None;
-        for sk in skip_keys {
-            let c = quote! { cur.key_content_is(ks, ke, #sk) };
-            cond = Some(match cond {
-                None => c,
-                Some(prev) => quote! { #prev || #c },
-            });
-        }
-        cond
-    };
-    let skip_decoded: Vec<_> = skip_keys
-        .iter()
-        .map(|sk| quote! { #sk => { cur.skip_value()?; } })
-        .collect();
-    // the plain-key tail: skip-keys first (even in strict mode),
-    // then deny-or-skip — one chain built whole so the struct case
-    // (no skip keys) splices nothing
     let field_names: Vec<&String> = fs.iter().map(|f| &f.name).collect();
-    let unknown_tail = match skip_cond {
-        None => quote! {
-            else if #deny_unknown {
-                return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
-                    what: "field",
-                    name: ::std::string::String::from(raw),
-                    nearest: #KRATE::__private::nearest(raw, &[#( #field_names ),*]),
-                }));
-            } else {
-                cur.skip_value()?;
-            }
-        },
-        Some(c) => quote! {
-            else if #c {
-                cur.skip_value()?;
-            } else if #deny_unknown {
-                return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
-                    what: "field",
-                    name: ::std::string::String::from(raw),
-                    nearest: #KRATE::__private::nearest(raw, &[#( #field_names ),*]),
-                }));
-            } else {
-                cur.skip_value()?;
-            }
-        },
+    let (arms, decoded_arms) = sig_arms(entries.clone());
+    let fallback = if flats.is_empty() && rest.is_none() {
+        plain_fallback(&decoded_arms, skip_keys, deny_unknown, &field_names)
+    } else {
+        rich_fallback(life, &entries, skip_keys, deny_unknown, &field_names, &flats, rest.is_some())
     };
-    let assemble: Vec<_> = fs
+    let d = container_default.map(|e| quote! { let __d: Self = #e; });
+    let assemble: Vec<_> = all
         .iter()
         .map(|f| {
-            let i = &f.ident;
-            let acc = acc_ident(i);
-            let n = &f.name;
-            if f.optional {
-                quote! { #i: #acc.flatten(), }
-            } else if let Some(p) = &f.default {
-                quote! { #i: #acc.unwrap_or_else(|| #p::default()), }
-            } else {
-                quote! { #i: #acc.ok_or_else(|| cur.error_of(#KRATE::ErrorKind::Missing {
-                    field: ::std::borrow::Cow::Borrowed(#n),
-                }))?, }
+            let member = &f.member;
+            if f.rest {
+                return quote! { #member: __parso_rest, };
+            }
+            if f.flatten {
+                let (i, of, prefix) = (flat_ident(&f.ident), fields_of(life, &f.ty), &f.prefix);
+                return quote! { #member: #of::finish(#i, cur, 0, #prefix)?, };
+            }
+            let absent = absent(f, container_default.is_some(), quote! { "" });
+            if f.skip {
+                return quote! { #member: #absent, };
+            }
+            let acc = acc_ident(&f.ident);
+            quote! {
+                #member: match #acc {
+                    ::core::option::Option::Some(__v) => __v,
+                    ::core::option::Option::None => #absent,
+                },
             }
         })
         .collect();
-    let assemble_ctor = quote! { #ctor { #( #assemble )* } };
+    let assemble_ctor = quote! {{ #d #ctor { #( #assemble )* } }};
     let st = steps();
     let open = accept(quote! { open }, quote! { t });
     let key = accept_key(quote! { before.enter().only() }, quote! { held });
@@ -265,32 +286,7 @@ fn object_walk(
                     let value = #colon;
                     match (cur.byte_at(ks), ke - ks) {
                         #( #arms )*
-                        _ => {
-                            // escaped known spellings dispatch cold
-                            // (pull mode cannot restart an object);
-                            // anything else skips at the token level —
-                            // or errors, in strict-schema mode
-                            let raw = cur.borrow_range(ks, ke);
-                            if raw.as_bytes().contains(&b'\\') {
-                                let key =
-                                    #KRATE::__private::unescape(raw)?
-                                        .into_owned();
-                                match key.as_str() {
-                                    #( #decoded_arms )*
-                                    #( #skip_decoded )*
-                                    _ => {
-                                        if #deny_unknown {
-                                            return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
-                                                what: "field",
-                                                nearest: #KRATE::__private::nearest(&key, &[#( #field_names ),*]),
-                                                name: key,
-                                            }));
-                                        }
-                                        cur.skip_value()?
-                                    }
-                                }
-                            } #unknown_tail
-                        }
+                        _ => { #fallback }
                     }
                     let s = #st::pull(cur);
                     match value.delegated().enter().choose(s.kind()) {
@@ -314,6 +310,129 @@ fn object_walk(
         // the whole object yields, so it can't stop before the `}`.
         cur.exit();
         ::core::result::Result::Ok(done.give(#assemble_ctor))
+    }
+}
+
+/// A key no signature arm took, in a record of its own fields alone:
+/// escaped known spellings dispatch cold (pull mode cannot restart an
+/// object); anything else skips at the token level, or errors in
+/// strict-schema mode.
+fn plain_fallback(decoded_arms: &[TokenStream2], skip_keys: &[String], deny_unknown: bool, field_names: &[&String]) -> TokenStream2 {
+    let skip_cond: Option<TokenStream2> = skip_keys.iter().fold(None, |cond, sk| {
+        let c = quote! { cur.key_content_is(ks, ke, #sk) };
+        Some(match cond {
+            None => c,
+            Some(prev) => quote! { #prev || #c },
+        })
+    });
+    let skip_decoded: Vec<_> = skip_keys.iter().map(|sk| quote! { #sk => { cur.skip_value()?; } }).collect();
+    let unknown = quote! {
+        if #deny_unknown {
+            return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
+                what: "field",
+                name: ::std::string::String::from(raw),
+                nearest: #KRATE::__private::nearest(raw, &[#( #field_names ),*]).map(::std::borrow::Cow::Borrowed),
+            }));
+        } else {
+            cur.skip_value()?;
+        }
+    };
+    let unknown_tail = match skip_cond {
+        None => quote! { else { #unknown } },
+        Some(c) => quote! { else if #c { cur.skip_value()?; } else { #unknown } },
+    };
+    quote! {
+        let raw = cur.borrow_range(ks, ke);
+        if raw.as_bytes().contains(&b'\\') {
+            let key = #KRATE::__private::unescape(raw)?.into_owned();
+            match key.as_str() {
+                #( #decoded_arms )*
+                #( #skip_decoded )*
+                _ => {
+                    if #deny_unknown {
+                        return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
+                            what: "field",
+                            nearest: #KRATE::__private::nearest(&key, &[#( #field_names ),*]).map(::std::borrow::Cow::Borrowed),
+                            name: key,
+                        }));
+                    }
+                    cur.skip_value()?;
+                }
+            }
+        } #unknown_tail
+    }
+}
+
+/// A key no signature arm took, in a record with `flatten` or `rest`
+/// fields: its escaped spelling decoded, then offered to each flattened
+/// field past its prefix, then kept, refused or skipped.
+fn rich_fallback(
+    life: &syn::Lifetime,
+    entries: &[(String, TokenStream2)],
+    skip_keys: &[String],
+    deny_unknown: bool,
+    field_names: &[&String],
+    flats: &[&Field],
+    rest: bool,
+) -> TokenStream2 {
+    let decoded = entries.iter().map(|(n, body)| quote! { #n => { #body break '__key; } });
+    let skip_decoded = skip_keys.iter().map(|sk| quote! { #sk => { cur.skip_value()?; break '__key; } });
+    let skips = skip_keys.iter().map(|sk| {
+        let b = proc_macro2::Literal::byte_string(sk.as_bytes());
+        quote! { if __kb == #b { cur.skip_value()?; break '__key; } }
+    });
+    let offers = flats.iter().map(|f| {
+        let (i, of, prefix) = (flat_ident(&f.ident), fields_of(life, &f.ty), &f.prefix);
+        quote! {
+            if let ::core::option::Option::Some(__k) = #KRATE::__private::Key::Text(__kb).strip(#prefix)
+                && #of::offer(&mut #i, __k, 0, cur)?
+            {
+                break '__key;
+            }
+        }
+    });
+    let keep = rest.then(|| {
+        quote! {
+            cur.skip_value()?;
+            __parso_rest.push(raw.as_bytes(), cur.raw_since(t.start).as_bytes());
+            break '__key;
+        }
+    });
+    let names = flats.iter().map(|f| {
+        let (of, prefix) = (fields_of(life, &f.ty), &f.prefix);
+        quote! { #of::names(#prefix, &mut __names); }
+    });
+    let deny = deny_unknown.then(|| {
+        quote! {
+            let mut __names: ::std::vec::Vec<::std::string::String> =
+                ::std::vec![#( ::std::string::String::from(#field_names) ),*];
+            #( #names )*
+            let __name = ::std::string::String::from_utf8_lossy(__kb).into_owned();
+            let __e = #KRATE::Error::unknown_near(0, "field", &__name, &__names);
+            return ::core::result::Result::Err(cur.error_of(__e.kind().clone()));
+        }
+    });
+    quote! {
+        '__key: {
+            let raw = cur.borrow_range(ks, ke);
+            let __esc: ::std::string::String;
+            let __kb: &[u8] = if raw.as_bytes().contains(&b'\\') {
+                __esc = #KRATE::__private::unescape(raw)?.into_owned();
+                match __esc.as_str() {
+                    #( #decoded )*
+                    #( #skip_decoded )*
+                    _ => {}
+                }
+                __esc.as_bytes()
+            } else {
+                raw.as_bytes()
+            };
+            #( #skips )*
+            #( #offers )*
+            #keep
+            #deny
+            cur.skip_value()?;
+        }
     }
 }
 
@@ -439,135 +558,266 @@ pub fn expand(input: TokenStream) -> TokenStream {
         Ok(i) => i,
         Err(e) => return e.to_compile_error().into(),
     };
-    let name = &input.ident;
-
-    // The trait lifetime: the type's own when it has exactly one, a
-    // fresh 'i otherwise; other params echo alongside.
-    let trait_life = trait_lifetime(&input.generics);
-    let echoed = echoed_params(&input.generics);
-    let generic_params = quote! { #trait_life #(, #echoed)* };
-    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
-
-    // `#[untagged]` is a CONTAINER attribute (serde's placement);
-    // so is `#[tag = "…"]` (internally tagged) — the two are mutual
-    // exclusions, checked where they parse.
-    let untagged = is_untagged(&input.attrs);
-    let tag = match parse_tag(&input.attrs) {
-        Ok(t) => t,
+    let c = match model::parse(&input, Fmt::Json, &[]) {
+        Ok(c) => c,
         Err(e) => return e.to_compile_error().into(),
     };
-    let (read_body, slow_body) = match &input.data {
-        Data::Struct(s) => match &s.fields {
-            Fields::Named(f) => {
-                if tag.is_some() {
-                    return syn::Error::new(
-                        name.span(),
-                        "#[tag = \"...\"] is an enum container \
-                         attribute (internally tagged enums)",
-                    )
-                    .to_compile_error()
-                    .into();
-                }
-                let case = match parse_rename_all(&input.attrs) {
-                    Ok(c) => c,
-                    Err(e) => return e.to_compile_error().into(),
-                };
-                let fs: Vec<Field> = match f
-                    .named
-                    .iter()
-                    .map(|fld| parse_field(fld, case))
-                    .collect::<Result<_, syn::Error>>()
-                {
-                    Ok(fs) => fs,
-                    Err(e) => return e.to_compile_error().into(),
-                };
-                (
-                    struct_bodies(
-                        &trait_life,
-                        name,
-                        &fs,
-                        has_deny_unknown(&input.attrs),
-                    ),
-                    Option::<TokenStream2>::None,
-                )
-            }
-            _ => {
-                return syn::Error::new(
-                    name.span(),
-                    "ReadJson derives on structs with named fields \
-                     or enums",
-                )
-                .to_compile_error()
-                .into();
-            }
-        },
-        Data::Enum(e) => {
-            let built = if untagged {
-                untagged_body(&trait_life, name, e, &input.attrs)
-            } else if let Some(tag) = &tag {
-                tagged_body(&trait_life, name, e, &input.attrs, tag)
-            } else {
-                enum_body(&trait_life, name, e, &input.attrs)
-            };
-            match built {
-                Ok(b) => (b, None),
-                Err(err) => return err.to_compile_error().into(),
-            }
-        }
-        _ => {
-            return syn::Error::new(
-                name.span(),
-                "ReadJson derives on structs or enums",
-            )
-            .to_compile_error()
-            .into();
-        }
-    };
-
-    // The driver-tier twin over any source — the escaped-key cold
-    // path's shape and a differential target (structs only; enum
-    // decoded arms are inline at both dispatch sites).
-    let slow_fn = format_ident!(
-        "__parso_read_json_slow_{}",
-        name.to_string().to_lowercase(),
-    );
-    let slow = match slow_body {
-        Some(b) => quote! {
-            #[allow(dead_code)]
-            fn #slow_fn<#generic_params>(
-                cur: &mut #KRATE::Reader<#trait_life>,
-            ) -> ::core::result::Result<#name #ty_generics, #KRATE::Error> {
-                #b
-            }
-        },
-        None => quote! {},
-    };
-
-    let expanded = quote! {
-        const _: () = {
-            impl<#generic_params> #KRATE::Read<#trait_life, #KRATE::Json>
-            for #name #ty_generics #where_clause {
-                fn read(
-                    cur: &mut #KRATE::Reader<#trait_life>,
-                ) -> ::core::result::Result<#name #ty_generics, #KRATE::Error> {
-                    #read_body
-                }
-            }
-
-            #slow
-        };
-    };
-    expanded.into()
+    expand_container(&c).unwrap_or_else(|e| e.to_compile_error()).into()
 }
 
-/// The struct read + its driver-tier twin body.
-fn struct_bodies(
+/// The default of each field read by place but `read`, which is.
+fn place_default(f: &Field) -> TokenStream2 {
+    f.default.as_ref().map_or(quote! { ::core::default::Default::default() }, |e| quote! { #e })
+}
+
+fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
+    let name = &c.ident;
+    // The trait lifetime: the type's own when it has exactly one, a
+    // fresh 'i otherwise; other params echo alongside.
+    let life = trait_lifetime(&c.input.generics);
+    let echoed = echoed_params(&c.input.generics);
+    let header = quote! { impl<#life #(, #echoed)*> };
+    let (_, ty_generics, _) = c.input.generics.split_for_impl();
+    let read_trait = quote! { #KRATE::Read<#life, #KRATE::Json> };
+    let where_clause = model::where_clause(c, |_| read_trait.clone());
+    let mut fields_impl = quote! {};
+    let body = if let Some(from) = &c.from {
+        quote! { <#from as #read_trait>::read(cur).map(::core::convert::From::from) }
+    } else if let Some(from) = &c.try_from {
+        quote! {
+            let __at = cur.byte_pos();
+            let __v = <#from as #read_trait>::read(cur)?;
+            ::core::convert::TryFrom::try_from(__v).map_err(|e| #KRATE::Error::custom(e).with_span(__at as usize..cur.byte_pos() as usize))
+        }
+    } else {
+        match &c.body {
+            Body::Struct(shape) => {
+                let one = (c.transparent || matches!(shape, MShape::Tuple(f) if f.iter().filter(|f| !f.skip).count() == 1))
+                    .then(|| c.only_field())
+                    .flatten();
+                match (one, shape) {
+                    (Some(only), _) => {
+                        let members = shape.fields().iter().map(|f| {
+                            let member = &f.member;
+                            if f.member == only.member {
+                                let r = field_read(&life, f);
+                                quote! { #member: #r }
+                            } else {
+                                let d = place_default(f);
+                                quote! { #member: #d }
+                            }
+                        });
+                        quote! { ::core::result::Result::Ok(Self { #(#members),* }) }
+                    }
+                    (None, MShape::Named(fields)) if c.array => {
+                        let read = tuple_read(&life, quote! { Self }, fields, &format!("`{name}`"));
+                        quote! { ::core::result::Result::Ok(#read) }
+                    }
+                    (None, MShape::Named(fields)) => {
+                        fields_impl = fields_impl_of(c, &life, fields, &header, &ty_generics, &where_clause);
+                        object_walk(&life, quote! { Self }, fields, c.deny_unknown, &[], c.default.as_ref())
+                    }
+                    (None, MShape::Tuple(fields)) => {
+                        let read = tuple_read(&life, quote! { Self }, fields, &format!("`{name}`"));
+                        quote! { ::core::result::Result::Ok(#read) }
+                    }
+                    (None, MShape::Unit) => quote! {
+                        <() as #read_trait>::read(cur)?;
+                        ::core::result::Result::Ok(Self)
+                    },
+                }
+            }
+            Body::Enum(vars) => match &c.tagging {
+                Tagging::Untagged => untagged_body(&life, name, vars, c.allow_undecided)?,
+                Tagging::Internal(tag) => tagged_body(&life, name, vars, c.deny_unknown, tag)?,
+                Tagging::External => enum_body(&life, name, vars, c.deny_unknown)?,
+            },
+        }
+    };
+    Ok(quote! {
+        const _: () = {
+            #header #read_trait for #name #ty_generics #where_clause {
+                #[allow(unused_variables, unreachable_code, clippy::all)]
+                fn read(
+                    cur: &mut #KRATE::Reader<#life>,
+                ) -> ::core::result::Result<Self, #KRATE::Error> {
+                    #body
+                }
+            }
+            #fields_impl
+        };
+    })
+}
+
+/// A tuple struct's or variant's fields by place, `[a, b, …]`: the value.
+fn tuple_read(life: &syn::Lifetime, path: TokenStream2, fields: &[Field], what: &str) -> TokenStream2 {
+    let read: Vec<&Field> = fields.iter().filter(|f| !f.skip).collect();
+    let n = read.len();
+    let binds: Vec<Ident> = (0..n).map(|k| format_ident!("e{k}")).collect();
+    let elems: Vec<TokenStream2> = read.iter().map(|f| field_read(life, f)).collect();
+    let mut k = 0usize;
+    let members: Vec<TokenStream2> = fields
+        .iter()
+        .map(|f| {
+            let member = &f.member;
+            if f.skip {
+                let d = place_default(f);
+                quote! { #member: #d }
+            } else {
+                let b = &binds[k];
+                k += 1;
+                quote! { #member: #b }
+            }
+        })
+        .collect();
+    let what = what.to_owned();
+    let short = move |k: u32| {
+        quote! {
+            #KRATE::ErrorKind::Type {
+                expected: ::std::format!("an array of {} for {}", #n, #what).into(),
+                found: ::std::format!("one of {}", #k).into(),
+            }
+        }
+    };
+    let read = fixed_array(&binds, &elems, &short, quote! { #path { #(#members),* } });
+    quote! {{ #read }}
+}
+
+/// `Fields` for a struct of named fields: what a struct that has it
+/// `flatten`ed offers each key its own fields do not take.
+fn fields_impl_of(
+    c: &Container,
     life: &syn::Lifetime,
-    name: &Ident,
-    fs: &[Field],
-    deny_unknown: bool,
+    fields: &[Field],
+    header: &TokenStream2,
+    ty_generics: &syn::TypeGenerics,
+    where_clause: &TokenStream2,
 ) -> TokenStream2 {
-    object_walk(life, quote! { #name }, fs, deny_unknown, &[])
+    let name = &c.ident;
+    let slotted: Vec<&Field> = fields.iter().filter(|f| !f.skip && !f.rest).collect();
+    let slots: Vec<Ident> = (0..slotted.len()).map(|k| format_ident!("__f{k}")).collect();
+    let tys = slotted.iter().map(|f| {
+        let ty = &f.ty;
+        if f.flatten {
+            let of = fields_of(life, ty);
+            quote! { #of::Slots }
+        } else {
+            quote! { ::core::option::Option<#ty> }
+        }
+    });
+    let inits = slotted.iter().map(|f| {
+        if f.flatten {
+            let of = fields_of(life, &f.ty);
+            quote! { #of::slots() }
+        } else {
+            quote! { ::core::option::Option::None }
+        }
+    });
+    let mut arms = Vec::new();
+    let mut offers = Vec::new();
+    let mut names = Vec::new();
+    for (f, s) in slotted.iter().zip(&slots) {
+        if f.flatten {
+            let (of, prefix) = (fields_of(life, &f.ty), &f.prefix);
+            offers.push(quote! {
+                if let ::core::option::Option::Some(__k) = __key.strip(#prefix)
+                    && #of::offer(#s, __k, __key_at, cur)?
+                {
+                    break '__offer true;
+                }
+            });
+            names.push(quote! { #of::names(&[__prefix, #prefix].concat(), &mut __names); });
+            continue;
+        }
+        let pats = f.read_names().map(|n| {
+            let n = proc_macro2::Literal::byte_string(n.as_bytes());
+            quote! { #KRATE::__private::Key::Text(#n) }
+        });
+        let (n, read) = (&f.name, field_read(life, f));
+        arms.push(quote! {
+            #(#pats)|* => {
+                if #s.is_some() {
+                    return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Duplicate {
+                        what: "field",
+                        name: ::std::string::String::from(#n),
+                        first: ::core::option::Option::None,
+                    }));
+                }
+                *#s = ::core::option::Option::Some(#read);
+                break '__offer true;
+            }
+        });
+        names.push(quote! { __names.push(::std::format!("{}{}", __prefix, #n)); });
+    }
+    let mut k = 0usize;
+    let members = fields.iter().map(|f| {
+        let member = &f.member;
+        if f.rest {
+            return quote! { #member: #KRATE::__private::Rest::new() };
+        }
+        if f.skip {
+            let a = absent(f, c.default.is_some(), quote! { __prefix });
+            return quote! { #member: #a };
+        }
+        let s = &slots[k];
+        k += 1;
+        if f.flatten {
+            let (of, prefix) = (fields_of(life, &f.ty), &f.prefix);
+            return quote! { #member: #of::finish(#s, cur, __at, &[__prefix, #prefix].concat())? };
+        }
+        let a = absent(f, c.default.is_some(), quote! { __prefix });
+        quote! {
+            #member: match #s {
+                ::core::option::Option::Some(__v) => __v,
+                ::core::option::Option::None => #a,
+            }
+        }
+    });
+    let d = c.default.as_ref().map(|e| quote! { let __d: Self = #e; });
+    quote! {
+        #header #KRATE::__private::Fields<#life, #KRATE::Json> for #name #ty_generics #where_clause {
+            type Slots = ( #(#tys,)* );
+            #[inline]
+            fn slots() -> Self::Slots {
+                ( #(#inits,)* )
+            }
+            #[allow(unused_variables, unreachable_code, unused_labels, clippy::all)]
+            fn offer(
+                __slots: &mut Self::Slots,
+                __key: #KRATE::__private::Key<'_>,
+                __key_at: usize,
+                cur: &mut #KRATE::Reader<#life>,
+            ) -> ::core::result::Result<bool, #KRATE::Error> {
+                let ( #(#slots,)* ) = __slots;
+                ::core::result::Result::Ok('__offer: {
+                    match __key {
+                        #(#arms)*
+                        _ => {}
+                    }
+                    #(#offers)*
+                    false
+                })
+            }
+            #[inline(always)]
+            #[allow(unused_variables, unreachable_code, clippy::all)]
+            fn finish(
+                __slots: Self::Slots,
+                cur: &mut #KRATE::Reader<#life>,
+                __at: usize,
+                __prefix: &str,
+            ) -> ::core::result::Result<Self, #KRATE::Error> {
+                let ( #(#slots,)* ) = __slots;
+                #d
+                ::core::result::Result::Ok(Self { #(#members),* })
+            }
+            #[cold]
+            fn names(__prefix: &str, __out: &mut ::std::vec::Vec<::std::string::String>) {
+                let mut __names = ::core::mem::take(__out);
+                #(#names)*
+                *__out = __names;
+            }
+        }
+    }
 }
 
 // ---- untagged ambiguity analysis -----------------------------------
@@ -584,7 +834,7 @@ fn struct_bodies(
 // overlap, which is why u64-before-f64 is sound and f64-before-u64
 // is not). Opaque payloads (the trait fallback) are Unknown — the
 // pair is then rejected unless the spellings differ AND the enum
-// carries `#[allow_undecided]`; identical spellings always error.
+// carries `#[parso(allow_undecided)]`; identical spellings always error.
 
 #[derive(Clone, Debug, PartialEq)]
 enum Shape {
@@ -750,31 +1000,17 @@ fn type_spelling(ty: &syn::Type) -> String {
 fn untagged_body(
     life: &syn::Lifetime,
     name: &Ident,
-    e: &syn::DataEnum,
-    enum_attrs: &[syn::Attribute],
+    vars: &[Var],
+    allow_undecided: bool,
 ) -> Result<TokenStream2, syn::Error> {
-    // Read for its errors: an untagged variant has no name in the document.
-    parse_rename_all(enum_attrs)?;
-    let variants: Vec<&Variant> = e.variants.iter().collect();
-    if variants.is_empty() {
-        return Err(syn::Error::new(
-            name.span(),
-            "ReadJson derives on enums with at least one variant",
-        ));
-    }
     let mut arms: Vec<(Ident, syn::Type, Ident)> = Vec::new();
-    for v in &variants {
-        let vident = v.ident.clone();
-        match &v.fields {
-            Fields::Unnamed(u) if u.unnamed.len() == 1 => {
-                let ty = &u.unnamed[0].ty;
-                arms.push((vident.clone(), ty.clone(), vident));
-            }
+    for v in vars {
+        match &v.shape {
+            MShape::Tuple(f) if f.len() == 1 => arms.push((v.ident.clone(), f[0].ty.clone(), v.ident.clone())),
             _ => {
                 return Err(syn::Error::new(
                     v.ident.span(),
-                    "untagged enums take NEWTYPE variants only \
-                     (one payload type per variant to try)",
+                    "an untagged enum's variants each hold one value, `V(T)`: the value is all that is written",
                 ));
             }
         }
@@ -784,11 +1020,7 @@ fn untagged_body(
     // W(variant_k) ∩ R(variant_j) = ∅. A proven overlap is a
     // compile error with the witness; an undecided pair (opaque
     // payloads) is rejected unless the enum carries
-    // `#[allow_undecided]`; identical spellings always error.
-    // enum-level container attribute
-    let allow_undecided = enum_attrs
-        .iter()
-        .any(|a| a.path().is_ident("allow_undecided"));
+    // `#[parso(allow_undecided)]`; identical spellings always error.
     for (k, (_, ty_k, vident_k)) in arms.iter().enumerate() {
         let w_k = Shape::write(ty_k);
         for (j, (_, ty_j, vident_j)) in arms.iter().enumerate() {
@@ -821,7 +1053,7 @@ fn untagged_body(
                             "untagged variants `{j}` and `{k}` cannot \
                              be proven disjoint (opaque payloads) — if \
                              you know their reads never overlap, add \
-                             `#[allow_undecided]` to the enum; \
+                             `#[parso(allow_undecided)]` to the enum; \
                              otherwise the section law is not \
                              guaranteed",
                             j = vident_j,
@@ -898,7 +1130,7 @@ fn untagged_body(
     Ok(quote! { #out })
 }
 
-/// `#[deny_unknown]` — strict-schema mode.
+/// `#[parso(deny_unknown)]` — strict-schema mode.
 // ---- the enum lowering ----------------------------------------------
 
 /// The two-shape enum read: bare string → unit variants; one-entry
@@ -908,30 +1140,9 @@ fn untagged_body(
 fn enum_body(
     life: &syn::Lifetime,
     name: &Ident,
-    e: &syn::DataEnum,
-    enum_attrs: &[syn::Attribute],
+    vars: &[Var],
+    deny_unknown: bool,
 ) -> Result<TokenStream2, syn::Error> {
-    if e.variants.is_empty() {
-        return Err(syn::Error::new(
-            name.span(),
-            "ReadJson derives on enums with at least one variant",
-        ));
-    }
-    let case = parse_rename_all(enum_attrs)?;
-    let vars: Vec<Var> = e
-        .variants
-        .iter()
-        .map(|v| parse_variant(v, case))
-        .collect::<Result<_, _>>()?;
-    let mut seen = std::collections::BTreeSet::new();
-    for v in &vars {
-        if !seen.insert(v.name.clone()) {
-            return Err(syn::Error::new(
-                v.ident.span(),
-                format!("duplicate variant name `{}`", v.name),
-            ));
-        }
-    }
     let variant_names: Vec<&String> = vars.iter().map(|v| &v.name).collect();
 
     // ---- shape 1: the bare string names a UNIT variant ----------
@@ -940,8 +1151,8 @@ fn enum_body(
         .map(|v| {
             let vident = &v.ident;
             let path = quote! { #name::#vident };
-            let body = match &v.kind {
-                VarKind::Unit => quote! {
+            let body = match &v.shape {
+                MShape::Unit => quote! {
                     ::core::result::Result::Ok(#path)
                 },
                 _ => quote! {
@@ -953,10 +1164,18 @@ fn enum_body(
                     )
                 },
             };
-            (v.name.clone(), body)
+            v.read_names().map(|n| (n.to_owned(), body.clone())).collect::<Vec<_>>()
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .concat();
     let (string_arms, string_decoded) = sig_arms(string_entries);
+    // A name no variant has: the `other` variant, where there is one.
+    let other = vars.iter().find(|v| v.other).map(|v| {
+        let id = &v.ident;
+        quote! { #name::#id }
+    });
+    let string_other = other.as_ref().map(|o| quote! { return ::core::result::Result::Ok(#o); });
+    let object_unknown = other.as_ref().map(|o| quote! { if true { cur.skip_value()?; break '__variant #o; } });
     let string_dispatch = quote! {
         let ks = t.start + 1;
         let ke = t.start + t.len - 1;
@@ -972,10 +1191,11 @@ fn enum_body(
                 match name.as_str() {
                     #( #string_decoded )*
                     _ => {
+                        #string_other
                         return ::core::result::Result::Err(
                             cur.err_span(t, #KRATE::ErrorKind::Unknown {
                                 what: "variant",
-                                nearest: #KRATE::__private::nearest(&name, &[#( #variant_names ),*]),
+                                nearest: #KRATE::__private::nearest(&name, &[#( #variant_names ),*]).map(::std::borrow::Cow::Borrowed),
                                 name: name,
                             }),
                         );
@@ -992,8 +1212,8 @@ fn enum_body(
             let vident = &v.ident;
             let path = quote! { #name::#vident };
             let vname = &v.name;
-            let body = match &v.kind {
-                VarKind::Unit => quote! {{
+            let body = match &v.shape {
+                MShape::Unit => quote! {{
                     // object form never carries a unit variant
                     // (Stream: "expected a newtype variant")
                     return ::core::result::Result::Err(
@@ -1003,47 +1223,26 @@ fn enum_body(
                         }),
                     );
                 }},
-                VarKind::Newtype(ty) => {
-                    let expr = val_expr(life, ty);
+                MShape::Tuple(fields) if fields.len() == 1 => {
+                    let expr = field_read(life, &fields[0]);
                     quote! {{
                         #path(#expr)
                     }}
                 }
-                VarKind::Tuple(tys) => {
-                    let n = tys.len();
-                    let binds: Vec<_> = (0..n).map(|k| format_ident!("e{k}")).collect();
-                    let elems: Vec<_> = tys.iter().map(|ty| val_expr(life, ty)).collect();
-                    let short = |k: u32| {
-                        quote! {
-                            #KRATE::ErrorKind::Type {
-                                expected: ::std::format!("an array of {} for variant `{}`", #n, #vname).into(),
-                                found: ::std::format!("one of {}", #k).into(),
-                            }
-                        }
-                    };
-                    let read = fixed_array(&binds, &elems, &short, quote! { #path(#( #binds ),*) });
-                    quote! {{
-                        #read
-                    }}
-                }
-                VarKind::Struct(fields) => {
+                MShape::Tuple(fields) => tuple_read(life, path, fields, &format!("variant `{vname}`")),
+                MShape::Named(fields) => {
                     // object_walk ends in Ok(ctor); the variant arm
                     // yields the bare value — unwrap here.
-                    let walk = object_walk(
-                        life,
-                        path,
-                        fields,
-                        has_deny_unknown(enum_attrs),
-                        &[],
-                    );
+                    let walk = object_walk(life, path, fields, deny_unknown, &[], None);
                     quote! {{
-                        #walk?
+                        (|| -> ::core::result::Result<_, #KRATE::Error> { #walk })()?
                     }}
                 }
             };
-            (v.name.clone(), body)
+            v.read_names().map(|n| (n.to_owned(), body.clone())).collect::<Vec<_>>()
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .concat();
     let (object_arms, object_decoded) = sig_arms(object_entries);
     let st = steps();
     let open = accept(quote! { open }, quote! { t });
@@ -1069,7 +1268,7 @@ fn enum_body(
             }
         };
         cur.enter()?;
-        let v = match (cur.byte_at(ks), ke - ks) {
+        let v = '__variant: { match (cur.byte_at(ks), ke - ks) {
             #( #object_arms )*
             _ => {
                 let raw = cur.borrow_range(ks, ke);
@@ -1081,17 +1280,18 @@ fn enum_body(
                 match name.as_str() {
                     #( #object_decoded )*
                     _ => {
+                        #object_unknown
                         return ::core::result::Result::Err(
                             cur.err_span(k, #KRATE::ErrorKind::Unknown {
                                 what: "variant",
-                                nearest: #KRATE::__private::nearest(&name, &[#( #variant_names ),*]),
+                                nearest: #KRATE::__private::nearest(&name, &[#( #variant_names ),*]).map(::std::borrow::Cow::Borrowed),
                                 name: name,
                             }),
                         );
                     }
                 }
             }
-        };
+        } };
         let cl = #st::pull(cur);
         let ::core::result::Result::Ok(#st::Choice_members_rest::nil(close)) = value.delegated().enter().choose(cl.kind()) else {
             return ::core::result::Result::Err(
@@ -1121,7 +1321,7 @@ fn enum_body(
     })
 }
 
-/// `#[tag = "key"]` — the internally tagged read. One checkpoint; a
+/// `#[parso(tag = "key")]` — the internally tagged read. One checkpoint; a
 /// scan pass finds the tag (non-tag values skipped at the token
 /// level — the same lenience unknown fields get everywhere; a
 /// second tag key is `duplicate field`, none is `missing field`,
@@ -1135,70 +1335,13 @@ fn enum_body(
 fn tagged_body(
     life: &syn::Lifetime,
     name: &Ident,
-    e: &syn::DataEnum,
-    enum_attrs: &[syn::Attribute],
+    vars: &[Var],
+    deny: bool,
     tag: &str,
 ) -> Result<TokenStream2, syn::Error> {
-    if e.variants.is_empty() {
-        return Err(syn::Error::new(
-            name.span(),
-            "ReadJson derives on enums with at least one variant",
-        ));
-    }
-    let case = parse_rename_all(enum_attrs)?;
-    let vars: Vec<Var> = e
-        .variants
-        .iter()
-        .map(|v| parse_variant(v, case))
-        .collect::<Result<_, _>>()?;
-    let mut seen = std::collections::BTreeSet::new();
-    for v in &vars {
-        if !seen.insert(v.name.clone()) {
-            return Err(syn::Error::new(
-                v.ident.span(),
-                format!("duplicate variant name `{}`", v.name),
-            ));
-        }
-    }
-    // a newtype/tuple payload cannot merge into the tag object (the
-    // cross-derive opacity the untagged gate records) — rejected,
-    // never silently reshaped
-    for v in &vars {
-        if !matches!(v.kind, VarKind::Unit | VarKind::Struct(_)) {
-            return Err(syn::Error::new(
-                v.ident.span(),
-                "internally tagged enums (`#[tag]`) take UNIT and \
-                 STRUCT variants only — a newtype/tuple payload \
-                 cannot merge into the tag object (its type is \
-                 opaque here; wrap its fields in a struct variant)",
-            ));
-        }
-    }
-    // the tag key is not a field: a collision would skip the
-    // field's value on read and emit the key twice on write
-    for v in &vars {
-        if let VarKind::Struct(fields) = &v.kind {
-            for f in fields {
-                let collides = f.name == tag
-                    || f.aliases.iter().any(|a| a == tag);
-                if collides {
-                    return Err(syn::Error::new(
-                        f.ident.span(),
-                        format!(
-                            "the tag key `{tag}` collides with a field \
-                             of variant `{v}` — the tag would be \
-                             skipped where the field expects its \
-                             value, and the write would emit the key \
-                             twice; rename the field or the tag",
-                            v = v.ident,
-                        ),
-                    ));
-                }
-            }
-        }
-    }
+    // The model has refused a variant of fields by place and a field
+    // named as the tag.
     let variant_names: Vec<&String> = vars.iter().map(|v| &v.name).collect();
-    let deny = has_deny_unknown(enum_attrs);
     let tag_first = tag.as_bytes()[0];
     let tag_len = tag.len() as u32;
 
@@ -1206,15 +1349,32 @@ fn tagged_body(
     // sig machinery over the tag VALUE's content bounds)
     let validate_entries: Vec<_> = vars
         .iter()
-        .map(|v| {
-            (
-                v.name.clone(),
-                quote! {
-                    __tag = ::core::option::Option::Some(__vname);
-                },
-            )
+        .flat_map(|v| {
+            let vname = &v.name;
+            v.read_names()
+                .map(|n| {
+                    (n.to_owned(), quote! {
+                        __tag = ::core::option::Option::Some(::std::string::String::from(#vname));
+                    })
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
+    let unknown_tag = match vars.iter().find(|v| v.other) {
+        Some(v) => {
+            let vname = &v.name;
+            quote! { __tag = ::core::option::Option::Some(::std::string::String::from(#vname)); }
+        }
+        None => quote! {
+            return ::core::result::Result::Err(
+                cur.err_span(v, #KRATE::ErrorKind::Unknown {
+                    what: "variant",
+                    nearest: #KRATE::__private::nearest(&__vname, &[#( #variant_names ),*]).map(::std::borrow::Cow::Borrowed),
+                    name: __vname,
+                }),
+            );
+        },
+    };
     let (validate_arms, validate_decoded) = sig_arms(validate_entries);
 
     // pass 2: the variant's own walk, the tag key skipped
@@ -1224,13 +1384,7 @@ fn tagged_body(
             let vident = &v.ident;
             let path = quote! { #name::#vident };
             let vname = &v.name;
-            let fields: &[Field] = match &v.kind {
-                VarKind::Unit => &[],
-                VarKind::Struct(fs) => fs.as_slice(),
-                _ => unreachable!("gated above"),
-            };
-            let walk =
-                object_walk(life, path, fields, deny, &[tag.to_owned()]);
+            let walk = object_walk(life, path, v.shape.fields(), deny, &[tag.to_owned()], None);
             quote! { #vname => { #walk } }
         })
         .collect();
@@ -1313,15 +1467,7 @@ fn tagged_body(
                         _ => {
                             match __vname.as_str() {
                                 #( #validate_decoded )*
-                                _ => {
-                                    return ::core::result::Result::Err(
-                                        cur.err_span(v, #KRATE::ErrorKind::Unknown {
-                                            what: "variant",
-                                            nearest: #KRATE::__private::nearest(&__vname, &[#( #variant_names ),*]),
-                                            name: __vname,
-                                        }),
-                                    );
-                                }
+                                _ => { #unknown_tag }
                             }
                         }
                     }
@@ -1586,6 +1732,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
 #[cfg(test)]
 mod untagged_gate_tests {
     use super::{untagged_body, Shape};
+    use parso_derive::model::{self, Body, Fmt};
     use quote::quote;
     use syn::parse_quote;
 
@@ -1594,15 +1741,13 @@ mod untagged_gate_tests {
     /// pattern).
     fn lower(src: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
-        let name = input.ident.clone();
-        let life = syn::Lifetime::new(
-            "'i",
-            proc_macro2::Span::call_site(),
-        );
-        let syn::Data::Enum(e) = &input.data else {
-            panic!("test inputs are enums");
+        let c = match model::parse(&input, Fmt::Json, &[]) {
+            Ok(c) => c,
+            Err(e) => return format!("error: {e}"),
         };
-        untagged_body(&life, &name, e, &input.attrs)
+        let life = syn::Lifetime::new("'i", proc_macro2::Span::call_site());
+        let Body::Enum(vars) = &c.body else { panic!("test inputs are enums") };
+        untagged_body(&life, &c.ident, vars, c.allow_undecided)
             .map(|t| t.to_string())
             .unwrap_or_else(|err| format!("error: {}", err))
     }
@@ -1613,7 +1758,7 @@ mod untagged_gate_tests {
     #[test]
     fn identical_payloads_error() {
         let out = lower(quote! {
-            #[untagged]
+            #[parso(untagged)]
             enum Dup {
                 A(u64),
                 B(u64),
@@ -1632,7 +1777,7 @@ mod untagged_gate_tests {
         // accept integers, so the u64 variant's writes ("5") re-read
         // as the f64 variant — shadowed.
         let out = lower(quote! {
-            #[untagged]
+            #[parso(untagged)]
             enum Bad {
                 F(f64),
                 U(u64),
@@ -1648,7 +1793,7 @@ mod untagged_gate_tests {
     fn int_before_float_is_sound() {
         // the .0 rule: float writes never look like integers
         let out = lower(quote! {
-            #[untagged]
+            #[parso(untagged)]
             enum Good {
                 U(u64),
                 F(f64),
@@ -1663,7 +1808,7 @@ mod untagged_gate_tests {
     #[test]
     fn disjoint_kinds_pass() {
         let out = lower(quote! {
-            #[untagged]
+            #[parso(untagged)]
             enum Shape {
                 N(f64),
                 S(String),
@@ -1676,7 +1821,7 @@ mod untagged_gate_tests {
     #[test]
     fn vec_overlap_errors_through_the_empty_array() {
         let out = lower(quote! {
-            #[untagged]
+            #[parso(untagged)]
             enum Vs {
                 A(Vec<u64>),
                 B(Vec<String>),
@@ -1691,7 +1836,7 @@ mod untagged_gate_tests {
     #[test]
     fn option_shadows_plain() {
         let out = lower(quote! {
-            #[untagged]
+            #[parso(untagged)]
             enum Opt {
                 A(Option<u64>),
                 B(u64),
@@ -1706,7 +1851,7 @@ mod untagged_gate_tests {
     #[test]
     fn opaque_pairs_need_the_opt_out() {
         let err = lower(quote! {
-            #[untagged]
+            #[parso(untagged)]
             enum Opaque {
                 A(std::collections::BTreeMap<u8, u8>),
                 B(SomeOpaque),
@@ -1722,8 +1867,8 @@ mod untagged_gate_tests {
     #[test]
     fn the_opt_out_silences_only_undecided() {
         let ok = lower(quote! {
-            #[untagged]
-            #[allow_undecided]
+            #[parso(untagged)]
+            #[parso(allow_undecided)]
             enum Opaque {
                 A(std::collections::BTreeMap<u8, u8>),
                 B(SomeOpaque),
@@ -1732,8 +1877,8 @@ mod untagged_gate_tests {
         assert!(!ok.starts_with("error:"), "got: {ok}");
         // …but a PROVEN overlap still errors with the opt-out
         let still = lower(quote! {
-            #[untagged]
-            #[allow_undecided]
+            #[parso(untagged)]
+            #[parso(allow_undecided)]
             enum Dup {
                 A(u64),
                 B(u64),
@@ -1778,7 +1923,8 @@ mod untagged_gate_tests {
 
 #[cfg(test)]
 mod rename_gate_tests {
-    use parso_derive::names::{convert_case, parse_rename_all, Case};
+    use parso_derive::model::{self, Fmt};
+    use parso_derive::names::{convert_case, Case};
     use quote::quote;
 
     /// The conventions are deterministic segment arithmetic; the
@@ -1815,13 +1961,11 @@ mod rename_gate_tests {
     #[test]
     fn unknown_conventions_error_with_the_list() {
         let attr: syn::DeriveInput = syn::parse2(quote! {
-            #[rename_all = "Title_Case"]
+            #[parso(rename_all = "Title_Case")]
             struct S;
         })
         .unwrap();
-        let err = parse_rename_all(&attr.attrs)
-            .unwrap_err()
-            .to_string();
+        let err = model::parse(&attr, Fmt::Json, &[]).err().unwrap().to_string();
         assert!(err.contains("unknown rename_all"), "{err}");
         assert!(err.contains("camelCase"), "{err}");
     }
@@ -1829,26 +1973,21 @@ mod rename_gate_tests {
 
 #[cfg(test)]
 mod tag_gate_tests {
-    use super::{parse_tag, tagged_body};
+    use super::tagged_body;
+    use parso_derive::model::{self, Body, Fmt, Tagging};
     use quote::quote;
-    use syn::parse_quote;
 
-    /// Runs the tagged lowering directly (the bridge-locked pattern;
-    /// `#[tag]` rides on the attrs, so it reaches the body).
+    /// Runs the tagged lowering directly (the bridge-locked pattern);
+    /// what the model refuses is said as the lowering's error.
     fn lower(src: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
-        let name = input.ident.clone();
-        let life = syn::Lifetime::new(
-            "'i",
-            proc_macro2::Span::call_site(),
-        );
-        let tag = parse_tag(&input.attrs)
-            .unwrap()
-            .expect("tests carry a tag");
-        let syn::Data::Enum(e) = &input.data else {
-            panic!("test inputs are enums");
+        let c = match model::parse(&input, Fmt::Json, &[]) {
+            Ok(c) => c,
+            Err(e) => return format!("error: {e}"),
         };
-        tagged_body(&life, &name, e, &input.attrs, &tag)
+        let life = syn::Lifetime::new("'i", proc_macro2::Span::call_site());
+        let (Body::Enum(vars), Tagging::Internal(tag)) = (&c.body, &c.tagging) else { panic!("tagged enums") };
+        tagged_body(&life, &c.ident, vars, c.deny_unknown, tag)
             .map(|t| t.to_string())
             .unwrap_or_else(|err| format!("error: {}", err))
     }
@@ -1856,7 +1995,7 @@ mod tag_gate_tests {
     #[test]
     fn unit_and_struct_variants_lower() {
         let out = lower(quote! {
-            #[tag = "type"]
+            #[parso(tag = "type")]
             enum Shape {
                 Point,
                 Rect { w: i64, h: i64 },
@@ -1870,14 +2009,13 @@ mod tag_gate_tests {
         // a newtype payload cannot merge into the tag object — the
         // cross-derive opacity; rejected, never silently reshaped
         let out = lower(quote! {
-            #[tag = "type"]
+            #[parso(tag = "type")]
             enum E {
                 N(u64),
             }
         });
         assert!(
-            out.contains("UNIT and STRUCT variants only")
-                && out.contains("opaque here"),
+            out.contains("an enum with `tag`"),
             "got: {out}"
         );
     }
@@ -1885,13 +2023,13 @@ mod tag_gate_tests {
     #[test]
     fn tuple_variants_error() {
         let out = lower(quote! {
-            #[tag = "type"]
+            #[parso(tag = "type")]
             enum E {
                 T(u64, u64),
             }
         });
         assert!(
-            out.contains("UNIT and STRUCT variants only"),
+            out.contains("an enum with `tag`"),
             "got: {out}"
         );
     }
@@ -1901,7 +2039,7 @@ mod tag_gate_tests {
         // the tag would be skipped where the field expects its
         // value, and the write would emit the key twice
         let out = lower(quote! {
-            #[tag = "kind"]
+            #[parso(tag = "kind")]
             enum E {
                 V { kind: u64 },
             }
@@ -1915,10 +2053,10 @@ mod tag_gate_tests {
     #[test]
     fn alias_colliding_with_the_tag_errors() {
         let out = lower(quote! {
-            #[tag = "type"]
+            #[parso(tag = "type")]
             enum E {
                 V {
-                    #[alias = "type"]
+                    #[parso(alias = "type")]
                     kind: u64,
                 },
             }
@@ -1929,58 +2067,28 @@ mod tag_gate_tests {
     #[test]
     fn duplicate_tag_spellings_error() {
         let out = lower(quote! {
-            #[tag = "type"]
+            #[parso(tag = "type")]
             enum E {
-                #[field = "same"]
+                #[parso(name = "same")]
                 A,
-                #[field = "same"]
+                #[parso(name = "same")]
                 B,
             }
         });
-        assert!(out.contains("duplicate variant name"), "got: {out}");
+        assert!(out.contains("has two variants named `same`"), "got: {out}");
     }
 
     #[test]
     fn the_tag_attribute_itself_gates() {
-        // untagged + tag is a contradiction
-        let input: syn::DeriveInput = syn::parse2(quote! {
-            #[untagged]
-            #[tag = "type"]
-            enum E {
-                A(u64),
-            }
-        })
-        .unwrap();
-        let err = parse_tag(&input.attrs).unwrap_err().to_string();
-        assert!(
-            err.contains("cannot be both"),
-            "got: {err}"
-        );
-        // empty keys cannot match anything
-        let input: syn::DeriveInput = syn::parse2(quote! {
-            #[tag = ""]
-            enum E {
-                A,
-            }
-        })
-        .unwrap();
-        let err = parse_tag(&input.attrs).unwrap_err().to_string();
-        assert!(err.contains("cannot be empty"), "got: {err}");
-        // bare #[tag] is a malformed name-value
-        let input: syn::DeriveInput = syn::parse2(quote! {
-            #[tag]
-            enum E {
-                A,
-            }
-        })
-        .unwrap();
-        assert!(parse_tag(&input.attrs).is_err());
-        // and no tag parses to None
-        let input: syn::DeriveInput = parse_quote! {
-            enum E {
-                A,
-            }
-        };
-        assert!(parse_tag(&input.attrs).unwrap().is_none());
+        // untagged + tag is a contradiction; an empty key matches
+        // nothing; a bare `tag` names no key
+        for (src, want) in [
+            (quote! { #[parso(untagged, tag = "type")] enum E { A(u64) } }, "cannot be both"),
+            (quote! { #[parso(tag = "")] enum E { A } }, "cannot be empty"),
+            (quote! { #[parso(tag)] enum E { A } }, "`tag` takes a string"),
+        ] {
+            let out = lower(src);
+            assert!(out.contains(want), "got: {out}");
+        }
     }
 }

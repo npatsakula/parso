@@ -2,9 +2,9 @@
 //! `parso_protobuf` re-exports beside its traits: depend on that crate
 //! and not on this.
 //!
-//! A struct is a message. A field's number is `#[tag = 3]` on every
+//! A struct is a message. A field's number is `#[parso(key = 3)]` on every
 //! field, or on none and then its place, the first 1; what the field is
-//! written as is its type's to say. A field under `#[oneof]` is an
+//! written as is its type's to say. A field under `#[proto(oneof)]` is an
 //! `Option` of an enum whose variants are fields of the message, one
 //! of which at most is there, and has no number of its own.
 //!
@@ -14,33 +14,50 @@
 //! `i32`, `Unknown(i32)`: the enum is then open, a number no other
 //! variant has read into that one and written back as it was. An enum
 //! whose variants hold a value each is a `oneof`, every variant under
-//! its `#[tag = n]`.
+//! its `#[proto(key = n)]`.
 
-use parso_derive::model::{echoed_params, trait_lifetime};
+use parso_derive::model::{self, echoed_params, trait_lifetime, Fmt, OwnKey, Place as MPlace, Value};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{Data, DeriveInput, Fields};
 
-/// The number of `#[tag = n]`, if the attribute is there.
-fn tag(attrs: &[syn::Attribute]) -> syn::Result<Option<u32>> {
-    let mut found = None;
-    for attr in attrs.iter().filter(|attr| attr.path().is_ident("tag")) {
-        let number = match &attr.meta {
-            syn::Meta::NameValue(syn::MetaNameValue {
-                value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. }),
-                ..
-            }) => n.base10_parse::<u32>()?,
-            other => return Err(syn::Error::new_spanned(other, "a field's number, `#[tag = 1]`")),
+/// What protobuf reads in its own namespace: a field under `oneof`,
+/// and a `oneof` variant's number, `key`, as a field's.
+const OWN: &[OwnKey] = &[
+    OwnKey { key: "oneof", places: &[MPlace::Field], valued: false },
+    OwnKey { key: "key", places: &[MPlace::Variant], valued: true },
+];
+
+/// What `#[parso(key = n)]` or `#[proto(...)]` says of a field or a
+/// variant: its number, and where `oneof` was said.
+fn said(attrs: &[syn::Attribute], place: MPlace) -> syn::Result<(Option<u32>, Option<proc_macro2::Span>)> {
+    let (mut number, mut oneof) = (None, None);
+    for s in model::said(attrs, Fmt::Proto, place, OWN)? {
+        let n = match (s.key.as_str(), &s.value) {
+            ("oneof", _) => {
+                oneof = Some(s.span);
+                continue;
+            }
+            ("key", Value::Int(n)) => *n,
+            ("key", Value::Expr(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. }))) => n.base10_parse::<i64>()?,
+            ("key", _) => return Err(syn::Error::new(s.span, "a field's number, `key = 1`")),
+            (key, _) => {
+                return Err(syn::Error::new(s.span, format!("`{key}` is not read from protobuf: a field is numbered, `key = n`, or a `oneof`")));
+            }
         };
-        if !(1..1 << 29).contains(&number) {
-            return Err(syn::Error::new_spanned(attr, "a field's number is from 1 to 536870911"));
+        if !(1..1 << 29).contains(&n) {
+            return Err(syn::Error::new(s.span, "a field's number is from 1 to 536870911"));
         }
-        if found.replace(number).is_some() {
-            return Err(syn::Error::new_spanned(attr, "one number a field"));
+        if number.replace(n as u32).is_some() {
+            return Err(syn::Error::new(s.span, "one number a field"));
         }
     }
-    Ok(found)
+    Ok((number, oneof))
+}
+
+fn tag(attrs: &[syn::Attribute], place: MPlace) -> syn::Result<Option<u32>> {
+    Ok(said(attrs, place)?.0)
 }
 
 /// A field of a struct: its number, or that it is a `oneof`.
@@ -53,22 +70,24 @@ fn places(fields: &Fields) -> syn::Result<Vec<Place>> {
     let (mut out, mut next, mut taken) = (Vec::new(), 1u32, Vec::new());
     // Numbers said on some fields and counted on others would make a
     // field's number hang on the one before it: every field or none.
-    let numbered = |field: &syn::Field| field.attrs.iter().any(|attr| attr.path().is_ident("tag"));
-    let plain = |field: &&syn::Field| !field.attrs.iter().any(|attr| attr.path().is_ident("oneof"));
-    if fields.iter().filter(plain).any(numbered)
-        && let Some(unsaid) = fields.iter().filter(plain).find(|field| !numbered(field))
+    let mut read = Vec::new();
+    for field in fields {
+        read.push(said(&field.attrs, MPlace::Field)?);
+    }
+    let numbered = |k: &usize| read[*k].0.is_some();
+    let plain = |k: &usize| read[*k].1.is_none();
+    if (0..read.len()).filter(plain).any(|k| numbered(&k))
+        && let Some(unsaid) = (0..read.len()).filter(plain).find(|k| !numbered(k))
     {
         return Err(syn::Error::new_spanned(
-            unsaid,
-            "this field has no number where another field says its own: say every field's, `#[tag = n]`, or none",
+            fields.iter().nth(unsaid),
+            "this field has no number where another field says its own: say every field's, `key = n`, or none",
         ));
     }
-    for field in fields {
-        let oneof = field.attrs.iter().find(|attr| attr.path().is_ident("oneof"));
-        let said = tag(&field.attrs)?;
+    for (field, &(said, oneof)) in fields.iter().zip(&read) {
         if let Some(oneof) = oneof {
             if said.is_some() {
-                return Err(syn::Error::new_spanned(oneof, "a `oneof` has no number of its own: its variants have theirs"));
+                return Err(syn::Error::new(oneof, "a `oneof` has no number of its own: its variants have theirs"));
             }
             out.push(Place::Oneof);
             continue;
@@ -136,8 +155,8 @@ fn shape(data: &syn::DataEnum) -> syn::Result<Shape<'_>> {
                 ));
             }
         };
-        let Some(number) = tag(&variant.attrs)? else {
-            return Err(syn::Error::new_spanned(variant, "a `oneof`'s variant is a field of the message: say its number, `#[tag = 4]`"));
+        let Some(number) = tag(&variant.attrs, MPlace::Variant)? else {
+            return Err(syn::Error::new_spanned(variant, "a `oneof`'s variant is a field of the message: say its number, `#[proto(key = 4)]`"));
         };
         if out.iter().any(|(_, _, taken)| *taken == number) {
             return Err(syn::Error::new_spanned(variant, format!("two variants under the number {number}")));
@@ -461,14 +480,14 @@ const KRATE: Krate = Krate;
 
 /// `#[derive(ReadProto)]`: a struct from a message's fields by their
 /// numbers, an enum from a number or as the fields of a `oneof`.
-#[proc_macro_derive(ReadProto, attributes(tag, oneof))]
+#[proc_macro_derive(ReadProto, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_read_proto(input: TokenStream) -> TokenStream {
     parso_derive::with_stand_in(input.into(), expand_read, read_stand_in).into()
 }
 
 /// `#[derive(WriteProto)]`: a struct as a message's fields under their
 /// numbers, an enum as a number or as the one field of a `oneof` it is.
-#[proc_macro_derive(WriteProto, attributes(tag, oneof))]
+#[proc_macro_derive(WriteProto, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_write_proto(input: TokenStream) -> TokenStream {
     parso_derive::with_stand_in(input.into(), expand_write, write_stand_in).into()
 }
@@ -487,31 +506,32 @@ mod tests {
                 assert!(out.contains("compile_error") && out.contains(said), "{said}: {out}");
             }
         };
-        refused(quote! { struct M { #[tag = 1] a: u32, #[tag = 1] b: u32 } }, "two fields under the number 1");
-        refused(quote! { struct M { a: u32, #[tag = 5] b: u32 } }, "this field has no number where another field says its own");
-        refused(quote! { struct M { #[tag = 5] a: u32, b: u32 } }, "this field has no number where another field says its own");
+        refused(quote! { struct M { #[parso(key = 1)] a: u32, #[parso(key = 1)] b: u32 } }, "two fields under the number 1");
+        refused(quote! { struct M { a: u32, #[parso(key = 5)] b: u32 } }, "this field has no number where another field says its own");
+        refused(quote! { struct M { #[parso(key = 5)] a: u32, b: u32 } }, "this field has no number where another field says its own");
         refused(quote! { enum E { A, B(i32), C(i32) } }, "one variant holds the numbers no other variant has");
-        refused(quote! { struct M { #[tag = 0] a: u32 } }, "a field's number is from 1 to 536870911");
-        refused(quote! { struct M { #[tag = 536870912] a: u32 } }, "a field's number is from 1 to 536870911");
-        refused(quote! { struct M { #[tag = "1"] a: u32 } }, "a field's number, `#[tag = 1]`");
-        refused(quote! { struct M { #[tag] a: u32 } }, "a field's number, `#[tag = 1]`");
-        refused(quote! { struct M { #[tag = 1] #[tag = 2] a: u32 } }, "one number a field");
-        refused(quote! { struct M { #[oneof] #[tag = 2] a: Option<E> } }, "a `oneof` has no number of its own");
+        refused(quote! { struct M { #[parso(key = 0)] a: u32 } }, "a field's number is from 1 to 536870911");
+        refused(quote! { struct M { #[parso(key = 536870912)] a: u32 } }, "a field's number is from 1 to 536870911");
+        refused(quote! { struct M { #[parso(key = "1")] a: u32 } }, "`key` takes an integer");
+        refused(quote! { struct M { #[parso(key)] a: u32 } }, "`key` takes an integer");
+        refused(quote! { struct M { #[parso(flatten)] a: u32 } }, "`flatten` is not read from protobuf");
+        refused(quote! { struct M { #[parso(key = 1)] #[parso(key = 2)] a: u32 } }, "one number a field");
+        refused(quote! { struct M { #[proto(oneof)] #[parso(key = 2)] a: Option<E> } }, "a `oneof` has no number of its own");
         refused(quote! { enum E { A, B(u32) } }, "an enum is numbers, every variant a name, or a `oneof`");
         refused(quote! { enum E { A { x: u32 } } }, "an enum is numbers, every variant a name, or a `oneof`");
-        refused(quote! { enum E { A(u32), #[tag = 2] B(u32) } }, "say its number, `#[tag = 4]`");
-        refused(quote! { enum E { #[tag = 2] A(u32), #[tag = 2] B(u32) } }, "two variants under the number 2");
+        refused(quote! { enum E { A(u32), #[proto(key = 2)] B(u32) } }, "say its number, `#[proto(key = 4)]`");
+        refused(quote! { enum E { #[proto(key = 2)] A(u32), #[proto(key = 2)] B(u32) } }, "two variants under the number 2");
         refused(quote! { enum E { A = 1 + 1 } }, "a variant's number written out");
         refused(quote! { union U { a: u32, b: f32 } }, "a union is no message");
     }
 
-    /// Fields are numbered in order from 1, or each by its `#[tag]`, and
+    /// Fields are numbered in order from 1, or each by its `key`, and
     /// a `oneof` takes no number; an enum's variants from 0, from a
     /// discriminant on.
     #[test]
     fn numbers_are_the_order_or_the_tag() {
         let out = expand_read(quote! {
-            struct M { a: u32, #[oneof] c: Option<E>, b: u32, d: u32 }
+            struct M { a: u32, #[proto(oneof)] c: Option<E>, b: u32, d: u32 }
         })
         .to_string();
         for arm in ["1u32 =>", "2u32 =>", "3u32 =>"] {
@@ -519,7 +539,7 @@ mod tests {
         }
         assert!(!out.contains("4u32 =>") && out.contains("read_oneof (& mut self . c"), "{out}");
         let out = expand_read(quote! {
-            struct M { #[tag = 4] a: u32, #[oneof] c: Option<E>, #[tag = 9] d: u32 }
+            struct M { #[parso(key = 4)] a: u32, #[proto(oneof)] c: Option<E>, #[parso(key = 9)] d: u32 }
         })
         .to_string();
         for arm in ["4u32 =>", "9u32 =>"] {

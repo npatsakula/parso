@@ -806,6 +806,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
 
                 /// What finds a token's header: tables written out when
                 /// the macro expanded, nothing built at run time.
+                #[derive(Clone, Copy)]
                 pub struct Scanner(());
 
                 impl #counted::Headers for Scanner {

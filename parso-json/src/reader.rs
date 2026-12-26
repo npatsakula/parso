@@ -258,6 +258,25 @@ impl<'i> Reader<'i> {
     }
 
     #[doc(hidden)]
+    /// The input from the byte `start` to the end of the last token
+    /// taken: what was read since a token that started there.
+    #[inline]
+    pub fn raw_since(&self, start: u32) -> &'i str {
+        let end = match self.src.index() {
+            0 => start,
+            i => self.src.spans()[i - 1].1,
+        };
+        &self.src.input()[start as usize..end as usize]
+    }
+
+    #[doc(hidden)]
+    /// Where the next token starts, in bytes.
+    #[inline]
+    pub fn byte_pos(&self) -> u32 {
+        self.src.token().start
+    }
+
+    #[doc(hidden)]
     /// A range of the input, borrowed for `'i` — the zero-copy reads.
     #[inline]
     pub fn borrow_range(&self, s: u32, e: u32) -> &'i str {

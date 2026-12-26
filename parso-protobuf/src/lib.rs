@@ -12,15 +12,15 @@
 //! // }
 //! #[derive(ReadProto, WriteProto, Debug, PartialEq)]
 //! struct Person<'a> {
-//!     #[tag = 1]
+//!     #[parso(key = 1)]
 //!     name: &'a str,
-//!     #[tag = 2]
+//!     #[parso(key = 2)]
 //!     age: i32,
-//!     #[tag = 3]
+//!     #[parso(key = 3)]
 //!     emails: Vec<&'a str>,
-//!     #[tag = 4]
+//!     #[parso(key = 4)]
 //!     home: Option<Address<'a>>,
-//!     #[tag = 7]
+//!     #[parso(key = 7)]
 //!     visits: BTreeMap<&'a str, u64>,
 //! }
 //!
@@ -43,7 +43,7 @@
 //! # Ok::<(), parso_protobuf::Error>(())
 //! ```
 //!
-//! A field's number is `#[tag = 7]` on every field, or on none and
+//! A field's number is `#[parso(key = 7)]` on every field, or on none and
 //! then its place, the first 1, as `Address`'s are. What a field is
 //! written as is its type's to say:
 //!
@@ -60,7 +60,7 @@
 //! | `Option<T>` | `optional`: written where it is `Some`, a zero too |
 //! | `Vec<T>` | `repeated`, numbers packed |
 //! | `HashMap<K, V>`, `BTreeMap<K, V>` | `map<K, V>` |
-//! | `Option` of an enum whose variants hold a value each, under `#[oneof]` | `oneof` |
+//! | `Option` of an enum whose variants hold a value each, under `#[proto(oneof)]` | `oneof` |
 //!
 //! A field that is not an `Option` is written where it is not zero or
 //! empty, and read as that where it is not there. A number the struct

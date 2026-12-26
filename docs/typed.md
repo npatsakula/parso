@@ -100,8 +100,8 @@ not have it.)
    (`parso-xml-derive/src/read.rs`). A struct's children are
    read **by name in whatever order they come**: `Vec<T>` is every
    child of that name wherever it stands, `Option<T>` one that may be
-   missing, anything else one that must be there; `#[attr]` is an
-   attribute and `Option` makes it optional; `#[text]` is the
+   missing, anything else one that must be there; `#[xml(attr)]` is an
+   attribute and `Option` makes it optional; `#[xml(text)]` is the
    element's own text, CDATA included, beside attributes and children;
    a child no field names is passed over. An enum is one of several
    elements, a variant each, and a `Vec` of it is a run of different
@@ -109,7 +109,7 @@ not have it.)
    order and nothing else, which kept it to two documents of the lab's
    eight; by name it reads a feed, a property list and a drawing
    (`BENCHMARKS.md`, "Derived XML readers on real documents").
-   `#[deny_unknown]` on a struct, spelled as `ReadJson`'s is, makes a
+   `#[parso(deny_unknown)]` on a struct, spelled as `ReadJson`'s is, makes a
    child or an attribute no field reads an error that names it,
    `unknown element <x>` at the child's `<` and ``unknown attribute
    `x` `` at the element's; `xmlns` and `xmlns:…` are let be, being

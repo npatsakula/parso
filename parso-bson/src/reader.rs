@@ -40,6 +40,14 @@ pub enum Record {
 pub struct Items(bool);
 
 impl<'i> Reader<'i> {
+    /// The input's bytes from `at` to the next token: what a value read
+    /// since `at` stood on, as a kept field's raw bytes are taken.
+    #[doc(hidden)]
+    #[inline]
+    pub fn raw_since(&self, at: usize) -> &'i [u8] {
+        &self.lexer().input()[at..self.pos()]
+    }
+
     /// Reads one value of `T`.
     #[inline]
     pub fn value<T: crate::Read<'i, crate::Bson>>(&mut self) -> Result<T, Error> {
@@ -164,16 +172,16 @@ impl<'i> Reader<'i> {
     /// follows it, for the caller to read: a string alone is a variant
     /// that holds nothing, and a document of one element is a name and
     /// what the variant holds. [`Reader::end_variant`] after it.
-    pub fn begin_variant(&mut self) -> Result<(&'i str, bool), Error> {
+    pub fn begin_variant(&mut self) -> Result<(Key<'i>, bool), Error> {
         if !self.at_document() {
-            return Ok((self.value()?, false));
+            return Ok((Key::Text(self.value::<&'i str>()?.as_bytes()), false));
         }
         let at = self.pos();
         let mut items = self.begin_document()?;
         if !self.more(&mut items)? {
             return Err(Error::mismatch(at, "a document of one element, a variant", "one of none"));
         }
-        Ok((self.key_str()?, true))
+        Ok((Key::Text(self.key_str()?.as_bytes()), true))
     }
 
     /// Takes the end of a variant's document, what it holds read.

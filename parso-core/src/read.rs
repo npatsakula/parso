@@ -72,6 +72,7 @@ pub trait Lookahead<'i>: Kinds {
 ///
 /// What the lexer has of its own, a token's parts or a container's
 /// count, is [`Reader::lexer`]'s.
+#[derive(Clone)]
 pub struct Reader<'i, A, E = Error> {
     ahead: A,
     /// A recognizer's scratch space, kept so that skipping allocates once.

@@ -149,7 +149,7 @@ tags = [{ a = 1 }, 2]
     #[derive(Debug, PartialEq, ReadToml, WriteToml)]
     struct Server {
         host: String,
-        #[default]
+        #[parso(default)]
         tags: Vec<i64>,
     }
     let doc = Document::parse(text).unwrap();
@@ -182,16 +182,16 @@ tags = [{ a = 1 }, 2]
 }
 
 #[derive(Debug, Clone, PartialEq, ReadToml, WriteToml, serde::Serialize, serde::Deserialize)]
-#[rename_all = "kebab-case"]
+#[parso(rename_all = "kebab-case")]
 #[serde(rename_all = "kebab-case")]
 struct Package {
     name: String,
     version: String,
-    #[default]
+    #[parso(default)]
     #[serde(default)]
     default_features: bool,
-    #[field = "deps"]
-    #[alias = "dependencies"]
+    #[parso(name = "deps")]
+    #[parso(alias = "dependencies")]
     #[serde(rename = "deps", alias = "dependencies")]
     dependencies: BTreeMap<String, Dependency>,
     edition: Option<u16>,
@@ -268,7 +268,7 @@ proptest! {
 #[test]
 fn a_type_may_borrow_the_document() {
     #[derive(Debug, PartialEq, ReadToml)]
-    #[deny_unknown]
+    #[parso(deny_unknown)]
     struct Borrowed<'a> {
         name: &'a str,
         escaped: &'a str,
@@ -284,7 +284,7 @@ fn a_type_may_borrow_the_document() {
 #[test]
 fn what_is_wrong_is_said_at_its_byte() {
     #[derive(Debug, ReadToml)]
-    #[deny_unknown]
+    #[parso(deny_unknown)]
     #[allow(dead_code)]
     struct Server {
         host: String,
@@ -383,10 +383,10 @@ fn nesting_has_a_limit_and_no_stack() {
 #[test]
 fn write_alone_takes_the_read_attributes() {
     #[derive(WriteToml)]
-    #[deny_unknown]
+    #[parso(deny_unknown)]
     struct OnlyWritten {
-        #[default]
-        #[alias = "n"]
+        #[parso(default)]
+        #[parso(alias = "n")]
         name: String,
     }
     assert_eq!(write(&OnlyWritten { name: "a".into() }).unwrap(), "name = \"a\"\n");

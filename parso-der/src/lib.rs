@@ -14,7 +14,7 @@
 //! // Signed ::= SEQUENCE { version [0] EXPLICIT INTEGER OPTIONAL, serial INTEGER, by Algorithm }
 //! #[derive(ReadDer, WriteDer, Debug, PartialEq)]
 //! struct Signed<'a> {
-//!     #[explicit = 0]
+//!     #[der(explicit = 0)]
 //!     version: Option<u8>,
 //!     serial: u64,
 //!     by: Algorithm<'a>,
@@ -31,8 +31,8 @@
 //!
 //! A struct is a `SEQUENCE` of its fields in the order written, and
 //! an enum a `CHOICE`, each variant holding one value. On a field or a
-//! variant `#[explicit = 0]` is `[0] EXPLICIT`, a tag around the value,
-//! and `#[implicit = 0]` is `[0] IMPLICIT`, a tag in place of its own.
+//! variant `#[der(explicit = 0)]` is `[0] EXPLICIT`, a tag around the value,
+//! and `#[der(implicit = 0)]` is `[0] IMPLICIT`, a tag in place of its own.
 //! An `Option` is `OPTIONAL`: there if a value of its type stands
 //! there, by its tag.
 //!

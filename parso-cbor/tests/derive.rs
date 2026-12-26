@@ -32,18 +32,19 @@ enum Shape {
     Empty,
     Dot(Point),
     Line(Point, Point),
-    Rect { at: Point, w: u32, h: Option<u32> },
+    Rect { at: Point, w: u32, #[serde(skip_serializing_if = "Option::is_none")] h: Option<u32> },
     Nested(Box<Shape>),
 }
 
 #[derive(Debug, Clone, PartialEq, ReadCbor, WriteCbor, Serialize, Deserialize)]
-#[rename_all = "camelCase"]
+#[parso(rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
 struct Record {
     record_id: u64,
-    #[field = "title"]
+    #[parso(name = "title")]
     #[serde(rename = "title")]
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     score: Option<f64>,
     tags: Vec<String>,
     shapes: Vec<Shape>,
@@ -192,14 +193,15 @@ fn refusal<'i, T: Read<'i, Cbor> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
 fn fields_absent_unknown_and_twice() {
     #[derive(Debug, PartialEq, ReadCbor, WriteCbor, Serialize)]
     struct Loose<'a> {
-        #[alias = "identifier"]
-        #[alias = "ID"]
+        #[parso(alias = "identifier")]
+        #[parso(alias = "ID")]
         id: u32,
         name: &'a str,
-        #[default]
+        #[parso(default)]
         count: u8,
-        #[default = "Three"]
+        #[parso(default = Three::default())]
         level: u8,
+        #[serde(skip_serializing_if = "Option::is_none")]
         note: Option<&'a str>,
     }
     struct Three;
@@ -249,7 +251,7 @@ fn fields_absent_unknown_and_twice() {
     assert_eq!(refusal::<Loose<'_>>(&[0x07]), "expected a map or an array, found an integer at byte 0");
 
     #[derive(Debug, PartialEq, ReadCbor)]
-    #[deny_unknown]
+    #[parso(deny_unknown)]
     struct Strict {
         a: u8,
     }
@@ -261,7 +263,7 @@ fn fields_absent_unknown_and_twice() {
     );
     assert_eq!(
         refusal::<Strict>(&[0xa2, 0x61, b'a', 1, 5, 2]),
-        "expected a field's name, found a key that is not text at byte 4"
+        "unknown field `5` at byte 4"
     );
     assert_eq!(refusal::<Strict>(&[0x82, 1, 2]), "expected an array of 1 for `Strict`, found a longer one at byte 2");
     assert_eq!(refusal::<Strict>(&[0x9f, 1, 2, 0xff]), "expected an array of 1 for `Strict`, found a longer one at byte 2");
@@ -270,7 +272,7 @@ fn fields_absent_unknown_and_twice() {
 #[test]
 fn under_array_a_struct_is_its_fields_in_order() {
     #[derive(Debug, PartialEq, ReadCbor, WriteCbor)]
-    #[array]
+    #[parso(array)]
     struct Placed<'a> {
         id: u32,
         name: &'a str,
@@ -305,7 +307,7 @@ fn variants_by_their_names() {
         refusal::<Shape>(b"\xbf\x63Dot\x82\x01\x02\xff"),
         "expected a map of one pair, a variant, that says its count, found one that does not at byte 0"
     );
-    assert_eq!(refusal::<Shape>(&[0x01]), "expected a string, found an integer at byte 0");
+    assert_eq!(refusal::<Shape>(&[0x01]), "unknown variant `1` at byte 0");
     // A tuple variant is an array of its length.
     let line = write(&Shape::Line(Point { x: 1, y: 2 }, Point { x: 3, y: 4 })).unwrap();
     assert_eq!(line, b"\xa1\x64Line\x82\xa2\x61x\x01\x61y\x02\xa2\x61x\x03\x61y\x04");
@@ -315,11 +317,11 @@ fn variants_by_their_names() {
     );
 
     #[derive(Debug, PartialEq, ReadCbor, WriteCbor, Serialize, Deserialize)]
-    #[rename_all = "lowercase"]
+    #[parso(rename_all = "lowercase")]
     #[serde(rename_all = "lowercase")]
     enum Event {
         PageView,
-        #[field = "click"]
+        #[parso(name = "click")]
         #[serde(rename = "click")]
         ButtonPress { id: u8 },
     }
@@ -349,10 +351,10 @@ fn a_generic_type_derives() {
 #[test]
 fn write_alone_takes_the_read_attributes() {
     #[derive(WriteCbor)]
-    #[deny_unknown]
+    #[parso(deny_unknown)]
     struct OnlyWritten {
-        #[default]
-        #[alias = "n"]
+        #[parso(default)]
+        #[parso(alias = "n")]
         name: String,
     }
     #[derive(Debug, PartialEq, ReadCbor)]

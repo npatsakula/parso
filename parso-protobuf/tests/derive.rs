@@ -26,86 +26,86 @@ struct Inner {
 #[derive(Clone, PartialEq, prost::Oneof, ReadProto, WriteProto)]
 enum Choice {
     #[prost(string, tag = "30")]
-    #[tag = 30]
+    #[proto(key = 30)]
     Name(String),
     #[prost(uint64, tag = "31")]
-    #[tag = 31]
+    #[proto(key = 31)]
     Id(u64),
     #[prost(bool, tag = "2000")]
-    #[tag = 2000]
+    #[proto(key = 2000)]
     Flag(bool),
 }
 
 #[derive(Clone, PartialEq, Message, ReadProto, WriteProto)]
 struct Shared {
     #[prost(int32, tag = "1")]
-    #[tag = 1]
+    #[parso(key = 1)]
     a: i32,
     #[prost(int64, tag = "2")]
-    #[tag = 2]
+    #[parso(key = 2)]
     b: i64,
     #[prost(uint32, tag = "3")]
-    #[tag = 3]
+    #[parso(key = 3)]
     c: u32,
     #[prost(uint64, tag = "4")]
-    #[tag = 4]
+    #[parso(key = 4)]
     d: u64,
     #[prost(bool, tag = "5")]
-    #[tag = 5]
+    #[parso(key = 5)]
     e: bool,
     #[prost(float, tag = "6")]
-    #[tag = 6]
+    #[parso(key = 6)]
     f: f32,
     #[prost(double, tag = "7")]
-    #[tag = 7]
+    #[parso(key = 7)]
     g: f64,
     #[prost(string, tag = "8")]
-    #[tag = 8]
+    #[parso(key = 8)]
     s: String,
     #[prost(bytes = "vec", tag = "9")]
-    #[tag = 9]
+    #[parso(key = 9)]
     blob: Vec<u8>,
     #[prost(int32, optional, tag = "10")]
-    #[tag = 10]
+    #[parso(key = 10)]
     maybe: Option<i32>,
     #[prost(string, optional, tag = "11")]
-    #[tag = 11]
+    #[parso(key = 11)]
     maybe_text: Option<String>,
     #[prost(int64, repeated, tag = "12")]
-    #[tag = 12]
+    #[parso(key = 12)]
     longs: Vec<i64>,
     #[prost(string, repeated, tag = "13")]
-    #[tag = 13]
+    #[parso(key = 13)]
     names: Vec<String>,
     #[prost(float, repeated, tag = "14")]
-    #[tag = 14]
+    #[parso(key = 14)]
     floats: Vec<f32>,
     #[prost(bool, repeated, tag = "15")]
-    #[tag = 15]
+    #[parso(key = 15)]
     bools: Vec<bool>,
     #[prost(bytes = "vec", repeated, tag = "16")]
-    #[tag = 16]
+    #[parso(key = 16)]
     blobs: Vec<Vec<u8>>,
     #[prost(message, optional, tag = "17")]
-    #[tag = 17]
+    #[parso(key = 17)]
     inner: Option<Inner>,
     #[prost(message, repeated, tag = "18")]
-    #[tag = 18]
+    #[parso(key = 18)]
     inners: Vec<Inner>,
     #[prost(btree_map = "string, int32", tag = "19")]
-    #[tag = 19]
+    #[parso(key = 19)]
     counts: BTreeMap<String, i32>,
     #[prost(btree_map = "uint32, message", tag = "20")]
-    #[tag = 20]
+    #[parso(key = 20)]
     by_id: BTreeMap<u32, Inner>,
     #[prost(oneof = "Choice", tags = "30, 31, 2000")]
-    #[oneof]
+    #[proto(oneof)]
     choice: Option<Choice>,
     #[prost(message, optional, boxed, tag = "70000")]
-    #[tag = 70000]
+    #[parso(key = 70000)]
     next: Option<Box<Shared>>,
     #[prost(uint32, repeated, tag = "70001")]
-    #[tag = 70001]
+    #[parso(key = 70001)]
     last: Vec<u32>,
 }
 
@@ -225,31 +225,31 @@ impl TryFrom<i32> for Color {
 
 #[derive(Clone, Debug, Default, PartialEq, ReadProto, WriteProto)]
 struct Odd {
-    #[tag = 1]
+    #[parso(key = 1)]
     a: Sint<i32>,
-    #[tag = 2]
+    #[parso(key = 2)]
     b: Sint<i64>,
-    #[tag = 3]
+    #[parso(key = 3)]
     c: Fixed<u32>,
-    #[tag = 4]
+    #[parso(key = 4)]
     d: Fixed<u64>,
-    #[tag = 5]
+    #[parso(key = 5)]
     e: Fixed<i32>,
-    #[tag = 6]
+    #[parso(key = 6)]
     f: Fixed<i64>,
-    #[tag = 7]
+    #[parso(key = 7)]
     color: Color,
-    #[tag = 8]
+    #[parso(key = 8)]
     colors: Vec<Color>,
-    #[tag = 9]
+    #[parso(key = 9)]
     zigzags: Vec<Sint<i64>>,
-    #[tag = 10]
+    #[parso(key = 10)]
     fours: Vec<Fixed<u32>>,
-    #[tag = 11]
+    #[parso(key = 11)]
     maybe: Option<Color>,
-    #[tag = 20]
+    #[parso(key = 20)]
     small: Vec<Sint<i32>>,
-    #[tag = 21]
+    #[parso(key = 21)]
     eights: Vec<Fixed<i64>>,
 }
 
@@ -336,22 +336,22 @@ fn theirs(odd: &Odd) -> TheirOdd {
 /// borrowed key.
 #[derive(Clone, Debug, Default, PartialEq, ReadProto, WriteProto)]
 struct Borrowed<'a> {
-    #[tag = 1]
+    #[parso(key = 1)]
     name: &'a str,
-    #[tag = 2]
+    #[parso(key = 2)]
     blob: &'a [u8],
-    #[tag = 5]
+    #[parso(key = 5)]
     note: Cow<'a, str>,
-    #[tag = 6]
+    #[parso(key = 6)]
     names: Vec<&'a str>,
-    #[tag = 7]
+    #[parso(key = 7)]
     by_name: HashMap<&'a str, Sint<i64>>,
-    #[tag = 8]
+    #[parso(key = 8)]
     pair: Option<Pair>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, ReadProto, WriteProto)]
-struct Pair(#[tag = 1] u32, #[tag = 4] String);
+struct Pair(#[parso(key = 1)] u32, #[parso(key = 4)] String);
 
 #[test]
 fn fields_borrow_the_input_and_a_tuple_is_a_message() {

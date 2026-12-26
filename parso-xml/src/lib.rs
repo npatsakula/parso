@@ -1,14 +1,14 @@
 //! XML on parso.
 //!
 //! Derive [`ReadXml`] on your types and call [`read`]; a field is a child
-//! element of its name, and `#[attr]` marks one that is an attribute:
+//! element of its name, and `#[xml(attr)]` marks one that is an attribute:
 //!
 //! ```
 //! use parso_xml::ReadXml;
 //!
 //! #[derive(ReadXml, Debug, PartialEq)]
 //! struct Book {
-//!     #[attr]
+//!     #[xml(attr)]
 //!     id: u64,
 //!     title: String,
 //!     pages: u64,

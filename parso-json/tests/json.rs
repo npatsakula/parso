@@ -575,12 +575,12 @@ fn writejson_derive_matches_the_serde_path() {
         );
     }
 
-    // variant renames ride #[field] like field renames (serde
+    // variant renames ride `name` like field renames (serde
     // ignores the attribute, so the expected bytes are pinned
     // literally — the escaped name goes through the shared escaper).
     #[derive(parso_json::WriteJson, Debug, PartialEq)]
     enum Renamed {
-        #[field = "a\"b"]
+        #[parso(name = "a\"b")]
         V(u8),
     }
     let r = Renamed::V(1);

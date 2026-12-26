@@ -53,6 +53,21 @@ impl Items {
 }
 
 impl<'i> Reader<'i> {
+    /// The input's bytes from `at` to the next token: what a value read
+    /// since `at` stood on, as a kept field's raw bytes are taken.
+    #[doc(hidden)]
+    #[inline]
+    pub fn raw_since(&self, at: usize) -> &'i [u8] {
+        &self.lexer().input()[at..self.pos()]
+    }
+
+    /// Whether a null or an undefined stands next.
+    #[doc(hidden)]
+    pub fn null_next(&mut self) -> bool {
+        self.untag();
+        matches!(self.peek_value(), Some(Prod::null | Prod::undefined))
+    }
+
     /// Reads one value of `T`.
     #[inline]
     pub fn value<T: crate::Read<'i, crate::Cbor>>(&mut self) -> Result<T, Error> {
@@ -171,6 +186,10 @@ impl<'i> Reader<'i> {
     fn other_key(&mut self) -> Result<Key<'i>, Error> {
         match self.peek_value() {
             Some(Prod::text_chunks) => Err(self.mistyped("a key that says its length")),
+            Some(Prod::uint | Prod::nint) => {
+                let (prod, token) = self.next_value("a key")?;
+                Ok(crate::read::integer(self, &prod, token).and_then(|n| i64::try_from(n).ok()).map_or(Key::Other, Key::Int))
+            }
             Some(_) => self.skip_value().map(|()| Key::Other),
             None => Err(self.mistyped("a key")),
         }
@@ -239,18 +258,18 @@ impl<'i> Reader<'i> {
     /// follows it, for the caller to read: a string alone is a variant
     /// that holds nothing, and a map of one pair, which says its count,
     /// is a name and what the variant holds.
-    pub fn begin_variant(&mut self) -> Result<(&'i str, bool), Error> {
+    pub fn begin_variant(&mut self) -> Result<(Key<'i>, bool), Error> {
         self.untag();
         let at = self.pos();
         match self.peek_value() {
             Some(Prod::map | Prod::map_open) => match self.begin_map()?.count() {
-                Some(1) => Ok((self.value()?, true)),
+                Some(1) => Ok((self.key()?, true)),
                 Some(pairs) => {
                     Err(Error::mismatch(at, format!("a map of one pair, a variant"), format!("one of {pairs}")))
                 }
                 None => Err(Error::mismatch(at, "a map of one pair, a variant, that says its count", "one that does not")),
             },
-            _ => Ok((self.value()?, false)),
+            _ => Ok((self.key()?, false)),
         }
     }
 

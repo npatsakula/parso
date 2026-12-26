@@ -6,14 +6,14 @@
 //! or a tuple's. An enum is a `CHOICE`: each variant holds one value,
 //! and the one read is the first whose value stands at the cursor.
 //!
-//! On a field or a variant, `#[explicit = 0]` is `[0] EXPLICIT`, a tag
-//! around the value, and `#[implicit = 0]` is `[0] IMPLICIT`, a tag in
+//! On a field or a variant, `#[der(explicit = 0)]` is `[0] EXPLICIT`, a tag
+//! around the value, and `#[der(implicit = 0)]` is `[0] IMPLICIT`, a tag in
 //! place of its own, which a choice and an `ANY` have not: an
 //! `IMPLICIT` one of those is refused where the type is read
 //! (`parso_der::OwnTag`). A field that is an `Option` is `OPTIONAL`, and a
 //! tag on it is on the value it may hold.
 
-use parso_derive::model::{echoed_params, option_inner, trait_lifetime};
+use parso_derive::model::{self, echoed_params, option_inner, trait_lifetime, Fmt, OwnKey, Place, Value};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote, quote_spanned};
@@ -27,22 +27,29 @@ enum Tagged {
     Implicit(u32),
 }
 
-fn tagged(attrs: &[syn::Attribute]) -> syn::Result<Tagged> {
+/// DER's own keys: `#[der(explicit = 0)]` and `#[der(implicit = 0)]`.
+const OWN: &[OwnKey] = &[
+    OwnKey { key: "explicit", places: &[Place::Field, Place::Variant], valued: true },
+    OwnKey { key: "implicit", places: &[Place::Field, Place::Variant], valued: true },
+];
+
+fn tagged(attrs: &[syn::Attribute], place: Place) -> syn::Result<Tagged> {
     let mut found = Tagged::Own;
-    for attr in attrs {
-        let explicit = attr.path().is_ident("explicit");
-        if !explicit && !attr.path().is_ident("implicit") {
-            continue;
-        }
+    for s in model::said(attrs, Fmt::Der, place, OWN)? {
+        let explicit = match s.key.as_str() {
+            "explicit" => true,
+            "implicit" => false,
+            key => {
+                return Err(syn::Error::new(s.span, format!("`{key}` is not read from DER: a field is under its own tag, `explicit = n` or `implicit = n`")));
+            }
+        };
         if !matches!(found, Tagged::Own) {
-            return Err(syn::Error::new_spanned(attr, "one tag: `#[explicit = N]` or `#[implicit = N]`"));
+            return Err(syn::Error::new(s.span, "one tag: `#[der(explicit = N)]` or `#[der(implicit = N)]`"));
         }
-        let number = match &attr.meta {
-            syn::Meta::NameValue(pair) => match &pair.value {
-                syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. }) => n.base10_parse::<u32>()?,
-                other => return Err(syn::Error::new_spanned(other, "a tag's number, `#[explicit = 0]`")),
-            },
-            other => return Err(syn::Error::new_spanned(other, "a tag's number, `#[explicit = 0]`")),
+        let number = match &s.value {
+            Value::Expr(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. })) => n.base10_parse::<u32>()?,
+            Value::Expr(other) => return Err(syn::Error::new_spanned(other, "a tag's number, `#[der(explicit = 0)]`")),
+            _ => return Err(syn::Error::new(s.span, "a tag's number, `#[der(explicit = 0)]`")),
         };
         found = if explicit { Tagged::Explicit(number) } else { Tagged::Implicit(number) };
     }
@@ -113,7 +120,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
             let mut reads = Vec::new();
             let mut names = Vec::new();
             for (place, field) in data.fields.iter().enumerate() {
-                let tagged = match tagged(&field.attrs) {
+                let tagged = match tagged(&field.attrs, Place::Field) {
                     Ok(tagged) => tagged,
                     Err(e) => return e.to_compile_error(),
                 };
@@ -126,7 +133,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     return syn::Error::new_spanned(
                         &field.ty,
                         "an optional ANY takes whatever value comes next: it is the last field, \
-                         or under a tag, `#[explicit = N]`",
+                         or under a tag, `#[der(explicit = N)]`",
                     )
                     .to_compile_error();
                 }
@@ -173,7 +180,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     return syn::Error::new_spanned(
                         ty,
                         "an ANY is whatever value stands here, and no variant after it would \
-                         be read: it is the last variant, or under a tag, `#[explicit = N]`",
+                         be read: it is the last variant, or under a tag, `#[der(explicit = N)]`",
                     )
                     .to_compile_error();
                 }
@@ -232,7 +239,7 @@ fn is_any(ty: &syn::Type) -> bool {
 fn held_by(variant: &syn::Variant) -> syn::Result<(&syn::Type, Tagged)> {
     match &variant.fields {
         Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
-            Ok((&fields.unnamed[0].ty, tagged(&variant.attrs)?))
+            Ok((&fields.unnamed[0].ty, tagged(&variant.attrs, Place::Variant)?))
         }
         _ => Err(syn::Error::new_spanned(variant, "a choice's variant holds one value: `Name(Type)`")),
     }
@@ -248,7 +255,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
         Data::Struct(data) => {
             let mut writes = Vec::new();
             for (place, field) in data.fields.iter().enumerate() {
-                let tagged = match tagged(&field.attrs) {
+                let tagged = match tagged(&field.attrs, Place::Field) {
                     Ok(tagged) => tagged,
                     Err(e) => return e.to_compile_error(),
                 };
@@ -279,7 +286,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                     return syn::Error::new_spanned(
                         ty,
                         "an ANY is whatever value stands here, and no variant after it would \
-                         be read: it is the last variant, or under a tag, `#[explicit = N]`",
+                         be read: it is the last variant, or under a tag, `#[der(explicit = N)]`",
                     )
                     .to_compile_error();
                 }
@@ -353,14 +360,14 @@ const KRATE: Krate = Krate;
 
 /// `#[derive(ReadDer)]`: a struct from a `SEQUENCE` of its fields in
 /// order, an enum from the one of its variants that stands there.
-#[proc_macro_derive(ReadDer, attributes(explicit, implicit))]
+#[proc_macro_derive(ReadDer, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_read_der(input: TokenStream) -> TokenStream {
     parso_derive::with_stand_in(input.into(), expand_read, read_stand_in).into()
 }
 
 /// `#[derive(WriteDer)]`: a struct as a `SEQUENCE` of its fields in
 /// order, an enum as the value its variant holds.
-#[proc_macro_derive(WriteDer, attributes(explicit, implicit))]
+#[proc_macro_derive(WriteDer, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_write_der(input: TokenStream) -> TokenStream {
     parso_derive::with_stand_in(input.into(), expand_write, write_stand_in).into()
 }

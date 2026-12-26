@@ -31,7 +31,7 @@ struct Certificate<'a> {
 
 #[derive(Debug, PartialEq, ReadDer, WriteDer)]
 struct Tbs<'a> {
-    #[explicit = 0]
+    #[der(explicit = 0)]
     version: Option<u8>,
     serial: Integer<'a>,
     signature: Algorithm<'a>,
@@ -39,11 +39,11 @@ struct Tbs<'a> {
     validity: Validity<'a>,
     subject: Vec<SetOf<Attribute<'a>>>,
     key: PublicKey<'a>,
-    #[implicit = 1]
+    #[der(implicit = 1)]
     issuer_id: Option<BitString<'a>>,
-    #[implicit = 2]
+    #[der(implicit = 2)]
     subject_id: Option<BitString<'a>>,
-    #[explicit = 3]
+    #[der(explicit = 3)]
     extensions: Option<Vec<Extension<'a>>>,
 }
 

@@ -6,12 +6,11 @@
 //! derived from the field list and types; the grammar never appears
 //! here.
 //!
-//! Attribute syntax: `#[field = "jsonName"]` renames, shared with
-//! `ReadJson` (a type deriving both reads one rename in both
-//! directions).
+//! Attributes are `parso_derive::model`'s, shared with `ReadJson`: a
+//! type deriving both reads one rename in both directions.
 //!
 //! **`None`**: a `None` field is written **absent**, which read takes
-//! as `None` as it takes `null`; `Option<T>` at value positions, in an
+//! as `None` as it takes `null`, unless it is `keep_none`; `Option<T>` at value positions, in an
 //! array or a map, writes `null` (the impl in parso-json), there being
 //! no absence there.
 //!
@@ -20,80 +19,125 @@
 //! `{"Pair":[-1,"x"]}`, struct `{"Rect":{"w":3,"h":4}}` — every
 //! name through the shared escaper. The field/object emitters are
 //! factored (D1): structs and struct variants share them verbatim.
-//! `#[tag = "key"]` switches to the internally tagged form: the tag
+//! `#[parso(tag = "key")]` switches to the internally tagged form: the tag
 //! pair first, then the fields (`{"type":"Rect","w":3,"h":4}`) —
 //! the tag rides the same object body as one more leading field
 //! block, so the braces and comma discipline stay in one place.
 
 use crate::KRATE;
-use parso_derive::model::{
-    echoed_params, is_untagged, parse_fields, parse_tag, parse_variant, Field, Var, VarKind,
-};
-use parso_derive::names::parse_rename_all;
+use parso_derive::model::{self, Body, Container, Field, Fmt, Shape as MShape, Tagging, Var};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{format_ident, quote};
-use syn::{Data, DeriveInput, Fields, Ident};
+use quote::quote;
+use syn::{DeriveInput, Ident};
 
-/// Lowers one field of a struct or struct variant to its COMPLETE
-/// emission block (self-contained: comma, key through the shared
-/// escaper, `:`, value — plain fields in place; `Option` fields only
-/// under `Some`, absent for `None`). Uses the
-/// caller's `first` flag.
-fn field_block(
-    json_name: &str,
-    val_ref: TokenStream2,
-    opt_subject: TokenStream2,
-    ty: &syn::Type,
-    optional: bool,
-    inner_ty: Option<&syn::Type>,
-) -> TokenStream2 {
-    let code = if optional {
-        let inner = inner_ty.expect("Option has an inner type");
-        write_expr(quote! { v }, inner)
-    } else {
-        write_expr(val_ref, ty)
-    };
-    let comma = quote! {
-        if !first {
-            #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Comma);
-        }
-        first = false;
-        #KRATE::__private::write_json_string(#json_name, out);
-        #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Colon);
-    };
-    if optional {
-        quote! {{
-            if let ::core::option::Option::Some(v) = #opt_subject {
-                #comma
-                #code
-            }
-        }}
-    } else {
-        quote! {{
-            #comma
-            #code
-        }}
+/// A field's value written, `access` a reference to it: by its `with`
+/// module, or as its type is.
+fn value_of(f: &Field, access: TokenStream2, ty: &syn::Type) -> TokenStream2 {
+    match &f.with {
+        Some(with) => quote! { #with::write(#access, out)?; },
+        None => write_expr(access, ty),
     }
+}
+
+/// One pair of an object, whole: the comma it is owed, the key after
+/// `__prefix`, and the value; a `None` left out unless `keep_none`, a
+/// field `skip_if` says so of left out. A flattened field writes its
+/// own pairs, a `rest` field the ones it kept.
+fn field_block(f: &Field, access: TokenStream2) -> TokenStream2 {
+    if f.skip {
+        return quote! {};
+    }
+    if f.flatten {
+        let prefix = &f.prefix;
+        return quote! {
+            #KRATE::__private::WriteFields::<#KRATE::Json>::write_fields(#access, out, &[__prefix, #prefix].concat())?;
+            first = out.ends_with('{');
+        };
+    }
+    if f.rest {
+        return quote! {
+            for (_, __raw) in (#access).iter() {
+                #KRATE::__private::write_raw(out, __raw);
+            }
+            first = out.ends_with('{');
+        };
+    }
+    let name = &f.name;
+    let pair = |value: TokenStream2| {
+        quote! {
+            if !first {
+                #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Comma);
+            }
+            first = false;
+            if __prefix.is_empty() {
+                #KRATE::__private::write_json_string(#name, out);
+            } else {
+                #KRATE::__private::write_json_string(&[__prefix, #name].concat(), out);
+            }
+            #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Colon);
+            #value
+        }
+    };
+    let guarded = |inner: TokenStream2| match &f.skip_if {
+        Some(p) => quote! { if !#p(#access) { #inner } },
+        None => inner,
+    };
+    if f.optional && !f.keep_none {
+        let value = match &f.with {
+            Some(_) => value_of(f, access.clone(), &f.ty),
+            None => write_expr(quote! { v }, f.inner_ty.as_ref().expect("an Option's type")),
+        };
+        let p = pair(value);
+        return guarded(quote! {{
+            if let ::core::option::Option::Some(v) = #access {
+                #p
+            }
+        }});
+    }
+    let p = pair(value_of(f, access.clone(), &f.ty));
+    guarded(quote! {{ #p }})
 }
 
 /// The `{…}` body shared by structs and struct variants (D1): the
 /// `{}` fast path, the `first` flag, and the self-contained field
 /// blocks.
-/// A field's block, the field reached by `access`.
-fn field_entry(f: &Field, access: TokenStream2) -> TokenStream2 {
-    field_block(&f.name, access.clone(), access, &f.ty, f.optional, f.inner_ty.as_ref())
-}
-
 fn object_body(blocks: Vec<TokenStream2>) -> TokenStream2 {
+    let blocks: Vec<TokenStream2> = blocks.into_iter().filter(|b| !b.is_empty()).collect();
     if blocks.is_empty() {
         return quote! { #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::LBrace); #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::RBrace); };
     }
     quote! {
         let mut first = true;
+        let __prefix = "";
         #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::LBrace);
         #(#blocks)*
         #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::RBrace);
+    }
+}
+
+/// Values by place, `[a, b, …]`: the fields not skipped.
+fn array_body(fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2) -> TokenStream2 {
+    let mut parts: Vec<TokenStream2> = Vec::new();
+    for (k, f) in fields.iter().filter(|f| !f.skip).enumerate() {
+        if k > 0 {
+            parts.push(quote! { #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Comma); });
+        }
+        parts.push(value_of(f, access(f), &f.ty));
+    }
+    quote! {
+        #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::LBracket);
+        #(#parts)*
+        #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::RBracket);
+    }
+}
+
+/// What a tuple struct or a variant holds: one value, or an array.
+fn tuple_body(fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2) -> TokenStream2 {
+    let written: Vec<&Field> = fields.iter().filter(|f| !f.skip).collect();
+    match written.as_slice() {
+        [one] => value_of(one, access(one), &one.ty),
+        _ => array_body(fields, access),
     }
 }
 
@@ -214,121 +258,129 @@ pub fn expand(input: TokenStream) -> TokenStream {
         Ok(i) => i,
         Err(e) => return e.to_compile_error().into(),
     };
-    let name = &input.ident;
-
-    // Generics echo (no trait lifetime — nothing is borrowed).
-    let generic_params = echoed_params(&input.generics);
-    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
-
-    // `#[untagged]` is a CONTAINER attribute (serde's placement);
-    // so is `#[tag = "…"]` (internally tagged), parsed by the read
-    // side's one spelling of the gate.
-    let untagged = is_untagged(&input.attrs);
-    let tag = match parse_tag(&input.attrs) {
-        Ok(t) => t,
+    let c = match model::parse(&input, Fmt::Json, &[]) {
+        Ok(c) => c,
         Err(e) => return e.to_compile_error().into(),
     };
-    let body: TokenStream2 = match &input.data {
-        Data::Struct(s) => match &s.fields {
-            Fields::Named(f) => {
-                if tag.is_some() {
-                    return syn::Error::new(
-                        name.span(),
-                        "#[tag = \"...\"] is an enum container \
-                         attribute (internally tagged enums)",
-                    )
-                    .to_compile_error()
-                    .into();
-                }
-                let case = match parse_rename_all(&input.attrs) {
-                    Ok(c) => c,
-                    Err(e) => return e.to_compile_error().into(),
-                };
-                let fields = match parse_fields(f, case) {
-                    Ok(fields) => fields,
-                    Err(e) => return e.to_compile_error().into(),
-                };
-                let entries = fields.iter().map(|f| {
-                    let ident = &f.ident;
-                    field_entry(f, quote! { &self.#ident })
-                });
-                object_body(entries.collect())
-            }
-            _ => {
-                return syn::Error::new(
-                    name.span(),
-                    "WriteJson derives on structs with named fields \
-                     or enums",
-                )
-                .to_compile_error()
-                .into();
-            }
-        },
-        Data::Enum(e) => {
-            let built = if untagged {
-                untagged_body(name, e)
-            } else if let Some(tag) = &tag {
-                tagged_write_body(name, e, &input.attrs, tag)
-            } else {
-                enum_body(name, e, &input.attrs)
-            };
-            match built {
-                Ok(b) => b,
-                Err(err) => return err.to_compile_error().into(),
-            }
+    expand_container(&c).unwrap_or_else(|e| e.to_compile_error()).into()
+}
+
+fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
+    let name = &c.ident;
+    let (impl_generics, ty_generics, _) = c.input.generics.split_for_impl();
+    let write_trait = quote! { #KRATE::Write<#KRATE::Json> };
+    let where_clause = model::where_clause(c, |_| write_trait.clone());
+    let by_self = |f: &Field| {
+        let m = &f.member;
+        quote! { &self.#m }
+    };
+    let by_bind = |f: &Field| {
+        let id = &f.ident;
+        quote! { #id }
+    };
+    let mut fields_impl = quote! {};
+    let body = if let Some(into) = &c.into {
+        quote! {
+            let __v: #into = ::core::convert::Into::into(::core::clone::Clone::clone(self));
+            #KRATE::Write::<#KRATE::Json>::write(&__v, out)?;
         }
-        _ => {
-            return syn::Error::new(
-                name.span(),
-                "WriteJson derives on structs or enums",
-            )
-            .to_compile_error()
-            .into();
+    } else {
+        match &c.body {
+            Body::Struct(shape) => {
+                let one = (c.transparent || matches!(shape, MShape::Tuple(f) if f.iter().filter(|f| !f.skip).count() == 1))
+                    .then(|| c.only_field())
+                    .flatten();
+                match (one, shape) {
+                    (Some(only), _) => value_of(only, by_self(only), &only.ty),
+                    (None, MShape::Named(fields)) if c.array => array_body(fields, &by_self),
+                    (None, MShape::Named(fields)) => {
+                        let blocks: Vec<TokenStream2> = fields.iter().map(|f| field_block(f, by_self(f))).collect();
+                        let count = fields.iter().filter(|f| !f.skip).map(|f| {
+                            let a = by_self(f);
+                            let n = if f.flatten {
+                                quote! { #KRATE::__private::WriteFields::<#KRATE::Json>::count(#a) }
+                            } else if f.rest {
+                                quote! { (#a).len() }
+                            } else if f.optional && !f.keep_none {
+                                quote! { usize::from(::core::option::Option::is_some(#a)) }
+                            } else {
+                                quote! { 1usize }
+                            };
+                            match &f.skip_if {
+                                Some(p) => quote! { if #p(#a) { 0usize } else { #n } },
+                                None => n,
+                            }
+                        });
+                        fields_impl = quote! {
+                            impl #impl_generics #KRATE::__private::WriteFields<#KRATE::Json> for #name #ty_generics #where_clause {
+                                fn count(&self) -> usize {
+                                    0usize #(+ #count)*
+                                }
+                                #[allow(unused_variables, unused_assignments, clippy::all)]
+                                fn write_fields(&self, out: &mut ::std::string::String, __prefix: &str) -> ::core::result::Result<(), #KRATE::Error> {
+                                    let mut first = out.ends_with('{');
+                                    #(#blocks)*
+                                    ::core::result::Result::Ok(())
+                                }
+                            }
+                        };
+                        object_body(fields.iter().map(|f| field_block(f, by_self(f))).collect())
+                    }
+                    (None, MShape::Tuple(fields)) => array_body(fields, &by_self),
+                    (None, MShape::Unit) => quote! { #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Null); },
+                }
+            }
+            Body::Enum(vars) => match &c.tagging {
+                Tagging::Untagged => untagged_body(name, vars, &by_bind)?,
+                Tagging::Internal(tag) => tagged_write_body(name, vars, tag, &by_bind),
+                Tagging::External => enum_body(name, vars, &by_bind),
+            },
         }
     };
-
-    let expanded = quote! {
+    Ok(quote! {
         const _: () = {
-            impl<#(#generic_params),*> #KRATE::Write<#KRATE::Json>
-            for #name #ty_generics #where_clause {
+            impl #impl_generics #write_trait for #name #ty_generics #where_clause {
+                #[allow(unused_variables, unused_assignments, clippy::all)]
                 fn write(
                     &self,
                     out: &mut ::std::string::String,
-                ) -> ::core::result::Result<
-                    (),
-                    #KRATE::Error,
-                > {
+                ) -> ::core::result::Result<(), #KRATE::Error> {
                     #body
                     ::core::result::Result::Ok(())
                 }
             }
+            #fields_impl
         };
-    };
-    expanded.into()
+    })
+}
+
+/// The pattern binding a variant's fields by reference.
+fn bind(v: &Var) -> TokenStream2 {
+    let binds = v.shape.fields().iter().map(|f| {
+        let (member, ident) = (&f.member, &f.ident);
+        match member {
+            syn::Member::Named(_) => quote! { #ident },
+            syn::Member::Unnamed(_) => quote! { #member: #ident },
+        }
+    });
+    quote! { { #(#binds),* } }
 }
 
 /// The untagged write: the payload alone, no tag (the read side's
-/// mirror — a format property, json's self-delimiting values; binary
-/// formats where tagless payloads are ambiguous do not offer this).
-fn untagged_body(
-    name: &Ident,
-    e: &syn::DataEnum,
-) -> Result<TokenStream2, syn::Error> {
+/// mirror — a format property, json's self-delimiting values).
+fn untagged_body(name: &Ident, vars: &[Var], by_bind: &dyn Fn(&Field) -> TokenStream2) -> Result<TokenStream2, syn::Error> {
     let mut arms = Vec::new();
-    for v in &e.variants {
-        let vident = &v.ident;
-        match &v.fields {
-            Fields::Unnamed(u) if u.unnamed.len() == 1 => {
-                let ty = &u.unnamed[0].ty;
-                let code = write_expr(quote! { f0 }, ty);
-                arms.push(quote! {
-                    #name::#vident(f0) => { #code }
-                });
+    for v in vars {
+        match &v.shape {
+            MShape::Tuple(f) if f.len() == 1 => {
+                let (vident, pat) = (&v.ident, bind(v));
+                let code = value_of(&f[0], by_bind(&f[0]), &f[0].ty);
+                arms.push(quote! { #name::#vident #pat => { #code } });
             }
             _ => {
                 return Err(syn::Error::new(
                     v.ident.span(),
-                    "untagged enums take NEWTYPE variants only",
+                    "an untagged enum's variants each hold one value, `V(T)`: the value is all that is written",
                 ));
             }
         }
@@ -340,71 +392,13 @@ fn untagged_body(
     })
 }
 
-/// The internally tagged write (`#[tag = "key"]`): the tag pair
-/// first, then the variant's fields — the tag is synthesized as one
-/// more LEADING field block, so the braces, the `first` flag, and
-/// the comma discipline all stay in `object_body` (one spelling).
-/// Unit variants write exactly `{"type":"Unit"}`; empty struct
-/// variants the same. Newtype/tuple variants error — the read
-/// side's gate, one attribute meaning one shape on both derives.
-fn tagged_write_body(
-    name: &Ident,
-    e: &syn::DataEnum,
-    enum_attrs: &[syn::Attribute],
-    tag: &str,
-) -> Result<TokenStream2, syn::Error> {
-    if e.variants.is_empty() {
-        return Err(syn::Error::new(
-            name.span(),
-            "WriteJson derives on enums with at least one variant",
-        ));
-    }
-    let case = parse_rename_all(enum_attrs)?;
-    let vars: Vec<Var> = e
-        .variants
-        .iter()
-        .map(|v| parse_variant(v, case))
-        .collect::<Result<_, _>>()?;
-    let mut seen = std::collections::BTreeSet::new();
-    for v in &vars {
-        if !seen.insert(v.name.clone()) {
-            return Err(syn::Error::new(
-                v.ident.span(),
-                format!("duplicate variant name `{}`", v.name),
-            ));
-        }
-    }
-    for v in &vars {
-        if !matches!(v.kind, VarKind::Unit | VarKind::Struct(_)) {
-            return Err(syn::Error::new(
-                v.ident.span(),
-                "internally tagged enums (`#[tag]`) take UNIT and \
-                 STRUCT variants only — a newtype/tuple payload \
-                 cannot merge into the tag object",
-            ));
-        }
-        if let VarKind::Struct(fields) = &v.kind {
-            for f in fields {
-                if f.name == tag {
-                    return Err(syn::Error::new(
-                        f.ident.span(),
-                        format!(
-                            "the tag key `{tag}` collides with a field \
-                             of variant `{v}` — the write would emit \
-                             the key twice",
-                            v = v.ident,
-                        ),
-                    ));
-                }
-            }
-        }
-    }
+/// The internally tagged write (`tag = "key"`): the tag pair first,
+/// then the variant's fields — the tag is one more LEADING field
+/// block, so the braces, the `first` flag, and the comma discipline
+/// all stay in `object_body`.
+fn tagged_write_body(name: &Ident, vars: &[Var], tag: &str, by_bind: &dyn Fn(&Field) -> TokenStream2) -> TokenStream2 {
     let arms = vars.iter().map(|v| {
-        let vident = &v.ident;
-        let path = quote! { #name::#vident };
-        let vname = &v.name;
-        // the leading tag pair — a field block's comma discipline
-        // over a string "value"
+        let (vident, vname, pat) = (&v.ident, &v.name, bind(v));
         let tag_block = quote! {{
             if !first {
                 #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Comma);
@@ -414,141 +408,48 @@ fn tagged_write_body(
             #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Colon);
             #KRATE::__private::write_json_string(#vname, out);
         }};
-        match &v.kind {
-            VarKind::Unit => {
-                let inner = object_body(vec![tag_block]);
-                quote! { #path => { #inner } }
-            }
-            VarKind::Struct(fields) => {
-                let pats = fields.iter().map(|f| {
-                    let id = &f.ident;
-                    quote! { #id }
-                });
-                let pat = quote! { { #( #pats ),* } };
-                let mut blocks = vec![tag_block];
-                for f in fields {
-                    let id = &f.ident;
-                    blocks.push(field_entry(f, quote! { #id }));
-                }
-                let inner = object_body(blocks);
-                quote! { #path #pat => { #inner } }
-            }
-            _ => unreachable!("gated above"),
-        }
+        let mut blocks = vec![tag_block];
+        blocks.extend(v.shape.fields().iter().map(|f| field_block(f, by_bind(f))));
+        let inner = object_body(blocks);
+        quote! { #name::#vident #pat => { #inner } }
     });
-    Ok(quote! {
+    quote! {
         match self {
             #( #arms )*
         }
-    })
+    }
 }
 
 /// The externally tagged four-form `match` (D1: struct variants ride
 /// the shared object_body).
-fn enum_body(
-    name: &Ident,
-    e: &syn::DataEnum,
-    enum_attrs: &[syn::Attribute],
-) -> Result<TokenStream2, syn::Error> {
-    if e.variants.is_empty() {
-        return Err(syn::Error::new(
-            name.span(),
-            "WriteJson derives on enums with at least one variant",
-        ));
-    }
-    let case = parse_rename_all(enum_attrs)?;
-    let vars: Vec<Var> = e
-        .variants
-        .iter()
-        .map(|v| parse_variant(v, case))
-        .collect::<Result<_, _>>()?;
-    let mut seen = std::collections::BTreeSet::new();
-    for v in &vars {
-        if !seen.insert(v.name.clone()) {
-            return Err(syn::Error::new(
-                v.ident.span(),
-                format!("duplicate variant name `{}`", v.name),
-            ));
-        }
-    }
+fn enum_body(name: &Ident, vars: &[Var], by_bind: &dyn Fn(&Field) -> TokenStream2) -> TokenStream2 {
     let arms = vars.iter().map(|v| {
-        let vname = &v.name;
-        let vident = &v.ident;
+        let (vname, vident, pat) = (&v.name, &v.ident, bind(v));
         let path = quote! { #name::#vident };
-        // Bindings under `match self` (`self: &Self`) are
-        // references — exactly what write_expr expects.
-        match &v.kind {
-            VarKind::Unit => quote! {
-                #path => {
-                    #KRATE::__private::write_json_string(#vname, out);
-                }
-            },
-            VarKind::Newtype(ty) => {
-                let code = write_expr(quote! { f0 }, ty);
-                quote! {
-                    #path(f0) => {
-                        #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::LBrace);
-                        #KRATE::__private::write_json_string(#vname, out);
-                        #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Colon);
-                        #code
-                        #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::RBrace);
-                    }
-                }
-            }
-            VarKind::Tuple(tys) => {
-                let idents: Vec<Ident> = (0..tys.len())
-                    .map(|k| format_ident!("f{k}"))
-                    .collect();
-                let pat = quote! { #(#idents),* };
-                // `{"V":[ e0 , e1 … ]}` — commas between elements;
-                // the bindings ARE the idents (references).
-                let mut parts: Vec<TokenStream2> = Vec::new();
-                for (k, ty) in tys.iter().enumerate() {
-                    if k > 0 {
-                        parts.push(quote! { #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Comma); });
-                    }
-                    let id = &idents[k];
-                    parts.push(write_expr(quote! { #id }, ty));
-                }
-                let elems = quote! { #(#parts)* };
-                quote! {
-                    #path(#pat) => {
-                        #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::LBrace);
-                        #KRATE::__private::write_json_string(#vname, out);
-                        #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Colon); #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::LBracket);
-                        #elems
-                        #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::RBracket); #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::RBrace);
-                    }
-                }
-            }
-            VarKind::Struct(fields) => {
-                // The pattern binds the REAL field names (match
-                // ergonomics make them references).
-                let pats = fields.iter().map(|f| {
-                    let id = &f.ident;
-                    quote! { #id }
-                });
-                let pat = quote! { { #( #pats ),* } };
-                let entries = fields.iter().map(|f| {
-                    let id = &f.ident;
-                    field_entry(f, quote! { #id })
-                });
-                let inner = object_body(entries.collect());
-                quote! {
+        let inner = match &v.shape {
+            MShape::Unit => {
+                return quote! {
                     #path #pat => {
-                        #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::LBrace);
                         #KRATE::__private::write_json_string(#vname, out);
-                        #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Colon);
-                        #inner
-                        #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::RBrace);
                     }
-                }
+                };
+            }
+            MShape::Tuple(fields) => tuple_body(fields, by_bind),
+            MShape::Named(fields) => object_body(fields.iter().map(|f| field_block(f, by_bind(f))).collect()),
+        };
+        quote! {
+            #path #pat => {
+                #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::LBrace);
+                #KRATE::__private::write_json_string(#vname, out);
+                #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Colon);
+                #inner
+                #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::RBrace);
             }
         }
     });
-    Ok(quote! {
+    quote! {
         match self {
-            #( #arms )*
+            #(#arms)*
         }
-    })
+    }
 }

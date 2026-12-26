@@ -213,3 +213,14 @@ tuples! {
     (3; A, B, C)
     (4; A, B, C, D)
 }
+
+/// Where a value stood: `Spanned`. (A value's bytes alone are no
+/// element, which wants its type and name, so `Raw` is not BSON's.)
+impl<'i, T: Read<'i, Bson>> Read<'i, Bson> for parso_core::format::Spanned<T> {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let at = cur.pos();
+        let value = T::read(cur)?;
+        Ok(parso_core::format::Spanned { value, span: at..cur.pos() })
+    }
+}

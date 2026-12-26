@@ -34,7 +34,7 @@ A format's derives are a proc-macro crate of their own beside it,
 traits; `parso-macros` has `lexer!`, `grammar!`, `parser!` and the
 record derives and nothing of any format. A derive crate depends on
 `parso-derive`, an ordinary library: `model` for fields, variants and
-attributes, `names` for `#[rename_all]`, `with_stand_in` so a refused
+attributes, `names` for `rename_all`, `with_stand_in` so a refused
 derive is one error. It emits absolute paths into its format crate,
 `<T as ::parso_json::Read<'i, ::parso_json::Json>>::read(cur)`,
 `::parso_json::Write::<::parso_json::Json>::write(v, out)`.
@@ -328,7 +328,7 @@ throughout, and both event walks ask it what a token begins through one
 module, `syntax.rs` over `choose_*`; what a CFG can't say is `checks.rs`,
 shared with `validate`. A new format's walk should start that way: no
 match on token kinds in the walk. `#[derive(ReadXml)]` reads children
-by name in any order (`Vec`, `Option`, `#[attr]`, `#[text]`, enums by
+by name in any order (`Vec`, `Option`, `#[xml(attr)]`, `#[xml(text)]`, enums by
 tag; docs/typed.md rung 4), so try it on a real document before
 writing a reader by hand. Out of scope, documented in the crate:
 DTD entities beyond the five + numeric, namespaces, Name validation,
@@ -356,12 +356,14 @@ and the format's error is `parso::Error` itself. A typed read takes a
 container's count with `open()` and reads that many items, no end
 token. Never mark the lexer's `advance` inline: a recognizer calls it
 in hundreds of places. Every tag byte stays in `grammar.rs` beside
-`put`, and the readers are held to `rmp-serde`/`rmpv` both ways. The derives
-share `#[field]`, `#[alias]`, `#[default]`, `#[rename_all]` with JSON's.
+`put`, and the readers are held to `rmp-serde`/`rmpv` both ways. Every derive
+reads its attributes through `parso_derive::model`: `#[parso(...)]` for
+all formats and `#[<format>(...)]` for one, the format's winning (the
+table is in `docs/readjson.md`, "Attributes").
 The derives are not written per format: `parso_derive::record` is the
 whole derive of a format whose structs are maps or arrays, and a derive
 crate names its format's crate and marker to it, `Format { krate, name:
-"Cbor" }`, and calls `record::derive_read`/`derive_write`
+"Cbor", fmt: Fmt::Cbor }`, and calls `record::derive_read`/`derive_write`
 (`parso-cbor-derive`, 30 lines); the format's `Reader` then has the
 words listed at the top of `record.rs`, `begin_record`, `more`, `key`,
 `begin_variant`.
@@ -461,7 +463,7 @@ no exception in the damage test. Traits are three: a message
 whose error is `Infallible`), a field as declared (`ReadField`: `Option`, `Vec`, a
 map, how an occurrence merges into what is held) and one value
 (`ReadValue`: its kind, whether it packs); the derive numbers fields in
-order or each by `#[tag = n]`, never some of each, and emits a `match` on the number. Lengths are
+order or each by `#[parso(key = n)]`, never some of each, and emits a `match` on the number. Lengths are
 written by keeping a byte and moving the rest if it is 128 or more.
 Held to `prost`, one struct under both derives: the same bytes out, and
 on damage the same value or the same refusal, with no exceptions.

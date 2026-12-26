@@ -232,13 +232,13 @@ use parso_xml::Cdata;
 
 #[derive(Debug, Clone, PartialEq, ReadXml)]
 struct DerivedBook {
-    #[attr]
+    #[xml(attr)]
     id: u64,
     title: String,
     author: String,
     pages: u64,
     note: Cdata,
-    #[tag = "abstract"]
+    #[parso(name = "abstract")]
     abstract_text: String,
 }
 
@@ -468,31 +468,31 @@ fn skip_passes_over_an_element() {
 
 #[derive(Debug, PartialEq, ReadXml)]
 struct Shelf {
-    #[attr]
+    #[xml(attr)]
     id: u32,
-    #[attr]
+    #[xml(attr)]
     label: Option<String>,
     title: String,
     note: Option<String>,
-    #[tag = "book"]
+    #[parso(name = "book")]
     books: Vec<Entry>,
     marks: Vec<Mark>,
 }
 
 #[derive(Debug, Clone, PartialEq, ReadXml)]
 struct Entry {
-    #[attr]
+    #[xml(attr)]
     n: u32,
-    #[attr]
+    #[xml(attr)]
     lang: Option<String>,
-    #[text]
+    #[xml(text)]
     text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, ReadXml)]
 enum Mark {
     Star(u32),
-    #[tag = "flag"]
+    #[parso(name = "flag")]
     Flagged(Entry),
     Empty,
     DogEar(String),
@@ -713,15 +713,15 @@ fn generated_shelves_read_as_what_was_written() {
 // that holds itself in a `Box`.
 
 #[derive(Debug, PartialEq, ReadXml)]
-#[deny_unknown]
+#[parso(deny_unknown)]
 struct StrictShelf {
-    #[attr]
+    #[xml(attr)]
     id: u32,
-    #[attr]
-    #[tag = "xml:lang"]
+    #[xml(attr)]
+    #[parso(name = "xml:lang")]
     lang: Option<String>,
     title: String,
-    #[tag = "book"]
+    #[parso(name = "book")]
     books: Vec<Entry>,
     marks: Vec<Mark>,
     inner: Option<Box<StrictShelf>>,
@@ -730,13 +730,13 @@ struct StrictShelf {
 /// The same fields, read as every derived struct is unless it says otherwise.
 #[derive(Debug, PartialEq, ReadXml)]
 struct LaxShelf {
-    #[attr]
+    #[xml(attr)]
     id: u32,
-    #[attr]
-    #[tag = "xml:lang"]
+    #[xml(attr)]
+    #[parso(name = "xml:lang")]
     lang: Option<String>,
     title: String,
-    #[tag = "book"]
+    #[parso(name = "book")]
     books: Vec<Entry>,
     marks: Vec<Mark>,
     inner: Option<Box<LaxShelf>>,
@@ -899,9 +899,9 @@ fn numbers_and_booleans_read_as_xml_schema_spells_them() {
 
     #[derive(Debug, PartialEq, ReadXml)]
     struct Item {
-        #[attr]
+        #[xml(attr)]
         id: u32,
-        #[attr]
+        #[xml(attr)]
         on: bool,
     }
     assert_eq!(parso_xml::read::<Item>("<item id=' 7 ' on='1'/>", "item").unwrap(), Item { id: 7, on: true });

@@ -61,27 +61,27 @@ pub struct User {
 pub struct Citm { performances: Vec<Performance> }
 #[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadBson, WriteBson, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Performance {
-    #[field = "eventId"] #[serde(rename = "eventId")] event_id: u64,
+    #[parso(name = "eventId")] #[serde(rename = "eventId")] event_id: u64,
     id: u64, start: u64,
     prices: Vec<Price>,
-    #[field = "seatCategories"] #[serde(rename = "seatCategories")] seat_categories: Vec<SeatCategory>,
-    #[field = "venueCode"] #[serde(rename = "venueCode")] venue_code: String,
+    #[parso(name = "seatCategories")] #[serde(rename = "seatCategories")] seat_categories: Vec<SeatCategory>,
+    #[parso(name = "venueCode")] #[serde(rename = "venueCode")] venue_code: String,
 }
 #[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadBson, WriteBson, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Price {
     amount: u64,
-    #[field = "audienceSubCategoryId"] #[serde(rename = "audienceSubCategoryId")] audience: u64,
-    #[field = "seatCategoryId"] #[serde(rename = "seatCategoryId")] seat_category: u64,
+    #[parso(name = "audienceSubCategoryId")] #[serde(rename = "audienceSubCategoryId")] audience: u64,
+    #[parso(name = "seatCategoryId")] #[serde(rename = "seatCategoryId")] seat_category: u64,
 }
 #[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadBson, WriteBson, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct SeatCategory {
     areas: Vec<Area>,
-    #[field = "seatCategoryId"] #[serde(rename = "seatCategoryId")] id: u64,
+    #[parso(name = "seatCategoryId")] #[serde(rename = "seatCategoryId")] id: u64,
 }
 #[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadBson, WriteBson, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Area {
-    #[field = "areaId"] #[serde(rename = "areaId")] id: u64,
-    #[field = "blockIds"] #[serde(rename = "blockIds")] blocks: Vec<u64>,
+    #[parso(name = "areaId")] #[serde(rename = "areaId")] id: u64,
+    #[parso(name = "blockIds")] #[serde(rename = "blockIds")] blocks: Vec<u64>,
 }
 
 #[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadBson, WriteBson, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
@@ -92,7 +92,7 @@ pub struct Feature { properties: Properties, geometry: Geometry }
 pub struct Properties { name: String }
 #[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadBson, WriteBson, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Geometry {
-    #[field = "type"] #[serde(rename = "type")] kind: String,
+    #[parso(name = "type")] #[serde(rename = "type")] kind: String,
     coordinates: Vec<Vec<Vec<f64>>>,
 }
 
@@ -104,7 +104,7 @@ pub struct Mesh {
 
 #[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadBson, WriteBson, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct GithubEvent {
-    id: String, #[field = "type"] #[serde(rename = "type")] kind: String,
+    id: String, #[parso(name = "type")] #[serde(rename = "type")] kind: String,
     created_at: String, public: bool, actor: Actor, repo: Repo,
 }
 #[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadBson, WriteBson, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
@@ -118,7 +118,7 @@ pub struct RandomDoc { id: u64, total: u64, result: Vec<Person> }
 pub struct Person {
     id: u64, avatar: String, age: u64, admin: bool, name: String, company: String,
     phone: String, email: String,
-    #[field = "birthDate"] #[serde(rename = "birthDate")] birth_date: String,
+    #[parso(name = "birthDate")] #[serde(rename = "birthDate")] birth_date: String,
     friends: Vec<Friend>,
 }
 #[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadBson, WriteBson, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]

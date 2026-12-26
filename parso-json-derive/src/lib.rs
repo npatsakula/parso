@@ -27,7 +27,7 @@ const KRATE: Krate = Krate;
 /// `#[derive(ReadJson)]` — docs/readjson.md: key-dispatch, token-level
 /// skips, duplicates rejected, absent ≠ null (attribute syntax in
 /// `read.rs`).
-#[proc_macro_derive(ReadJson, attributes(field, untagged, allow_undecided, rename_all, deny_unknown, default, alias, tag))]
+#[proc_macro_derive(ReadJson, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_read_json(input: TokenStream) -> TokenStream {
     parso_derive::with_stand_in(input.into(), |input| read::expand(input.into()).into(), read_stand_in).into()
 }
@@ -35,8 +35,8 @@ pub fn derive_read_json(input: TokenStream) -> TokenStream {
 /// `#[derive(WriteJson)]` — docs/writejson.md: the write twin of the
 /// ReadJson lowering — direct text emission over the shared helpers,
 /// no serde dispatch, no tree (attribute syntax in `write.rs`; shares
-/// `#[field]` renames with ReadJson).
-#[proc_macro_derive(WriteJson, attributes(field, untagged, allow_undecided, rename_all, deny_unknown, default, alias, tag))]
+/// `#[parso(name = "…")]` renames with ReadJson).
+#[proc_macro_derive(WriteJson, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_write_json(input: TokenStream) -> TokenStream {
     parso_derive::with_stand_in(input.into(), |input| write::expand(input.into()).into(), write_stand_in).into()
 }
