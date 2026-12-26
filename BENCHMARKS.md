@@ -10,6 +10,7 @@ with bounds >5% off the mean as machine noise and discard it.
 
 | engine | throughput |
 |---|---|
+| `lexer!` delimited strings (`dsl/strs/emitted`) | **4.06 GiB/s** |
 | `lexer!` emitted codegen (`dsl/emitted`) | **991 MiB/s** |
 | byte tables (merged automaton + SWAR runs) | **528 MiB/s** |
 | char engine (merged, streaming) | 78 MiB/s |

@@ -57,6 +57,54 @@ fn table_engine() -> parso::lex::ByteLexer {
     lexer.compile_bytes().unwrap()
 }
 
+lexer! {
+    Strs {
+        ws    = [' ' '\n'];
+        Ident = ['a'..='z'] ['a'..='z' '0'..='9']*;
+        Comma = ',';
+        Str   = '"' ( [^'"' '\\'] | '\\' ['"' '\\' '/' 'b' 'f' 'n' 'r' 't'] | '\\' 'u' ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] )* '"';
+    }
+}
+
+fn str_tables() -> parso::lex::ByteLexer {
+    use parso::re::Re;
+    let hex = Re::set(('0'..='9').chain('a'..='f').chain('A'..='F'));
+    let body = Re::not_set(['"', '\\']);
+    let simple =
+        Re::sym('\\').concat(Re::set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't']));
+    let uni = Re::sym('\\')
+        .concat(Re::sym('u'))
+        .concat(hex.clone())
+        .concat(hex.clone())
+        .concat(hex.clone())
+        .concat(hex);
+    let string = Re::sym('"')
+        .concat(body.union(simple).union(uni).star())
+        .concat(Re::sym('"'));
+    let ident = Re::set('a'..='z').concat(Re::set(('a'..='z').chain('0'..='9')).star());
+    let lexer = Lexer::new(
+        ' ',
+        Re::set([' ', '\n']),
+        vec![ident, Re::sym(','), string],
+    )
+    .unwrap();
+    lexer.compile_bytes().unwrap()
+}
+
+fn str_doc(entries: usize) -> String {
+    let mut out = String::new();
+    for i in 0..entries {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let user = format!("user{i}");
+        out.push_str(&format!(
+            "\"{user} with a \\\"quoted\\\" Aword and é中😀 inside\""
+        ));
+    }
+    out
+}
+
 fn doc(kb: usize) -> String {
     let line = "let x1 = 1010 ; if x1 == 0110 then foo bar 2 3 else done ; while alpha ; \n";
     line.repeat(kb)
@@ -78,6 +126,17 @@ fn bench_dsl(c: &mut Criterion) {
     });
     group.bench_function("tables", |b| {
         b.iter(|| tables.lex_str(black_box(&text)).unwrap())
+    });
+
+    // The Delimited template: string-heavy documents.
+    let str_text = str_doc(8_000); // ~50 KB, most bytes inside strings
+    let str_tables = str_tables();
+    group.throughput(Throughput::Bytes(str_text.len() as u64));
+    group.bench_function("strs/emitted", |b| {
+        b.iter(|| strs::lex(black_box(&str_text)).unwrap())
+    });
+    group.bench_function("strs/tables", |b| {
+        b.iter(|| str_tables.lex_str(black_box(&str_text)).unwrap())
     });
     group.finish();
 }

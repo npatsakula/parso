@@ -524,6 +524,135 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                             }
                         }}
                     }
+                    parso_core::shape::Member::Delimited { kind, d } => {
+                        let variant = &variants[*kind];
+                        let open_s: String = d.open.iter().collect();
+                        let close_s: String = d.close.iter().collect();
+                        let open_len = d.open.len();
+                        let close_len = d.close.len();
+                        let close0 = d.close[0] as u32 as u8;
+                        let needles = &d.needles;
+
+                        let escape_code = match &d.escapes {
+                            None => quote! {},
+                            Some((esc0, kinds)) => {
+                                let esc0 = *esc0 as u32 as u8;
+                                let simple = kinds.iter().find_map(|k| match k {
+                                    parso_core::shape::Escape::Simple(f) => {
+                                        Some(f.clone())
+                                    }
+                                    _ => None,
+                                });
+                                let hex = kinds.iter().find_map(|k| match k {
+                                    parso_core::shape::Escape::Hex {
+                                        marker,
+                                        digits,
+                                        count,
+                                    } => Some((*marker, digits.clone(), *count)),
+                                    _ => None,
+                                });
+                                let follow_table = format_ident!(
+                                    "__PARSO_FOLLOW_{}",
+                                    variant
+                                );
+                                let hex_table =
+                                    format_ident!("__PARSO_HEX_{}", variant);
+                                let mut checks = Vec::new();
+                                if let Some(_follows) = &simple {
+                                    checks.push(quote! {
+                                        if i + 1 < bytes.len()
+                                            && #follow_table[bytes[i + 1] as usize]
+                                        {
+                                            i += 2;
+                                            continue 'body;
+                                        }
+                                    });
+                                }
+                                if let Some((marker, _digits, count)) = &hex {
+                                    let marker = *marker as u32 as u8;
+                                    let count = *count;
+                                    checks.push(quote! {
+                                        if i + 2 + #count <= bytes.len()
+                                            && bytes[i + 1] == #marker
+                                            && (0..#count).all(|k| {
+                                                #hex_table
+                                                    [bytes[i + 2 + k] as usize]
+                                            })
+                                        {
+                                            i += 2 + #count;
+                                            continue 'body;
+                                        }
+                                    });
+                                }
+                                quote! {
+                                    if bytes[i] == #esc0 {
+                                        #(#checks)*
+                                        // A locally-failed escape falls
+                                        // through to the close verify:
+                                        // escapes are a greedy
+                                        // preference, never an exclusion.
+                                    }
+                                }
+                            }
+                        };
+
+                        quote! {{
+                            // Delimited body: verify open, SWAR-skip the
+                            // body, handle escapes, verify close.
+                            if bytes.len() - start >= #open_len
+                                && &bytes[start..start + #open_len]
+                                    == #open_s.as_bytes()
+                            {
+                                let mut i = start + #open_len;
+                                let mut done = false;
+                                'body: loop {
+                                    while i + 8 <= bytes.len() {
+                                        let mut buf = [0u8; 8];
+                                        buf.copy_from_slice(
+                                            &bytes[i..i + 8],
+                                        );
+                                        let v =
+                                            u64::from_le_bytes(buf);
+                                        #(
+                                            if __PARSO_HAS_ZERO(
+                                                v ^ (#needles as u64)
+                                                    * 0x0101_0101_0101_0101u64,
+                                            ) {
+                                                break;
+                                            }
+                                        )*
+                                        i += 8;
+                                    }
+                                    while i < bytes.len()
+                                        #( && bytes[i] != #needles )*
+                                    {
+                                        i += 1;
+                                    }
+                                    if i >= bytes.len() {
+                                        break 'body;
+                                    }
+                                    #escape_code
+                                    if bytes[i] == #close0
+                                        && i + #close_len <= bytes.len()
+                                        && &bytes[i..i + #close_len]
+                                            == #close_s.as_bytes()
+                                    {
+                                        i += #close_len;
+                                        done = true;
+                                        break 'body;
+                                    }
+                                    break 'body;
+                                }
+                                let len = i - start;
+                                if done && len > best_len {
+                                    best_len = len;
+                                    best = ::core::option::Option::Some(
+                                        #name::#variant,
+                                    );
+                                }
+                            }
+                        }}
+                    }
                 })
                 .collect();
             quote! {
@@ -543,23 +672,77 @@ pub fn lexer(input: TokenStream) -> TokenStream {
         })
         .collect();
 
-    // Class-table consts for every run member.
+    // Class-table consts for every run member, escape tables for every
+    // delimited member, and the SWAR helper when any delimited exists.
     let mut emitted_tables: Vec<(Ident, Vec<bool>)> = Vec::new();
+    let mut any_delimited = false;
     for group in &plan.groups {
         for m in &group.members {
-            if let parso_core::shape::Member::Run { kind, run } = m {
-                let table_name = format_ident!("__PARSO_CLASS_{}", variants[*kind]);
-                let table: Vec<bool> = (0..256u32)
-                    .map(|b| {
-                        b < 128
-                            && run
-                                .class
-                                .contains(&char::from_u32(b).expect("ascii"))
-                    })
-                    .collect();
-                if !emitted_tables.iter().any(|(n, _)| *n == table_name) {
-                    emitted_tables.push((table_name, table));
+            match m {
+                parso_core::shape::Member::Run { kind, run } => {
+                    let table_name =
+                        format_ident!("__PARSO_CLASS_{}", variants[*kind]);
+                    let table: Vec<bool> = (0..256u32)
+                        .map(|b| {
+                            b < 128
+                                && run.class.contains(
+                                    &char::from_u32(b).expect("ascii"),
+                                )
+                        })
+                        .collect();
+                    if !emitted_tables.iter().any(|(n, _)| *n == table_name) {
+                        emitted_tables.push((table_name, table));
+                    }
                 }
+                parso_core::shape::Member::Delimited { kind, d } => {
+                    any_delimited = true;
+                    if let Some((_, kinds)) = &d.escapes {
+                        if let Some(follows) = kinds.iter().find_map(|k| {
+                            match k {
+                                parso_core::shape::Escape::Simple(f) => {
+                                    Some(f.clone())
+                                }
+                                _ => None,
+                            }
+                        }) {
+                            let table_name = format_ident!(
+                                "__PARSO_FOLLOW_{}",
+                                variants[*kind]
+                            );
+                            let table: Vec<bool> = (0..256u32)
+                                .map(|b| {
+                                    let c =
+                                        char::from_u32(b).expect("ascii");
+                                    follows.contains(&c)
+                                })
+                                .collect();
+                            emitted_tables.push((table_name, table));
+                        }
+                        if let Some((_, digits, _)) = kinds.iter().find_map(|k| {
+                            match k {
+                                parso_core::shape::Escape::Hex {
+                                    marker,
+                                    digits,
+                                    count,
+                                } => Some((*marker, digits.clone(), *count)),
+                                _ => None,
+                            }
+                        }) {
+                            let table_name = format_ident!(
+                                "__PARSO_HEX_{}",
+                                variants[*kind]
+                            );
+                            let table: Vec<bool> = (0..256u32)
+                                .map(|b| {
+                                    let c = char::from_u32(b).expect("ascii");
+                                    digits.contains(&c)
+                                })
+                                .collect();
+                            emitted_tables.push((table_name, table));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -572,6 +755,15 @@ pub fn lexer(input: TokenStream) -> TokenStream {
             }
         })
         .collect();
+    let swar_helper = any_delimited.then(|| quote! {
+        #[inline]
+        fn __PARSO_HAS_ZERO(v: u64) -> bool {
+            v.wrapping_sub(0x0101_0101_0101_0101)
+                & !v
+                & 0x8080_8080_8080_8080
+                != 0
+        }
+    });
 
     let expanded = quote! {
         #vis mod #module {
@@ -591,6 +783,8 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                 #runtime::lex::Lexer<char>,
                 #runtime::lex::ByteLexer,
             )> = ::std::sync::OnceLock::new();
+
+            #swar_helper
 
             #[inline]
             fn kind_of(kind: usize) -> #name {

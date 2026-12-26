@@ -243,3 +243,156 @@ fn pub_visibility_controls_emission() {
     let v: outer::vis::Vis = toks[0].0;
     assert_eq!(v, outer::vis::Vis::Tok);
 }
+
+// ---------------------------------------------------------------------
+// The Delimited template: strings with escapes, emitted vs tables.
+
+parso::lexer! {
+    Strs {
+        ws    = [' '];
+        Ident = ['a'..='z']+;
+        Str   = '"' ( [^'"' '\\'] | '\\' ['"' '\\' '/' 'b' 'f' 'n' 'r' 't'] | '\\' 'u' ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] )* '"';
+    }
+}
+
+mod strs_mirror {
+    use parso::lex::{ByteLexer, LexError, Lexer, Spanned};
+    use parso::re::Re;
+
+    pub fn lex(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError> {
+        let hex = Re::set(('0'..='9').chain('a'..='f').chain('A'..='F'));
+        let body = Re::not_set(['"', '\\']);
+        let simple = Re::sym('\\').concat(Re::set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't']));
+        let uni = Re::sym('\\')
+            .concat(Re::sym('u'))
+            .concat(hex.clone())
+            .concat(hex.clone())
+            .concat(hex.clone())
+            .concat(hex);
+        let string = Re::sym('"')
+            .concat(body.union(simple).union(uni).star())
+            .concat(Re::sym('"'));
+        let lexer =
+            Lexer::new(' ', Re::set([' ']), vec![Re::set('a'..='z').plus(), string]).unwrap();
+        let bytes: ByteLexer = lexer.compile_bytes().unwrap();
+        bytes.lex_str(input).map(|spans| {
+            spans
+                .into_iter()
+                .map(|s| (s.kind, s.start..s.start + s.len))
+                .collect()
+        })
+    }
+}
+
+#[test]
+fn strs_corpus_agrees() {
+    let corpus = [
+        r#""""#,
+        r#""abc""#,
+        r#""a b""#,
+        r#""a\nb""#,
+        r#""a\\b""#,
+        r#""\/""#,
+        r#""A""#,
+        r#""😀""#,
+        r#""\u00g4""#,
+        r#""\u004""#,
+        r#""\qb""#,
+        r#""unterminated"#,
+        r#""abc\"#,
+        "\"é中😀\"",
+        "a b",
+        r#" "a" "b" "#,
+        r#""a"a"#,
+        "@",
+        "\"",
+    ];
+    for doc in corpus {
+        let emitted = strs::lex(doc).map(|v| {
+            v.into_iter()
+                .map(|(k, r)| (strs_index(k), r))
+                .collect::<Vec<_>>()
+        });
+        let tables = strs_mirror::lex(doc);
+        match (emitted, tables) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "tokens on {doc:?}"),
+            (Err(e1), Err(e2)) => assert_eq!(e1, e2, "errors on {doc:?}"),
+            (a, b) => panic!("verdict on {doc:?}: {a:?} vs {b:?}"),
+        }
+    }
+}
+
+fn strs_index(k: strs::Strs) -> usize {
+    use strs::Strs::*;
+    match k {
+        Ident => 0,
+        Str => 1,
+    }
+}
+
+#[cfg(test)]
+mod delimited_props {
+    use super::strs;
+    use super::strs_mirror;
+    use proptest::collection;
+    use proptest::prelude::*;
+
+    /// One string-body piece, with an escape-density knob.
+    fn piece(dense: bool) -> impl Strategy<Value = String> {
+        prop_oneof![
+            4 => "[a-z]{1,4}".prop_map(|s| s),
+            2 => Just(" ".to_string()),
+            1 => Just("é".to_string()),
+            if dense { 6 } else { 1 } => prop_oneof![
+                Just("\\\\".to_string()),
+                Just("\\\"".to_string()),
+                Just("\\n".to_string()),
+                Just("\\u0041".to_string()),
+                Just("\\uD83D".to_string()),
+            ],
+            if dense { 2 } else { 1 } => prop_oneof![
+                Just("\\q".to_string()),
+                Just("\\u00".to_string()),
+                Just("\\uZZZZ".to_string()),
+            ],
+        ]
+    }
+
+    fn document(dense: bool) -> impl Strategy<Value = String> {
+        (0..6, collection::vec(piece(dense), 0..12)).prop_map(move |(idents, parts)| {
+            let mut doc = String::new();
+            for _ in 0..idents {
+                doc.push_str("abc ");
+            }
+            doc.push('"');
+            doc.extend(parts);
+            doc.push('"');
+            doc
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(400))]
+
+        #[test]
+        fn emitted_agrees_sparse(doc in document(false)) {
+            check(&doc)?;
+        }
+
+        #[test]
+        fn emitted_agrees_dense(doc in document(true)) {
+            check(&doc)?;
+        }
+    }
+
+    fn check(doc: &str) -> proptest::test_runner::TestCaseResult {
+        let emitted = strs::lex(doc).map(|v| {
+            v.into_iter()
+                .map(|(k, r)| (super::strs_index(k), r))
+                .collect::<Vec<_>>()
+        });
+        let tables = strs_mirror::lex(doc);
+        proptest::prop_assert_eq!(emitted, tables, "divergence");
+        Ok(())
+    }
+}
