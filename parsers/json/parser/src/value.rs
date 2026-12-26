@@ -483,8 +483,12 @@ impl Dynamic for Json {
 }
 
 /// A number's token text as [`Content`]: the ladder of the serde
-/// bridge — `u64`, `i64`, `i128`, then `f64` — negative zero a float
-/// (serde_json's rule: `Number(-0.0)`).
+/// bridge — `u64`, `i64`, then `f64` — negative zero a float
+/// (serde_json's rule: `Number(-0.0)`). A number past both 64-bit
+/// integers is a float, as serde_json's own reader has it: a
+/// `serde_json::Value` refuses an `i128` (`Number::from_i128` is
+/// `None` out of `u64` and `i64`), so no wider rung is here — the
+/// damage differential holds `Json::parse` to serde_json's own reads.
 #[cfg(feature = "serde")]
 fn number(t: NumText<'_>) -> Result<Content<'static>, Error> {
     let t = t.as_str();
@@ -496,8 +500,6 @@ fn number(t: NumText<'_>) -> Result<Content<'static>, Error> {
         } else {
             Ok(Content::Int(i128::from(x)))
         }
-    } else if let Ok(x) = t.parse::<i128>() {
-        Ok(Content::Int(x))
     } else {
         match parse_f64(t) {
             Some(x) => Ok(Content::Float(x)),
