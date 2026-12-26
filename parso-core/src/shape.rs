@@ -690,6 +690,24 @@ pub enum StructuralArm {
     Delimited(Delimited),
     /// Staged maximal munch (numbers).
     Staged(Staged),
+    /// A shared-first-byte family (XML's `<`-group): the prefix, then
+    /// one arm per continuation plus the prefix itself as its own
+    /// (shortest) token, tried longest-first — maximal munch as a
+    /// ladder. Built by the family gate (docs/family-gate.md);
+    /// emission lands nested match arms.
+    Family(Family),
+}
+
+/// The shared-prefix family arm: `prefix` (1–3 ASCII bytes), the
+/// longer candidates keyed by their next byte after the prefix, and
+/// the prefix-alone token (XML's bare `<`) as the fallback.
+#[derive(Debug, Clone)]
+pub struct Family {
+    pub prefix: Vec<char>,
+    /// (next byte after the prefix, the arm for that candidate).
+    pub branches: Vec<(char, StructuralArm)>,
+    /// The prefix alone as a token, when it is one.
+    pub bare: bool,
 }
 
 fn arm_ascii(arm: &StructuralArm) -> bool {
@@ -718,6 +736,10 @@ fn arm_ascii(arm: &StructuralArm) -> bool {
             // `staged` already rejects non-ASCII classes.
             let _ = st;
             true
+        }
+        StructuralArm::Family(f) => {
+            ascii(&f.prefix)
+                && f.branches.iter().all(|(_, a)| arm_ascii(a))
         }
     }
 }

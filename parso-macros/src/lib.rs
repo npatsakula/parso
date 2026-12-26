@@ -742,6 +742,13 @@ fn structural_arm_code(
                 }
             }
         }
+        // The trie gate that constructs families is the next rung;
+        // until a grammar qualifies, this arm is unreachable.
+        StructuralArm::Family(_) => {
+            quote! {
+                #pat => ::core::unreachable!("family arms await the trie gate"),
+            }
+        }
         StructuralArm::Staged(st) => {
             let mut body: Vec<TokenStream2> = Vec::new();
             for stage in &st.stages {
