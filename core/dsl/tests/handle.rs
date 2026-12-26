@@ -82,6 +82,27 @@ fn a_description_is_refused() {
 /// A refusal of a grammar says why in the grammar's words, at the
 /// productions it is about: both trees of the sentence, where the
 /// tables stop, and what to write, drawn over the description's text.
+/// A grammar proven unambiguous that one token of lookahead does not
+/// decide is refused where the tables stop, both productions marked —
+/// before, at the description's start and with nothing more said.
+#[test]
+fn a_grammar_not_lr1_is_refused_where_the_tables_stop() {
+    let src = r#"two {
+    ws = [' '];
+    C = 'c'; X = 'x'; Y = 'y'; Z = 'z';
+    start s;
+    rule s { a X Y = "one", b X Z = "two", }
+    rule a { C = "a", }
+    rule b { C = "b", }
+}"#;
+    let Err(error) = Handle::build(&text::parser(src).unwrap()) else { panic!("taken") };
+    assert_eq!(error.message, "the grammar is not LR(1), and its tree is built by LR(1) tables");
+    assert_eq!(&src[error.at.0 as usize..][..3], "\"a\"");
+    assert_eq!(&src[error.labels[0].0.0 as usize..][..3], "\"b\"");
+    let notes = error.notes.join("\n");
+    assert!(notes.contains("after `'c'`, with 'x' next") && notes.contains("a handle parses by LR(1) tables only"), "{notes}");
+}
+
 #[test]
 fn a_refusal_is_drawn_over_the_description() {
     let src = r#"logic {

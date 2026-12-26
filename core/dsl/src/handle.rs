@@ -374,12 +374,11 @@ impl Handle {
         let rows: Vec<Row> = lowered.rows.clone();
         let owned = parso_core::cfg::Grammar::from_prods(rows).expect("built once already");
         let lr = Lr::try_compile(&owned, &lowered.start);
-        if let Some(refusal) = lowered.refusal(&built, &built.certify_given(&lowered.start.as_str(), lr.is_some()), spelling) {
+        let certificate = built.certify_given(&lowered.start.as_str(), lr.is_some());
+        if let Some(refusal) = lowered.refusal_by_tables(&built, &certificate, spelling, "a handle parses by LR(1) tables only") {
             return Err(refusal);
         }
-        let Some(lr) = lr else {
-            return Err(Error::new(grammar.pos, "the grammar is not LR(1), and a handle parses by LR(1) tables"));
-        };
+        let lr = lr.expect("a grammar that is not LR(1) is refused");
         let lr = lr.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
         Handle::assemble(Parts { parser, tokens, grammar, lowered: &lowered, names, lexer, lr }, backend)
     }

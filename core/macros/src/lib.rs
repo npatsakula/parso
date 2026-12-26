@@ -1541,6 +1541,8 @@ struct GrammarInput {
     /// `ast spans;`, and always in `parser!`: each node of the tree
     /// carries where it stood.
     ast_spans: bool,
+    /// Written as a `parser!`, which has no tree but the tables'.
+    by_parser: bool,
     /// `steps;`: the productions as positions a reader moves through.
     steps: Option<proc_macro2::Span>,
     /// `reader;`: a cursor of the grammar's own for a reader by hand.
@@ -1604,6 +1606,7 @@ impl GrammarInput {
             label_spans,
             ast: model.ast.map(|at| spans.span(at)),
             ast_spans: model.ast_spans,
+            by_parser: false,
             steps: model.steps.map(|at| spans.span(at)),
             reader: model.reader.map(|at| spans.span(at)),
             model,
@@ -1791,6 +1794,7 @@ fn parser_tokens(input: TokenStream2) -> TokenStream2 {
     let here = Span::call_site();
     let mut grammar = GrammarInput::of(split, spans.clone());
     grammar.ast = Some(here);
+    grammar.by_parser = true;
     grammar.reader = grammar.reader.map(|_| here);
     grammar.spelling = spelling;
     let known: Vec<String> = match &tokens {
@@ -1897,7 +1901,18 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     // The LR(1) tables built once: the proof first, the direct tier's after.
     let lr = parso_core::lr::Lr::try_compile(&grammar, &start_nt);
     let certificate = grammar.certify_given(&start_nt, lr.is_some());
-    if let Some(e) = lowered.refusal(&grammar, &certificate, &parsed.spelling) {
+    // A tree folded from the tables' tape wants the tables.
+    let refused = match parsed.ast {
+        Some(_) => {
+            let instead = match parsed.by_parser {
+                true => "a `parser!` builds its tree by LR(1) tables only",
+                false => "a `grammar!` without `ast` parses it by the forest engine",
+            };
+            lowered.refusal_by_tables(&grammar, &certificate, &parsed.spelling, instead)
+        }
+        None => lowered.refusal(&grammar, &certificate, &parsed.spelling),
+    };
+    if let Some(e) = refused {
         return parsed.spans.error(&e).to_compile_error();
     }
     match certificate {

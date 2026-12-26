@@ -29,6 +29,7 @@ pub(crate) fn refusal(
     built: &Built<'_>,
     certificate: &Certificate<char, &str, &str>,
     spelling: &[(char, String)],
+    tables: Option<&str>,
 ) -> Option<Error> {
     let said = Said { lowered, spelling };
     let permissive = "the DSL takes only grammars it proves unambiguous; `parso_core::cfg::Grammar` with the forest \
@@ -37,7 +38,27 @@ pub(crate) fn refusal(
     // Said only of a grammar that is refused: what the tables stop at.
     let conflict = || Lr::diagnose(built, &start);
     match certificate {
-        Certificate::Lr1 | Certificate::Noncanonical { .. } => None,
+        Certificate::Lr1 => None,
+        // Proven, but what parses it is the LR(1) tables: where they stop.
+        Certificate::Noncanonical { .. } => {
+            let instead = tables?;
+            let mut notes = Vec::new();
+            let mut involved = Vec::new();
+            if let Some(Refusal::Conflict(c)) = conflict() {
+                notes.push(said.conflict(&c));
+                involved = said.moved(&c);
+            }
+            notes.push(format!("the grammar is proven unambiguous, and {instead}"));
+            let help = said.help(&involved, "the next token", false);
+            Some(said.error(
+                "the grammar is not LR(1), and its tree is built by LR(1) tables".to_string(),
+                &involved,
+                notes,
+                help,
+                "a production one token does not decide",
+                "another production the same token does not decide",
+            ))
+        }
         Certificate::EmptyLanguage => {
             Some(Error::new(lowered.pos, "the grammar derives no terminal string (empty language)"))
         }
@@ -516,6 +537,7 @@ impl Said<'_> {
         let body = |w: &String| w.rsplit_once(" = ").map(|(items, _)| items.to_string()).unwrap_or_default();
         if let [a, b] = written.as_slice()
             && body(a) == body(b)
+            && self.rule_of(&prods[0].0) == self.rule_of(&prods[1].0)
         {
             return Some(format!(
                 "`{}` is written twice, as \"{}\" and as \"{}\": one of them is enough",

@@ -184,7 +184,9 @@ a back end receives.
 ## Not here
 
 - Typed results: a handle gives names, the macros give types.
-- A grammar that is not LR(1).
+- A grammar that is not LR(1). A handle parses by LR(1) tables only, and
+  refuses one, even one proven unambiguous, at the two productions the
+  next token does not decide between.
 - Compiled code under the hardened runtime, which requires memory mapped
   with `MAP_JIT`.
 - Cranelift on targets other than aarch64 macOS.

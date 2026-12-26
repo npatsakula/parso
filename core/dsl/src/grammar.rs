@@ -827,6 +827,20 @@ impl Lowered {
     /// each as it is to be shown; one that has none is shown as its
     /// character. Nothing is worked out for a grammar that is proven.
     pub fn refusal(&self, built: &Built<'_>, certificate: &Certificate<char, &str, &str>, spelling: &[(char, String)]) -> Option<Error> {
-        crate::refusal::refusal(self, built, certificate, spelling)
+        crate::refusal::refusal(self, built, certificate, spelling, None)
+    }
+
+    /// [`Lowered::refusal`] of a grammar whose tree LR(1) tables build,
+    /// a parser's and a handle's: one proven unambiguous and not LR(1)
+    /// is refused too, where the tables stop, `instead` said of what
+    /// would parse it.
+    pub fn refusal_by_tables(
+        &self,
+        built: &Built<'_>,
+        certificate: &Certificate<char, &str, &str>,
+        spelling: &[(char, String)],
+        instead: &str,
+    ) -> Option<Error> {
+        crate::refusal::refusal(self, built, certificate, spelling, Some(instead))
     }
 }
