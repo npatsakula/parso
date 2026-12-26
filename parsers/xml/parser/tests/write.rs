@@ -76,6 +76,33 @@ fn a_struct_written_reads_back() {
     assert!(matches!(parso_xml::read::<Shape>(&nan, "circle").unwrap(), Shape::Circle(v) if v.is_nan()));
 }
 
+#[derive(ReadXml, WriteXml, Debug, PartialEq)]
+enum Mark {
+    Star,
+    Pin(u8),
+}
+
+/// Children of enum types whose tags are disjoint from each other and
+/// from the fields' names: each element is its own field's, so a value
+/// in the later one reads back there (where two shared a tag, the derive
+/// refuses them: `tools/refusals/examples/refuse_xml.rs`).
+#[derive(ReadXml, WriteXml, Debug, PartialEq)]
+struct Disjoint {
+    count: Option<u8>,
+    a: Option<Shape>,
+    b: Vec<Mark>,
+}
+
+#[test]
+fn disjoint_children_read_back_in_their_fields() {
+    let v = Disjoint { count: None, a: None, b: vec![Mark::Pin(1), Mark::Star] };
+    let text = parso_xml::write(&v, "r").unwrap();
+    assert_eq!(text, "<r><pin>1</pin><star/></r>");
+    assert_eq!(parso_xml::read::<Disjoint>(&text, "r").unwrap(), v);
+    let v = Disjoint { count: Some(2), a: Some(Shape::Dot), b: vec![] };
+    assert_eq!(parso_xml::read::<Disjoint>(&parso_xml::write(&v, "r").unwrap(), "r").unwrap(), v);
+}
+
 #[test]
 fn what_the_writer_refuses() {
     let bad = Person { name: "a\u{1}b".into() };

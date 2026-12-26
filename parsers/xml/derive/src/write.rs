@@ -53,17 +53,25 @@ fn write_struct(fields: &[model::Field], ns: &TokenStream2) -> syn::Result<Token
     let mut attrs = Vec::new();
     let mut children = Vec::new();
     let mut text = None;
+    let mut names: Vec<&str> = Vec::new();
     for f in fields {
         let (field, n) = (&f.ident, &f.name);
         match role(f, text.is_some())? {
-            Role::Attr => attrs.push(match inside(&f.ty, "Option") {
-                Some(_) => quote! {
-                    if let ::core::option::Option::Some(v) = &self.#field {
-                        out.attr(#n, &#KRATE::WriteValue::value_text(v))?;
-                    }
-                },
-                None => quote! { out.attr(#n, &#KRATE::WriteValue::value_text(&self.#field))?; },
-            }),
+            // Written twice, an attribute is no XML.
+            Role::Attr if names.contains(&n.as_str()) => {
+                return Err(syn::Error::new(field.span(), format!("two fields read the attribute `{n}`")));
+            }
+            Role::Attr => {
+                names.push(n);
+                attrs.push(match inside(&f.ty, "Option") {
+                    Some(_) => quote! {
+                        if let ::core::option::Option::Some(v) = &self.#field {
+                            out.attr(#n, &#KRATE::WriteValue::value_text(v))?;
+                        }
+                    },
+                    None => quote! { out.attr(#n, &#KRATE::WriteValue::value_text(&self.#field))?; },
+                })
+            }
             Role::Text => text = Some(quote! { out.text(&#KRATE::WriteValue::value_text(&self.#field))?; }),
             Role::Child => children.push(quote! { #KRATE::WriteXml::write(&self.#field, #n, out)?; }),
         }
@@ -139,6 +147,7 @@ mod tests {
             ("struct A { #[parso(flatten)] a: String }", "`flatten` is not read from XML: a field is named, an attribute or the text"),
             ("enum A {}", "an enum of no variants has no value to read or write"),
             ("enum A { Bc(u8), #[parso(name = \"bc\")] D }", "two variants read the element `bc`"),
+            ("struct A { #[xml(attr)] #[parso(name = \"b\")] a: u8, #[xml(attr)] b: Option<u8> }", "two fields read the attribute `b`"),
         ] {
             assert_eq!(expand(src).expect_err(src), why, "{src}");
         }

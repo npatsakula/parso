@@ -154,11 +154,38 @@ fn expand_struct(name: &Ident, fields: &[model::Field], deny: bool, ns: &Option<
             }
         }
     }
+    for (i, h) in heads.iter().enumerate() {
+        if heads[..i].iter().any(|g| g.name == h.name) {
+            return Err(syn::Error::new(h.field.span(), format!("two fields read the attribute `{}`", h.name)));
+        }
+    }
     for (i, c) in children.iter().enumerate() {
         if children[..i].iter().any(|d| d.tag == c.tag) {
             return Err(syn::Error::new(c.field.span(), format!("two fields read the child `{}`", c.tag)));
         }
     }
+    // What the names cannot say: a variant's tag that another field reads,
+    // checked once the types are known, at the later field.
+    let sets = children.iter().map(|c| {
+        let (ty, tag) = (&c.ty, &c.tag);
+        quote! { (#tag, <#ty as #KRATE::ReadXml>::TAGS) }
+    });
+    let meets = children.iter().enumerate().skip(1).map(|(i, c)| {
+        quote::quote_spanned! { c.field.span()=>
+            if let ::core::option::Option::Some(#i) = #KRATE::__private::children_meet(__SETS.split_at(#i + 1).0) {
+                ::core::panic!("an element this field reads is read by a field before it too, which would take its value")
+            }
+        }
+    });
+    let meet = match children.len() {
+        0 | 1 => quote! {},
+        _ => quote! {
+            const _: () = {
+                const __SETS: &[(&str, ::core::option::Option<&[&str]>)] = &[ #( #sets ),* ];
+                #( #meets )*
+            };
+        },
+    };
 
     let state_name = format_ident!("__ParsoReadXmlState_{}", name);
     let head_fields = heads.iter().map(|h| {
@@ -307,6 +334,7 @@ fn expand_struct(name: &Ident, fields: &[model::Field], deny: bool, ns: &Option<
     let (ns_node, namespaced) = ns_walk(ns, children.iter().map(|c| &c.ty));
     Ok(quote! {
         const _: () = {
+            #meet
             #ns_node
             #[doc(hidden)]
             #[allow(non_camel_case_types)]
@@ -518,6 +546,7 @@ mod tests {
             ("struct A { #[xml(text)] a: String, #[xml(text)] b: String }", "an element has one text, so one `#[xml(text)]` field"),
             ("struct A { #[xml(text)] #[parso(name = \"t\")] a: String }", "`#[xml(text)]` is the element's own text and has no name"),
             ("struct A { a: String, #[parso(name = \"a\")] b: Vec<String> }", "two fields read the child `a`"),
+            ("struct A { #[xml(attr)] #[parso(name = \"b\")] a: u8, #[xml(attr)] b: Option<u8> }", "two fields read the attribute `b`"),
             ("struct A { #[parso(name(a))] a: String }", "`name` takes a string: `name = …`"),
             ("struct A { #[parso(flatten)] a: String }", "`flatten` is not read from XML: a field is named, an attribute or the text"),
             ("enum A {}", "an enum of no variants has no value to read or write"),

@@ -128,7 +128,7 @@ pub use write::{write, write_into, WriteValue, WriteXml, Writer};
 /// to the scanner. Not an API.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::typed::{NsFound, NsWalk, tag_in, tag_of};
+    pub use crate::typed::{NsFound, NsWalk, children_meet, tag_in, tag_of};
 }
 
 /// The XML reader: [`Xml::events`] walks a document as events,

@@ -331,6 +331,9 @@ document element: `parso::xml::read(text, "feed")`,
 - Children are read by name in any order. A child or attribute no field
   names is skipped, unless the struct is `deny_unknown`; `xmlns` and
   `xmlns:…` declarations are always accepted.
+- Two attributes of one name are refused, and so are two children one
+  element could be read as, a field's name or a variant's of its type
+  (at compile time, at the later field).
 
 An enum is one of several elements, one per variant: `Variant(T)` reads
 that element as `T`, a unit variant reads it empty. A variant's element

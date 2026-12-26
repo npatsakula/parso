@@ -411,6 +411,55 @@ pub fn tag_of<'p, T: ReadXml>(name: &str, place: &'p str) -> Option<&'p str> {
     }
 }
 
+/// The first child field an element could be read as along with one
+/// before it, by its index: each field's set is its type's
+/// [`ReadXml::TAGS`], or else its name. A derived struct refuses, at
+/// compile time, the field this names.
+pub const fn children_meet(sets: &[(&str, Option<&[&str]>)]) -> Option<usize> {
+    const fn same(a: &str, b: &str) -> bool {
+        let (a, b) = (a.as_bytes(), b.as_bytes());
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    const fn tags<'a>(set: &'a (&'a str, Option<&'a [&'a str]>)) -> &'a [&'a str] {
+        match set.1 {
+            Some(tags) => tags,
+            None => core::slice::from_ref(&set.0),
+        }
+    }
+    let mut at = 1;
+    while at < sets.len() {
+        let mine = tags(&sets[at]);
+        let mut before = 0;
+        while before < at {
+            let theirs = tags(&sets[before]);
+            let mut i = 0;
+            while i < mine.len() {
+                let mut j = 0;
+                while j < theirs.len() {
+                    if same(mine[i], theirs[j]) {
+                        return Some(at);
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+            before += 1;
+        }
+        at += 1;
+    }
+    None
+}
+
 /// [`tag_of`] where namespaces are said: `T`'s, or else `parent`'s, the
 /// struct `T` is a field of, the element's namespace by URI and its name
 /// after its prefix; where neither says one, the name as written. An
