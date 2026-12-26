@@ -423,6 +423,7 @@ name = "parso-macros"
 version = "0.1.0"
 dependencies = [
  "parso-core",
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

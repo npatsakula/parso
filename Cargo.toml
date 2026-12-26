@@ -43,5 +43,10 @@ required-features = ["serde"]
 name = "decompose"
 required-features = ["serde"]
 
+[[bench]]
+name = "dsl"
+harness = false
+required-features = ["macros"]
+
 [profile.release]
 debug = 1

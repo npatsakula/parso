@@ -11,3 +11,4 @@ parso-core = { path = "../parso-core", version = "0.1.0" }
 syn = { version = "2", features = ["parsing"] }
 quote = "1"
 proc-macro2 = "1"
+proc-macro-crate = "3"
