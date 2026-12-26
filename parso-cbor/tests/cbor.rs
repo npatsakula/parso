@@ -323,6 +323,10 @@ proptest! {
                 prop_assert_eq!(format!("{:?}", as_theirs(value)), format!("{:?}", Some(theirs)), "{:02x?}", bytes);
             }
             (None, Err(_)) => {}
+            // `ciborium` takes a chunk of an indefinite string that is
+            // itself indefinite, which RFC 8949 §3.2.3 refuses and so do
+            // we: `nested_indefinite_chunks_are_refused`.
+            (Some(_), Err(e)) if matches!(e.kind(), parso_core::error::ErrorKind::Type { expected, found } if expected == "a string's chunk" && found == "a string") => {}
             (theirs, ours) => prop_assert!(false, "{theirs:?} and {ours:?} of {bytes:02x?}"),
         }
     }
@@ -725,4 +729,16 @@ fn a_reader_is_driven_by_hand() {
 fn reference_lexer() -> &'static parso_core::counted::CountedLexer {
     static LEXER: std::sync::LazyLock<parso_core::counted::CountedLexer> = std::sync::LazyLock::new(token::lexer);
     &LEXER
+}
+
+#[test]
+fn nested_indefinite_chunks_are_refused() {
+    // A tag, then `7f`: an indefinite text whose chunks are `63 00 20 20`
+    // and `7f ff`, an indefinite one, then `66 …` and the break. The proptest
+    // above found it: `ciborium` reads it, RFC 8949 §3.2.3 says each chunk
+    // is a definite string.
+    let bytes = [0xdbu8, 0, 0, 0, 0, 0, 0, 0, 0x18, 0x7f, 0x63, 0x00, 0x20, 0x20, 0x7f, 0xff, 0x66, 0x00, 0xf0, 0x90, 0x80, 0x80, 0x61, 0xff];
+    let e = read::<Value<'_>>(&bytes).unwrap_err();
+    assert!(matches!(e.kind(), parso_core::error::ErrorKind::Type { expected, found } if expected == "a string's chunk" && found == "a string"), "{e:?}");
+    assert!(theirs_read::<Theirs>(&bytes).is_some());
 }
