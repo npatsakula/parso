@@ -269,9 +269,11 @@ batch lexes the whole document even when the consumer stops at the
 first match; pulls stop when the walk stops), and the token-tier
 differential races every source against the emitted scanner itself —
 kinds, spans, verdicts — over DOCS + TRAPS + the deser-xml fixtures.
-The events/dom/typed before/after receipt is deferred with a recorded
-reason: the only run sat on a loaded machine and moved the untouched
-quick-xml control with it (BENCHMARKS.md has the story).
+The events receipt, landed after the idle re-runs: the walk pays
++14.5% (diag's per-phase decomposition — lex flat, ≈4 cycles/token,
+cursor-state codegen; two raw fast-path shapes did not recover it,
+re-specializing the batch walk was declined — BENCHMARKS.md has the
+numbers and the criterion-vs-diag disagreement).
 
 Recorded non-goals: the streaming tier keeps `scan_step` (window
 carry is orthogonal to the source trait), and `PathFrames` stays

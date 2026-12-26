@@ -842,3 +842,36 @@ token-tier differential (batch and pull cores vs the emitted scanner,
 kinds/spans/verdicts, over DOCS + TRAPS + the deser-xml fixtures) and
 every unedited suite. The idle A/B re-runs when the CPU is; its receipt
 appends here.
+
+## The xml token tier — the deferred receipt (2026-11-02, idle)
+
+Four criterion pairs were run; two were discarded by the house rule
+(the untouched `quick-xml/events` control moved +4.5-6.6% — library
+growth shifting binary layout, the `skip_ws` lesson's class), and the
+two "valid" pairs (control within ±2%) still disagreed with each
+other on dom (+7.6% vs +20%). Criterion could not resolve this A/B on
+this machine. The instrument that could: `examples/diag`'s per-phase
+decomposition, min of 200, same feature set both sides —
+`70756da` (pre-rung-3 direct-indexing cursor) vs `HEAD`:
+
+| phase | pre | post | change |
+|---|---|---|---|
+| lex (emitted scan) | 1.771 ms | 1.774 ms | flat |
+| walk only | 3.479 ms | 3.982 ms | **+14.5%** |
+| events (scan+walk) | 5.250 ms | 5.756 ms | +9.6% |
+| dom | 6.802 ms | 7.187 ms | +5.7% |
+
+The scanner is untouched (lex flat); the cost is the walk's, ≈4 cycles
+per token. Two raw fast-path shapes were tried against the same
+baseline — accessor-per-call (`pairs()`+`kinds()`+`index()`/
+`set_index()` per token: +11/+14/+20) and the landed shape (one
+combined `raw()` accessor, the cursor's own index: +10/+13/+21) —
+both within criterion's noise of each other and neither recovering
+the delta: the residual is the cursor's grown state (lookahead buffer
++ regime bookkeeping) reshaping the walk loop's codegen, not the
+token fetch. Recovering it would mean re-specializing the batch walk
+— the twin the rung removed — declined at 4 cycles/token. Symbol-level
+profiling to confirm sits behind `perf_event_paranoid`. The ladder's
+default stays `BatchSource` (batch still beats interleaved pulls);
+the early-exit tier and the protocol unification are what the percent
+bought.
