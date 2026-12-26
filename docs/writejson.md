@@ -142,8 +142,12 @@ more after the first. `write_to` writes the value into a buffer the
 thread keeps and that into the sink whole, a failure of the sink an
 `ErrorKind::Io`; `encoded_len` writes it there too and says the length,
 so it costs a write. The shared pieces are `parso_core::format::sink`.
-`write` is `write_into` a new buffer, the same loop: the `write` rows of
-`ab.py` are the evidence that nothing moved.
+`write` is the value's write into a new buffer, the same loop, with no
+buffer of the caller's to put back on a failure: the `write` rows of
+`ab.py` are the evidence that nothing moved. Each returns a `Result`
+but protobuf's `write` and `write_into`, whose writes fail in nothing:
+they return the bytes and `()`, so code generic over the formats does
+not call protobuf's as it calls the others'.
 
 `write_pretty(&v, indent)` lays the text out for a reader, a member or
 item a line and `indent` a level, `": "` after a key and `{}`/`[]` for
