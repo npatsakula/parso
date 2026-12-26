@@ -10,7 +10,7 @@ use proc_macro::TokenStream;
 use quote::quote;
 
 fn format() -> Format {
-    Format { krate: quote! { ::parso_cbor }, read: "ReadCbor", write: "WriteCbor" }
+    Format { krate: quote! { ::parso_cbor }, read: "ReadCbor", write: "WriteCbor", out: quote! { ::std::vec::Vec<u8> } }
 }
 
 /// `#[derive(ReadCbor)]`: a struct from a map by its fields' names

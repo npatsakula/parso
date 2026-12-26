@@ -1,11 +1,13 @@
 //! The structs the real JSON documents are read into, shared by the binaries
 //! that time typed reads and the ones that check them. Each reads part of its
 //! document, as an application would. The same structs read the documents as
-//! MessagePack and as CBOR, under the same attributes.
+//! MessagePack, as CBOR and, the ones that are a table, as TOML, under the
+//! same attributes.
 #![allow(dead_code, non_snake_case)]
 use parso_json::{Error, Reader, ReadJson};
 use parso_cbor::{ReadCbor, WriteCbor};
 use parso_msgpack::{ReadMsgpack, WriteMsgpack};
+use parso_toml::{ReadToml, WriteToml};
 use serde::{Deserialize, Serialize};
 
 /// Every value skipped: the reader's cost with nothing built.
@@ -31,25 +33,25 @@ impl<'i> ReadMsgpack<'i> for Skipped {
     }
 }
 
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Twitter { statuses: Vec<Status>, search_metadata: SearchMeta }
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct SearchMeta { count: u64, max_id: u64, query: String, completed_in: f64 }
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Status {
     id: u64, id_str: String, created_at: String, text: String, source: String,
     retweet_count: u64, favorite_count: u64, favorited: bool, lang: String,
     user: User,
 }
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct User {
     id: u64, name: String, screen_name: String, location: String, description: String,
     followers_count: u64, friends_count: u64, statuses_count: u64, verified: bool,
 }
 
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Citm { performances: Vec<Performance> }
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Performance {
     #[field = "eventId"] #[serde(rename = "eventId")] event_id: u64,
     id: u64, start: u64,
@@ -57,59 +59,87 @@ pub struct Performance {
     #[field = "seatCategories"] #[serde(rename = "seatCategories")] seat_categories: Vec<SeatCategory>,
     #[field = "venueCode"] #[serde(rename = "venueCode")] venue_code: String,
 }
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Price {
     amount: u64,
     #[field = "audienceSubCategoryId"] #[serde(rename = "audienceSubCategoryId")] audience: u64,
     #[field = "seatCategoryId"] #[serde(rename = "seatCategoryId")] seat_category: u64,
 }
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct SeatCategory {
     areas: Vec<Area>,
     #[field = "seatCategoryId"] #[serde(rename = "seatCategoryId")] id: u64,
 }
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Area {
     #[field = "areaId"] #[serde(rename = "areaId")] id: u64,
     #[field = "blockIds"] #[serde(rename = "blockIds")] blocks: Vec<u64>,
 }
 
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Canada { features: Vec<Feature> }
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Feature { properties: Properties, geometry: Geometry }
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Properties { name: String }
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Geometry {
     #[field = "type"] #[serde(rename = "type")] kind: String,
     coordinates: Vec<Vec<Vec<f64>>>,
 }
 
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Mesh {
     positions: Vec<f64>, normals: Vec<f64>, tex0: Vec<f64>, colors: Vec<u64>,
     indices: Vec<u64>, influences: Vec<Vec<f64>>,
 }
 
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct GithubEvent {
     id: String, #[field = "type"] #[serde(rename = "type")] kind: String,
     created_at: String, public: bool, actor: Actor, repo: Repo,
 }
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Actor { id: u64, login: String, url: String }
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Repo { id: u64, name: String, url: String }
 
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct RandomDoc { id: u64, total: u64, result: Vec<Person> }
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Person {
     id: u64, avatar: String, age: u64, admin: bool, name: String, company: String,
     phone: String, email: String,
     #[field = "birthDate"] #[serde(rename = "birthDate")] birth_date: String,
     friends: Vec<Friend>,
 }
-#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Friend { id: u64, name: String, phone: String }
+
+/// A `Cargo.lock`: a file of the format as it is written by a tool and read
+/// by one, an array of small tables.
+#[derive(ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Lock {
+    version: u32,
+    package: Vec<LockedPackage>,
+}
+
+#[derive(ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
+pub struct LockedPackage {
+    name: String,
+    version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checksum: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dependencies: Option<Vec<String>>,
+}
+
+/// This workspace's own lock file, ten times over under one header: a
+/// document of a size that is timed and not only started.
+pub fn lock() -> String {
+    let lock = include_str!("../../Cargo.lock");
+    let packages = &lock[lock.find("[[package]]").expect("a package")..];
+    format!("{}{}", &lock[..lock.len() - packages.len()], packages.repeat(10))
+}

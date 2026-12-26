@@ -110,6 +110,8 @@
 //!   member re-exported;
 //! * [`cbor`] (feature `cbor`) — CBOR, the `parso-cbor` member
 //!   re-exported;
+//! * [`toml`] (feature `toml`) — TOML, the `parso-toml` member
+//!   re-exported;
 //! * [`lexer!`] (feature `macros`) — a DSL whose grammars are checked
 //!   at compile time;
 //! * [`grammar!`] (feature `macros`) — cfg rules over `lexer!` token
@@ -167,6 +169,9 @@ pub use parso_msgpack as msgpack;
 
 #[cfg(feature = "cbor")]
 pub use parso_cbor as cbor;
+
+#[cfg(feature = "toml")]
+pub use parso_toml as toml;
 
 #[cfg(feature = "macros")]
 pub use parso_macros::{grammar, lexer, parser};

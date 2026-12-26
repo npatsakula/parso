@@ -140,11 +140,41 @@ fn parse_then(input: ParseStream) -> syn::Result<Then> {
     }
 }
 
+thread_local! {
+    /// What `let name = …;` has named so far in the lexer being parsed.
+    static NAMED: std::cell::RefCell<Vec<(String, Expr)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `let name = expr;`: a name for a part of a token, which a later
+/// expression says in place of writing the part out. It is no token, and
+/// is known from its line on, in every mode.
+fn parse_let(input: ParseStream) -> syn::Result<bool> {
+    if !input.peek(Token![let]) {
+        return Ok(false);
+    }
+    input.parse::<Token![let]>()?;
+    let name: Ident = input.parse()?;
+    input.parse::<Token![=]>()?;
+    let expr = Expr::parse_top(input)?;
+    input.parse::<Token![;]>()?;
+    NAMED.with(|named| {
+        let mut named = named.borrow_mut();
+        if named.iter().any(|(n, _)| name == n) {
+            return Err(syn::Error::new(name.span(), format!("`{name}` is named twice")));
+        }
+        named.push((name.to_string(), expr));
+        Ok(true)
+    })
+}
+
 /// A `mode` block's body, with its braces already open.
 fn parse_mode_body(name: Ident, body: ParseStream) -> syn::Result<ModeInput> {
     let mut ws = None;
     let mut tokens = Vec::new();
     while !body.is_empty() {
+        if parse_let(body)? {
+            continue;
+        }
         let ident: Ident = body.parse()?;
         body.parse::<Token![=]>()?;
         let expr = Expr::parse_top(body)?;
@@ -254,7 +284,11 @@ impl Parse for LexerInput {
         let mut tokens = Vec::new();
         let mut thens = Vec::new();
         let mut modes = Vec::new();
+        NAMED.with(|named| named.borrow_mut().clear());
         while !content.is_empty() {
+            if parse_let(&content)? {
+                continue;
+            }
             let ident: Ident = content.parse()?;
             if ident == "mode" && content.peek(Ident) {
                 let mode_name: Ident = content.parse()?;
@@ -290,6 +324,7 @@ impl Parse for LexerInput {
     }
 }
 
+#[derive(Clone)]
 struct Expr {
     span: Span,
     kind: ExprKind,
@@ -317,6 +352,7 @@ fn spelling_consts<'a>(tokens: impl Iterator<Item = (&'a Ident, &'a Expr)>) -> T
     quote! { #(#consts)* }
 }
 
+#[derive(Clone)]
 enum ExprKind {
     Sym(char),
     Str(String),
@@ -419,6 +455,17 @@ impl Expr {
             let inner;
             syn::parenthesized!(inner in input);
             return Self::parse_top(&inner);
+        }
+        if input.peek(Ident) {
+            let name: Ident = input.parse()?;
+            let named = NAMED.with(|named| named.borrow().iter().find(|(n, _)| name == n).map(|(_, e)| e.clone()));
+            return match named {
+                Some(expr) => Ok(Expr { span: name.span(), kind: expr.kind }),
+                None => Err(syn::Error::new(
+                    name.span(),
+                    format!("nothing is named `{name}`: say `let {name} = …;` on a line before this one"),
+                )),
+            };
         }
         let lit: Lit = input.parse()?;
         match lit {
@@ -1915,42 +1962,94 @@ fn moded_structural_code(
         else {
             unreachable!("Mode::Lex plans groups")
         };
-        let Some(planned) = parso_core::planner::plan(
+        let planned = parso_core::planner::plan(
             lowered,
             &ws_bytes,
             parso_core::planner::Mode::Structural,
-        ) else {
-            if std::env::var_os("PARSO_DUMP").is_some() {
-                eprintln!("mode {m} doesn't plan a structural scan, so this lexer has none");
+        );
+        // A token of the mode at `start`, pushed, and round the loop again.
+        let token = match planned {
+            Some(planned) => {
+                let decisions = parso_core::planner::decide(
+                    &lex_plan,
+                    Some(&planned),
+                    &parso_core::planner::PlanOverrides::default(),
+                )
+                .ok()?;
+                let parso_core::planner::Planned::Structural { arms, dispatch } = planned else {
+                    unreachable!("Mode::Structural plans arms")
+                };
+                let mut arm_code: Vec<TokenStream2> = arms
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| {
+                        (0..256usize).any(|b| dispatch[b] == (*k + 1) as u8)
+                            && !decisions.merged_arms.contains(k)
+                    })
+                    .map(|(k, arm)| structural_arm_code(arm, &dispatch, k, runtime, &decisions))
+                    .collect();
+                if !decisions.merged_arms.is_empty() {
+                    arm_code.push(structural_single_byte_arm(&decisions.merged_arms, &dispatch));
+                }
+                let starts: Vec<u8> = (0..256u32)
+                    .filter(|&b| dispatch[b as usize] != 0)
+                    .map(|b| b as u8)
+                    .collect();
+                let starts_set = byte_set_expr(runtime, starts);
+                quote! {
+                    match bytes[i] {
+                        #(#arm_code)*
+                        _ => {
+                            const STARTS: #runtime::lex::ByteSet = #starts_set;
+                            return ::core::result::Result::Err(
+                                #runtime::lex::LexError {
+                                    offset: start,
+                                    expected: #runtime::lex::Expected::Bytes(STARTS),
+                                    found: ::core::option::Option::Some(bytes[start]),
+                                },
+                            )
+                        }
+                    }
+                }
             }
-            return None;
+            // Tokens the scan has no shape for, numbers and dates that start
+            // alike: the mode's merged automaton, walked from its tables. It
+            // is every mode's tokens by definition, so a mode that plans no
+            // scan costs the lexer its speed there and nothing else.
+            None => {
+                if std::env::var_os("PARSO_DUMP").is_some() {
+                    eprintln!("mode {m} doesn't plan a structural scan and is read from its automaton's tables");
+                }
+                let merged = parso_core::modes::mode_automaton(ws.as_deref(), lowered);
+                merged.as_ref()?;
+                let walk = fallback_code(
+                    &merged,
+                    Tail::Pull,
+                    &format_ident!("__unused"),
+                    runtime,
+                    ' ',
+                    &TokenStream2::new(),
+                    &[],
+                );
+                quote! {
+                    #[inline]
+                    fn token(
+                        bytes: &[u8],
+                        start: usize,
+                    ) -> ::core::result::Result<
+                        ::core::option::Option<(u8, usize)>,
+                        #runtime::lex::LexError,
+                    > {
+                        #walk
+                    }
+                    if let ::core::option::Option::Some((kind, len)) = token(bytes, start)? {
+                        out.push((start as u32, (start + len) as u32));
+                        kinds.push(kind);
+                        i = start + len;
+                    }
+                }
+            }
         };
-        let decisions = parso_core::planner::decide(
-            &lex_plan,
-            Some(&planned),
-            &parso_core::planner::PlanOverrides::default(),
-        )
-        .ok()?;
-        let parso_core::planner::Planned::Structural { arms, dispatch } = planned else {
-            unreachable!("Mode::Structural plans arms")
-        };
-        let mut arm_code: Vec<TokenStream2> = arms
-            .iter()
-            .enumerate()
-            .filter(|(k, _)| {
-                (0..256usize).any(|b| dispatch[b] == (*k + 1) as u8)
-                    && !decisions.merged_arms.contains(k)
-            })
-            .map(|(k, arm)| structural_arm_code(arm, &dispatch, k, runtime, &decisions))
-            .collect();
-        if !decisions.merged_arms.is_empty() {
-            arm_code.push(structural_single_byte_arm(&decisions.merged_arms, &dispatch));
-        }
-        let starts: Vec<u8> = (0..256u32)
-            .filter(|&b| dispatch[b as usize] != 0)
-            .map(|b| b as u8)
-            .collect();
-        let starts_set = byte_set_expr(runtime, starts);
         let ws_skip = ws.as_ref().map(|_| ws_skip_code(runtime, true, quote! { i }));
         let ws_table: Vec<bool> =
             (0..=255u8).map(|b| ws_bytes.contains(&b)).collect();
@@ -1990,19 +2089,7 @@ fn moded_structural_code(
                         break;
                     }
                     let start = i;
-                    match bytes[i] {
-                        #(#arm_code)*
-                        _ => {
-                            const STARTS: #runtime::lex::ByteSet = #starts_set;
-                            return ::core::result::Result::Err(
-                                #runtime::lex::LexError {
-                                    offset: start,
-                                    expected: #runtime::lex::Expected::Bytes(STARTS),
-                                    found: ::core::option::Option::Some(bytes[start]),
-                                },
-                            )
-                        }
-                    }
+                    #token
                 }
                 ::core::result::Result::Ok(i)
             }
@@ -4573,6 +4660,63 @@ mod plan_attr_tests {
         assert!(out.contains("pub const S_Open : & str = \"<\" ;"), "{out}");
         assert!(out.contains("pub const S_Close : & str = \"/>\" ;"), "{out}");
         assert!(!out.contains("const S_Name"), "{out}");
+    }
+
+    /// `let` names a part of a token: what says the name is what wrote the
+    /// part out, in the top level and in a mode, and the name is no token.
+    #[test]
+    fn a_named_part_is_what_it_names() {
+        let named = expand(quote! {
+            T {
+                let digit = ['0'..='9'];
+                let hex = digit | ['a'..='f'];
+                ws = [' '];
+                Num = digit+ ('.' digit+)?;
+                Open = '<' => push tag;
+                mode tag { ws = [' ']; Code = '#' hex hex; Close = '>' => pop; }
+            }
+        });
+        let written = expand(quote! {
+            T {
+                ws = [' '];
+                Num = ['0'..='9']+ ('.' ['0'..='9']+)?;
+                Open = '<' => push tag;
+                mode tag { ws = [' ']; Code = '#' (['0'..='9'] | ['a'..='f']) (['0'..='9'] | ['a'..='f']); Close = '>' => pop; }
+            }
+        });
+        assert_eq!(named, written);
+        assert!(!named.contains("compile_error") && !named.contains("K_digit"), "{named}");
+        let refused = |src: TokenStream2| syn::parse2::<LexerInput>(src).err().expect("refused").to_string();
+        assert_eq!(
+            refused(quote! { T { ws = [' ']; Num = digit+; let digit = ['0'..='9']; } }),
+            "nothing is named `digit`: say `let digit = …;` on a line before this one"
+        );
+        assert_eq!(
+            refused(quote! { T { let d = ['0'..='9']; let d = ['1'..='9']; ws = [' ']; Num = d+; } }),
+            "`d` is named twice"
+        );
+    }
+
+    /// A mode whose tokens the scan has no shape for, two that start with
+    /// the same digits, is still scanned by emitted code, from its
+    /// automaton's tables, and the lexer has `structural` as any has.
+    #[test]
+    fn a_mode_the_scan_cannot_shape_is_read_from_tables() {
+        let out = expand(quote! {
+            T {
+                ws = [' '];
+                Eq = '=' => push value;
+                Key = ['a'..='z']+;
+                mode value {
+                    ws = [' '];
+                    Int = ['0'..='9']+ => pop;
+                    Date = ['0'..='9'] ['0'..='9'] '-' ['0'..='9'] ['0'..='9'] => pop;
+                }
+            }
+        });
+        assert!(!out.contains("compile_error"), "{out}");
+        assert!(out.contains("pub fn structural_open"), "{out}");
+        assert!(out.contains("__PARSO_M_T"), "{out}");
     }
 
     /// A string's escapes are chained: after one the arm asks the next

@@ -1,0 +1,116 @@
+//! TOML on parso: version 1.1.0 of the format, read and written.
+//!
+//! [`read`] and [`write`] go between a document and the types that
+//! implement [`ReadToml`] and [`WriteToml`]: numbers, strings, `Option`,
+//! `Vec`, maps, tuples, [`Datetime`], and [`Value`] for a document of no
+//! particular type. A type of your own derives both: a struct is a
+//! table of its fields by name, an enum a variant's name and what it
+//! holds, as `serde` has them.
+//!
+//! ```
+//! use parso_toml::{ReadToml, WriteToml};
+//!
+//! #[derive(Debug, PartialEq, ReadToml, WriteToml)]
+//! #[rename_all = "kebab-case"]
+//! struct Package {
+//!     name: String,
+//!     edition: Option<u16>,
+//!     #[default]
+//!     default_features: bool,
+//!     bin: Vec<Target>,
+//! }
+//!
+//! #[derive(Debug, PartialEq, ReadToml, WriteToml)]
+//! struct Target {
+//!     name: String,
+//!     path: String,
+//! }
+//!
+//! let text = r#"
+//! name = "parso"
+//! default-features = true
+//!
+//! [[bin]]
+//! name = "lab"
+//! path = "src/bin/lab.rs"
+//! "#;
+//! let package: Package = parso_toml::read(text)?;
+//! assert_eq!(package.bin[0].path, "src/bin/lab.rs");
+//! assert_eq!(package.edition, None);
+//!
+//! // Written, a table's plain values come first and each table in it
+//! // under its own header; a key that holds `None` is not written.
+//! assert_eq!(parso_toml::write(&package)?.trim(), text.trim());
+//!
+//! // An error says where it is, and what is wrong in the format's words.
+//! let e = parso_toml::read::<Package>("name = parso").unwrap_err();
+//! assert_eq!(e.to_string(), "syntax error at byte 7: expected a value, found `parso`");
+//! let e = parso_toml::read::<Package>("name = 'a'\n[[bin]]\nname = 'b'\n").unwrap_err();
+//! assert_eq!(e.to_string(), "syntax error at byte 11: `Target` is missing its field `path`");
+//! # Ok::<(), parso_toml::Error>(())
+//! ```
+//!
+//! The attributes: `#[field = "name"]` on a field or a variant,
+//! `#[alias = "name"]` for another name a field is read by, `#[default]`
+//! for a field that may be absent, and on the type `#[rename_all =
+//! "kebab-case"]` and `#[deny_unknown]`.
+//!
+//! A document's tables are written in pieces a file apart, so it is put
+//! together before anything is read from it. [`read`] does both and
+//! gives a type that keeps nothing of the document; [`Document`] is the
+//! document put together, to read more than one type from, or one that
+//! borrows its strings:
+//!
+//! ```
+//! #[derive(parso_toml::ReadToml)]
+//! struct Server<'a> {
+//!     host: &'a str,
+//!     ports: Vec<u16>,
+//! }
+//!
+//! let doc = parso_toml::Document::parse("[server]\nhost = 'localhost'\nports = [80, 443]")?;
+//! let server: Server = doc.get("server")?;
+//! assert_eq!((server.host, server.ports), ("localhost", vec![80, 443]));
+//! let whole: parso_toml::Value = doc.read()?;
+//! assert!(matches!(whole, parso_toml::Value::Table(table) if table.contains_key("server")));
+//! # Ok::<(), parso_toml::Error>(())
+//! ```
+//!
+//! What else is here:
+//!
+//! * [`Value`] is any value, and a table's keys in order.
+//! * [`Datetime`] is the format's four kinds of date and time.
+//! * [`Reader`] is the cursor a [`ReadToml`] written by hand reads
+//!   from, and [`Writer`] what a [`WriteToml`] writes into.
+//! * [`grammar`] is TOML's definition: the tokens, in the four modes a
+//!   key, a value, an array and a comment are read in, and the rules
+//!   over them. What no grammar holds, that a table is defined once and
+//!   what may add to one, is the document's when it is put together.
+//!
+//! Held to the format's own test suite, `toml-test`, and to the `toml`
+//! crate: what one reads the other reads, to the same values, but for a
+//! line's end beside the `=` of an inline table's key, which the
+//! format's grammar has no place for and that crate takes.
+//!
+//! Not here: comments and layout kept for a document edited and written
+//! back; a table's keys in the order written; an integer past 64 bits.
+#![forbid(unsafe_code)]
+
+pub use datetime::{Date, Datetime, Offset, Time};
+pub use document::MAX_DEPTH;
+pub use error::{Error, Result};
+pub use parso_toml_derive::{ReadToml, WriteToml};
+pub use read::{read, Document, ReadToml};
+pub use reader::{Items, Reader, Record};
+pub use value::Value;
+pub use write::{write, WriteToml, Writer};
+
+mod datetime;
+mod document;
+mod error;
+pub mod grammar;
+mod read;
+mod reader;
+mod text;
+mod value;
+mod write;

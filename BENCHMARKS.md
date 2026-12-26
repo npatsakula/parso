@@ -2944,3 +2944,42 @@ its own target directory showed the lexer. And three `rmp-write` rows, `rmp-serd
 code, are 22% to 92% more instructions in a lab binary that also has the CBOR rows and are
 what they were in one that doesn't: what else is in the binary moved where its inlining
 fell. Those rows are a control's and are not held.
+
+## TOML: a reader on modes read from tables (2026-11-15, M4 Max, parso-plan-lab)
+
+The first figures for `parso-toml`, against the `toml` crate 1.2. `Cargo.lock` is this
+repository's own, its packages ten times over; the rest are the JSON corpus as TOML
+(`toml_of`: `serde_json`'s tree through `toml`, nulls dropped). The structs are the other
+formats' rows' own. Bin `toml`, 9 passes, performance cores, the less of two runs, cycles
+a byte; `scan` is the tokens, `tree` the `ast;` tree over them, `parse` the document,
+`typed` a struct read from it, `dom` a `Value`.
+
+| document | scan | tree | parse | typed | toml-typed | dom | toml-dom | write | toml-write |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Cargo.lock` | 7.94 | 16.67 | 21.05 | 23.90 | 17.23 | 23.50 | 19.93 | 8.00 | 5.78 |
+| `twitter` | 7.65 | 14.67 | 19.58 | 20.05 | 17.68 | 22.87 | 22.74 | 5.89 | 7.08 |
+| `citm_catalog` | 8.89 | 23.25 | 31.57 | 33.07 | 23.40 | 35.91 | 28.52 | 4.79 | 39.94 |
+| `canada` | 7.78 | 18.39 | 26.55 | 28.43 | 23.61 | 29.03 | 25.80 | 12.50 | 10.62 |
+| `mesh` | 8.01 | 20.67 | 27.58 | 28.62 | 25.08 | 29.93 | 27.59 | 11.14 | 9.40 |
+| `random` | 8.82 | 21.16 | 28.59 | 31.38 | 23.25 | 32.79 | 28.60 | 8.38 | 7.25 |
+
+A struct is read in 13% to 41% more cycles than `toml` takes, a `Value` in 1% to 26% more.
+By instructions the two are about level: `typed` 78 to 140 a byte against 87 to 148, more
+than `toml` on `Cargo.lock`, `citm_catalog` and `random` and fewer on the other three. So
+the cycles are in how the instructions run and not in how many. Where they go, by stage:
+
+- the scan, 8 to 9 cycles a byte where JSON's is 1 to 2. None of the four modes has a shape
+  the baked scan takes, a string and a multi-line string both opening with a quote, a
+  number, a date and a time all with a digit, so every token is a walk of its mode's
+  automaton, a table load a byte;
+- the tree, 7 to 14 more: an enum per rule, a `Vec` per list;
+- the document over the tree, 4 to 8, and a struct over that, 0.5 to 3.
+
+Writing is 17% to 38% behind on `Cargo.lock`, `canada`, `mesh` and `random`, 17% ahead on
+`twitter`, and eight times ahead on `citm_catalog`, where `toml` is slow and we are not
+fast. Nothing was tuned past two changes to the writer, strings in one arena and a key
+with one part in no `Vec`.
+
+Not done, in the order it would pay: a mode that the scan declines whole could be baked
+for the first bytes that do tell its kinds apart and read from tables for the rest; the
+document could be built off the tokens by `choose` and `steps` with no tree between.

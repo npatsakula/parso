@@ -1,0 +1,429 @@
+//! [`WriteToml`], [`write`], [`Writer`], and the trait for the std types.
+//!
+//! A table's plain values are written before the tables in it, which
+//! are written under headers of their own, so nothing is written until
+//! the value is whole: a [`Writer`] takes a value piece by piece, as a
+//! writer of bytes would, and the document is written from what it
+//! holds.
+
+use crate::{Datetime, Error};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+
+/// A type that writes itself as one value.
+pub trait WriteToml {
+    fn write(&self, out: &mut Writer) -> Result<(), Error>;
+}
+
+/// Writes a document, which is a table: a struct, a map, a
+/// [`Value::Table`](crate::Value).
+///
+/// What is written reads back as it was, by [`read`](crate::read) and
+/// by any reader of the format.
+pub fn write<T: WriteToml + ?Sized>(value: &T) -> Result<String, Error> {
+    let mut out = Writer::default();
+    value.write(&mut out)?;
+    match out.done {
+        Some(Made::Table(pairs)) if out.open.is_empty() => {
+            let mut text = String::with_capacity(out.text.len() * 2);
+            table(&mut text, &mut String::new(), &out.text, &pairs);
+            Ok(text)
+        }
+        Some(made) if out.open.is_empty() => {
+            Err(Error::custom(format!("a document is a table, and this is {}", made.name())))
+        }
+        _ => Err(Error::custom("a container was left short of the items it said")),
+    }
+}
+
+/// What a value is written into.
+#[derive(Default)]
+pub struct Writer {
+    /// The containers still short of items, innermost last.
+    open: Vec<Open>,
+    done: Option<Made>,
+    /// Every string and key written so far, end to end: a [`Text`] is a
+    /// part of it, so a string costs no allocation of its own.
+    text: String,
+}
+
+/// Where a string stands in [`Writer::text`].
+type Text = (usize, usize);
+
+struct Open {
+    left: usize,
+    holds: Holds,
+}
+
+enum Holds {
+    /// A table's pairs, and the key whose value is to come.
+    Table(Vec<(Text, Made)>, Option<Text>),
+    Array(Vec<Made>),
+}
+
+/// A value as it will be written.
+enum Made {
+    /// `None`, which the format has nothing for: a table's key that
+    /// holds it is left out.
+    Nothing,
+    Integer(i64),
+    Float(f64),
+    Boolean(bool),
+    Datetime(Datetime),
+    /// A string, not yet spelled: it may be a key.
+    Text(Text),
+    Array(Vec<Made>),
+    Table(Vec<(Text, Made)>),
+}
+
+impl Made {
+    fn name(&self) -> &'static str {
+        match self {
+            Made::Nothing => "nothing",
+            Made::Integer(_) => "an integer",
+            Made::Float(_) => "a float",
+            Made::Boolean(_) => "a boolean",
+            Made::Datetime(_) => "a date or time",
+            Made::Text(_) => "a string",
+            Made::Array(_) => "an array",
+            Made::Table(_) => "a table",
+        }
+    }
+}
+
+impl Writer {
+    /// Puts a whole value where the next is due.
+    fn put(&mut self, mut made: Made) -> Result<(), Error> {
+        loop {
+            let Some(open) = self.open.last_mut() else {
+                return match self.done.replace(made) {
+                    None => Ok(()),
+                    Some(_) => Err(Error::custom("two values were written where one is")),
+                };
+            };
+            match &mut open.holds {
+                Holds::Array(items) => match made {
+                    Made::Nothing => return Err(Error::custom("an array can't hold `None`: the format has no value for it")),
+                    made => items.push(made),
+                },
+                Holds::Table(pairs, key) => match (key.take(), made) {
+                    (None, Made::Text(name)) => {
+                        *key = Some(name);
+                        return Ok(());
+                    }
+                    (None, made) => return Err(Error::custom(format!("a table's key is a string, and this is {}", made.name()))),
+                    (Some(_), Made::Nothing) => {}
+                    (Some(name), made) => pairs.push((name, made)),
+                },
+            }
+            open.left -= 1;
+            if open.left > 0 {
+                return Ok(());
+            }
+            // The container is whole, and is the value its own holds next.
+            made = match self.open.pop().expect("it was just there").holds {
+                Holds::Array(items) => Made::Array(items),
+                Holds::Table(pairs, _) => Made::Table(pairs),
+            };
+        }
+    }
+
+    /// Begins a table of `len` keys, each written as a string and then
+    /// its value.
+    pub fn table(&mut self, len: usize) -> Result<(), Error> {
+        match len {
+            0 => self.put(Made::Table(Vec::new())),
+            _ => {
+                self.open.push(Open { left: len, holds: Holds::Table(Vec::with_capacity(len), None) });
+                Ok(())
+            }
+        }
+    }
+
+    /// Begins an array of `len` items.
+    pub fn array(&mut self, len: usize) -> Result<(), Error> {
+        match len {
+            0 => self.put(Made::Array(Vec::new())),
+            _ => {
+                self.open.push(Open { left: len, holds: Holds::Array(Vec::with_capacity(len)) });
+                Ok(())
+            }
+        }
+    }
+
+    /// A string, or a table's key.
+    pub fn string(&mut self, text: &str) -> Result<(), Error> {
+        let from = self.text.len();
+        self.text.push_str(text);
+        self.put(Made::Text((from, self.text.len())))
+    }
+
+    pub fn integer(&mut self, n: i64) -> Result<(), Error> {
+        self.put(Made::Integer(n))
+    }
+
+    /// A float, written so that it reads back as the same one: with a
+    /// point or an exponent, `inf`, `nan`.
+    pub fn float(&mut self, f: f64) -> Result<(), Error> {
+        self.put(Made::Float(f))
+    }
+
+    pub fn boolean(&mut self, b: bool) -> Result<(), Error> {
+        self.put(Made::Boolean(b))
+    }
+
+    pub fn datetime(&mut self, datetime: &Datetime) -> Result<(), Error> {
+        self.put(Made::Datetime(*datetime))
+    }
+
+    /// `None`: a key that holds it is not written.
+    pub fn nothing(&mut self) -> Result<(), Error> {
+        self.put(Made::Nothing)
+    }
+}
+
+/// A key as a line has it: bare where it may be, in quotes otherwise.
+fn key(out: &mut String, name: &str) {
+    let bare = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    match bare {
+        true => out.push_str(name),
+        false => string(out, name),
+    }
+}
+
+/// A basic string: what can't stand in one as it is, escaped.
+fn string(out: &mut String, text: &str) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if c.is_ascii_control() => write!(out, "\\u{:04X}", c as u32).expect("a String takes it"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// A value on one line: what stands after `=` and in an array.
+fn inline(out: &mut String, text: &str, made: &Made) {
+    match made {
+        Made::Nothing => unreachable!("nothing is kept"),
+        Made::Integer(n) => write!(out, "{n}").expect("a String takes it"),
+        Made::Float(f) if f.is_nan() => out.push_str("nan"),
+        Made::Float(f) if f.is_infinite() => out.push_str(if *f < 0.0 { "-inf" } else { "inf" }),
+        Made::Float(f) => write!(out, "{f:?}").expect("a String takes it"),
+        Made::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
+        Made::Datetime(datetime) => write!(out, "{datetime}").expect("a String takes it"),
+        Made::Text((from, to)) => string(out, &text[*from..*to]),
+        Made::Array(items) => {
+            out.push('[');
+            for (place, item) in items.iter().enumerate() {
+                if place > 0 {
+                    out.push_str(", ");
+                }
+                inline(out, text, item);
+            }
+            out.push(']');
+        }
+        Made::Table(pairs) => {
+            out.push('{');
+            for (place, (name, value)) in pairs.iter().enumerate() {
+                out.push_str(if place > 0 { ", " } else { " " });
+                key(out, &text[name.0..name.1]);
+                out.push_str(" = ");
+                inline(out, text, value);
+            }
+            out.push_str(if pairs.is_empty() { "}" } else { " }" });
+        }
+    }
+}
+
+/// Whether a value gets headers of its own: an array of tables, and not
+/// an empty one, which says nothing of what it is of.
+fn tables(made: &Made) -> bool {
+    matches!(made, Made::Array(items) if !items.is_empty() && items.iter().all(|item| matches!(item, Made::Table(_))))
+}
+
+/// A table's lines: its plain values, then each table in it under its
+/// header and each array of tables under one a table. `path` is the
+/// header's key so far.
+fn table(out: &mut String, path: &mut String, text: &str, pairs: &[(Text, Made)]) {
+    for (name, value) in pairs {
+        if !matches!(value, Made::Table(_)) && !tables(value) {
+            key(out, &text[name.0..name.1]);
+            out.push_str(" = ");
+            inline(out, text, value);
+            out.push('\n');
+        }
+    }
+    for (name, value) in pairs {
+        if !matches!(value, Made::Table(_)) && !tables(value) {
+            continue;
+        }
+        let len = path.len();
+        if len > 0 {
+            path.push('.');
+        }
+        key(path, &text[name.0..name.1]);
+        let mut under = |out: &mut String, open: &str, close: &str, pairs: &[(Text, Made)]| {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(open);
+            out.push_str(path);
+            out.push_str(close);
+            out.push('\n');
+            table(out, path, text, pairs);
+        };
+        match value {
+            Made::Table(pairs) => under(out, "[", "]", pairs),
+            Made::Array(items) if tables(value) => {
+                for item in items {
+                    let Made::Table(pairs) = item else {
+                        unreachable!("an array of tables");
+                    };
+                    under(out, "[[", "]]", pairs);
+                }
+            }
+            _ => {}
+        }
+        path.truncate(len);
+    }
+}
+
+macro_rules! integers {
+    ($($t:ty),*) => {$(
+        impl WriteToml for $t {
+            fn write(&self, out: &mut Writer) -> Result<(), Error> {
+                match i64::try_from(*self) {
+                    Ok(n) => out.integer(n),
+                    Err(_) => Err(Error::custom(format!("{self} does not fit a 64-bit integer, the format's only one"))),
+                }
+            }
+        }
+    )*};
+}
+integers!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
+
+impl WriteToml for f64 {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.float(*self)
+    }
+}
+
+impl WriteToml for f32 {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.float(f64::from(*self))
+    }
+}
+
+impl WriteToml for bool {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.boolean(*self)
+    }
+}
+
+impl WriteToml for Datetime {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.datetime(self)
+    }
+}
+
+impl WriteToml for str {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.string(self)
+    }
+}
+
+impl WriteToml for String {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.string(self)
+    }
+}
+
+impl<T: WriteToml + ToOwned + ?Sized> WriteToml for Cow<'_, T> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        (**self).write(out)
+    }
+}
+
+impl<T: WriteToml + ?Sized> WriteToml for &T {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        (**self).write(out)
+    }
+}
+
+impl<T: WriteToml + ?Sized> WriteToml for Box<T> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        (**self).write(out)
+    }
+}
+
+/// `None` is a key not written; an array can't hold one.
+impl<T: WriteToml> WriteToml for Option<T> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        match self {
+            Some(value) => value.write(out),
+            None => out.nothing(),
+        }
+    }
+}
+
+impl<T: WriteToml> WriteToml for [T] {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.array(self.len())?;
+        self.iter().try_for_each(|item| item.write(out))
+    }
+}
+
+impl<T: WriteToml> WriteToml for Vec<T> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        self.as_slice().write(out)
+    }
+}
+
+impl<K: AsRef<str>, V: WriteToml> WriteToml for BTreeMap<K, V> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.table(self.len())?;
+        self.iter().try_for_each(|(key, value)| {
+            out.string(key.as_ref())?;
+            value.write(out)
+        })
+    }
+}
+
+impl<K: AsRef<str>, V: WriteToml, S> WriteToml for HashMap<K, V, S> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.table(self.len())?;
+        self.iter().try_for_each(|(key, value)| {
+            out.string(key.as_ref())?;
+            value.write(out)
+        })
+    }
+}
+
+/// A tuple as an array of as many items.
+macro_rules! tuples {
+    ($(($len:literal: $($t:ident $i:tt),+))*) => {$(
+        impl<$($t: WriteToml),+> WriteToml for ($($t,)+) {
+            fn write(&self, out: &mut Writer) -> Result<(), Error> {
+                out.array($len)?;
+                $( self.$i.write(out)?; )+
+                Ok(())
+            }
+        }
+    )*};
+}
+tuples! {
+    (1: A 0)
+    (2: A 0, B 1)
+    (3: A 0, B 1, C 2)
+    (4: A 0, B 1, C 2, D 3)
+}

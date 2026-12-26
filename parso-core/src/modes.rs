@@ -519,6 +519,23 @@ impl ModedLexer<char> {
     }
 }
 
+/// One mode's merged automaton as tables, for a scan emitted over them: the
+/// automaton [`ModedLexer::compile_bytes`] gives that mode. `None` past the
+/// state limit.
+pub fn mode_automaton(
+    ws: Option<&[char]>,
+    regexes: &[Re<char>],
+) -> Option<crate::bytes::MergedAutomatonData> {
+    let bytes = match ws {
+        Some(ws) => {
+            let sep = *ws.iter().min()?;
+            Lexer::new_unchecked(sep, Re::set(ws.iter().copied()), regexes.to_vec()).compile_bytes()
+        }
+        None => compile_without_ws(regexes),
+    }?;
+    bytes.merged_automaton_data()
+}
+
 /// The byte engine of a [`ModedLexer<char>`]: one [`ByteLexer`] per mode.
 pub struct ModedByteLexer {
     modes: Vec<(ByteLexer, usize)>,

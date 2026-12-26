@@ -323,6 +323,27 @@ panicked, found by the damage test and nothing else). The oracle is
 `ciborium`; what it reads otherwise is listed in the tests. Byte-extent
 frames (BSON, protobuf) are the mechanism's known gap.
 
+**parso-toml** — shipped; a text format with four modes (`main`,
+`value`, `array`, `comment`), a `grammar!` with `ast;`, and a builder
+(`document.rs`) that makes the table tree and holds what no CFG says:
+a table defined twice, a key that is both a value and a table, commas.
+Lessons: name the parts of long tokens with `let` (`digit`, `exp`,
+`date`). A token with several spellings (`\n` and `\r\n`) can't be an
+exact terminal; name it in the grammar. What follows `=` is a mode of
+its own, raw, every token `=> pop`, so `1979-05-27 07:32:00` is one
+token there; in a mode with whitespace it can't be (check 5), so the
+array mode lexes a date and a time and the builder joins two that are
+one space apart. A raw array mode fails check 5 on `""` beside `"`,
+and a comment can't be whitespace. A list with an optional trailing
+separator is not LL(1) as `( x ',' )* x?`; say it loose, `( x [','] )*`,
+and check the commas in the builder, a recursive rule being as deep as
+the list. None of the modes plans a baked scan, so all are read from
+tables (docs/lexer-modes.md), about 8 cycles a byte; that and the tree
+are why it reads behind the `toml` crate. The derive is
+`parso_derive::record` with `out` the format's `Writer`, a tree builder
+and not bytes, because a table's plain values must be written before
+its sub-tables. Held to `toml-test` and to the `toml` crate both ways.
+
 ## The self-improving loop
 
 The engine is normative: when the checks reject a draft, the draft is

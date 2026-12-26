@@ -41,6 +41,22 @@ parso::lexer! {
 A lexer with no `mode` and no `=>` takes the plain path, and its expansion
 does not change.
 
+### Parts with a name
+
+`let name = expr;` names a piece of a token and is no token itself. A later
+line says the name where it would say the expression, in `main` or in a mode:
+
+```rust
+let digit = ['0'..='9'];
+let exp   = ['e' 'E'] ['+' '-']? digit+;
+Float = digit+ ( '.' digit+ exp? | exp );
+```
+
+A name stands for a copy of what it names, so nothing is shared at run time
+and the checks see the token whole. A name used before its line, or given
+twice, is a compile error at the name. `parso-toml`'s lexer is the example:
+nineteen parts under some forty tokens.
+
 ## The laws
 
 Every moded lexer keeps both directions of the reversibility law:
@@ -107,11 +123,16 @@ the raw mode.
 `ModedByteLexer` holds one `ByteLexer` per mode. `lexer!` emits `lexer()` and
 `stepper()` for them.
 
-The baked scan tier is off for moded lexers, so there is no `Scanner` impl,
-no `lex` function, and no mask or SIMD path: mask classification reads bytes
-without knowing the mode. A moded lexer is therefore slower than a plain one.
-`ScanSource` and its rewind are not involved, so there is no stack checkpoint
-to keep in step.
+`lexer!` also emits `structural` and `structural_open`, the whole input as
+tokens in one pass, for every moded lexer. Each mode is planned by itself: one
+whose tokens the scan has a shape for (first bytes that tell the kinds apart)
+gets the baked scan a plain lexer gets, and one that has none (two strings
+that both open with a quote, a number and a date that both open with a digit)
+is read from its automaton's tables, a byte at a time. The second is several
+times slower a byte and is what TOML's four modes get; `PARSO_DUMP=1` at build
+time says which modes they are. A token's error in such a mode is placed at
+the token's start. There is no `Scanner` impl and no mask or SIMD path over a
+whole moded input: mask classification reads bytes without knowing the mode.
 
 `ModedByteLexer::scan_step` keeps the purity `docs/streaming.md` promises. It
 takes the mode as an argument and remembers nothing. The caller owns the

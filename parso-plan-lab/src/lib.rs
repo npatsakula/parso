@@ -83,6 +83,28 @@ pub fn cbor_of(json: &str) -> Vec<u8> {
     out
 }
 
+/// A JSON document that is an object as TOML, as the `toml` crate writes
+/// `serde_json`'s tree of it, tables under headers. The format has no null:
+/// an object's key that holds one is left out, as a field that is `None` is.
+pub fn toml_of(json: &str) -> String {
+    fn without_nulls(tree: &mut serde_json::Value) {
+        match tree {
+            serde_json::Value::Object(map) => {
+                map.retain(|_, value| !value.is_null());
+                map.values_mut().for_each(without_nulls);
+            }
+            serde_json::Value::Array(items) => {
+                items.retain(|value| !value.is_null());
+                items.iter_mut().for_each(without_nulls);
+            }
+            _ => {}
+        }
+    }
+    let mut tree: serde_json::Value = serde_json::from_str(json).expect("a JSON document");
+    without_nulls(&mut tree);
+    toml::to_string(&tree).expect("an object writes as a document")
+}
+
 pub const MANIFEST: &str = include_str!("../corpora.txt");
 
 pub fn median(mut v: Vec<f64>) -> f64 {

@@ -19,6 +19,9 @@ rmpv = "1"
 parso-cbor = { path = "../parso-cbor" }
 # The same for CBOR.
 ciborium = "0.2"
+parso-toml = { path = "../parso-toml" }
+# The same for TOML, the documents that are a table written as it writes them.
+toml = "1"
 # For the lab's own `grammar!`, the one `tree` measures a generated tree with.
 parso-core = { path = "../parso-core" }
 parso-macros = { path = "../parso-macros" }

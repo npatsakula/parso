@@ -21,7 +21,7 @@
 //! Error::at(offset: usize, what) -> Error
 //! Record::{Map, Array}
 //! Read::read(cur: &mut Reader<'i>) -> Result<Self, Error>
-//! Write::write(&self, out: &mut Vec<u8>) -> Result<(), Error>
+//! Write::write(&self, out: &mut Out) -> Result<(), Error>
 //! Reader::pos(&self) -> usize
 //! Reader::value<T: Read>(&mut self) -> Result<T, Error>
 //! Reader::skip_value(&mut self) -> Result<(), Error>
@@ -30,9 +30,11 @@
 //! Reader::key(&mut self) -> Result<&'i [u8], Error>
 //! Reader::begin_array_of(&mut self, len: usize) -> Result<(), Error>
 //! Reader::begin_variant(&mut self) -> Result<(&'i str, bool), Error>
-//! krate::grammar::put::{map, array}(out: &mut Vec<u8>, len: usize) -> Result<(), Error>
-//! krate::grammar::put::str(out: &mut Vec<u8>, text: &str) -> Result<(), Error>
+//! krate::grammar::put::{map, array}(out: &mut Out, len: usize) -> Result<(), Error>
+//! krate::grammar::put::str(out: &mut Out, text: &str) -> Result<(), Error>
 //! ```
+//!
+//! `Out` is [`Format::out`], a `Vec<u8>` or the format's own.
 //!
 //! `Items` is the format's own, a count or whatever else says when a
 //! container is read: `more` takes one item's place and says whether
@@ -56,6 +58,10 @@ pub struct Format {
     /// The names of its two traits.
     pub read: &'static str,
     pub write: &'static str,
+    /// What `Write::write` writes into: `::std::vec::Vec<u8>` for a
+    /// format that is bytes as they come, a type of the format's own
+    /// for one that has to see a value whole before it writes it.
+    pub out: TokenStream2,
 }
 
 impl Format {
@@ -405,7 +411,7 @@ fn write_enum(format: &Format, name: &Ident, vars: &[Var], array: bool) -> Token
 
 /// The `Write` derive of `format` for `input`.
 pub fn expand_write(input: TokenStream2, format: &Format) -> TokenStream2 {
-    let (krate, write) = (&format.krate, format.write());
+    let (krate, write, out) = (&format.krate, format.write(), &format.out);
     let parsed = match parse(input, format.write) {
         Ok(parsed) => parsed,
         Err(e) => return e.to_compile_error(),
@@ -421,7 +427,7 @@ pub fn expand_write(input: TokenStream2, format: &Format) -> TokenStream2 {
             impl #impl_generics #krate::#write for #name #ty_generics #where_clause {
                 fn write(
                     &self,
-                    out: &mut ::std::vec::Vec<u8>,
+                    out: &mut #out,
                 ) -> ::core::result::Result<(), #krate::Error> {
                     #body
                     ::core::result::Result::Ok(())
@@ -448,12 +454,12 @@ pub fn read_stand_in(input: &DeriveInput, format: &Format) -> TokenStream2 {
 
 /// [`read_stand_in`] for the `Write` derive.
 pub fn write_stand_in(input: &DeriveInput, format: &Format) -> TokenStream2 {
-    let (krate, write) = (&format.krate, format.write());
+    let (krate, write, out) = (&format.krate, format.write(), &format.out);
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
         impl #impl_generics #krate::#write for #name #ty_generics #where_clause {
-            fn write(&self, _: &mut ::std::vec::Vec<u8>) -> ::core::result::Result<(), #krate::Error> {
+            fn write(&self, _: &mut #out) -> ::core::result::Result<(), #krate::Error> {
                 ::core::unimplemented!()
             }
         }
@@ -470,7 +476,7 @@ mod tests {
 
     #[test]
     fn a_refused_derive_still_implements_its_trait() {
-        let format = Format { krate: quote! { ::parso_msgpack }, read: "ReadMsgpack", write: "WriteMsgpack" };
+        let format = Format { krate: quote! { ::parso_msgpack }, read: "ReadMsgpack", write: "WriteMsgpack", out: quote! { ::std::vec::Vec<u8> } };
         let ty: DeriveInput = syn::parse2(quote! { struct P<'a, T: Clone> where T: Copy { x: &'a T } }).unwrap();
         let r = flat(read_stand_in(&ty, &format));
         assert!(r.contains("impl < '__parso_i , 'a , T : Clone > :: parso_msgpack :: ReadMsgpack < '__parso_i > for P < 'a , T > where T : Copy"), "{r}");

@@ -1,0 +1,192 @@
+//! [`Reader`]: a cursor over a document, by which a [`ReadToml`] reads
+//! itself.
+//!
+//! A document is put together before anything is read from it, its
+//! tables being written in pieces a file apart. The cursor then reads
+//! as one over tokens does: a value, and after it the next; a table's
+//! keys in turn, each before its value.
+
+use crate::document::{Node, Table, What};
+use crate::{Error, ReadToml};
+use std::borrow::Cow;
+
+/// Which of the two a struct is read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Record {
+    /// A table, its values by their keys.
+    Map,
+    /// An array, its values by their places.
+    Array,
+}
+
+/// How many of a container's items are still to be read.
+pub type Items = usize;
+
+/// A cursor over a document's values. `'t` is the document's lifetime: a
+/// `&'t str` read from it borrows the document, and so the input where
+/// the string stands whole in it.
+pub struct Reader<'t> {
+    /// The value to be read next, where it is not the next of the
+    /// innermost array: the root, and a table's value after its key.
+    next: Option<&'t Node<'t>>,
+    /// The containers that have something left, innermost last.
+    open: Vec<Open<'t>>,
+    /// Where the last value read stands.
+    at: usize,
+}
+
+enum Open<'t> {
+    Table(std::collections::btree_map::Iter<'t, Cow<'t, str>, Node<'t>>),
+    Array(std::slice::Iter<'t, Node<'t>>),
+}
+
+impl<'t> Reader<'t> {
+    pub(crate) fn new(root: &'t Node<'t>) -> Reader<'t> {
+        Reader { next: Some(root), open: Vec::new(), at: 0 }
+    }
+
+    /// Where the next value stands in the input, or the last where
+    /// there is no next.
+    pub fn pos(&self) -> usize {
+        match (self.next, self.open.last()) {
+            (Some(node), _) => node.at,
+            (None, Some(Open::Array(items))) => items.as_slice().first().map_or(self.at, |node| node.at),
+            (None, Some(Open::Table(pairs))) => pairs.clone().next().map_or(self.at, |(_, node)| node.at),
+            (None, None) => self.at,
+        }
+    }
+
+    /// The next value, taken.
+    pub(crate) fn take(&mut self) -> Result<&'t Node<'t>, Error> {
+        let node = match self.next.take() {
+            Some(node) => node,
+            None => match self.open.last_mut() {
+                Some(Open::Array(items)) => {
+                    let node = items.next().expect("an open array has an item left");
+                    if items.len() == 0 {
+                        self.open.pop();
+                    }
+                    node
+                }
+                _ => return Err(Error::at(self.at, "a value was read where the document has none")),
+            },
+        };
+        self.at = node.at;
+        Ok(node)
+    }
+
+    /// An error at `node` for a reader that wanted something else.
+    #[cold]
+    pub(crate) fn unexpected(node: &Node<'_>, expected: &str) -> Error {
+        Error::at(node.at, format!("expected {expected}, found {}", node.what.name()))
+    }
+
+    /// Reads one value of `T`.
+    #[inline]
+    pub fn value<T: ReadToml<'t>>(&mut self) -> Result<T, Error> {
+        T::read(self)
+    }
+
+    /// Passes over one value.
+    pub fn skip_value(&mut self) -> Result<(), Error> {
+        self.take().map(drop)
+    }
+
+    fn enter_table(&mut self, table: &'t Table<'t>) -> Items {
+        if !table.is_empty() {
+            self.open.push(Open::Table(table.iter()));
+        }
+        table.len()
+    }
+
+    fn enter_array(&mut self, items: &'t [Node<'t>]) -> Items {
+        if !items.is_empty() {
+            self.open.push(Open::Array(items.iter()));
+        }
+        items.len()
+    }
+
+    /// Enters a table: how many keys it has. Each is read by
+    /// [`Reader::key`] and then its value.
+    pub fn begin_table(&mut self) -> Result<Items, Error> {
+        let node = self.take()?;
+        match &node.what {
+            What::Table(table) => Ok(self.enter_table(table)),
+            _ => Err(Self::unexpected(node, "a table")),
+        }
+    }
+
+    /// Enters an array: how many items it has, each read as a value.
+    pub fn begin_array(&mut self) -> Result<Items, Error> {
+        let node = self.take()?;
+        match &node.what {
+            What::Array(items) => Ok(self.enter_array(items)),
+            _ => Err(Self::unexpected(node, "an array")),
+        }
+    }
+
+    /// Enters what a struct is read from, a table or an array.
+    pub fn begin_record(&mut self) -> Result<(Record, Items), Error> {
+        let node = self.take()?;
+        match &node.what {
+            What::Table(table) => Ok((Record::Map, self.enter_table(table))),
+            What::Array(items) => Ok((Record::Array, self.enter_array(items))),
+            _ => Err(Self::unexpected(node, "a table")),
+        }
+    }
+
+    /// Enters an array that is to have `len` items.
+    pub fn begin_array_of(&mut self, len: usize) -> Result<(), Error> {
+        let at = self.pos();
+        match self.begin_array()? {
+            found if found == len => Ok(()),
+            found => Err(Error::at(at, format!("expected an array of {len}, found one of {found}"))),
+        }
+    }
+
+    /// Takes one item's place in a container: whether there was one.
+    #[inline]
+    pub fn more(&mut self, items: &mut Items) -> Result<bool, Error> {
+        match *items {
+            0 => Ok(false),
+            _ => {
+                *items -= 1;
+                Ok(true)
+            }
+        }
+    }
+
+    /// The next key of the table entered, as text.
+    pub fn key_str(&mut self) -> Result<&'t str, Error> {
+        let Some(Open::Table(pairs)) = self.open.last_mut() else {
+            return Err(Error::at(self.at, "a key was read where no table is open"));
+        };
+        let (key, node) = pairs.next().expect("an open table has a key left");
+        if pairs.len() == 0 {
+            self.open.pop();
+        }
+        self.next = Some(node);
+        Ok(key)
+    }
+
+    /// The next key of the table entered, as the derive compares it.
+    #[inline]
+    pub fn key(&mut self) -> Result<&'t [u8], Error> {
+        self.key_str().map(str::as_bytes)
+    }
+
+    /// An enum's variant: its name, and whether it holds a value, which
+    /// is then read next. A variant of no fields is its name, a string;
+    /// any other a table of one key, its name.
+    pub fn begin_variant(&mut self) -> Result<(&'t str, bool), Error> {
+        let node = self.take()?;
+        match &node.what {
+            What::String(name) => Ok((name, false)),
+            What::Table(table) if table.len() == 1 => {
+                self.enter_table(table);
+                Ok((self.key_str()?, true))
+            }
+            _ => Err(Self::unexpected(node, "a variant's name, or a table of one key, its name")),
+        }
+    }
+}
