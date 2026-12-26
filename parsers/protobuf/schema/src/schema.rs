@@ -729,6 +729,16 @@ impl Lower<'_> {
                 }
             }
         }
+        // A value is a variant where it is the first of its number.
+        let pairs: Vec<(String, i32)> = values.iter().map(|(v, n, _)| (v.clone(), *n)).collect();
+        let variants = crate::emit::variant_names(&name, &pairs);
+        let first = |i: usize| !values[..i].iter().any(|(_, n, _)| *n == values[i].1);
+        for (i, (value, _, at)) in values.iter().enumerate().filter(|&(i, _)| first(i)) {
+            if let Some(j) = (0..i).find(|&j| first(j) && variants[j] == variants[i]) {
+                let said = format!("`{value}` and `{}` are both the variant `{}`", values[j].0, variants[i]);
+                return Err(Said::custom(said).with_span(at.clone()));
+            }
+        }
         self.defs.push(Def {
             full: format!("{scope}.{name}"),
             name,

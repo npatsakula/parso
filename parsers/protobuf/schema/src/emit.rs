@@ -79,6 +79,15 @@ pub fn camel(name: &str) -> String {
     out
 }
 
+/// The variant each value of the enum `name` is: `PHONE_TYPE_MOBILE` in
+/// `PhoneType` is `Mobile`, as prost has it, where every value has the
+/// prefix and none is left empty.
+pub fn variant_names(name: &str, values: &[(String, i32)]) -> Vec<String> {
+    let prefix = format!("{}_", snake(name).to_uppercase());
+    let strip = values.iter().all(|(v, _)| v.len() > prefix.len() && v.starts_with(&prefix) && !v[prefix.len()..].starts_with(|c: char| c.is_ascii_digit()));
+    values.iter().map(|(v, _)| camel(if strip { &v[prefix.len()..] } else { v })).collect()
+}
+
 /// A module of the expansion: its items and the modules in it.
 #[derive(Default)]
 struct Module {
@@ -409,14 +418,9 @@ impl Cx<'_> {
         let Kind::Enum(e) = &def.kind else { unreachable!() };
         let krate = &self.options.krate;
         let name = self.name(def);
-        // `PHONE_TYPE_MOBILE` in `PhoneType` is `Mobile`, as prost has it,
-        // where every value has the prefix and none is left empty.
-        let prefix = format!("{}_", snake(&def.name).to_uppercase());
-        let strip = e.values.iter().all(|(v, _)| v.len() > prefix.len() && v.starts_with(&prefix) && !v[prefix.len()..].starts_with(|c: char| c.is_ascii_digit()));
-        let variant_name = |value: &str| camel(if strip { &value[prefix.len()..] } else { value });
         let (mut variants, mut aliases, mut taken): (Vec<TokenStream>, Vec<TokenStream>, Vec<(i32, Ident)>) = (Vec::new(), Vec::new(), Vec::new());
-        for (value, number) in &e.values {
-            let variant = ident(&variant_name(value));
+        for ((value, number), variant) in e.values.iter().zip(variant_names(&def.name, &e.values)) {
+            let variant = ident(&variant);
             match taken.iter().find(|(n, _)| n == number) {
                 Some((_, first)) => {
                     let alias = ident(value);
@@ -433,8 +437,8 @@ impl Cx<'_> {
         }
         let open = (!e.closed).then(|| {
             let names: Vec<String> = taken.iter().map(|(_, v)| v.to_string()).collect();
-            let other = ["Unrecognized", "UnrecognizedValue", "UnrecognizedNumber"].into_iter().find(|n| !names.iter().any(|v| v == n)).unwrap();
-            let other = ident(other);
+            let other = std::iter::successors(Some("Unrecognized".to_string()), |n| Some(n.clone() + "_")).find(|n| !names.contains(n));
+            let other = ident(&other.expect("an infinite iterator"));
             quote! {
                 /// A number this enum has no name for, kept as it was read.
                 #other(i32),

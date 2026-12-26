@@ -101,3 +101,20 @@ fn what_a_message_is_made_into() {
     assert!(out.contains("pub kind : :: core :: option :: Option < pet :: Kind < 'a > >"), "{out}");
     assert!(out.contains("Parent (:: std :: boxed :: Box < super :: super :: demo :: Pet < 'a > >)"), "{out}");
 }
+
+/// An open enum's variant for numbers it has no name for takes a name
+/// none of its values has, however many of the likely ones they take.
+#[test]
+fn the_unrecognized_variant_is_named_apart() {
+    let schema = load("u.proto", "syntax = \"proto3\";\nenum E { Unrecognized = 0; UnrecognizedValue = 1; UnrecognizedNumber = 2; }\n").unwrap();
+    let options = crate::emit::Options { owned: false, krate: quote::quote! { ::parso_protobuf }, well_known_here: false };
+    let out = crate::emit::emit(&schema, &options).to_string();
+    assert!(out.contains("Unrecognized_ (i32)"), "{out}");
+}
+
+/// Two values whose variants would be one name are refused, both named.
+#[test]
+fn values_of_one_variant_name_are_refused() {
+    let said = load("c.proto", "syntax = \"proto3\";\nenum E { FOO_BAR = 0; FooBar = 1; }\n").unwrap_err();
+    assert!(said.starts_with("c.proto:2:23: `FooBar` and `FOO_BAR` are both the variant `FooBar`"), "{said}");
+}
