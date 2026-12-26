@@ -674,8 +674,27 @@ pub fn render_bytes(diag: &(impl Diagnostic + ?Sized), src: &[u8], name: &str, c
 
 /// The byte of `line` that column `column` starts at.
 fn byte_of_column(lines: &Lines<'_>, line: usize, column: usize) -> usize {
+    // The first character at `column` or past it, in one walk: the
+    // columns `Lines::column` counts.
     let bytes = lines.bytes(line);
-    (0..=bytes.len()).find(|&b| lines.column(line, lines.starts[line] + b, false) >= column).unwrap_or(bytes.len())
+    let (mut at, mut col) = (0, 0);
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if col >= column {
+                return at;
+            }
+            col += if c == '\t' { TAB } else { 1 };
+            at += c.len_utf8();
+        }
+        for _ in chunk.invalid() {
+            if col >= column {
+                return at;
+            }
+            col += 1;
+            at += 1;
+        }
+    }
+    bytes.len()
 }
 
 fn place(lines: &Lines<'_>, label: Label, primary: bool) -> Placed {
@@ -964,6 +983,19 @@ Error: expected ')', found `;`
 ───╯
 "
         );
+    }
+
+    /// A place found on a line of a mebibyte in one walk of it, where it
+    /// was found by counting the columns up to each byte again.
+    #[test]
+    fn an_error_far_along_a_line_is_drawn_in_one_walk() {
+        let src = format!("{}é\t𝄞x\n", "a".repeat(1 << 20));
+        let at = src.find('x').unwrap();
+        let e = Error::unknown(at, "key", "x").with_span(at..at + 1);
+        let t = std::time::Instant::now();
+        let drawn = render(&e, &src, "u.toml", &Config::ascii());
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+        assert!(drawn.contains(&format!("[u.toml:1:{}]", (1 << 20) + 4)), "{}", &drawn[..200]);
     }
 
     #[test]
