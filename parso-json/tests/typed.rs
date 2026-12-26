@@ -49,13 +49,20 @@ fn traps_are_rejected_with_reasons() {
     // missing required
     let e = read::<Entry>(r#"{"id": 1}"#).unwrap_err();
     assert!(e.to_string().contains("missing field `name`"), "{e}");
-    // absent ≠ null: a present null at an Option field errors
-    let e = read::<Entry>(r#"{"id": 1, "name": "a", "score": null}"#)
-        .unwrap_err();
-    assert!(
-        e.to_string().contains("null where a value was expected"),
-        "{e}"
-    );
+    // a present null at an Option field reads as None
+    let e = read::<Entry>(r#"{"id": 1, "name": "a", "score": null}"#).unwrap();
+    assert_eq!(e.score, None);
+    // and a repeat is a duplicate whichever side the null is on
+    for doc in [
+        r#"{"id": 1, "name": "a", "score": null, "score": 1.0}"#,
+        r#"{"id": 1, "name": "a", "score": 1.0, "score": null}"#,
+        r#"{"id": 1, "name": "a", "score": null, "score": null}"#,
+    ] {
+        let e = read::<Entry>(doc).unwrap_err();
+        assert!(e.to_string().contains("duplicate field `score`"), "{e}");
+    }
+    // a required field still refuses null
+    assert!(read::<Entry>(r#"{"id": null, "name": "a"}"#).is_err());
     // type mismatch carries the path
     let e = read::<Entry>(r#"{"id": "x", "name": "a"}"#).unwrap_err();
     let msg = e.to_string();
@@ -1127,7 +1134,7 @@ fn internally_tagged_enums() {
     let back = parso_json::write(&d).unwrap();
     assert_eq!(parso_json::read::<Drawing>(&back).unwrap(), d);
 
-    // Option<Figure> composition: absent-tolerant, null-rejecting
+    // Option<Figure> composition: absent and null are both None
     #[derive(
         parso_json::ReadJson,
         parso_json::WriteJson,
@@ -1147,12 +1154,9 @@ fn internally_tagged_enums() {
         parso_json::read::<Maybe>(r#"{}"#).unwrap(),
         Maybe { f: None }
     );
-    let err = parso_json::read::<Maybe>(r#"{"f":null}"#)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("null where a value was expected"),
-        "{err}"
+    assert_eq!(
+        parso_json::read::<Maybe>(r#"{"f":null}"#).unwrap(),
+        Maybe { f: None }
     );
 
     // variant casing + explicit rename ride the same names as the
@@ -1400,4 +1404,56 @@ fn maps_write_and_read_back() {
     let h: HashMap<String, u32> = [("k".to_string(), 7)].into_iter().collect();
     assert_eq!(parso_json::write(&h).unwrap(), r#"{"k":7}"#);
     assert_eq!(parso_json::write(&BTreeMap::<String, u32>::new()).unwrap(), "{}");
+}
+
+#[derive(Debug, PartialEq, ReadJson, Deserialize)]
+struct Nullable {
+    a: Option<u32>,
+    b: Option<String>,
+    c: Option<Vec<Option<u32>>>,
+    d: Option<Option<u32>>,
+    e: Option<Entry>,
+}
+
+#[test]
+fn null_reads_the_way_serde_reads_it() {
+    for doc in [
+        r#"{}"#,
+        r#"{"a":null,"b":null,"c":null,"d":null,"e":null}"#,
+        r#"{"a":1,"b":"x","c":[1,null,3],"d":4,"e":{"id":1,"name":"n","tags":null,"score":null}}"#,
+        r#"{"c":[],"a":null,"unknown":null}"#,
+        r#"{"e":{"id":1,"name":"n"},"b":null}"#,
+    ] {
+        let ours: Nullable = read(doc).unwrap();
+        assert_eq!(ours, serde_json::from_str::<Nullable>(doc).unwrap(), "{doc}");
+    }
+    for doc in [r#"{"a":"x"}"#, r#"{"a":nul}"#, r#"{"a":}"#, r#"{"c":[null"#, r#"{"a":null"#] {
+        assert!(read::<Nullable>(doc).is_err(), "{doc}");
+        assert!(serde_json::from_str::<Nullable>(doc).is_err(), "{doc}");
+    }
+}
+
+/// Field names that match locals in the generated walk.
+#[test]
+fn a_field_can_share_a_name_with_the_walks_locals() {
+    #[derive(Debug, PartialEq, ReadJson, Deserialize)]
+    struct Names {
+        t: u32,
+        c: Option<u32>,
+        s: u32,
+        ks: u32,
+        ke: u32,
+        raw: String,
+        key: u32,
+        cur: u32,
+        r#type: u32,
+    }
+    let doc = r#"{"t":1,"c":null,"s":3,"ks":4,"ke":5,"raw":"r","key":7,"cur":8,"type":9}"#;
+    assert_eq!(read::<Names>(doc).unwrap(), serde_json::from_str::<Names>(doc).unwrap());
+
+    #[derive(Debug, PartialEq, parso_json::WriteJson)]
+    struct Raw {
+        r#type: u32,
+    }
+    assert_eq!(parso_json::write(&Raw { r#type: 1 }).unwrap(), r#"{"type":1}"#);
 }

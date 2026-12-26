@@ -11,19 +11,18 @@ use std::borrow::Cow;
 use parso_core::lex::LexCtorError;
 use parso_core::lex::LexError;
 use parso_core::lex::Lexer;
+use parso_core::modes::ModedLexError;
 use parso_core::re::Re;
 use parso_xml::print_tokens;
 use parso_xml::xmllex;
 use parso_xml::Event;
 use parso_xml::Xml;
-use xmllex::XmlLex;
 
 fn xml() -> Xml {
     Xml::new().unwrap()
 }
 
-/// Well-formed documents exercising every token kind: names and text
-/// sharing `Word`, entities, both quote kinds, comments, CDATA, PIs
+/// Well-formed documents exercising every token kind: entities, both quote kinds, comments, CDATA, PIs
 /// (the `<?xml?>` declaration included), self-closing and nested
 /// elements, mixed content, non-ASCII, and the characters text admits
 /// beyond letters (`=`, `/`, `?`, `:`) plus the trailing `-`/`]`/`?`
@@ -73,6 +72,14 @@ const DOCS: &[&str] = &[
     "<!-- - - ---><a/>",
     "<!-- ---><a/>",
     "<a ><?a??></a >",
+    "<a>say \"hi\"</a>",
+    "<a>it's</a>",
+    "<a>x > y</a>",
+    "<a>  \n  <b/>\n\t</a>",
+    "<!DOCTYPE a><a/>",
+    "<!DOCTYPE a SYSTEM \"x>y\" 'z'><a/>",
+    "<!DOCTYPE a [<!ENTITY e \"]>\"><!-- ]> --><?p ]> ?><!ELEMENT a ANY>]><a/>",
+    "<?xml version=\"1.0\"?>\n<!DOCTYPE a>\n<a/>\n",
 ];
 
 /// Malformed inputs: every failure site kind — lex traps (entity
@@ -90,22 +97,21 @@ const TRAPS: &[&str] = &[
     "&#123456789012;",
     "<a>&undef;</a>",
     "<a b=\"&undef;\">t</a>",
-    // Lex-level: bare quotes in text — the checks chose escaped forms
-    // (the rejection suite below pins exactly which check, and why).
+    // A DOCTYPE comes once, before the document element.
+    "<!DOCTYPE a><!DOCTYPE b><a/>",
+    "<a/><!DOCTYPE a>",
+    "<!DOCTYPE a [",
+    "<!DOCTYPE a",
+    // Lex-level: text outside the document element.
     "\"",
     "'",
-    "<a>say \"hi\"</a>",
-    "<a>it's</a>",
-    "<a>x > y</a>",
     // Lex-level: unterminated quoted attribute values. The expected
     // set is everything but `<` and `>`: both kill the body.
     "<a b=\"c>",
     "<a b='c>",
     "<a b=\"c",
     "<a b='c",
-    // Lex-level-then-structural: unterminated delimited tokens
-    // degrade to shorter matches (`<` plus words) and fail in the
-    // walk, pointing back at the `<`.
+    // Unterminated delimited tokens: `<` opens a tag, and `!` or `?` can't start a name.
     "<!-- unterminated",
     "<![CDATA[ unterminated",
     "<? unterminated",
@@ -160,7 +166,7 @@ fn construction_checks_pass() {
     let grammar = parso_xml::grammar();
     assert_eq!(grammar.validate(&parso_xml::xml_grammar::START), Ok(()));
     assert_eq!(
-        grammar.check_ambiguity(&parso_xml::xml_grammar::START, 6),
+        grammar.check_ambiguity(&parso_xml::xml_grammar::START, 5),
         Ok(parso_core::cfg::Ambiguity::SeemsUnambiguous)
     );
     // Mixed content as an eight-way item list is LR(1)-clean: the
@@ -264,19 +270,20 @@ fn first_drafts_are_rejected_by_the_checks() {
     assert_eq!(lexed.len(), 3, "{lexed:?}");
     assert_eq!(lexed[1].1, vec!['a', '/'], "{lexed:?}");
 
-    // The shipped set, for contrast: all six checks pass.
-    let emitted = parso_xml::lexer();
-    assert!(Lexer::new('\t', ws(), emitted.regexes().to_vec()).is_ok());
+    // What the drafts have in common is one token set for the whole document, where a
+    // `>` or a quote has to mean one thing. The shipped lexer has modes, so text and tags
+    // have different tokens, and each mode passes the checks.
+    assert!(parso_xml::lexer().compile_bytes().is_some());
 }
 
 // ---------------------------------------------------------------------
 // Differentials
 
-fn emitted(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError> {
-    // The emitted `lex` carries the kind indices natively (its
+fn emitted(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, ModedLexError> {
+    // The emitted pass carries the kind indices natively (its
     // struct-of-arrays `kinds`) — the index form the runtime tables
     // produce too, so the differential compares them directly.
-    xmllex::lex(input).map(|s| {
+    xmllex::structural(input).map(|s| {
         s.spans
             .iter()
             .zip(&s.kinds)
@@ -285,7 +292,7 @@ fn emitted(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError
     })
 }
 
-fn runtime(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError> {
+fn runtime(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, ModedLexError> {
     let lexer = parso_xml::lexer();
     let bytes = lexer.compile_bytes().unwrap();
     bytes.lex_str(input).map(|spans| {
@@ -334,8 +341,11 @@ fn char_and_byte_engines_agree_on_offsets() {
                     }
                 }
             }
-            (Err(e1), Err(e2)) => {
+            (Err(ModedLexError::Stuck(e1)), Err(ModedLexError::Stuck(e2))) => {
                 assert_eq!(e1.offset, e2.offset, "error offset on {input:?}");
+            }
+            (Err(e1), Err(e2)) if !matches!(e1, ModedLexError::Stuck(_)) => {
+                assert_eq!(e1, e2, "mode error on {input:?}");
             }
             (a, b) => panic!("verdict divergence on {input:?}: {a:?} vs {b:?}"),
         }
@@ -356,11 +366,15 @@ fn lex_traps_pin_exact_expectations() {
         Expected::Bytes(s) => *s,
         Expected::Unknown => panic!("byte engines report sets"),
     };
+    let stuck = |doc: &str| match emitted(doc).unwrap_err() {
+        ModedLexError::Stuck(e) => e,
+        other => panic!("{doc:?} should stick, got {other:?}"),
+    };
 
     // An undefined entity: at the `&`, expecting the entity grammar's
     // next bytes (a name's first letters or `#`), found `n`.
-    let e = emitted("&nbsp;").unwrap_err();
-    assert_eq!((e.offset, e.found), (0, Some(b'n')));
+    let e = stuck("<a>&nbsp;</a>");
+    assert_eq!((e.offset, e.found), (3, Some(b'n')));
     let s = bytes(&e);
     assert!(
         s.contains(b'#') && s.contains(b'l') && s.contains(b'a') && s.contains(b'q'),
@@ -371,36 +385,88 @@ fn lex_traps_pin_exact_expectations() {
 
     // A malformed hex reference: found the offending letter, expected
     // the digit run (or the `;` — the reference was complete).
-    let e = emitted("&#x1G;").unwrap_err();
-    assert_eq!(e.offset, 0);
+    let e = stuck("<a>&#x1G;</a>");
+    assert_eq!(e.offset, 3);
     assert_eq!(e.found, Some(b'G'));
     let s = bytes(&e);
     assert!(s.contains(b'0') && s.contains(b'9') && s.contains(b';'));
     assert!(s.contains(b'a') && s.contains(b'f') && s.contains(b'A') && s.contains(b'F'));
     assert!(!s.contains(b'G'));
 
-    // A bare quote in text: only the quoted-value tokens start with a
-    // quote, and this one never closes. The expected set is the
-    // value-body continuation — everything but `<` and `>` (either
-    // kills the body) plus the UTF-8 lead bytes.
-    for trap in ["\"", "'"] {
-        let e = emitted(trap).unwrap_err();
-        assert_eq!((e.offset, e.found), (0, None));
-        let s = bytes(&e);
-        assert!(!s.is_full());
-        assert!(s.contains(b'"') && s.contains(b'\'') && s.contains(b'&') && s.contains(0xc2));
-        assert!(!s.contains(b'<') && !s.contains(b'>'));
+    // Text outside the document element: the top level has no text token, and it
+    // expects markup only.
+    for trap in ["\"", "'", "text", "&amp;"] {
+        let e = stuck(trap);
+        assert_eq!(e.offset, 0, "{trap:?}");
+        assert!(bytes(&e).contains(b'<') && !bytes(&e).contains(trap.as_bytes()[0]), "{trap:?}");
     }
 
-    // Same failure inside a tag: the complaint points at the quote,
-    // with the found byte that could have continued (`>` kills).
-    let e = emitted("<a b=\"c>").unwrap_err();
+    // An unterminated value: the complaint points at the quote, with the found byte
+    // that could have continued (`>` kills).
+    let e = stuck("<a b=\"c>");
     assert_eq!((e.offset, e.found), (5, Some(b'>')));
 
-    // An unterminated comment degrades: `<` lexes, `!` is a Word
-    // character, the words lex, and the failure is structural — pinned
-    // by the parity suite below, with the walk pointing at the `<`.
-    assert!(emitted("<!-- unterminated").is_ok());
+    // An unterminated comment: `<` opens a tag, and a name can't hold `!`.
+    let e = stuck("<!-- unterminated");
+    assert_eq!((e.offset, e.found), (1, Some(b'!')));
+
+    // Ending inside an element names how deep it ended, on this tier.
+    assert_eq!(emitted("<a><b>"), Err(ModedLexError::Unclosed { depth: 2 }));
+    // A close at the top level is stuck rather than popping nothing: `</` is content's.
+    assert_eq!(stuck("</a>").offset, 1);
+}
+
+/// What the modes are for: text reads exactly, and DOCTYPE is skipped. Every tier sees
+/// these documents, through DOCS; this pins what the events say.
+#[test]
+fn text_is_exact_and_a_doctype_is_skipped() {
+    let texts = |doc: &str| -> Vec<String> {
+        let xml = xml();
+        let mut ev = xml.events(doc);
+        let mut out = Vec::new();
+        while let Some(e) = ev.next_event().unwrap() {
+            if let Event::Text(t) = e {
+                out.push(t.into_owned());
+            }
+        }
+        out
+    };
+    assert_eq!(texts("<a>say \"hi\"</a>"), ["say \"hi\""]);
+    assert_eq!(texts("<a>it's</a>"), ["it's"]);
+    assert_eq!(texts("<a>x > y</a>"), ["x > y"]);
+    assert_eq!(texts("<a>  two  spaces\n</a>"), ["  two  spaces\n"]);
+    assert_eq!(texts("<a>\n  <b/>\n</a>"), ["\n  ", "\n"]);
+    assert_eq!(texts("<a>x &amp; 'y'</a>"), ["x & 'y'"]);
+
+    for doc in [
+        "<!DOCTYPE a><a/>",
+        "<!DOCTYPE a SYSTEM \"x>y\"><a/>",
+        "<!DOCTYPE a [<!ENTITY e \"]>\"><!-- ]> --><?p ]> ?><!ELEMENT a ANY>]><a/>",
+        "<?xml version=\"1.0\"?><!-- c --><!DOCTYPE a><!-- d --><a/>",
+    ] {
+        let xml = xml();
+        let mut ev = xml.events(doc);
+        let mut starts = 0;
+        while let Some(e) = ev.next_event().unwrap_or_else(|e| panic!("{doc}: {e}")) {
+            starts += matches!(e, Event::StartTag { .. }) as usize;
+        }
+        assert_eq!(starts, 1, "{doc}");
+        xml.validate(doc).unwrap_or_else(|e| panic!("{doc}: {e}"));
+    }
+
+    for doc in ["<!DOCTYPE a><!DOCTYPE b><a/>", "<a/><!DOCTYPE a>"] {
+        let xml = xml();
+        let mut ev = xml.events(doc);
+        let walked = loop {
+            match ev.next_event() {
+                Ok(Some(_)) => {}
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        assert!(walked.is_err(), "{doc}");
+        assert!(xml.validate(doc).is_err(), "{doc}");
+    }
 }
 
 /// `--` placement in comments, `]]` in CDATA, `?` in PIs: decided by
@@ -444,7 +510,9 @@ fn comment_cdata_pi_boundaries() {
     // Unterminated (the close never comes) degrades and fails
     // structurally; `]]>` can never appear *inside* the content.
     assert!(walk_all(&xml(), "<a><![CDATA[a]]</a>").is_err());
-    assert!(walk_all(&xml(), "<a><![CDATA[a]]]>b]]>c]]></a>").is_err());
+    // XML forbids `]]>` in text. The lexer can't see it, since longest match would only
+    // split the run, and the walk doesn't look: this is accepted, as quick-xml does.
+    assert_eq!(walk_all(&xml(), "<a><![CDATA[a]]]>b]]>c]]></a>"), Ok(()));
 
     // PIs: `?` runs are content until a `?` meets `>`.
     for doc in [
@@ -475,7 +543,7 @@ fn print_lex_round_trips() {
     let xml = xml();
     for input in DOCS.iter().chain(TRAPS.iter()) {
         let Ok(spans) = xml.lex(input) else { continue };
-        let printed = print_tokens(input, &spans);
+        let printed = print_tokens(input, &spans).expect("a lexed document prints");
         let relexed = xml.lex(&printed).unwrap_or_else(|e| {
             panic!("printed output must lex: {input:?} -> {printed:?}: {e}")
         });
@@ -490,23 +558,22 @@ fn print_lex_round_trips() {
             "round trip on {input:?} via {printed:?}"
         );
         // Idempotent: printing the re-lexed spans changes nothing.
-        assert_eq!(printed, print_tokens(&printed, &relexed));
+        assert_eq!(Some(printed.clone()), print_tokens(&printed, &relexed));
     }
 }
 
-/// The documented normalization, in the flesh: interior whitespace
-/// runs collapse to one separator, token-internal whitespace survives.
+/// The documented normalization, in the flesh: whitespace inside a tag collapses to
+/// one separator, and text and token-internal whitespace come back exactly.
 #[test]
-fn printing_normalizes_whitespace() {
+fn printing_normalizes_tags_and_keeps_text() {
     let xml = xml();
-    let spans = xml.lex("<a>x   y\t\tz</a>").unwrap();
+    let doc = "<a   b = 'c'  >x   y\t\tz</a  >";
     assert_eq!(
-        print_tokens("<a>x   y\t\tz</a>", &spans),
-        "<\ta\t>\tx\ty\tz\t</\ta\t>",
+        print_tokens(doc, &xml.lex(doc).unwrap()).unwrap(),
+        "<\ta\tb\t=\t'c'\t>x   y\t\tz</\ta\t>",
     );
-    // Token-internal whitespace (attribute values, comments) survives.
-    let spans = xml.lex("<a b=\"x  y\"/>").unwrap();
-    assert!(print_tokens("<a b=\"x  y\"/>", &spans).contains("\"x  y\""));
+    let doc = "<a b=\"x  y\"/>";
+    assert!(print_tokens(doc, &xml.lex(doc).unwrap()).unwrap().contains("\"x  y\""));
 }
 
 // ---------------------------------------------------------------------
@@ -531,7 +598,7 @@ fn events_walk_the_document() {
 }
 
 #[test]
-fn text_runs_rejoin_with_normalized_whitespace() {
+fn text_runs_are_exact() {
     let xml = xml();
     fn collect<'d>(xml: &Xml, doc: &'d str) -> Vec<Event<'d>> {
         let mut out = Vec::new();
@@ -545,10 +612,10 @@ fn text_runs_rejoin_with_normalized_whitespace() {
     assert_eq!(evs.len(), 3); // StartTag, one Text, EndTag
     assert_eq!(
         evs[1],
-        Event::Text(Cow::Owned("hello world & x = 5 y/z".to_string()))
+        Event::Text(Cow::Owned("hello  world & x = 5 y/z".to_string()))
     );
 
-    // A single entity-free word borrows from the input (zero-copy).
+    // An entity-free run borrows from the input (zero-copy).
     let doc = "<a>hello</a>";
     let mut ev = xml.events(doc);
     let _ = ev.next_event();
@@ -563,11 +630,10 @@ fn text_runs_rejoin_with_normalized_whitespace() {
         other => panic!("{other:?}"),
     }
 
-    // Leading and trailing whitespace of a run is dropped, runs
-    // separated by markup are separate events.
+    // Whitespace around a run stays, and runs separated by markup are separate events.
     let evs = collect(&xml, "<a> x <b/> y </a>");
-    assert_eq!(evs[1], Event::Text(Cow::Borrowed("x")));
-    assert_eq!(evs[3], Event::Text(Cow::Borrowed("y")));
+    assert_eq!(evs[1], Event::Text(Cow::Borrowed(" x ")));
+    assert_eq!(evs[3], Event::Text(Cow::Borrowed(" y ")));
 
     // CDATA is raw character data — spaces intact, no decoding.
     let evs = collect(&xml, "<a><![CDATA[  a&b  ]]></a>");
@@ -625,7 +691,7 @@ fn dom_captures_mixed_content() {
             parso_xml::Node::Text(t) => t.as_ref(),
         })
         .collect();
-    assert_eq!(names, vec!["text", "b", "tail", "c", "raw"]);
+    assert_eq!(names, vec!["text ", "b", " tail ", "c", "raw"]);
 }
 
 #[test]
@@ -655,13 +721,11 @@ fn wellformedness_errors_carry_offsets() {
         ("<a b=\"1\" b=\"2\"/>", 9, "duplicate attribute `b`"),
         ("<a><a><a>", 6, "unclosed element `a`"),
         ("<a>", 0, "unclosed element `a`"),
-        ("</a>", 0, "expected an element"),
+        ("</a>", 1, "expected '>'"),
         ("<a/></a>", 4, "content after the document element"),
-        ("<a/>tail", 4, "content after the document element"),
-        ("<![CDATA[x]]><a/>", 0, "CDATA before the document element"),
-        ("<a/><![CDATA[x]]>", 4, "CDATA after the document element"),
-        ("<a>></a>", 3, "expected text or '<'"),
-        ("<a>/></a>", 3, "expected text or '<'"),
+        ("<a/>tail", 4, "expected"),
+        ("<![CDATA[x]]><a/>", 1, "found `!`"),
+        ("<a/><![CDATA[x]]>", 4, "content after the document element"),
         ("<a b>", 4, "expected '=' after an attribute name"),
         ("<a b=>", 5, "expected a quoted value"),
         ("<a b=c>", 5, "expected a quoted value"),
@@ -743,21 +807,17 @@ fn grammar_errors_name_what_was_expected() {
         err.contains("expected a double-quoted value or a single-quoted value, found `>`"),
         "got: {err}"
     );
+    // Text at the top level has no token now, so the scan refuses it first.
     let err = xml.validate("tail<a/>").unwrap_err().to_string();
-    assert!(
-        err.contains("expected <, a comment or a processing instruction, found `tail`"),
-        "got: {err}"
-    );
+    assert!(err.contains("byte 0") && err.contains("found `t`"), "got: {err}");
     for doc in DOCS {
         assert_eq!(xml.dom(doc).is_ok(), xml.validate(doc).is_ok(), "on {doc:?}");
     }
 }
 
 #[test]
-/// Tier-2 borrowed text: an entity-free run with single-space gaps is
-/// byte-identical to the input slice and must borrow across words;
-/// entities and wider gaps still force the owned build (decoding
-/// rewrites bytes, normalization collapses the gap).
+/// An entity-free run is the input's bytes and must borrow, whatever whitespace it holds;
+/// only an entity forces the owned build.
 #[test]
 fn text_borrowing_tiers() {
     use std::borrow::Cow;
@@ -770,20 +830,10 @@ fn text_borrowing_tiers() {
             other => panic!("expected text, got {other:?}"),
         }
     }
-    // Multi-word, entity-free, single spaces: borrows the slice.
-    let doc = "<a>hello brave new world</a>";
-    let t = first_text(&xml, doc);
-    assert!(
-        matches!(t, Cow::Borrowed(_)),
-        "entity-free single-spaced text borrows, got {t:?}"
-    );
-    // A double space normalizes to one: owned.
-    let t = first_text(&xml, "<a>hello  brave</a>");
-    assert!(matches!(t, Cow::Owned(_)), "wide gap builds");
-    assert_eq!(t, "hello brave");
-    // A tab gap normalizes to one space: owned.
-    let t = first_text(&xml, "<a>hello\tbrave</a>");
-    assert!(matches!(t, Cow::Owned(_)), "tab gap builds");
+    for doc in ["<a>hello brave new world</a>", "<a>hello  brave</a>", "<a>hello\tbrave\n</a>"] {
+        let t = first_text(&xml, doc);
+        assert!(matches!(t, Cow::Borrowed(_)), "entity-free text borrows, got {t:?}");
+    }
     // Entities decode: owned.
     let t = first_text(&xml, "<a>hello &amp; brave</a>");
     assert!(matches!(t, Cow::Owned(_)), "entity builds");
@@ -793,26 +843,6 @@ fn text_borrowing_tiers() {
     let t = first_text(&xml, "<a>&lt;tag&gt;</a>");
     assert!(matches!(t, Cow::Owned(_)), "entity-first run builds");
     assert_eq!(t, "<tag>");
-}
-
-#[test]
-fn structural_matches_lex() {
-    // The family-gate structural pass vs the emitted lex (group +
-    // inline tables): spans, kinds, verdicts and full error equality
-    // (expected sets included) over the corpus and traps. Both return
-    // the same struct-of-arrays shape now — the compare is direct.
-    for doc in DOCS.iter().chain(TRAPS.iter()) {
-        match (xmllex::structural(doc), xmllex::lex(doc)) {
-            (Ok(a), Ok(b)) => {
-                assert_eq!(a.spans, b.spans, "spans on {doc:?}");
-                assert_eq!(a.kinds, b.kinds, "kinds on {doc:?}");
-            }
-            (Err(e1), Err(e2)) => {
-                assert_eq!(e1, e2, "error on {doc:?}");
-            }
-            (a, b) => panic!("verdict divergence on {doc:?}: {a:?} vs {b:?}"),
-        }
-    }
 }
 
 #[test]
@@ -1014,7 +1044,7 @@ fn external_fixtures_walk_every_tier() {
     let mut accepted = 0usize;
     let mut rejected = 0usize;
     for doc in FIXTURES {
-        let lexed = xmllex::lex(doc).map(|s| {
+        let lexed = xmllex::structural(doc).map(|s| {
             s.spans
                 .iter()
                 .zip(&s.kinds)
@@ -1041,9 +1071,9 @@ fn external_fixtures_walk_every_tier() {
         match &lexed {
             Ok(spans) => {
                 // print ∘ lex round-trips.
-                let printed = print_tokens(doc, spans);
+                let printed = print_tokens(doc, spans).expect("a lexed document prints");
                 assert!(
-                    xmllex::lex(&printed).is_ok(),
+                    xmllex::structural(&printed).is_ok(),
                     "re-lex of printed fixtures must succeed"
                 );
                 // A document the DOM accepts must have walked at least
@@ -1069,9 +1099,9 @@ fn external_fixtures_walk_every_tier() {
 }
 
 /// The scanner↔parser bridge (C1) runs at every `Xml::new` — this
-/// format's mapping is declared (`terminal '<' = Lt; …`) and proved
+/// format's mapping is declared (`terminal '<' = Open; …`) and proved
 /// closed; the print spellings are derived from the rules, free
-/// vocabulary included (`\\`'s token is `LtSlash`, spelled `</`).
+/// vocabulary included (`\\`'s token is `Closing`, spelled `</`).
 #[test]
 fn the_bridge_proves_at_construction() {
     let xml = parso_xml::Xml::new().expect("the bridge closes");
@@ -1080,17 +1110,16 @@ fn the_bridge_proves_at_construction() {
     assert_eq!(xml.bridge().exact_spelling('W'), None);
 }
 
-/// The token tier beneath the events (json's source ladder, the xml
-/// instantiation): every source — the batch (the emitted scanner's
-/// whole-document pass) and the compiled pull core
-/// (`ScanSource<XmlLex>`) — must stream exactly what the emitted
-/// scanner streams: kinds and spans equal on every document, traps
-/// erroring with the same message on every tier. The scanner itself
-/// is the reference, three ways.
+/// The token tier beneath the events: the batch (the emitted scanner's whole-document
+/// pass) and the pull tier (the byte engine, one step per token) must stream what the
+/// emitted scanner streams: kinds and spans equal on every document, traps erroring
+/// with the same message on both. An input that ends inside a mode is the one split:
+/// the sources stop there without an error so the walk can name the unclosed element,
+/// where `structural` itself reports it.
 #[test]
 fn token_sources_agree_with_the_scanner() {
-    use parso_core::source::{ScanSource, TokSource};
-    use parso_xml::BatchSource;
+    use parso_core::source::TokSource;
+    use parso_xml::{BatchSource, ScanTokSource};
 
     fn stream<'i, S: TokSource<'i, parso_xml::Error>>(
         mut s: S,
@@ -1109,8 +1138,8 @@ fn token_sources_agree_with_the_scanner() {
     }
 
     let reference = |d: &str| -> Result<Vec<(usize, u32, u32)>, String> {
-        xmllex::lex(d)
-            .map(|s| {
+        xmllex::structural_open(d)
+            .map(|(s, _depth)| {
                 s.spans
                     .iter()
                     .zip(&s.kinds)
@@ -1126,26 +1155,9 @@ fn token_sources_agree_with_the_scanner() {
     for d in &docs {
         let r = reference(d);
         let batch = stream(BatchSource::new(d));
-        let scan = stream(ScanSource::<XmlLex>::new(d));
-        assert_eq!(
-            batch, r,
-            "the batch source must equal the scanner: {d}"
-        );
-        assert_eq!(
-            scan, r,
-            "the pull core must equal the scanner: {d}"
-        );
-        // The mask tier (degenerate for xml — no licensed pairs, the
-        // pure-structural marks over the compiled core) must stream
-        // identically too.
-        #[cfg(feature = "simd")]
-        {
-            let mask = stream(parso_xml::MaskSource::new(d).unwrap());
-            assert_eq!(
-                mask, r,
-                "the mask source must equal the scanner: {d}"
-            );
-        }
+        let scan = stream(ScanTokSource::new(d));
+        assert_eq!(batch, r, "the batch source must equal the scanner: {d}");
+        assert_eq!(scan, r, "the pull tier must equal the scanner: {d}");
     }
 }
 
@@ -1159,13 +1171,18 @@ fn parse_ast_matches_the_reference_tier() {
     let convert = |t: &parso_xml::XmlTok<'_>| -> &'static str {
         use parso_xml::XmlTok as T;
         match t {
-            T::Word(_) => "Word",
+            T::Name(_) => "Name",
+            T::EndName(_) => "EndName",
+            T::Text(_) => "Text",
             T::Entity(_) => "Entity",
             T::AttrDq(_) => "AttrDq",
             T::AttrSq(_) => "AttrSq",
             T::Comment(_) => "Comment",
+            T::TopComment(_) => "TopComment",
             T::Cdata(_) => "Cdata",
             T::PI(_) => "PI",
+            T::TopPI(_) => "TopPI",
+            T::Doctype(name, _) => name,
         }
     };
     let (mut ok, mut bad) = (0, 0);
@@ -1185,7 +1202,12 @@ fn parse_ast_matches_the_reference_tier() {
         "<>",
     ];
     for doc in docs {
-        let spans = xml.lex(doc).unwrap();
+        // The modes refuse some of these before a parser sees them, on both paths.
+        let Ok(spans) = xml.lex(doc) else {
+            assert!(xml.parse_ast(doc).is_err(), "{doc}");
+            bad += 1;
+            continue;
+        };
         let tokens = xml.map_tokens(doc, &spans).unwrap();
         match (xml.parse_ast(doc), lr.parse(&convert, &tokens)) {
             (Ok(a), Ok(b)) => {

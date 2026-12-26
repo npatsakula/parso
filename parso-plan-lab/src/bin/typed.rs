@@ -108,8 +108,8 @@ struct Person {
 #[derive(ReadJson, Deserialize, Debug, PartialEq)]
 struct Friend { id: u64, name: String, phone: String }
 
-/// A child read and thrown away. `ReadXml` takes children in document order and
-/// has no skip, so parso captures it through `mixed`, which allocates.
+/// A child read and thrown away. `ReadXml` takes children in document order, so a child
+/// nobody wants still needs a field.
 #[derive(Debug, PartialEq)]
 struct XmlSkip;
 impl ReadXml for XmlSkip {
@@ -119,7 +119,7 @@ impl ReadXml for XmlSkip {
     }
     fn body<S: parso_xml::EventSource>(cur: &mut Typed<S>, _: (), closed: bool) -> Result<XmlSkip, parso_xml::Error> {
         if !closed {
-            cur.mixed()?;
+            cur.skip()?;
         }
         Ok(XmlSkip)
     }
@@ -146,6 +146,33 @@ struct RpmVersion {
     #[attr] #[serde(rename = "@rel")] rel: String,
 }
 
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+#[serde(rename = "otherdata")]
+struct RpmOther { package: Vec<RpmOtherPackage> }
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct RpmOtherPackage {
+    #[attr] #[serde(rename = "@pkgid")] pkgid: String,
+    #[attr] #[serde(rename = "@name")] name: String,
+    #[attr] #[serde(rename = "@arch")] arch: String,
+    version: RpmVersion,
+    changelog: Vec<RpmChange>,
+}
+/// Attributes and text on one element, which the derive doesn't do, so by hand.
+#[derive(Deserialize, Debug, PartialEq)]
+struct RpmChange {
+    #[serde(rename = "@author")] author: String,
+    #[serde(rename = "@date")] date: u64,
+    #[serde(rename = "$text")] text: String,
+}
+impl ReadXml for RpmChange {
+    type State = (String, u64);
+    fn head(h: &parso_xml::ElementHead<'_>) -> Result<(String, u64), parso_xml::Error> {
+        Ok((h.require("author")?, h.require("date")?))
+    }
+    fn body<S: parso_xml::EventSource>(cur: &mut Typed<S>, (author, date): (String, u64), _: bool) -> Result<RpmChange, parso_xml::Error> {
+        Ok(RpmChange { author, date, text: cur.text()?.into_owned() })
+    }
+}
 
 /// Times `f`, and counts it when `k` is there.
 struct Bench<'a> { k: &'a Option<parso_plan_lab::counters::Kpc>, passes: usize }
@@ -196,9 +223,8 @@ where
     T: ReadXml + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
 {
     let xml = parso_xml::Xml::new().unwrap();
-    let tokens = parso_xml::xmllex::lex(text).unwrap().spans.len();
+    let tokens = parso_xml::xmllex::structural(text).unwrap().spans.len();
     let n = text.len();
-    b.row(name, "scan-lex", n, tokens, || { black_box(parso_xml::xmllex::lex(black_box(text)).unwrap()); });
     b.row(name, "scan-struct", n, tokens, || { black_box(parso_xml::xmllex::structural(black_box(text)).unwrap()); });
     b.row(name, "events", n, tokens, || {
         let mut ev = xml.events(black_box(text));
@@ -239,15 +265,28 @@ fn event_rows(b: &Bench, name: &str, text: &str) {
             }
         }
     }
-    let tokens = parso_xml::xmllex::lex(text).unwrap().spans.len();
+    let tokens = parso_xml::xmllex::structural(text).unwrap().spans.len();
     let n = text.len();
-    b.row(name, "scan-lex", n, tokens, || { black_box(parso_xml::xmllex::lex(black_box(text)).unwrap()); });
     b.row(name, "scan-struct", n, tokens, || { black_box(parso_xml::xmllex::structural(black_box(text)).unwrap()); });
     b.row(name, "events", n, tokens, || {
         let mut ev = xml.events(black_box(text));
         let mut c = 0usize;
         while let Some(e) = ev.next_event().unwrap() { black_box(&e); c += 1; }
         black_box(c);
+    });
+    // The capture, on any document: the root's name is whatever the first start tag says.
+    let root = {
+        let mut ev = xml.events(text);
+        loop {
+            if let Some(parso_xml::Event::StartTag { name, .. }) = ev.next_event().unwrap() {
+                break name;
+            }
+        }
+    };
+    let xml_deep = parso_xml::Xml::with_max_depth(4096).unwrap();
+    b.row(name, "any", n, tokens, || {
+        let mut cur = Typed::new(xml_deep.events(black_box(text)));
+        black_box(cur.element::<parso_xml::Any>(root).unwrap());
     });
     b.row(name, "quick-events", n, tokens, || {
         use quick_xml::events::Event as Q;
@@ -288,14 +327,7 @@ where T: ReadXml + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
     let xml = parso_xml::Xml::new().unwrap();
     let a = Typed::new(xml.events(text)).element::<T>(root).unwrap_or_else(|e| panic!("{name} parso: {e}"));
     let b = quick_xml::de::from_str::<T>(text).unwrap_or_else(|e| panic!("{name} quick-xml: {e}"));
-    // parso-xml's text joins its words with one space, by design. Compare modulo that.
-    let squeeze = |v: &T| format!("{v:?}").replace("\\n", " ").split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
-    if squeeze(&a) != squeeze(&b) {
-        let (x, y) = (squeeze(&a), squeeze(&b));
-        let i = x.bytes().zip(y.bytes()).position(|(p, q)| p != q).unwrap_or(x.len().min(y.len()));
-        let around = |s: &str| s.char_indices().filter(|(j, _)| j + 80 > i && *j < i + 60).map(|(_, c)| c).collect::<String>();
-        panic!("{name}: the readers disagree at {i}:\n  parso {}\n  serde {}", around(&x), around(&y));
-    }
+    assert!(a == b, "{name}: the readers disagree");
 }
 
 fn main() {
@@ -329,9 +361,10 @@ fn main() {
     json!(Vec<GithubEvent>, "github_events.json");
     json!(RandomDoc, "random.json");
     xml!(RpmMetadata, "rpm_primary.xml", "metadata");
-    // No structs for these: the event walk only. Text holding bare quotes is refused
-    // by design (parso-xml's lib.rs), so a file with any says so instead of timing.
-    for name in ["huge.xml", "rpm_other.xml", "medium.svg", "gigantic.svg", "libreoffice_document.fodt", "large.plist", "sample_rss.xml"] {
+    xml!(RpmOther, "rpm_other.xml", "otherdata");
+    // No structs for these: their elements repeat in no fixed order, or mix with text,
+    // and a derived struct reads children in document order. The event walk and `Any`.
+    for name in ["huge.xml", "medium.svg", "gigantic.svg", "libreoffice_document.fodt", "large.plist", "sample_rss.xml"] {
         event_rows(&b, name, &read("xml", name));
     }
     if let Some(k) = k { k.close(); }

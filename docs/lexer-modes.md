@@ -28,6 +28,9 @@ parso::lexer! {
   body.
 - `=> push x` enters mode `x`. `=> pop` returns to whichever mode pushed
   this one, so `}` closes a `{` or a `${` correctly without knowing which.
+- `=> goto x` replaces the current mode with `x`. A later pop returns where
+  the replaced mode would have, so an element's `tag → content → close` holds
+  one stack slot however long it runs. A goto at the base changes the base.
 - A pop at the base and an input ending inside a mode are errors
   (`ModedLexError::PopAtBase`, `ModedLexError::Unclosed`).
 - A token belongs to one mode. Kinds are one flat space in declaration
@@ -86,8 +89,11 @@ through raw modes. So for `short` and `long` in one mode:
 - for each token `e` reachable through raw modes from where `short` lands,
   whose own successor has separator `c`: `short·Σ*·e·c·Σ* ∩ long = ∅`
 
-A pop lands in any mode that pushes this one, an over-approximation that only
-rejects more. Failing either is `LexCtorError::AdjacentTokensConflict`. With
+A pop lands in any mode that pushes this one, or that pushes a mode gotos lead
+here from, an over-approximation that only rejects more. A goto lands in its
+target. It needs nothing else from the proof: the walk relies only on both
+inputs holding the same stack, and the stack is a function of the tokens so far,
+which goto keeps true, and on knowing the modes a token can land in. Failing either is `LexCtorError::AdjacentTokensConflict`. With
 no raw modes this is exactly a plain lexer's check 5.
 
 Here is what it catches. With a raw mode between `(` and `)`, the input `(a)b`

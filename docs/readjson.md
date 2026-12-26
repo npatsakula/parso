@@ -71,11 +71,9 @@ same thing.
 struct Book { id: u64, title: String, tags: Vec<String>, score: Option<f64> }
 ```
 
-`#[field = "jsonName"]` renames; `Option<T>` fields are absent-tolerant
-(the derive emits `field_or_missing` — absent → `None`, present-null →
-error by default, matching serde's `deny_unknown_fields`-opposite
-house taste: absent vs null must stay distinct, they are different
-documents).
+`#[field = "jsonName"]` renames; an `Option<T>` field reads as `None` when
+it's absent or a present `null`, as serde does. A repeat is still a
+duplicate, a null included.
 
 Duplicate keys: the lexer cannot see them (each key is a token);
 the reader's object loop rejects a second occurrence of a known

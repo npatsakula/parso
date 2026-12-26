@@ -304,8 +304,8 @@ fn any_capture_matches_the_dom_and_keeps_offsets() {
     }
     // hello / b / world / cdata / comment / b — six children.
     assert_eq!(children.len(), 6);
-    assert!(matches!(&children[0], Any::Text { text, .. } if text == "hello"));
-    assert!(matches!(&children[2], Any::Text { text, .. } if text == "world"));
+    assert!(matches!(&children[0], Any::Text { text, .. } if text == "hello "));
+    assert!(matches!(&children[2], Any::Text { text, .. } if text == " world "));
     assert!(matches!(&children[3], Any::Cdata { text, .. } if text == "raw"));
     assert!(matches!(&children[4], Any::Comment { text, .. } if text == " note "));
     match &children[1] {
@@ -359,4 +359,95 @@ fn any_captures_a_self_closing_child() {
         })
         .collect();
     assert_eq!(names, ["Text { text: \"t\", at: 6 }", "x/0", "y/1"]);
+}
+
+// ---------------------------------------------------------------------
+// Whitespace: what a typed read drops, and where its offsets point.
+
+#[derive(Debug, PartialEq, parso_xml::ReadXml)]
+struct Indented {
+    name: String,
+    items: Vec<String>,
+}
+
+#[test]
+fn indentation_is_dropped_and_positions_point_past_it() {
+    let xml = Xml::new().unwrap();
+    let doc = "<r>\n  <name> kept </name>\n  <items>a</items>\n  <items>b</items>\n</r>\n";
+    let read = Typed::new(xml.events(doc)).element::<Indented>("r").unwrap();
+    let want = Indented { name: " kept ".to_string(), items: vec!["a".to_string(), "b".to_string()] };
+    assert_eq!(read, want);
+    let streamed = Typed::new(xml.events_reader(doc.as_bytes())).element::<Indented>("r").unwrap();
+    assert_eq!(streamed, want);
+
+    // Indentation around a verbatim block isn't part of it.
+    let cdata = "<a>\n  <![CDATA[x]]>\n</a>";
+    let read = Typed::new(xml.events(cdata)).element::<parso_xml::Cdata>("a").unwrap();
+    assert_eq!(read.0, "x");
+
+    // An error names the element, not the whitespace before it, on both walks.
+    let doc = "<r>\n     <wrong/></r>";
+    let at = doc.find("<wrong").unwrap().to_string();
+    let e = Typed::new(xml.events(doc)).element::<Indented>("r").unwrap_err().to_string();
+    assert!(e.contains(&at), "{e}");
+    let e = Typed::new(xml.events_reader(doc.as_bytes()))
+        .element::<Indented>("r")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains(&at), "{e}");
+
+    // A run with a reference was written on purpose.
+    let text = |doc: &'static str| {
+        Typed::new(xml.events(doc)).element::<String>("a").unwrap()
+    };
+    assert_eq!(text("<a>  &#32;</a>"), "   ");
+    assert_eq!(text("<a>&#32;  </a>"), "   ");
+}
+
+/// `Any` is the exact capture: blank text is content in mixed content, as in the DOM.
+#[test]
+fn any_keeps_blank_text() {
+    let xml = Xml::new().unwrap();
+    let doc = "<p><b>x</b> <i>y</i></p>";
+    let captured = Typed::new(xml.events(doc)).element::<Any>("p").unwrap();
+    let Any::Element { children, .. } = &captured else { panic!("{captured:?}") };
+    assert_eq!(children.len(), 3);
+    assert!(matches!(&children[1], Any::Text { text, at } if text == " " && *at == 11));
+    assert_eq!(xml.dom(doc).unwrap().root.children.len(), 3);
+}
+
+/// A child nobody wants: `skip` agrees with capturing it, on both walks.
+#[test]
+fn skip_passes_over_an_element() {
+    #[derive(Debug, PartialEq)]
+    struct Skipped;
+    impl parso_xml::ReadXml for Skipped {
+        type State = ();
+        fn head(_: &parso_xml::ElementHead<'_>) -> Result<(), parso_xml::Error> {
+            Ok(())
+        }
+        fn body<S: parso_xml::EventSource>(
+            cur: &mut Typed<S>,
+            _: (),
+            closed: bool,
+        ) -> Result<Skipped, parso_xml::Error> {
+            if !closed {
+                cur.skip()?;
+            }
+            Ok(Skipped)
+        }
+    }
+    #[derive(Debug, PartialEq, parso_xml::ReadXml)]
+    struct Doc {
+        a: Skipped,
+        b: Skipped,
+        c: String,
+    }
+    let xml = Xml::new().unwrap();
+    let doc = "<r>\n <a>x<a/><a><!-- c -->y &amp; z</a><![CDATA[</a>]]></a>\n <b/>\n <c>kept</c>\n</r>";
+    let want = Doc { a: Skipped, b: Skipped, c: "kept".to_string() };
+    assert_eq!(Typed::new(xml.events(doc)).element::<Doc>("r").unwrap(), want);
+    assert_eq!(Typed::new(xml.events_reader(doc.as_bytes())).element::<Doc>("r").unwrap(), want);
+    // A skip doesn't relax the walk: a mismatched end tag inside still fails.
+    assert!(Typed::new(xml.events("<r><a><b></a></b></a><b/><c>x</c></r>")).element::<Doc>("r").is_err());
 }

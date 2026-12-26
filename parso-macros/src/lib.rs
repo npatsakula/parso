@@ -100,15 +100,16 @@ struct ModeInput {
     tokens: Vec<(Ident, Expr, Then)>,
 }
 
-/// A token's `=> push x` or `=> pop`.
+/// A token's `=> push x`, `=> goto x` or `=> pop`.
 #[derive(Clone)]
 enum Then {
     Stay,
     Push(Ident),
+    Goto(Ident),
     Pop,
 }
 
-/// The optional `=> push x` / `=> pop` after a token's expression.
+/// The optional `=> push x` / `=> goto x` / `=> pop` after a token's expression.
 fn parse_then(input: ParseStream) -> syn::Result<Then> {
     if !input.peek(Token![=>]) {
         return Ok(Then::Stay);
@@ -119,8 +120,10 @@ fn parse_then(input: ParseStream) -> syn::Result<Then> {
         Ok(Then::Pop)
     } else if word == "push" {
         Ok(Then::Push(input.parse()?))
+    } else if word == "goto" {
+        Ok(Then::Goto(input.parse()?))
     } else {
-        Err(syn::Error::new(word.span(), "expected `push <mode>` or `pop`"))
+        Err(syn::Error::new(word.span(), "expected `push <mode>`, `goto <mode>` or `pop`"))
     }
 }
 
@@ -1878,6 +1881,186 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
 /// `kind_of`, the `grammar!` markers), over the runtime engine. The
 /// baked scan tier is off: its mask classification does not know the
 /// mode.
+/// The emitted scan of a moded lexer, or nothing if some mode doesn't plan. Each mode's
+/// arms are the plain emission over that mode's own kinds, and they run in a function of
+/// their own until a token changes the mode, so a scan's speed choices stay per mode and
+/// a mode that never changes pays for one test per token. The kinds become flat on the
+/// way out, and the stack changes only between those functions.
+fn moded_structural_code(
+    modes: &[(Option<Vec<char>>, Vec<Re<char>>)],
+    leaves: &[Vec<bool>],
+    transitions: &[TokenStream2],
+    runtime: &TokenStream2,
+) -> Option<TokenStream2> {
+    let transition_count = transitions.len();
+    let mut fns = Vec::new();
+    let mut calls = Vec::new();
+    let mut first_kind = 0u8;
+    for (m, ((ws, lowered), leaves)) in modes.iter().zip(leaves).enumerate() {
+        let ws_all_ascii =
+            ws.as_ref().is_none_or(|w| w.iter().all(|c| (*c as u32) < 128));
+        if !ws_all_ascii {
+            return None;
+        }
+        let ws_bytes: Vec<u8> =
+            ws.iter().flatten().map(|c| *c as u32 as u8).collect();
+        let parso_core::planner::Planned::Groups(lex_plan) = parso_core::planner::plan(
+            lowered,
+            &ws_bytes,
+            parso_core::planner::Mode::Lex,
+        )?
+        else {
+            unreachable!("Mode::Lex plans groups")
+        };
+        let Some(planned) = parso_core::planner::plan(
+            lowered,
+            &ws_bytes,
+            parso_core::planner::Mode::Structural,
+        ) else {
+            if std::env::var_os("PARSO_DUMP").is_some() {
+                eprintln!("mode {m} doesn't plan a structural scan, so this lexer has none");
+            }
+            return None;
+        };
+        let decisions = parso_core::planner::decide(
+            &lex_plan,
+            Some(&planned),
+            &parso_core::planner::PlanOverrides::default(),
+        )
+        .ok()?;
+        let parso_core::planner::Planned::Structural { arms, dispatch } = planned else {
+            unreachable!("Mode::Structural plans arms")
+        };
+        let mut arm_code: Vec<TokenStream2> = arms
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| {
+                (0..256usize).any(|b| dispatch[b] == (*k + 1) as u8)
+                    && !decisions.merged_arms.contains(k)
+            })
+            .map(|(k, arm)| structural_arm_code(arm, &dispatch, k, runtime, &decisions))
+            .collect();
+        if !decisions.merged_arms.is_empty() {
+            arm_code.push(structural_single_byte_arm(&decisions.merged_arms, &dispatch));
+        }
+        let starts: Vec<u8> = (0..256u32)
+            .filter(|&b| dispatch[b as usize] != 0)
+            .map(|b| b as u8)
+            .collect();
+        let starts_set = byte_set_expr(runtime, starts);
+        let ws_skip = ws.as_ref().map(|_| ws_skip_code(runtime, true, quote! { i }));
+        let ws_table: Vec<bool> =
+            (0..=255u8).map(|b| ws_bytes.contains(&b)).collect();
+        let leave_table: Vec<bool> =
+            (0..256usize).map(|k| leaves.get(k).copied().unwrap_or(false)).collect();
+        let f = format_ident!("__mode_{}", m);
+        let count = lowered.len() as u8;
+        fns.push(quote! {
+            #[allow(unused_labels, unused_variables)]
+            fn #f(
+                bytes: &[u8],
+                from: usize,
+                out: &mut ::std::vec::Vec<(u32, u32)>,
+                kinds: &mut ::std::vec::Vec<u8>,
+            ) -> ::core::result::Result<usize, #runtime::lex::LexError> {
+                #[allow(non_upper_case_globals, dead_code)]
+                const WS: [bool; 256] = [#(#ws_table),*];
+                const LEAVES: [bool; 256] = [#(#leave_table),*];
+                let mut seen = kinds.len();
+                let mut i = from;
+                'outer: loop {
+                    // The arms push this mode's own kinds. The last one becomes flat
+                    // here, once, and says whether the mode ends with it.
+                    if kinds.len() > seen {
+                        seen = kinds.len();
+                        let k = kinds[seen - 1];
+                        kinds[seen - 1] = k + #first_kind;
+                        if LEAVES[k as usize] {
+                            return ::core::result::Result::Ok(i);
+                        }
+                    }
+                    if i >= bytes.len() {
+                        break;
+                    }
+                    #ws_skip
+                    if i >= bytes.len() {
+                        break;
+                    }
+                    let start = i;
+                    match bytes[i] {
+                        #(#arm_code)*
+                        _ => {
+                            const STARTS: #runtime::lex::ByteSet = #starts_set;
+                            return ::core::result::Result::Err(
+                                #runtime::lex::LexError {
+                                    offset: start,
+                                    expected: #runtime::lex::Expected::Bytes(STARTS),
+                                    found: ::core::option::Option::Some(bytes[start]),
+                                },
+                            )
+                        }
+                    }
+                }
+                ::core::result::Result::Ok(i)
+            }
+        });
+        calls.push(quote! { #m => #f(bytes, i, &mut out, &mut kinds), });
+        first_kind += count;
+    }
+    Some(quote! {
+        /// One scan's tokens: spans and flat kinds, side by side.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct Structural {
+            pub spans: ::std::vec::Vec<(u32, u32)>,
+            pub kinds: ::std::vec::Vec<u8>,
+        }
+
+        #(#fns)*
+
+        /// Scans the whole input, the tokens and verdict of [`stepper`]'s `lex_str`, as
+        /// emitted code with each mode's own arms.
+        pub fn structural(
+            input: &str,
+        ) -> ::core::result::Result<Structural, #runtime::modes::ModedLexError> {
+            match structural_open(input)? {
+                (scan, 0) => ::core::result::Result::Ok(scan),
+                (_, depth) => ::core::result::Result::Err(
+                    #runtime::modes::ModedLexError::Unclosed { depth },
+                ),
+            }
+        }
+
+        /// [`structural`], with an input that ends inside modes reported beside its
+        /// tokens instead of as an error, for a caller that can say better what was
+        /// left open.
+        pub fn structural_open(
+            input: &str,
+        ) -> ::core::result::Result<(Structural, usize), #runtime::modes::ModedLexError> {
+            const THEN: [#runtime::modes::Transition; #transition_count] = [#(#transitions),*];
+            let bytes = input.as_bytes();
+            let mut out = ::std::vec::Vec::with_capacity(bytes.len() / 3 + 1);
+            let mut kinds = ::std::vec::Vec::with_capacity(bytes.len());
+            let mut stack = #runtime::modes::ModeStack::new();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let mark = kinds.len();
+                i = match stack.current() {
+                    #(#calls)*
+                    _ => ::core::unreachable!("the stack holds modes the macro numbered"),
+                }
+                .map_err(#runtime::modes::ModedLexError::Stuck)?;
+                if kinds.len() > mark {
+                    let start = out[out.len() - 1].0 as usize;
+                    stack
+                        .apply(THEN[kinds[kinds.len() - 1] as usize])
+                        .map_err(|_| #runtime::modes::ModedLexError::PopAtBase { offset: start })?;
+                }
+            }
+            ::core::result::Result::Ok((Structural { spans: out, kinds }, stack.depth()))
+        }
+    })
+}
+
 fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream2 {
     struct Lowered<'a> {
         ws: Option<&'a Expr>,
@@ -1930,6 +2113,7 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
     }
 
     use parso_core::modes::{Mode, ModeToken, ModedLexer, Transition};
+    let mut transition_codes: Vec<TokenStream2> = Vec::new();
     let mut checked_modes = Vec::with_capacity(modes.len());
     let mut mode_code = Vec::with_capacity(modes.len());
     for mode in &modes {
@@ -1956,7 +2140,7 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
                     Transition::Pop,
                     quote! { #runtime::modes::Transition::Pop },
                 ),
-                Then::Push(target) => {
+                Then::Push(target) | Then::Goto(target) => {
                     let Some(index) =
                         names.iter().position(|n| target == n)
                     else {
@@ -1966,13 +2150,21 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
                         )
                         .to_compile_error();
                     };
-                    (
-                        Transition::Push(index),
-                        quote! { #runtime::modes::Transition::Push(#index) },
-                    )
+                    if matches!(then, Then::Goto(_)) {
+                        (
+                            Transition::Goto(index),
+                            quote! { #runtime::modes::Transition::Goto(#index) },
+                        )
+                    } else {
+                        (
+                            Transition::Push(index),
+                            quote! { #runtime::modes::Transition::Push(#index) },
+                        )
+                    }
                 }
             };
             tokens.push(ModeToken { re: to_re(expr), then: transition });
+            transition_codes.push(transition_code.clone());
             let re = to_tokens(expr, runtime);
             token_code.push(quote! {
                 #runtime::modes::ModeToken { re: #re, then: #transition_code }
@@ -2006,6 +2198,23 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
         )
         .to_compile_error();
     }
+
+    // The scan tier, when every mode plans: each mode is a plain structural scan that
+    // returns when one of its tokens changes the mode.
+    let structural_code = {
+        let mode_inputs: Vec<(Option<Vec<char>>, Vec<Re<char>>)> = modes
+            .iter()
+            .map(|m| {
+                let ws = m.ws.map(|e| ws_chars(e).unwrap_or_default());
+                (ws, m.tokens.iter().map(|t| to_re(t.1)).collect())
+            })
+            .collect();
+        let mode_thens: Vec<Vec<bool>> = modes
+            .iter()
+            .map(|m| m.tokens.iter().map(|t| !matches!(t.2, Then::Stay)).collect())
+            .collect();
+        moded_structural_code(&mode_inputs, &mode_thens, &transition_codes, runtime)
+    };
 
     let vis = &parsed.vis;
     let name = &parsed.name;
@@ -2083,6 +2292,8 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
                         .expect("the checks validated this at expansion")
                 })
             }
+
+            #structural_code
 
             /// The byte engine, built once on first use.
             #[allow(dead_code)]

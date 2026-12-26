@@ -20,18 +20,14 @@ OUT = os.path.join(ROOT, "target", "plan-lab", os.environ.get("SCREEN_DIR", "scr
 CORPORA = os.path.join(ROOT, "parso-plan-lab", "corpora")
 LEXERS = {
     "json": ("parso-json/src/lib.rs", "    JsonToken {\n"),
-    "xml": ("parso-xml/src/lib.rs", "    pub XmlLex {\n"),
 }
 BODY = [("body-dispatch", "dispatch"), ("body-head1", "head1"), ("body-head4", "head4")]
 VARIANTS = [("default", None, "")]
 VARIANTS += [(f"digits-{w}", "json", f"staged_run = {w}") for w in ["bytes", "head4"]]
 VARIANTS += [(f"digits-site{i}-{w}", "json", f"staged_run({i}) = {w}") for i, w in [(0, "head4"), (1, "bytes"), (2, "bytes")]]
 VARIANTS += [(f"{g}-arms-split", g, "single_byte_arms = split") for g in LEXERS]
-# XML has no plain delimited body, so `#[plan]` refuses a body skip there.
+# XML's lexer has modes, and `#[plan]` refuses a moded lexer, so only JSON is screened.
 VARIANTS += [(f"json-{n}", "json", f"body_skip = {v}") for n, v in BODY]
-VARIANTS.append(("xml-run-table", "xml", "run_test = table"))
-VARIANTS.append(("xml-dfa-needles", "xml", "dfa_skip = needles"))
-VARIANTS.append(("xml-table-needles", "xml", "run_test = table, dfa_skip = needles"))
 if os.environ.get("SCREEN_ONLY"):
     wanted = os.environ["SCREEN_ONLY"].split(",")
     VARIANTS = [v for v in VARIANTS if v[0] == "default" or v[0] in wanted]

@@ -335,6 +335,20 @@ pub fn skip_states(dfa: &crate::re::Dfa<char>) -> Vec<(u32, Vec<u8>)> {
         .collect()
 }
 
+/// The bytes that end a run, when they're few enough to look for instead of testing
+/// every byte: a text run, whose class is nearly everything, is the case this is for.
+/// A run with exclusions walks back afterwards, which needles don't change.
+pub fn run_needles(run: &shape::Run) -> Option<Vec<u8>> {
+    if !run.high_continues {
+        return None;
+    }
+    let needles: Vec<u8> = (0..0x80u8)
+        .filter(|&b| !run.class.contains(&(b as char)))
+        .take(MAX_NEEDLES + 1)
+        .collect();
+    (needles.len() <= MAX_NEEDLES).then_some(needles)
+}
+
 fn family_has_skip_state(f: &shape::Family) -> bool {
     f.branches.iter().any(|b| match b {
         shape::FamilyBranch::Lit { .. } => false,

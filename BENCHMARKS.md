@@ -1662,3 +1662,48 @@ hidden, for result, position and error: malformed sequences, closes around every
 boundary at depths 1–20, 4,096 random token sequences and lex errors after a prefix.
 Six seeded mutants are caught. A seventh, narrowing the known-kinds check, only sends
 more work to the slower path and rightly changes nothing. All one M4 Max.
+
+## XML on lexer modes (2026-11-05, M4 Max, parso-plan-lab)
+
+All 8 real XML files read now, where 3 did before. MB/s, median of 41 passes, one binary:
+
+| document | scan | events | `any` | typed | quick-xml events | quick-xml serde |
+|---|---:|---:|---:|---:|---:|---:|
+| `rpm_primary.xml` | 1453 | 548 | – | 524 | 1315 | 650 |
+| `rpm_other.xml` | 2118 | 767 | – | 554 | 2371 | 451 |
+| `huge.xml` | 1905 | 813 | 421 | – | 1685 | – |
+| `medium.svg` | 2617 | 1192 | 1015 | – | 3246 | – |
+| `gigantic.svg` | 9683 | 4893 | 4634 | – | 23310 | – |
+| `libreoffice_document.fodt` | 1726 | 744 | 519 | – | 1753 | – |
+| `large.plist` | 1298 | 514 | 248 | – | 1056 | – |
+| `sample_rss.xml` | 3012 | 1325 | 787 | – | 2926 | – |
+
+quick-xml's events are lazy: they don't decode entities or parse attributes, and parso's
+do both. `any` captures the whole document into a tree. Typed numbers exist for two files
+because the other six don't fit a derived struct, whose children are in document order.
+
+Against the last commit, alternating two binaries, 5 rounds of 15 passes:
+
+| document | stage | before | after | |
+|---|---|---:|---:|---:|
+| `rpm_primary.xml` | scan | 1,555 | 1,466 | −5.7% |
+| `rpm_primary.xml` | events | 592 | 536 | −9.5% |
+| `rpm_primary.xml` | typed | 447 | 520 | +16.3% |
+| `medium.svg` | scan | 2,965 | 2,669 | −10.0% |
+| `medium.svg` | events | 1,239 | 1,216 | −1.9% |
+| `libreoffice_document.fodt` | scan | 1,707 | 1,757 | +2.9% |
+| `libreoffice_document.fodt` | events | 771 | 747 | −3.1% |
+
+The typed row isn't a like-for-like gain from modes. The struct has children nobody wants,
+and the old binary captured them through `mixed` where the new one uses the new
+`Typed::skip`. With `mixed` still in place, the same comparison read 445 → 353, −20.7%,
+because `mixed` now keeps and allocates every blank run. Nobody measured the old walk with
+a skip. No floor was measured for the `events` or `typed` stages, and `scan` floors read
+6–8% at the median on real documents, so only the typed row is clearly past noise.
+
+**Receipts:** `parso-plan-lab/src/bin/xmlagree.rs` compares events with quick-xml's one by
+one on all 8 files, then resident, streaming and grammar verdict on each and on 200 seeded
+damages of each, 1,600 in all, with no disagreement. 15 seeded mutants in the streaming
+restart, the DOCTYPE skip, text runs, the blank skip and the batch fallback are all caught.
+One survived at first, a second DOCTYPE when streaming, and the trap corpus grew until it
+didn't. All one M4 Max.

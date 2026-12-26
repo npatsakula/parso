@@ -91,6 +91,33 @@ parso::grammar! {
     }
 }
 
+parso::lexer! {
+    Markup {
+        ws = [' ' '\n'];
+        Open = "<" => push tag;
+        Note = "!" ['a'..='z']+;
+
+        mode tag {
+            ws = [' ' '\n'];
+            Name = ['a'..='z']+;
+            Enter = ">" => goto content;
+            Empty = "/>" => pop;
+        }
+
+        mode content {
+            Text = [^'<']+;
+            Child = "<" => push tag;
+            Closing = "</" => goto close;
+        }
+
+        mode close {
+            ws = [' ' '\n'];
+            EndName = ['a'..='z']+;
+            End = ">" => pop;
+        }
+    }
+}
+
 fn kinds(spans: &[Spanned]) -> Vec<usize> {
     spans.iter().map(|s| s.kind).collect()
 }
@@ -356,6 +383,129 @@ fn malformed_tables_are_named() {
     );
 }
 
+// ---- the emitted scan ----
+
+fn same_as_the_byte_engine<E: std::fmt::Debug + PartialEq>(
+    src: &str,
+    bytes: &ModedByteLexer,
+    scan: impl Fn(&str) -> Result<(Vec<(u32, u32)>, Vec<u8>), E>,
+    wrap: impl Fn(E) -> ModedLexError,
+) {
+    let reference = bytes.lex_str(src).map(|spans| {
+        (
+            spans.iter().map(|s| (s.start as u32, (s.start + s.len) as u32)).collect::<Vec<_>>(),
+            spans.iter().map(|s| s.kind as u8).collect::<Vec<_>>(),
+        )
+    });
+    assert_eq!(scan(src).map_err(wrap), reference, "{src:?}");
+}
+
+#[test]
+fn the_emitted_scan_matches_the_byte_engine() {
+    for src in ["a /* b /* c */ d */ e", "/* open /* more */", "*/", "a", "", " ", "/", "a /* b *", "ü"] {
+        same_as_the_byte_engine(src, comments::stepper(), |s| comments::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
+    }
+    for src in ["`a ${ { x } } b${`in ${y}`}$c`", "`", "`${", "}", "`a$", "{ { }"] {
+        same_as_the_byte_engine(src, tpl::stepper(), |s| tpl::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
+    }
+    for src in ["<a> x 'y' > <b/>z<c>w</c>\n</a> !note <d/>", "<a", "<a>", "</a>", ">", "<a>é</a>", "<a/></", "<a></a> <"] {
+        same_as_the_byte_engine(src, markup::stepper(), |s| markup::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
+    }
+}
+
+// ---- goto ----
+
+#[test]
+fn goto_moves_through_an_element_in_one_stack_slot() {
+    let src = "<a> x 'y' > <b/>z<c>w</c>\n</a> !note <d/>";
+    let tokens = markup::lexer().lex(src.chars()).unwrap();
+    assert!(texts(&tokens).contains(&" x 'y' > ".to_string()), "{tokens:?}");
+    let printed: String = markup::lexer().print(&tokens).unwrap().into_iter().collect();
+    assert_eq!(markup::lexer().lex(printed.chars()).unwrap(), tokens);
+    assert_eq!(markup::stepper().lex_str(src).unwrap(), markup::lexer().lex_spans(src.chars()).unwrap());
+    for size in 1..=src.len() {
+        assert_eq!(stream(markup::stepper(), src, size).unwrap(), markup::stepper().lex_str(src).unwrap());
+    }
+
+    // However many elements go by, the stack holds only what is open.
+    let long = format!("<r>{}</r>", "<a>t</a>".repeat(10_000));
+    let (bytes, mut stack, mut most) = (markup::stepper(), ModeStack::new(), 0);
+    for s in bytes.lex_str(&long).unwrap() {
+        stack.apply(bytes.transition(s.kind)).unwrap();
+        most = most.max(stack.depth());
+    }
+    assert_eq!((most, stack.depth()), (2, 0));
+}
+
+#[test]
+fn goto_at_the_base_changes_the_base() {
+    let mut stack = ModeStack::new();
+    stack.apply(Transition::Goto(3)).unwrap();
+    assert_eq!((stack.current(), stack.depth()), (3, 0));
+    assert!(stack.apply(Transition::Pop).is_err());
+}
+
+#[test]
+fn goto_to_an_unknown_mode_is_named() {
+    assert_eq!(
+        ModedLexer::new(vec![ws_mode(vec![ModeToken {
+            re: sym('a'),
+            then: Transition::Goto(7),
+        }])])
+        .unwrap_err(),
+        ModedCtorError::UnknownMode { kind: 0, mode: 7 }
+    );
+}
+
+/// Popping from a mode nothing pushes still lands somewhere when a goto led there:
+/// `]` lands in `main`, whose separator a longer token can cross.
+#[test]
+fn adjacency_follows_a_pop_back_through_gotos() {
+    let build = |extra: Option<&str>| {
+        let mut close = vec![ModeToken { re: sym(']'), then: Transition::Pop }];
+        close.extend(extra.map(|s| t(word(s))));
+        ModedLexer::new(vec![
+            ws_mode(vec![ModeToken { re: sym('<'), then: Transition::Push(1) }, t(sym('b'))]),
+            ws_mode(vec![ModeToken { re: sym('>'), then: Transition::Goto(2) }]),
+            ws_mode(close),
+        ])
+    };
+    assert!(build(None).is_ok());
+    assert_eq!(
+        build(Some("] b")).unwrap_err(),
+        ModedCtorError::Check {
+            mode: 2,
+            error: LexCtorError::AdjacentTokensConflict(3, 4),
+        }
+    );
+}
+
+/// A goto lands in its target: `>` here is followed by the raw mode, not by `main`'s
+/// separator, so the crossing goes through the raw mode's exit.
+#[test]
+fn adjacency_follows_a_goto_into_a_raw_mode() {
+    let build = |extra: Option<&str>| {
+        let mut tag = vec![ModeToken { re: sym('>'), then: Transition::Goto(2) }];
+        tag.extend(extra.map(|s| t(word(s))));
+        ModedLexer::new(vec![
+            ws_mode(vec![ModeToken { re: sym('<'), then: Transition::Push(1) }, t(sym('b'))]),
+            ws_mode(tag),
+            Mode {
+                ws: None,
+                tokens: vec![t(sym('x')), ModeToken { re: sym(']'), then: Transition::Pop }],
+            },
+        ])
+    };
+    assert!(build(None).is_ok());
+    assert_eq!(
+        build(Some(">x] b")).unwrap_err(),
+        ModedCtorError::Check {
+            mode: 1,
+            error: LexCtorError::AdjacentTokensConflict(2, 3),
+        }
+    );
+}
+
 // ---- the bridge to a grammar ----
 
 fn parse_template(src: &str) -> Vec<String> {
@@ -434,6 +584,35 @@ fn lexer_strategy() -> impl Strategy<Value = ModedLexer<char>> {
             ModedLexer::new(vec![
                 ws_mode(main_tokens),
                 Mode { ws: None, tokens: raw_tokens },
+            ])
+            .ok()
+        })
+}
+
+/// The same with an element's shape: `main` pushes `tag`, whose `>` goes to the raw
+/// `body`, whose `)` goes to `close`, whose `]` pops.
+fn goto_lexer_strategy() -> impl Strategy<Value = ModedLexer<char>> {
+    (
+        proptest::collection::vec(lang(MAIN), 1..3),
+        proptest::collection::vec(lang(RAW), 1..3),
+    )
+        .prop_filter_map("the checks decline this draw", |(main, raw)| {
+            let mut main_tokens = vec![ModeToken { re: sym('('), then: Transition::Push(1) }];
+            main_tokens.extend(main.into_iter().map(t));
+            let mut body = vec![
+                ModeToken { re: sym(')'), then: Transition::Goto(3) },
+                ModeToken { re: sym('('), then: Transition::Push(1) },
+            ];
+            body.extend(raw.into_iter().map(t));
+            ModedLexer::new(vec![
+                ws_mode(main_tokens),
+                ws_mode(vec![
+                    ModeToken { re: sym('['), then: Transition::Goto(2) },
+                    ModeToken { re: sym(']'), then: Transition::Pop },
+                    t(sym('a')),
+                ]),
+                Mode { ws: None, tokens: body },
+                ws_mode(vec![ModeToken { re: sym(']'), then: Transition::Pop }, t(sym('b'))]),
             ])
             .ok()
         })
@@ -551,6 +730,79 @@ proptest! {
                 (streamed, whole) => prop_assert_eq!(&streamed, whole, "size {}", size),
             }
         }
+    }
+
+    #[test]
+    fn with_goto_whatever_lexes_prints_and_lexes_back(lexer in goto_lexer_strategy(), s in input()) {
+        if let Ok(tokens) = lexer.lex(s.chars()) {
+            let printed = lexer.print(&tokens);
+            prop_assert!(printed.is_some(), "{s:?} lexed to {tokens:?}");
+            prop_assert_eq!(lexer.lex(printed.unwrap()), Ok(tokens));
+        }
+    }
+
+    #[test]
+    fn with_goto_whatever_prints_lexes_back(
+        lexer in goto_lexer_strategy(),
+        s in input(),
+        edit in 0usize..24,
+        double in any::<bool>(),
+    ) {
+        if let Ok(mut tokens) = lexer.lex(s.chars())
+            && !tokens.is_empty()
+        {
+            let at = edit % tokens.len();
+            if double {
+                tokens.insert(at, tokens[at].clone());
+            } else {
+                tokens.remove(at);
+            }
+            if let Some(printed) = lexer.print(&tokens) {
+                prop_assert_eq!(lexer.lex(printed), Ok(tokens));
+            }
+        }
+    }
+
+    #[test]
+    fn with_goto_engines_and_streaming_agree(lexer in goto_lexer_strategy(), s in input()) {
+        let Some(bytes) = lexer.compile_bytes() else {
+            return Ok(());
+        };
+        let whole = bytes.lex_str(&s);
+        match (lexer.lex_spans(s.chars()), &whole) {
+            (Ok(reference), Ok(fast)) => prop_assert_eq!(&reference, fast),
+            (Err(ModedLexError::Stuck(a)), Err(ModedLexError::Stuck(b))) => {
+                prop_assert_eq!(a.offset, b.offset);
+            }
+            (a, b) => prop_assert_eq!(&a, b),
+        }
+        for size in 1..=s.len().max(1) {
+            match (stream(&bytes, &s, size), &whole) {
+                (Err(ModedLexError::Stuck(a)), Err(ModedLexError::Stuck(b))) => {
+                    prop_assert_eq!(a.offset, b.offset);
+                }
+                (streamed, whole) => prop_assert_eq!(&streamed, whole, "size {}", size),
+            }
+        }
+    }
+
+    /// The emitted scan gives the byte engine's tokens and verdict on these lexers,
+    /// mostly on input close to what each one accepts.
+    #[test]
+    fn the_emitted_scan_agrees(
+        parts in proptest::collection::vec(
+            prop::sample::select(&[
+                "<", "</", ">", "/>", "a", "b ", " ", "\n", "'", "!x", "é", "/*", "*/", "*", "/",
+                "`", "${", "}", "{", "$", "\"", "$(", "(", ")", "x",
+            ][..]),
+            0..30,
+        ),
+    ) {
+        let src = parts.concat();
+        same_as_the_byte_engine(&src, markup::stepper(), |s| markup::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
+        same_as_the_byte_engine(&src, comments::stepper(), |s| comments::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
+        same_as_the_byte_engine(&src, tpl::stepper(), |s| tpl::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
+        same_as_the_byte_engine(&src, sh::stepper(), |s| sh::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
     }
 
     /// One mode with whitespace is a plain lexer: the same accept set.

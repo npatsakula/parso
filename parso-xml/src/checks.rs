@@ -15,13 +15,13 @@ pub(crate) fn check_names(
     ast: &Ast<XmlTok<'_>, Node, Prod>,
 ) -> Result<(), Error> {
     match ast {
-        Ast::NonTerminal { node: Node::element, prod: Prod::pair, children } => {
+        Ast::NonTerminal { node: Node::tag, prod: Prod::pair, children } => {
             let name = children.first();
             let end = children.last();
             match (name, end) {
                 (
-                    Some(Ast::Terminal(XmlTok::Word(a))),
-                    Some(Ast::Terminal(XmlTok::Word(b))),
+                    Some(Ast::Terminal(XmlTok::Name(a))),
+                    Some(Ast::Terminal(XmlTok::EndName(b))),
                 ) => {
                     if a != b {
                         return Err(Error::custom(format!(
@@ -67,7 +67,7 @@ fn collect_attr_names<'x, 'i>(
         return;
     };
     if let Some(Ast::NonTerminal { node: Node::attr, children: attr_children, .. }) = children.first() {
-        if let Some(Ast::Terminal(XmlTok::Word(n))) = attr_children.first() {
+        if let Some(Ast::Terminal(XmlTok::Name(n))) = attr_children.first() {
             out.push(n);
         }
     }

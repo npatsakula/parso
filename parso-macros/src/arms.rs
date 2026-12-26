@@ -676,12 +676,12 @@ pub(super) fn structural_arm_code(
                     quote! { i -= 1 },
                 )
             };
-            let walk = run_scan_code(
-                runtime,
-                run_shape,
-                quote! { i },
-                m.clone(),
-            );
+            let walk = match parso_core::planner::run_needles(run_shape) {
+                Some(needles) => {
+                    quote! { i = #runtime::scan::find_any_of::<2>(bytes, i, &[#(#needles),*]); }
+                }
+                None => run_scan_code(runtime, run_shape, quote! { i }, m.clone()),
+            };
             quote! {
                 #pat => {
                     #table

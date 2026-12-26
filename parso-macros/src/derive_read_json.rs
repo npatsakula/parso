@@ -85,6 +85,12 @@ fn sig_arms(
     (arms, decoded)
 }
 
+/// The local a field accumulates in. Generated code has call-site hygiene, so a field
+/// named after one of the walk's own locals would otherwise shadow it.
+fn acc_ident(field: &syn::Ident) -> syn::Ident {
+    quote::format_ident!("__parso_acc_{}", field)
+}
+
 /// The object walk (D3): pull `{`, the key loop (signature dispatch,
 /// escaped cold path, unknown-key skip, duplicate/missing checks),
 /// `}`, and `Ok(#ctor)`. Shared verbatim by structs and struct
@@ -99,14 +105,13 @@ fn object_walk(
     deny_unknown: bool,
     skip_keys: &[String],
 ) -> TokenStream2 {
-    // Optional fields accumulate their INNER type (the Option the
-    // user wrote is the accumulator's own — `Option<T>` fields read
-    // `T` under the null check).
+    // Every field accumulates in an `Option` of its own type, so an `Option<T>` field
+    // can tell absent from a present null and still refuse a repeat of either.
     let acc_decls: Vec<_> = fs
         .iter()
         .map(|f| {
-            let i = &f.ident;
-            let t = f.inner_ty.as_ref().unwrap_or(&f.ty);
+            let i = acc_ident(&f.ident);
+            let t = &f.ty;
             quote! {
                 let mut #i: ::core::option::Option<#t> =
                     ::core::option::Option::None;
@@ -116,26 +121,27 @@ fn object_walk(
     let entries: Vec<_> = fs
         .iter()
         .map(|f| {
-            let acc = &f.ident;
+            let acc = acc_ident(&f.ident);
             let n = &f.json_name;
             let expr = val_expr(
                 life,
                 f.inner_ty.as_ref().unwrap_or(&f.ty),
             );
-            let null_check = if f.optional {
+            // A present null reads as `None`. The outer `Some` still records that the
+            // field was seen, so a repeat stays a duplicate.
+            let store = if f.optional {
                 quote! {
-                    if cur.peek_raw().kind == ::parso_json::kinds::K_Null  {
-                        let m = concat!(
-                            "null where a value was expected for `",
-                            #n, "`"
-                        );
-                        return ::core::result::Result::Err(
-                            cur.error_here(m),
-                        );
-                    }
+                    #acc = ::core::option::Option::Some(
+                        if cur.peek_raw().kind == ::parso_json::kinds::K_Null {
+                            let _ = cur.pull_raw();
+                            ::core::option::Option::None
+                        } else {
+                            ::core::option::Option::Some(#expr)
+                        }
+                    );
                 }
             } else {
-                quote! {}
+                quote! { #acc = ::core::option::Option::Some(#expr); }
             };
             let body = quote! {
                 if #acc.is_some() {
@@ -145,8 +151,7 @@ fn object_walk(
                     );
                 }
                 cur.f_key(#n);
-                #null_check
-                #acc = ::core::option::Option::Some(#expr);
+                #store
             };
             let mut es = vec![(n.clone(), body.clone())];
             // aliases: same body, their own spellings (read-only —
@@ -213,13 +218,14 @@ fn object_walk(
         .iter()
         .map(|f| {
             let i = &f.ident;
+            let acc = acc_ident(i);
             let n = &f.json_name;
             if f.optional {
-                quote! { #i: #i, }
+                quote! { #i: #acc.flatten(), }
             } else if let Some(p) = &f.default {
-                quote! { #i: #i.unwrap_or_else(|| #p::default()), }
+                quote! { #i: #acc.unwrap_or_else(|| #p::default()), }
             } else {
-                quote! { #i: #i.ok_or_else(|| cur.error_here(
+                quote! { #i: #acc.ok_or_else(|| cur.error_here(
                     concat!("missing field `", #n, "`"),
                 ))?, }
             }
@@ -501,13 +507,13 @@ fn parse_field(
     let json_name = rename
         .or_else(|| {
             case.and_then(|c| {
-                convert_case(&ident.to_string(), c).or_else(|| {
+                convert_case(&syn::ext::IdentExt::unraw(&ident).to_string(), c).or_else(|| {
                     let _ = ident;
                     None
                 })
             })
         })
-        .unwrap_or_else(|| ident.to_string());
+        .unwrap_or_else(|| syn::ext::IdentExt::unraw(&ident).to_string());
     if let Some(c) = case
         && json_name.is_empty()
     {
@@ -1031,9 +1037,9 @@ fn parse_variant(
     }
     let json_name = rename
         .or_else(|| {
-            case.and_then(|c| convert_case(&v.ident.to_string(), c))
+            case.and_then(|c| convert_case(&syn::ext::IdentExt::unraw(&v.ident).to_string(), c))
         })
-        .unwrap_or_else(|| v.ident.to_string());
+        .unwrap_or_else(|| syn::ext::IdentExt::unraw(&v.ident).to_string());
     if let Some(c) = case
         && json_name.is_empty()
     {

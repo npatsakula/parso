@@ -3,7 +3,8 @@
 //!
 //! Each mode has its own tokens and either its own whitespace or none (a
 //! RAW mode, whose tokens abut, like a string body). A token may push a
-//! mode or pop back to whichever mode pushed this one. Kinds stay one
+//! mode, pop back to whichever mode pushed this one, or go to another mode
+//! in place. Kinds stay one
 //! flat space across all modes, so a moded lexer meets a grammar through
 //! the same [`crate::compat::Bridge`] a plain one does.
 //!
@@ -34,6 +35,9 @@ pub enum Transition {
     Push(usize),
     /// Return to the mode that pushed this one.
     Pop,
+    /// Replace this mode with that one. A later pop returns where this
+    /// mode would have, so the stack doesn't grow.
+    Goto(usize),
 }
 
 /// One token of a mode.
@@ -129,6 +133,7 @@ impl ModeStack {
     }
 
     /// The mode the next token is lexed in.
+    #[inline]
     pub fn current(&self) -> usize {
         *self.stack.last().expect("the base is never popped") as usize
     }
@@ -138,11 +143,21 @@ impl ModeStack {
         self.stack.len() - 1
     }
 
+    /// Becomes a copy of `other`, keeping this stack's allocation: a streaming caller
+    /// checkpoints here before an event it may have to restart.
+    pub fn copy_from(&mut self, other: &ModeStack) {
+        self.stack.clone_from(&other.stack);
+    }
+
     /// Applies a token's transition; `Err` on a pop at the base.
+    #[inline]
     pub fn apply(&mut self, then: Transition) -> Result<(), PoppedBase> {
         match then {
             Transition::Stay => {}
             Transition::Push(mode) => self.stack.push(mode as u32),
+            Transition::Goto(mode) => {
+                *self.stack.last_mut().expect("the base is never popped") = mode as u32;
+            }
             Transition::Pop => {
                 if self.stack.len() == 1 {
                     return Err(PoppedBase);
@@ -201,7 +216,7 @@ impl<T: Probe> ModedLexer<T> {
                 return Err(ModedCtorError::EmptyMode { mode: m });
             }
             for token in &mode.tokens {
-                if let Transition::Push(target) = token.then
+                if let Transition::Push(target) | Transition::Goto(target) = token.then
                     && target >= modes.len()
                 {
                     return Err(ModedCtorError::UnknownMode {
@@ -335,16 +350,29 @@ impl<T: Probe> ModedLexer<T> {
     }
 
     /// The modes a token can leave the lexer in. A pop returns to any
-    /// mode that pushes this one.
+    /// mode that pushes this one, or that pushes a mode gotos lead here from.
     fn after(&self, kind: usize) -> BTreeSet<usize> {
         let own = self.mode_of[kind];
         match self.then[kind] {
             Transition::Stay => BTreeSet::from([own]),
-            Transition::Push(target) => BTreeSet::from([target]),
-            Transition::Pop => (0..self.then.len())
-                .filter(|&k| self.then[k] == Transition::Push(own))
-                .map(|k| self.mode_of[k])
-                .collect(),
+            Transition::Push(target) | Transition::Goto(target) => BTreeSet::from([target]),
+            Transition::Pop => {
+                let mut entered_as = BTreeSet::from([own]);
+                let mut work = vec![own];
+                while let Some(m) = work.pop() {
+                    for k in 0..self.then.len() {
+                        if self.then[k] == Transition::Goto(m) && entered_as.insert(self.mode_of[k]) {
+                            work.push(self.mode_of[k]);
+                        }
+                    }
+                }
+                (0..self.then.len())
+                    .filter(|&k| {
+                        matches!(self.then[k], Transition::Push(t) if entered_as.contains(&t))
+                    })
+                    .map(|k| self.mode_of[k])
+                    .collect()
+            }
         }
     }
 

@@ -37,9 +37,9 @@ impl<'a> OwnedEvents<'a> {
     }
 }
 
-/// One streaming event. Text borrows when the run is a single
-/// entity-free word (the common case); attribute values borrow when
-/// the body has no entities and no tabs/newlines.
+/// One streaming event. Text is the run's exact bytes, and borrows when it has no
+/// entities; attribute values borrow when the body has no entities and no
+/// tabs/newlines.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event<'a> {
     StartTag {
@@ -97,6 +97,11 @@ impl<'a> Events<'a> {
         self.cursor.next_event()
     }
 
+    /// Moves past a text run that's only literal whitespace.
+    pub fn skip_blank(&mut self) -> Result<(), Error> {
+        self.cursor.skip_blank()
+    }
+
     /// The next token's byte offset (input end at the tail) — the
     /// `EventSource` error position.
     pub fn byte_offset(&self) -> usize {
@@ -126,6 +131,7 @@ pub struct EventCursor<'a, S: TokSource<'a, Error>> {
     /// Open elements: (name, byte offset of the `<`).
     stack: Vec<(&'a str, usize)>,
     seen_root: bool,
+    seen_doctype: bool,
     depth: u32,
     max_depth: u32,
 }
@@ -149,8 +155,8 @@ impl<'a> EventCursor<'a, BatchSource<'a>> {
 }
 
 impl<'a> EventCursor<'a, ScanTokSource<'a>> {
-    /// A cursor over the compiled pull core — one `scan_one` per
-    /// token, no batch, no allocation: the early-exit tier (a batch
+    /// A cursor over the byte engine — one step per token, no batch:
+    /// the early-exit tier (a batch
     /// lexes the whole document even when the consumer stops at the
     /// first match; pulls stop when the walk stops).
     pub fn new_scan(input: &'a str, max_depth: u32) -> EventCursor<'a, ScanTokSource<'a>> {
@@ -168,6 +174,7 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
             raw_i: 0,
             stack: Vec::new(),
             seen_root: false,
+            seen_doctype: false,
             depth: 0,
             max_depth,
         }
@@ -254,6 +261,41 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
         }
     }
 
+    /// Moves past a text run that's only literal whitespace. `Text` is maximal, so one
+    /// token is the whole run unless an entity follows it, and then the run has a
+    /// reference in it and stays.
+    pub(crate) fn skip_blank(&mut self) -> Result<(), Error> {
+        let Some(span) = self.peek()? else { return Ok(()) };
+        if kind_of(span.kind) != K::Text || !crate::typed::is_blank(self.text(span)) {
+            return Ok(());
+        }
+        if !matches!(self.peek_after()?, Some(s) if kind_of(s.kind) == K::Entity) {
+            self.consume();
+        }
+        Ok(())
+    }
+
+    /// The token after the peeked one: an index in the raw regime, one more pull
+    /// into the buffer over a pull tier.
+    fn peek_after(&mut self) -> Result<Option<Spanned>, Error> {
+        if self.in_raw {
+            let Some((pairs, kinds)) = self.src.raw() else {
+                unreachable!("raw arrays, once exposed, never disappear")
+            };
+            return Ok(pairs.get(self.raw_i + 1).map(|&(s, e)| Spanned {
+                kind: kinds[self.raw_i + 1] as usize,
+                start: s as usize,
+                len: (e - s) as usize,
+            }));
+        }
+        if self.pending.len() < 2
+            && let Some(s) = self.pull()?
+        {
+            self.pending.push_back(s);
+        }
+        Ok(self.pending.get(1).copied())
+    }
+
     /// The next token, or `None` at end of input.
     fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
         // Nothing is ever buffered once raw, so this comes first.
@@ -283,18 +325,40 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
             None => return self.at_eof(),
         };
         match kind_of(span.kind) {
-            K::Lt => self.start_tag(span),
-            K::LtSlash => self.end_tag(span),
-            K::Word | K::Entity | K::Eq | K::Slash => self.text_run(span),
-            K::Comment => Ok(Some(Event::Comment(self.slice(span, 4, 3)))),
+            K::Open | K::Child => self.start_tag(span),
+            K::Closing => self.end_tag(span),
+            K::Text | K::Entity => self.text_run(span),
+            K::Comment | K::TopComment => Ok(Some(Event::Comment(self.slice(span, 4, 3)))),
             K::Cdata => self.cdata(span),
-            K::PI => self.pi(span),
-            // The four that never open an event: a `>` or `/>` with no
-            // open tag, a quoted value outside an attribute. Named —
-            // a lexer-grown token lands here only after this match
-            // grew its arm (a decision, never a silent fall-through).
-            K::Gt | K::SlashGt | K::AttrDq | K::AttrSq => {
-                Err(self.out_of_place(span))
+            K::PI | K::TopPI => self.pi(span),
+            K::DocOpen => self.doctype(span),
+            // The modes keep these inside a tag or a DOCTYPE, so only a batch
+            // from elsewhere reaches this. Named, so a lexer-grown token
+            // lands here only after this match grew its arm.
+            K::Name | K::EndName | K::Eq | K::AttrDq | K::AttrSq | K::Enter | K::Empty | K::End
+            | K::DocText | K::DocDq | K::DocSq | K::Subset | K::DocEnd | K::SubText | K::SubGt
+            | K::SubDq | K::SubSq | K::SubComment | K::SubPI | K::SubEntity | K::SubElement
+            | K::SubAttlist | K::SubNotation | K::SubEnd => Err(self.out_of_place(span)),
+        }
+    }
+
+    /// Skips a DOCTYPE, which the modes have already matched up, and goes on. It may
+    /// only come once, before the document element.
+    fn doctype(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
+        if self.seen_root || self.seen_doctype {
+            let what = if self.seen_root {
+                "a DOCTYPE after the document element"
+            } else {
+                "a second DOCTYPE"
+            };
+            return Err(Error::syntax(span.start, what));
+        }
+        self.seen_doctype = true;
+        loop {
+            match self.next_token()? {
+                Some(s) if kind_of(s.kind) == K::DocEnd => return self.next_event(),
+                Some(_) => {}
+                None => return Err(Error::syntax(span.start, "unclosed DOCTYPE")),
             }
         }
     }
@@ -360,7 +424,7 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
                 "content after the document element",
             ));
         }
-        let name_span = self.expect(K::Word, "a name")?;
+        let name_span = self.expect(K::Name, "a name")?;
         let name = self.text(name_span);
         let mut attrs: Vec<Attr<'a>> = Vec::new();
         let self_closing;
@@ -375,15 +439,15 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
                 }
             };
             match kind_of(s.kind) {
-                K::Gt => {
+                K::Enter => {
                     self_closing = false;
                     break;
                 }
-                K::SlashGt => {
+                K::Empty => {
                     self_closing = true;
                     break;
                 }
-                K::Word => {
+                K::Name => {
                     let attr_name = self.text(s);
                     if attrs.iter().any(|a| a.name == attr_name) {
                         return Err(Error::syntax(
@@ -445,9 +509,9 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
             };
             return Err(Error::syntax(span.start, what));
         }
-        let name_span = self.expect(K::Word, "a name")?;
+        let name_span = self.expect(K::EndName, "a name")?;
         let name = self.text(name_span);
-        self.expect(K::Gt, "'>'")?;
+        self.expect(K::End, "'>'")?;
         let (open, _) = self.stack.pop().expect("stack is nonempty");
         self.depth -= 1;
         if open != name {
@@ -459,219 +523,39 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
         Ok(Some(Event::EndTag { name }))
     }
 
-    /// One text event per run of Word/Entity/Eq/Slash tokens: interior
-    /// whitespace runs (the raw-byte gaps between token spans)
-    /// collapse to a single space, entities decode, a lone Word
-    /// borrows.
-    ///
-    /// Tier-2 borrowing first: a run whose tokens are all **verbatim**
-    /// (Words and the bare `=`/`/` — their bytes are the input's
-    /// bytes) and whose every gap is exactly one space is
-    /// byte-identical to the input slice, because a single space is
-    /// precisely what the normalization would re-emit. Entities are
-    /// the only token that rewrites bytes; a wider gap the only other
-    /// difference — either forces the build path.
+    /// One text event per run of `Text` and `Entity` tokens, which abut in the raw mode,
+    /// so the run is the input's bytes with its entities decoded. A run with no entity
+    /// is one `Text` and borrows.
     fn text_run(&mut self, first: Spanned) -> Result<Option<Event<'a>>, Error> {
         if self.stack.is_empty() {
             return Err(self.out_of_place(first));
         }
-        // The verbatim pre-scan — one pass, fused with the build: on
-        // the first non-verbatim token (an entity that decodes, a gap
-        // wider than one space) the verbatim PREFIX so far seeds the
-        // builder (the prefix slice equals what accumulating it would
-        // produce) and the loop below continues from the violating
-        // span. No span is walked twice. (The pin caught the first
-        // draft breaking here without building — a borrowed half-run
-        // and a split event.)
-        //
-        // The probe PEEKS — pulls into the lookahead buffer without
-        // consuming — so a violating span stays buffered for the
-        // build loop's first pull.
-        let mut verbatim_end = first.start + first.len;
-        // An entity as `first` leaves no verbatim prefix at all — the
-        // entry guard matters: the streaming differential caught the
-        // probe walking past a leading entity and swallowing it raw
-        // into the "prefix" (an entity-first run rendered with its
-        // first entity raw and the rest decoded).
-        let mut verbatim = kind_of(first.kind) != K::Entity;
-        let mut have_prefix = false;
-        if verbatim {
-            'probe: loop {
-                let Some(s) = self.peek()? else {
-                    break 'probe; // batch end: run over — borrow ok
-                };
-                if !matches!(
-                    kind_of(s.kind),
-                    K::Word | K::Entity | K::Eq | K::Slash
-                ) {
-                    break 'probe; // markup: run over — borrow ok
-                }
-                if kind_of(s.kind) == K::Entity {
-                    verbatim = false; // decodes: the slice would be raw
-                    break 'probe;
-                }
-                // One byte of exactly-space keeps the run verbatim;
-                // anything wider (or a different single byte, which
-                // the normalization rewrites) forces the build. Two
-                // compares, no libc memcmp — the profile put the
-                // slice compare's call at 1.5% of the whole walk.
-                let gap = s.start - verbatim_end;
-                if gap > 1
-                    || (gap == 1
-                        && self.input.as_bytes()[verbatim_end] != b' ')
-                {
-                    verbatim = false; // a wider gap normalizes
-                    break 'probe;
-                }
-                verbatim_end = s.start + s.len;
-                have_prefix = true;
-                self.consume();
-            }
+        let is_run = |s: &Spanned| matches!(kind_of(s.kind), K::Text | K::Entity);
+        let next = self.peek()?;
+        if kind_of(first.kind) == K::Text && !next.as_ref().is_some_and(is_run) {
+            return Ok(Some(Event::Text(Cow::Borrowed(self.text(first)))));
         }
-        if verbatim {
-            let text = Cow::Borrowed(&self.input[first.start..verbatim_end]);
-            return Ok(Some(Event::Text(text)));
-        }
-        // The build's one allocation, sized up front: in the raw
-        // regime the arrays carry the run's whole extent, and every
-        // gap of N input bytes emits one space while entities decode
-        // shorter — so the input extent is an exact upper bound. The
-        // growth ladder this replaces (reserve + realloc per
-        // fragment) was a fifth of the text builder in the events
-        // profile. Zero outside the raw regime: the pull tier keeps
-        // its incremental reserves.
-        let cap = self.run_capacity(first.start);
-        enum Acc<'x> {
-            None,
-            Word(&'x str),
-            Built(String),
-        }
-        // Seed the builder with the verbatim prefix (empty when
-        // `first` itself was an entity, or the probe's first peek
-        // violated) and continue at the violating span — re-peeked
-        // (raw peeks index without buffering, pull peeks read the
-        // buffer; either way it is the next unconsumed token) and
-        // consumed here. The loop's convention: `span` is already
-        // pulled. (The raw-mode bench caught the first draft assuming
-        // the pull mode's buffer — its shape joined the corpus.)
-        let (mut acc, mut prev_end, mut span) = if !have_prefix {
-            // The pre-scan rejected `first` itself.
-            (Acc::None, first.start, first)
-        } else {
-            let mut prefix = String::with_capacity(cap.max(verbatim_end - first.start));
-            prefix.push_str(&self.input[first.start..verbatim_end]);
-            let next = self
-                .peek()?
-                .expect("the probe peeked the violating span");
-            self.consume(); // the prefix spans plus the violating one
-            (Acc::Built(prefix), verbatim_end, next)
-        };
+        let mut out = String::with_capacity(self.run_capacity(first.start));
+        let mut span = first;
         loop {
-            if prev_end < span.start {
-                // A whitespace run between tokens: one space.
-                match &mut acc {
-                    Acc::None => {} // leading whitespace of the run: dropped
-                    Acc::Word(w) => {
-                        let mut s = String::with_capacity(cap.max(w.len() + 1));
-                        s.push_str(w);
-                        s.push(' ');
-                        acc = Acc::Built(s);
-                    }
-                    Acc::Built(s) => s.push(' '),
-                }
-            }
             match kind_of(span.kind) {
-                K::Word => {
-                    let t = self.text(span);
-                    match acc {
-                        Acc::None => acc = Acc::Word(t),
-                        Acc::Word(w) => {
-                            // The join without the fmt machinery —
-                            // the format! call was visible in the
-                            // profile for what is two copies into a
-                            // pre-sized buffer.
-                            let mut s =
-                                String::with_capacity(cap.max(w.len() + t.len()));
-                            s.push_str(w);
-                            s.push_str(t);
-                            acc = Acc::Built(s);
-                        }
-                        Acc::Built(ref mut s) => s.push_str(t),
-                    }
-                }
-                K::Entity => {
-                    let c = expand_entity(self.text(span), span.start)?;
-                    match acc {
-                        Acc::None => {
-                            let mut s = String::with_capacity(cap.max(4));
-                            s.push(c);
-                            acc = Acc::Built(s);
-                        }
-                        Acc::Word(w) => {
-                            let mut s =
-                                String::with_capacity(cap.max(w.len() + 1));
-                            s.push_str(w);
-                            s.push(c);
-                            acc = Acc::Built(s);
-                        }
-                        Acc::Built(ref mut s) => s.push(c),
-                    }
-                }
-                // Eq and the bare Slash: one character of text each.
-                _ => {
-                    let c = if kind_of(span.kind) == K::Eq {
-                        '='
-                    } else {
-                        '/'
-                    };
-                    match acc {
-                        Acc::None => {
-                            let mut s = String::with_capacity(cap.max(1));
-                            s.push(c);
-                            acc = Acc::Built(s);
-                        }
-                        Acc::Word(w) => {
-                            let mut s =
-                                String::with_capacity(cap.max(w.len() + 1));
-                            s.push_str(w);
-                            s.push(c);
-                            acc = Acc::Built(s);
-                        }
-                        Acc::Built(ref mut s) => s.push(c),
-                    }
-                }
+                K::Entity => out.push(expand_entity(self.text(span), span.start)?),
+                _ => out.push_str(self.text(span)),
             }
-            prev_end = span.start + span.len;
-            // Lookahead: continue the run, or stop without consuming —
-            // a peeked non-run span stays buffered for the next
-            // event's pull.
             match self.peek()? {
-                Some(s)
-                    if matches!(
-                        kind_of(s.kind),
-                        K::Word | K::Entity | K::Eq | K::Slash
-                    ) =>
-                {
+                Some(s) if is_run(&s) => {
                     span = s;
                     self.consume();
                 }
                 _ => break,
             }
         }
-        let text = match acc {
-            Acc::None => unreachable!("a text run has at least one token"),
-            Acc::Word(w) => Cow::Borrowed(w),
-            Acc::Built(s) => Cow::Owned(s),
-        };
-        Ok(Some(Event::Text(text)))
+        Ok(Some(Event::Text(Cow::Owned(out))))
     }
 
-    /// The byte extent from `from` through the last run-kind token at
-    /// or after the cursor — the raw regime's exact upper bound for
-    /// the text a run builds (gaps shrink to one space, entities
-    /// decode shorter). Zero outside the raw regime: the pull tier
-    /// cannot look ahead without consuming, so its builds keep the
-    /// incremental reserves.
+    /// The byte extent from `from` through the last run token at or after the cursor,
+    /// an exact upper bound since entities decode shorter. Zero outside the raw regime,
+    /// where the cursor can't look ahead without consuming.
     fn run_capacity(&self, from: usize) -> usize {
         if !self.in_raw {
             return 0;
@@ -681,13 +565,7 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
         };
         let mut end = from;
         let mut i = self.raw_i;
-        while i < pairs.len() {
-            if !matches!(
-                kind_of(kinds[i] as usize),
-                K::Word | K::Entity | K::Eq | K::Slash
-            ) {
-                break;
-            }
+        while i < pairs.len() && matches!(kind_of(kinds[i] as usize), K::Text | K::Entity) {
             end = pairs[i].1 as usize;
             i += 1;
         }

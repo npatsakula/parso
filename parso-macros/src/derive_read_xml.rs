@@ -95,7 +95,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
             // Every other attribute belongs to someone else.
         }
         let field = f.ident.clone().expect("named fields have idents");
-        let default_name = field.to_string();
+        let default_name = syn::ext::IdentExt::unraw(&field).to_string();
         if is_attr {
             heads.push(Head {
                 field,

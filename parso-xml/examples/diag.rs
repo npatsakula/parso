@@ -100,14 +100,14 @@ fn main() {
     println!("document: {} bytes", text.len());
 
     // ---- Token histogram: what the scanner produces ----
-    let spans = parso_xml::xmllex::lex(&text).unwrap();
+    let spans = parso_xml::xmllex::structural(&text).unwrap();
     let mut words = 0u64;
     let mut ws = 0u64;
     let mut entities = 0u64;
     let mut markup = 0u64;
     for (&(start, end), &k) in spans.spans.iter().zip(&spans.kinds) {
         match parso_xml::xmllex::kind_of(k as usize) {
-            parso_xml::xmllex::XmlLex::Word => words += 1,
+            parso_xml::xmllex::XmlLex::Text => words += 1,
             parso_xml::xmllex::XmlLex::Entity => entities += 1,
             _ => {
                 if end - start == 1 {
@@ -189,7 +189,7 @@ fn main() {
 
     // ---- Phase timings (min of `iters`) ----
     let n = iters;
-    let lex = min_of(n, || parso_xml::xmllex::lex(&text).unwrap().spans.len());
+    let lex = min_of(n, || parso_xml::xmllex::structural(&text).unwrap().spans.len());
     let structural = min_of(
         n,
         || parso_xml::xmllex::structural(&text).unwrap().spans.len(),
@@ -270,7 +270,7 @@ fn main() {
         "  text: {borrowed} borrowed ({} B), {owned} owned ({} B)",
         borrowed_b, owned_b
     );
-    let plain_lex = min_of(n, || parso_xml::xmllex::lex(&plain).unwrap().spans.len());
+    let plain_lex = min_of(n, || parso_xml::xmllex::structural(&plain).unwrap().spans.len());
     let plain_events = min_of(n, || {
         let mut ev = xml.events(&plain);
         let mut c = 0usize;

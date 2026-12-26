@@ -4,20 +4,21 @@
 //! borrow in the signature.
 //!
 //! The cursor owns no buffer and no byte of the document: tokens are
-//! `Step::Token` offsets from [`ByteLexer::scan_step`], events borrow
+//! `Step::Token` offsets from [`ModedByteLexer::scan_step`], events borrow
 //! the window the caller handed in (`'b`), and the only owned state
 //! is the open-element stack — names of elements still open, which
 //! may have started in an earlier window than the one that closes
-//! them, so they must outlive any single call.
+//! them, so they must outlive any single call — and the mode stack.
 //!
 //! In-progress events restart on [`EventStep::NeedInput`]: maximal
 //! munch is a pure function of (bytes, start), and so is an event —
-//! the cursor rewinds to the event's start token and re-derives it
-//! against the fuller window. Events are short; the re-derivation is
+//! the cursor rewinds to the event's start token and mode stack and
+//! re-derives it against the fuller window. Events are short; the re-derivation is
 //! bounded by one event's bytes.
 
 use crate::{Attr, Error, Event, Xml};
-use parso_core::lex::{ByteLexer, Step};
+use parso_core::lex::Step;
+use parso_core::modes::{ModeStack, ModedByteLexer};
 use std::borrow::Cow;
 
 use crate::xmllex::kind_of;
@@ -53,20 +54,26 @@ type PResult<T> = Result<T, Halt>;
 
 /// The streaming events pull cursor. Build via [`Xml::events_stream`].
 /// The engine is the emitted module's lazy `stepper()` (a `'static`
-/// `ByteLexer`, built on first streaming use) — the cursor borrows
+/// `ModedByteLexer`, built on first streaming use) — the cursor borrows
 /// nothing from the handle.
 #[derive(Clone)]
 pub struct StreamEvents {
-    engine: &'static ByteLexer,
+    engine: &'static ModedByteLexer,
     /// The stream-absolute cursor (scan_step's).
     pos: u64,
-    /// One-token pushback (run lookahead, tag tails).
+    /// The mode the next token lexes in. A token's transition applies when it's taken,
+    /// so a pushed-back token hasn't moved it.
+    modes: ModeStack,
+    /// `modes` at the start of the event in progress, for a restart.
+    event_modes: ModeStack,
+    /// One-token pushback (run lookahead).
     pending: Option<Tok>,
     /// Open elements (name, the `<` offset) — names owned: a start
     /// tag and its end tag may live in different windows; the offset
     /// is where an unclosed-element error points.
     stack: Vec<(String, u64)>,
     seen_root: bool,
+    seen_doctype: bool,
 }
 
 impl Xml {
@@ -77,9 +84,12 @@ impl Xml {
         StreamEvents {
             engine: crate::xmllex::stepper(),
             pos: 0,
+            modes: ModeStack::new(),
+            event_modes: ModeStack::new(),
             pending: None,
             stack: Vec::new(),
             seen_root: false,
+            seen_doctype: false,
         }
     }
 }
@@ -94,7 +104,7 @@ fn wstr(window: &[u8], base: u64, start: u64, end: u64) -> &str {
 impl StreamEvents {
     /// The stream-absolute cursor position (the next token's start).
     pub fn offset(&self) -> u64 {
-        self.pos
+        self.pending.map_or(self.pos, |t| t.start)
     }
 
     /// One event over one window. `base` is the stream offset of
@@ -111,12 +121,14 @@ impl StreamEvents {
         // it, and `</a>` re-derived as a text run).
         let event_start =
             self.pending.map_or(self.pos, |t| t.start).min(self.pos);
+        self.event_modes.copy_from(&self.modes);
         match self.step(window, base, last) {
             Ok(step) => Ok(step),
             Err(Halt::Need) => {
                 // Restart the event against the fuller window.
                 self.pos = event_start;
                 self.pending = None;
+                self.modes.copy_from(&self.event_modes);
                 Ok(EventStep::NeedInput {
                     carry_from: event_start,
                 })
@@ -154,12 +166,10 @@ impl StreamEvents {
             Err(h) => return Err(h),
         };
         match kind_of(first.kind) {
-            K::Lt => self.start_tag(first, window, base, last),
-            K::LtSlash => self.end_tag(first, window, base, last),
-            K::Word | K::Entity | K::Eq | K::Slash => {
-                self.text_run(first, window, base, last)
-            }
-            K::Comment => {
+            K::Open | K::Child => self.start_tag(first, window, base, last),
+            K::Closing => self.end_tag(first, window, base, last),
+            K::Text | K::Entity => self.text_run(first, window, base, last),
+            K::Comment | K::TopComment => {
                 let body = wstr(window, base, first.start + 4, first.end - 3);
                 Ok(EventStep::Event(Event::Comment(body)))
             }
@@ -178,7 +188,7 @@ impl StreamEvents {
                 let body = wstr(window, base, first.start + 9, first.end - 3);
                 Ok(EventStep::Event(Event::Cdata(body)))
             }
-            K::PI => {
+            K::PI | K::TopPI => {
                 let body = wstr(window, base, first.start + 2, first.end - 2);
                 let (target, data) = match body.find(char::is_whitespace) {
                     Some(i) => (&body[..i], body[i..].trim()),
@@ -192,16 +202,73 @@ impl StreamEvents {
                 }
                 Ok(EventStep::Event(Event::PI { target, data }))
             }
-            // The four that never open an event — named (see the
-            // cursor's dispatch: a lexer-grown token is a compile
-            // error there first).
-            K::Gt | K::SlashGt | K::AttrDq | K::AttrSq => {
+            K::DocOpen => self.doctype(first, window, base, last),
+            // The modes keep these inside a tag or a DOCTYPE — named (see the
+            // cursor's dispatch: a lexer-grown token is a compile error there first).
+            K::Name | K::EndName | K::Eq | K::AttrDq | K::AttrSq | K::Enter | K::Empty | K::End
+            | K::DocText | K::DocDq | K::DocSq | K::Subset | K::DocEnd | K::SubText | K::SubGt
+            | K::SubDq | K::SubSq | K::SubComment | K::SubPI | K::SubEntity | K::SubElement
+            | K::SubAttlist | K::SubNotation | K::SubEnd => {
                 Err(Halt::Err(self.out_of_place(first, window, base)))
             }
         }
     }
 
+    /// Skips a DOCTYPE and goes on to the event after it. The restart point stays at
+    /// its start, so a DOCTYPE longer than the window grows the window.
+    fn doctype<'b>(
+        &mut self,
+        open: Tok,
+        window: &'b [u8],
+        base: u64,
+        last: bool,
+    ) -> PResult<EventStep<'b>> {
+        if self.seen_root || self.seen_doctype {
+            let what = if self.seen_root {
+                "a DOCTYPE after the document element"
+            } else {
+                "a second DOCTYPE"
+            };
+            return Err(Halt::Err(Error::syntax(open.start as usize, what)));
+        }
+        loop {
+            match self.pull(window, base, last) {
+                Ok(t) if kind_of(t.kind) == K::DocEnd => break,
+                Ok(_) => {}
+                Err(Halt::Done) => {
+                    return Err(Halt::Err(Error::syntax(open.start as usize, "unclosed DOCTYPE")));
+                }
+                Err(h) => return Err(h),
+            }
+        }
+        self.seen_doctype = true;
+        match self.step(window, base, last) {
+            Err(Halt::Need) => {
+                self.seen_doctype = false;
+                Err(Halt::Need)
+            }
+            other => other,
+        }
+    }
+
     // --- the pull machinery ----------------------------------------
+
+    /// The next token, its transition not yet applied, held for [`Self::pull`].
+    fn peek(&mut self, window: &[u8], base: u64, last: bool) -> PResult<Tok> {
+        if let Some(t) = self.pending {
+            return Ok(t);
+        }
+        match self.engine.scan_step(self.modes.current(), window, base, &mut self.pos, last) {
+            Step::Token { kind, start, end } => {
+                let t = Tok { kind, start, end };
+                self.pending = Some(t);
+                Ok(t)
+            }
+            Step::NeedInput { .. } => Err(Halt::Need),
+            Step::Done => Err(Halt::Done),
+            Step::Stuck(e) => Err(Halt::Err(Error::from_lex(e))),
+        }
+    }
 
     fn pull(
         &mut self,
@@ -209,18 +276,12 @@ impl StreamEvents {
         base: u64,
         last: bool,
     ) -> PResult<Tok> {
-        if let Some(t) = self.pending.take() {
-            return Ok(t);
-        }
-        match self
-            .engine
-            .scan_step(window, base, &mut self.pos, last)
-        {
-            Step::Token { kind, start, end } => Ok(Tok { kind, start, end }),
-            Step::NeedInput { .. } => Err(Halt::Need),
-            Step::Done => Err(Halt::Done),
-            Step::Stuck(e) => Err(Halt::Err(Error::from_lex(e))),
-        }
+        let t = self.peek(window, base, last)?;
+        self.pending = None;
+        self.modes.apply(self.engine.transition(t.kind)).map_err(|_| {
+            Halt::Err(Error::syntax(t.start as usize, "closes nothing that is open"))
+        })?;
+        Ok(t)
     }
 
     fn expect(
@@ -269,7 +330,7 @@ impl StreamEvents {
                 "content after the document element",
             )));
         }
-        let name_tok = self.expect(K::Word, "a name", window, base, last)?;
+        let name_tok = self.expect(K::Name, "a name", window, base, last)?;
         let name = wstr(window, base, name_tok.start, name_tok.end);
         let mut attrs: Vec<Attr<'b>> = Vec::new();
         loop {
@@ -278,14 +339,13 @@ impl StreamEvents {
                 Err(Halt::Done) => {
                     return Err(Halt::Err(Error::syntax(
                         self.pos as usize,
-                        "expected an attribute, '>' or '/>', \
-                         found end of input",
+                        "expected '>' or an attribute, found end of input",
                     )));
                 }
                 Err(h) => return Err(h),
             };
             match kind_of(t.kind) {
-                K::Gt => {
+                K::Enter => {
                     self.seen_root = true;
                     self.stack.push((name.to_string(), lt.start));
                     return Ok(EventStep::Event(Event::StartTag {
@@ -294,7 +354,7 @@ impl StreamEvents {
                         self_closing: false,
                     }));
                 }
-                K::SlashGt => {
+                K::Empty => {
                     self.seen_root = true;
                     return Ok(EventStep::Event(Event::StartTag {
                         name,
@@ -302,7 +362,7 @@ impl StreamEvents {
                         self_closing: true,
                     }));
                 }
-                K::Word => {
+                K::Name => {
                     let aname = wstr(window, base, t.start, t.end);
                     if attrs.iter().any(|a| a.name == aname) {
                         return Err(Halt::Err(Error::syntax(
@@ -312,16 +372,26 @@ impl StreamEvents {
                     }
                     self.expect(
                         K::Eq,
-                        "'=' between an attribute name and value",
+                        "'=' after an attribute name",
                         window,
                         base,
                         last,
                     )?;
-                    let q = self.pull(window, base, last)?;
+                    let q = match self.pull(window, base, last) {
+                        Ok(q) => q,
+                        Err(Halt::Done) => {
+                            return Err(Halt::Err(Error::syntax(
+                                self.pos as usize,
+                                "expected a quoted value, found end of input",
+                            )));
+                        }
+                        Err(h) => return Err(h),
+                    };
                     if !matches!(kind_of(q.kind), K::AttrDq | K::AttrSq) {
+                        let found = wstr(window, base, q.start, q.end);
                         return Err(Halt::Err(Error::syntax(
                             q.start as usize,
-                            "expected a quoted attribute value",
+                            format!("expected a quoted value, found `{}`", found.escape_debug()),
                         )));
                     }
                     let quoted = wstr(window, base, q.start, q.end);
@@ -334,8 +404,7 @@ impl StreamEvents {
                     return Err(Halt::Err(Error::syntax(
                         t.start as usize,
                         format!(
-                            "expected an attribute, '>' or '/>', found \
-                             `{}`",
+                            "expected '>' or an attribute, found `{}`",
                             found.escape_debug()
                         ),
                     )));
@@ -351,9 +420,9 @@ impl StreamEvents {
         base: u64,
         last: bool,
     ) -> PResult<EventStep<'b>> {
-        let name_tok = self.expect(K::Word, "a name", window, base, last)?;
+        let name_tok = self.expect(K::EndName, "a name", window, base, last)?;
         let name = wstr(window, base, name_tok.start, name_tok.end);
-        self.expect(K::Gt, "'>'", window, base, last)?;
+        self.expect(K::End, "'>'", window, base, last)?;
         let Some((open, _open_at)) = self.stack.pop() else {
             return Err(Halt::Err(Error::syntax(
                 ltslash.start as usize,
@@ -375,11 +444,8 @@ impl StreamEvents {
         Ok(EventStep::Event(Event::EndTag { name }))
     }
 
-    /// The text run, tier-two borrowing fused: the verbatim prefix
-    /// borrows the window until an entity decodes or a gap wider than
-    /// one space normalizes, then the prefix seeds the builder and the
-    /// run continues — one pass, no double iteration (the resident
-    /// walker's fused probe, streamed).
+    /// One text event per run of `Text` and `Entity` tokens: the window's bytes with
+    /// entities decoded. A run with no entity is one `Text` and borrows the window.
     fn text_run<'b>(
         &mut self,
         first: Tok,
@@ -390,67 +456,36 @@ impl StreamEvents {
         if self.stack.is_empty() {
             return Err(Halt::Err(self.out_of_place(first, window, base)));
         }
-        let run_start = first.start;
-        let mut verbatim = kind_of(first.kind) != K::Entity;
-        let mut v_end = first.end;
-        let mut acc: Option<String> = None;
+        let is_run = |t: &Tok| matches!(kind_of(t.kind), K::Text | K::Entity);
+        let mut out: Option<String> = None;
         let mut cur = first;
-        let mut prev_end = first.start; // leading whitespace: dropped
         loop {
-            if !verbatim && acc.is_none() {
-                acc = Some(String::new());
+            // The stream ending right after text is the caller's error to find next,
+            // so it ends the run like any other token that isn't text.
+            let next = match self.peek(window, base, last) {
+                Ok(t) => t,
+                Err(Halt::Done) => Tok { kind: crate::xmllex::K_Closing as usize, start: 0, end: 0 },
+                Err(h) => return Err(h),
+            };
+            if out.is_none() && kind_of(first.kind) == K::Text && !is_run(&next) {
+                let text = wstr(window, base, first.start, first.end);
+                return Ok(EventStep::Event(Event::Text(Cow::Borrowed(text))));
             }
-            if let Some(s) = acc.as_mut() {
-                if prev_end < cur.start {
-                    s.push(' '); // a whitespace gap: one space
-                }
-                if kind_of(cur.kind) == K::Entity {
-                    let tok = wstr(window, base, cur.start, cur.end);
-                    s.push(
-                        crate::events::expand_entity(tok, cur.start as usize)
-                            .map_err(Halt::Err)?,
-                    );
-                } else {
-                    // Word bytes, and the bare `=`/`/`: verbatim.
-                    s.push_str(wstr(window, base, cur.start, cur.end));
-                }
+            let s = out.get_or_insert_with(String::new);
+            let tok = wstr(window, base, cur.start, cur.end);
+            if kind_of(cur.kind) == K::Entity {
+                s.push(
+                    crate::events::expand_entity(tok, cur.start as usize).map_err(Halt::Err)?,
+                );
+            } else {
+                s.push_str(tok);
             }
-            prev_end = cur.end;
-            let next = self.pull(window, base, last)?;
-            if !matches!(
-                kind_of(next.kind),
-                K::Word | K::Entity | K::Eq | K::Slash
-            ) {
-                self.pending = Some(next);
+            if !is_run(&next) {
                 break;
             }
-            if verbatim {
-                let wide_gap = prev_end < next.start && {
-                    let gap =
-                        &window[(prev_end - base) as usize..(next.start - base) as usize];
-                    gap != b" "
-                };
-                if kind_of(next.kind) == K::Entity || wide_gap {
-                    // The prefix borrows until here; from here, build.
-                    let prefix = wstr(window, base, run_start, v_end);
-                    let mut s =
-                        String::with_capacity(prefix.len() + 8);
-                    s.push_str(prefix);
-                    acc = Some(s);
-                    verbatim = false;
-                } else {
-                    v_end = next.end;
-                }
-            }
-            cur = next;
+            cur = self.pull(window, base, last)?;
         }
-        let text = if verbatim {
-            let slice = wstr(window, base, run_start, v_end);
-            Cow::Borrowed(slice)
-        } else {
-            Cow::Owned(acc.expect("the build path seeds the accumulator"))
-        };
-        Ok(EventStep::Event(Event::Text(text)))
+        Ok(EventStep::Event(Event::Text(Cow::Owned(out.unwrap_or_default()))))
     }
 
     // --- shape bookkeeping -------------------------------------------
@@ -572,6 +607,18 @@ impl<R: std::io::Read> ReaderEvents<R> {
     /// for this event. The probe costs one extra walk per event,
     /// noise next to the I/O this tier exists for.
     pub fn next_event(&mut self) -> Result<Option<Event<'_>>, Error> {
+        self.pump(false)
+    }
+
+    /// Moves past a text run that's only literal whitespace. A run with an entity is
+    /// always owned, so a borrowed one is one `Text`.
+    pub fn skip_blank(&mut self) -> Result<(), Error> {
+        self.pump(true).map(|_| ())
+    }
+
+    /// With `skip_blank`, stops after such a run, or before anything else without
+    /// taking it, and the result is `None` either way. Otherwise takes the next event.
+    fn pump(&mut self, skip_blank: bool) -> Result<Option<Event<'_>>, Error> {
         loop {
             self.fill().map_err(|e| {
                 Error::custom(format!("reading the source failed: {e}"))
@@ -582,7 +629,16 @@ impl<R: std::io::Read> ReaderEvents<R> {
                 self.base,
                 self.eof,
             ) {
+                Ok(EventStep::Event(Event::Text(Cow::Borrowed(t))))
+                    if skip_blank && crate::typed::is_blank(t) =>
+                {
+                    self.cursor = probe;
+                    return Ok(None);
+                }
+                Ok(EventStep::Event(_) | EventStep::Done) if skip_blank => return Ok(None),
                 Ok(EventStep::Event(_)) => break,
+                // A failure belongs to the event that hits it, which is still to be pulled.
+                Err(_) if skip_blank => return Ok(None),
                 Ok(EventStep::Done) => return Ok(None),
                 Ok(EventStep::NeedInput { carry_from }) => {
                     let keep = (carry_from - self.base) as usize;

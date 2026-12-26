@@ -303,10 +303,10 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     let json_name = field_rename(&fld.attrs)
                         .or_else(|| {
                             case.and_then(|c| {
-                                convert_case(&ident.to_string(), c)
+                                convert_case(&syn::ext::IdentExt::unraw(ident).to_string(), c)
                             })
                         })
-                        .unwrap_or_else(|| ident.to_string());
+                        .unwrap_or_else(|| syn::ext::IdentExt::unraw(ident).to_string());
                     let ident = fld.ident.as_ref().expect("named");
                     let (optional, inner) = option_inner(&fld.ty);
                     entries.push(field_block(
@@ -656,9 +656,9 @@ fn parse_variant(
 ) -> Result<Var, syn::Error> {
     let json_name = field_rename(&v.attrs)
         .or_else(|| {
-            case.and_then(|c| convert_case(&v.ident.to_string(), c))
+            case.and_then(|c| convert_case(&syn::ext::IdentExt::unraw(&v.ident).to_string(), c))
         })
-        .unwrap_or_else(|| v.ident.to_string());
+        .unwrap_or_else(|| syn::ext::IdentExt::unraw(&v.ident).to_string());
     let kind = match &v.fields {
         Fields::Unit => VarKind::Unit,
         Fields::Unnamed(u) => {
@@ -681,9 +681,9 @@ fn parse_variant(
                     Some(n) => n,
                     None => case
                         .and_then(|c| {
-                            convert_case(&ident.to_string(), c)
+                            convert_case(&syn::ext::IdentExt::unraw(ident).to_string(), c)
                         })
-                        .unwrap_or_else(|| ident.to_string()),
+                        .unwrap_or_else(|| syn::ext::IdentExt::unraw(ident).to_string()),
                 };
                 let (optional, inner) = option_inner(&f.ty);
                 let ident =

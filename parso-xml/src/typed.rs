@@ -29,14 +29,24 @@ use std::borrow::Cow;
 /// both implement it; the typed layer works over either.
 pub trait EventSource {
     fn next_event(&mut self) -> Result<Option<Event<'_>>, Error>;
+    /// Moves past a text run that's only literal whitespace, the indentation a typed read
+    /// doesn't care about. `&#32;` was written on purpose, so a run with a reference stays.
+    fn skip_blank(&mut self) -> Result<(), Error>;
     /// A stream-absolute position for errors (the next token's start,
     /// or the end of input).
     fn offset(&self) -> usize;
 }
 
+pub(crate) fn is_blank(text: &str) -> bool {
+    text.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+}
+
 impl<'a> EventSource for Events<'a> {
     fn next_event(&mut self) -> Result<Option<Event<'_>>, Error> {
         Events::next_event(self)
+    }
+    fn skip_blank(&mut self) -> Result<(), Error> {
+        Events::skip_blank(self)
     }
     fn offset(&self) -> usize {
         self.byte_offset()
@@ -46,6 +56,9 @@ impl<'a> EventSource for Events<'a> {
 impl<R: std::io::Read> EventSource for crate::ReaderEvents<R> {
     fn next_event(&mut self) -> Result<Option<Event<'_>>, Error> {
         crate::ReaderEvents::next_event(self)
+    }
+    fn skip_blank(&mut self) -> Result<(), Error> {
+        crate::ReaderEvents::skip_blank(self)
     }
     fn offset(&self) -> usize {
         self.stream_offset()
@@ -214,8 +227,9 @@ impl<'p, S: EventSource> Typed<'p, S> {
         // prolog — skipped, not errors (the bench document opens with
         // an xml declaration and a comment). The pull lives inside
         // the loop: the first non-prolog event is the one read.
-        let mut at = src.offset();
-        let ev = loop {
+        let (ev, at) = loop {
+            src.skip_blank()?;
+            let at = src.offset();
             let e = match src.next_event() {
                 Ok(Some(e)) => e,
                 Ok(None) => {
@@ -225,11 +239,8 @@ impl<'p, S: EventSource> Typed<'p, S> {
                 Err(e) => return Err(e),
             };
             match e {
-                Event::Comment(_) | Event::PI { .. } if path.is_empty() => {
-                    at = src.offset();
-                    continue;
-                }
-                other => break other,
+                Event::Comment(_) | Event::PI { .. } if path.is_empty() => continue,
+                other => break (other, at),
             }
         };
         let Event::StartTag { name, attrs, self_closing } = &ev else {
@@ -270,6 +281,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
         let v = T::body(self, state, self_closing)?;
         let ate = std::mem::take(&mut self.end_consumed);
         if !self_closing && !ate {
+            self.src.skip_blank()?;
             let at = self.src.offset();
             match self.src.next_event() {
                 Ok(Some(Event::EndTag { name })) if name == want => {}
@@ -307,6 +319,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
         // The returned text borrows the source (lending); the error
         // arms need only the disjoint path field.
         let Typed { src, path, .. } = self;
+        src.skip_blank()?;
         let at = src.offset();
         match src.next_event() {
             Ok(Some(Event::Text(t))) => Ok(t),
@@ -329,6 +342,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
         let mut index = 0usize;
         loop {
             let Typed { src, path, end_consumed } = self;
+            src.skip_blank()?;
             let at = src.offset();
             let ev = match src.next_event() {
                 Ok(Some(e)) => e,
@@ -458,6 +472,7 @@ impl ReadXml for Cdata {
         if closed {
             return Err(cur.error_here("expected a verbatim body"));
         }
+        cur.src.skip_blank()?;
         let content: Result<String, String> =
             match cur.next_raw_at()? {
             Some((Event::Cdata(t), _)) => Ok(t.to_string()),
@@ -511,6 +526,25 @@ impl ReadXml for Any {
 }
 
 impl<'p, S: EventSource> Typed<'p, S> {
+    /// Passes over the current element's content until its end tag, consumed here (the
+    /// same protocol as [`Self::mixed`]), keeping nothing. Iterative: it counts depth, and
+    /// the walk still checks that end tags match.
+    pub fn skip(&mut self) -> Result<(), Error> {
+        let mut depth = 0usize;
+        loop {
+            match self.src.next_event()? {
+                Some(Event::StartTag { self_closing: false, .. }) => depth += 1,
+                Some(Event::EndTag { .. }) if depth == 0 => {
+                    self.end_consumed = true;
+                    return Ok(());
+                }
+                Some(Event::EndTag { .. }) => depth -= 1,
+                Some(_) => {}
+                None => return Err(self.error_here("expected the end tag")),
+            }
+        }
+    }
+
     /// Captures the current element's content — mixed or not — until
     /// its end tag, consumed here (the enclosing `element` tolerates
     /// it, the `end_consumed` protocol). Iterative: document nesting

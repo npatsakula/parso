@@ -1,5 +1,5 @@
-//! parso-xml — XML on parso: a token set the six lexer checks validated
-//! at construction (the `lexer!` DSL runs them at compile time), a
+//! parso-xml — XML on parso: a token set in modes that the lexer checks
+//! validated at construction (the `lexer!` DSL runs them at compile time), a
 //! streaming event walk over a materialized token batch (lex once,
 //! then walk memory — json's fused-walk lesson), a small DOM on
 //! top of the events, and element structure through the cfg layer (a
@@ -11,86 +11,50 @@
 //! free functions ([`events`], [`dom`]) construct a fresh `Xml` per
 //! call and pay the construction cost every time.
 //!
-//! # The token set, as the checks taught it
+//! # The token set, in modes
 //!
-//! * **One `Word` token plays every name-and-text role** — element
-//!   names, attribute names, text words. No regular token set can tell
-//!   a name from text (same characters, different position); the
-//!   grammar and the walker position them.
-//! * **Text is whitespace-significant at the token level**: `Word`
-//!   excludes whitespace entirely, because a token whose language
-//!   continues past the separator cannot exist — check 5 rejects a
-//!   broad text token like "anything but <" outright (ab + space is a
-//!   prefix of "ab c", so printing two text tokens could re-lex as
-//!   one). A text run therefore lexes as `Word` tokens separated by
-//!   whitespace runs and the consumer rejoins — exactly XML's
-//!   element-content whitespace normalization, and the walk presents
-//!   it that way: one [`Event::Text`] per run, interior whitespace
-//!   runs collapsed to a single space, leading and trailing
-//!   whitespace of the run dropped.
-//! * `Word` also excludes the tag punctuation, `/`, `&`, `=` and both
-//!   quotes. `<`/`>` because maximal munch would otherwise eat them
-//!   into names (check 2 against the punctuation tokens); `&` because
-//!   entities are their own token; `=` so the `Eq` token can sit
-//!   between an attribute name and its value (again check 2: a Word
-//!   containing `=` overlaps `Eq` and no attribute could ever parse).
-//!   `/` is the subtle one — *not* a check failure but a maximal-munch
-//!   failure the checks cannot see, because the languages stay
-//!   disjoint: a Word admitting `/` eats the `/>` of `<a/>` into the
-//!   name (`a/` plus a stray `>`), and no self-closing tag ever
-//!   closes. So `/` leaves `Word`, a bare `Slash` token carries it in
-//!   text, and both the grammar's content rule and the walk's text
-//!   runs admit it — like `=`.
-//! * Attribute values are **Delimited tokens, one per quote kind,
-//!   with entities folded in** — the value's entity references were
-//!   validated by the token regex before any consumer sees them.
-//! * `Comment`, `Cdata` and `PI` (the `<?xml …?>` declaration
-//!   included, PI-shaped) are Delimited tokens; `--` placement inside
-//!   comments, `]]` inside CDATA and `?` before `>` inside PIs are
-//!   decided by the token definitions, not by downstream re-checking.
-//!   Their bodies are derived from run DFAs so they are exact,
-//!   trailing runs included (`<!--a--->` is content `a-`,
-//!   `<![CDATA[arr[1]]]>` is content `arr[1]`, `<?a???>` is content
-//!   `a?`); the textbook three-alternative `]]` idiom is unsound (a
-//!   tail class that still admits `]` lets the body spell `]]>`),
-//!   and construction check 5 caught three drafts of it in a row,
-//!   each as `Cdata` plus separator extending into `Cdata`.
+//! A name, a quoted value and a run of text can't share one token set: `'` has to
+//! start a value in a tag, so it can't also be text. So the lexer has modes:
 //!
-//! # Printing is value-normalizing
+//! * `main`, outside the document element: comments, PIs, `<!DOCTYPE`, and `<`.
+//! * `tag`: names, `=`, quoted values. `>` goes to `content`, `/>` pops.
+//! * `content`, which is raw: `Text` is `[^<&]+`, so quotes, `>` and whitespace are
+//!   ordinary text. Entities, comments, CDATA and PIs are their own tokens, `<` pushes
+//!   `tag`, and `</` goes to `close`.
+//! * `close`: a name and `>`, which pops.
+//! * `doc` and `subset`: a DOCTYPE and its internal subset, which nest. Quoted values
+//!   and comments are tokens so a `]` or `>` inside one doesn't end anything. The
+//!   DOCTYPE is skipped, not interpreted, so `&nbsp;` from a DTD stays an error.
 //!
-//! [`print_tokens`] re-joins token texts with a single separator; it is the
-//! engine's reversible printing, which is why whitespace normalizes
-//! (runs between tokens collapse to one separator byte) while
-//! token-internal whitespace (inside attribute values, comments,
-//! CDATA, PIs) survives verbatim. `print_tokens` after `lex` re-lexes to the
-//! same token stream; byte-exact source reproduction is out of scope.
+//! An element holds one stack slot however long it runs, and the stack mirrors the
+//! nesting, though end-tag names stay the walk's to check. Attribute values, comments,
+//! CDATA and PIs are single tokens that decide their own contents, as they always have.
+//!
+//! # Printing
+//!
+//! [`print_tokens`] replays the modes: one [`SEPARATOR`] between tokens in a mode with
+//! whitespace and nothing in a raw one. So `< a  b = "c" >` prints normalized and text
+//! comes back exactly. Byte-exact reproduction of a whole document is out of scope.
+//!
+//! # Text is exact
+//!
+//! [`Event::Text`] is the run's bytes with entities decoded, whitespace included, as
+//! XML has it, so an indented document has whitespace-only text between its elements.
+//! Reading typed values with [`ReadXml`] drops the runs that are only whitespace.
 //!
 //! # Out of scope, deliberately
 //!
-//! * **DOCTYPE and DTD entities.** Internal subsets nest brackets
-//!   inside quoted parameter entities — not a regular language, and
-//!   no token set can fix that; `<!DOCTYPE …` lexes as `<` plus a
-//!   Word and fails in the walk, one byte in.
-//! * **Only the five predefined entities plus numeric `&#123;` and
-//!   `&#x1F;`.** `&nbsp;` and friends are not tokens: an undefined
-//!   entity is a lex error at the `&`, with the engine's expected
-//!   set, not a passthrough.
-//! * **Bare `"`, `'` and `>` in text.** A lone-quote token is exactly
-//!   what check 5 rejects (a quote plus the separator extends into a
-//!   quoted attribute value — quote-space-quote is a value), so the
-//!   checks choose reversible quoted values over bare quotes in text:
-//!   write them as `&quot;`, `&apos;`, `&gt;`. The first token drafts
-//!   tried all three escapes from this rule and the construction
-//!   checks rejected each; the rejection tests pin the story.
-//! * **Namespace resolution** (`xml:lang` is a plain name), **XML
-//!   Name-production validation** (a `Word` is whatever the token set
-//!   accepts), and **encoding declarations** (input is UTF-8,
-//!   period).
-//! * **Whitespace between tokens is invisible** — the token stream is
-//!   whitespace-normalizing, like json's: `< a>` and `<a>` lex
-//!   identically, and spaces around `=` in attributes are fine
-//!   (as XML says). `&sp;`-style source recovery is what [`print_tokens`]
-//!   is for, not the walk.
+//! * **DTD entities and validation.** Only the five predefined entities plus numeric
+//!   `&#123;` and `&#x1F;`. `&nbsp;` is a lex error at the `&`, with the engine's
+//!   expected set, not a passthrough.
+//! * **Namespace resolution** (`xml:lang` is a plain name), **XML Name-production
+//!   validation** (a name is whatever the token accepts), and **encoding declarations**
+//!   (input is UTF-8, period).
+//! * **Line-ending normalization.** `\r\n` in text stays `\r\n`.
+//! * **`]]>` in text.** XML forbids it. The lexer can't see it, since longest match would
+//!   only split the run, and the walk doesn't look, so it reads as text, as in quick-xml.
+//! * **`<` or `>` in attribute values.** `<` is XML's rule. `>` is legal XML and refused
+//!   here, a choice kept from before modes.
 //!
 //! Well-formedness is layered: the **walker** (its own stack, like
 //! json's Stream) is the authority — one document element, matching
@@ -106,8 +70,8 @@ use parso_core::cfg::Ast;
 use parso_core::cfg::Grammar;
 use parso_core::cfg::Tok;
 use parso_core::lex::LexError;
-use parso_core::lex::Lexer;
 use parso_core::lex::Spanned;
+use parso_core::modes::{ModedLexError, ModedLexer};
 use parso_macros::grammar;
 use parso_macros::lexer;
 
@@ -115,12 +79,8 @@ mod checks;
 mod dom;
 mod events;
 mod source;
-#[cfg(feature = "simd")]
-mod simd_source;
 mod stream;
 mod typed;
-#[cfg(feature = "simd")]
-pub use simd_source::MaskSource;
 pub use dom::{Document, Element, Node, dom};
 pub use events::{Attr, Event, EventCursor, Events, OwnedEvents, events};
 pub use source::{BatchSource, ScanTokSource};
@@ -132,31 +92,61 @@ pub use parso_macros::ReadXml;
 
 lexer! {
     pub XmlLex {
-        ws      = [' ' '\t' '\n' '\r'];
-        Word    = [^'<' '>' '/' '&' '=' '"' '\'' ' ' '\t' '\n' '\r']+;
-        Entity  = '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';';
-        Eq      = '=';
-        Slash   = '/';
-        Lt      = '<';
-        LtSlash = "</";
-        Gt      = '>';
-        SlashGt = "/>";
-        AttrDq  = '"' ( [^'"' '<' '>' '&'] | '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';' )* '"';
-        AttrSq  = '\'' ( [^'\'' '<' '>' '&'] | '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';' )* '\'';
-        Comment = '<' '!' '-' '-' ( [^'-'] | '-' [^'-'] )* '-'? '-' '-' '>';
-        Cdata   = '<' '!' '[' "CDATA" '[' ( [^']'] | ']' [^']'] | ']' ']' ']'* [^'>' ']'] )* ']'? ']'* ']' ']' '>';
-        PI      = '<' '?' ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* '?' '>';
+        ws         = [' ' '\t' '\n' '\r'];
+        Open       = '<' => push tag;
+        TopComment = '<' '!' '-' '-' ( [^'-'] | '-' [^'-'] )* '-'? '-' '-' '>';
+        TopPI      = '<' '?' ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* '?' '>';
+        DocOpen    = "<!DOCTYPE" => push doc;
+
+        mode tag {
+            ws     = [' ' '\t' '\n' '\r'];
+            Name   = [^'<' '>' '/' '&' '=' '"' '\'' ' ' '\t' '\n' '\r' '!' '?']+;
+            Eq     = '=';
+            AttrDq = '"' ( [^'"' '<' '>' '&'] | '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';' )* '"';
+            AttrSq = '\'' ( [^'\'' '<' '>' '&'] | '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';' )* '\'';
+            Enter  = '>' => goto content;
+            Empty  = "/>" => pop;
+        }
+
+        mode content {
+            Text    = [^'<' '&']+;
+            Entity  = '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';';
+            Comment = '<' '!' '-' '-' ( [^'-'] | '-' [^'-'] )* '-'? '-' '-' '>';
+            Cdata   = '<' '!' '[' "CDATA" '[' ( [^']'] | ']' [^']'] | ']' ']' ']'* [^'>' ']'] )* ']'? ']'* ']' ']' '>';
+            PI      = '<' '?' ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* '?' '>';
+            Child   = '<' => push tag;
+            Closing = "</" => goto close;
+        }
+
+        mode close {
+            ws      = [' ' '\t' '\n' '\r'];
+            EndName = [^'<' '>' '/' '&' '=' '"' '\'' ' ' '\t' '\n' '\r' '!' '?']+;
+            End     = '>' => pop;
+        }
+
+        mode doc {
+            DocText = [^'[' '>' '"' '\'']+;
+            DocDq   = '"' [^'"']* '"';
+            DocSq   = '\'' [^'\'']* '\'';
+            Subset  = '[' => push subset;
+            DocEnd  = '>' => pop;
+        }
+
+        mode subset {
+            SubText     = [^']' '"' '\'' '<' '>']+;
+            SubGt       = '>';
+            SubDq       = '"' [^'"']* '"';
+            SubSq       = '\'' [^'\'']* '\'';
+            SubComment  = '<' '!' '-' '-' ( [^'-'] | '-' [^'-'] )* '-'? '-' '-' '>';
+            SubPI       = '<' '?' ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* '?' '>';
+            SubEntity   = "<!ENTITY";
+            SubElement  = "<!ELEMENT";
+            SubAttlist  = "<!ATTLIST";
+            SubNotation = "<!NOTATION";
+            SubEnd      = ']' => pop;
+        }
     }
 }
-
-/// The characters excluded from `Word` — tag punctuation (`<`, `>`,
-/// `/` — a Word containing `/` would eat the `/>` of a self-closing
-/// tag, `<a/>` lexing as one Word `a/` plus a stray `>`), the entity
-/// mark, the `Eq` marker, both quotes, and whitespace (check 5's
-/// teaching: a text token may not continue past the separator).
-pub const WORD_EXCLUDED: &[char] = &[
-    '<', '>', '/', '&', '=', '"', '\'', ' ', '\t', '\n', '\r',
-];
 
 /// Constructs the XML lexer — the DSL's own emission, built from
 /// the same parsed rules the six reversible-lexer construction
@@ -164,65 +154,112 @@ pub const WORD_EXCLUDED: &[char] = &[
 /// deterministically Ok). The rule list has ONE source: the
 /// `lexer!` invocation — the hand `Re<char>` mirror this delegate
 /// replaced was this format's copy of the bridge's facts.
-pub fn lexer() -> &'static Lexer<char> {
+pub fn lexer() -> &'static ModedLexer<char> {
     // the macro's own OnceLock cache
     xmllex::lexer()
 }
 
-// The element-structure grammar: mixed content as a nil/cons list over
-// a seven-way item rule (element, text word, the `=` token that text
-// admits, entity, comment, CDATA, PI), attributes likewise, one
-// document element between the comment/PI misc runs. The end-tag name
-// is a Word like any other — a CFG cannot compare it to the start-tag
-// name, so the AST check does that afterwards.
+// The element-structure grammar over the modes' tokens. The modes already know a name
+// from text and a top-level `<` from a child's, so the grammar gets them apart. The end
+// tag's name is a token like any other: a CFG can't compare it to the start tag's, so
+// the AST check does that afterwards.
 grammar! {
     xml_grammar {
         tokens xmllex;
         start document;
         label '<' = "<";
+        label '(' = "<";
         label '\\' = "</";
         label '?' = "/>";
-        label Word = "a name or text";
+        label ')' = ">";
+        label 'D' = "<!DOCTYPE";
+        label Name = "a name";
+        label EndName = "a name";
+        label Text = "text";
         label Entity = "an entity";
         label AttrDq = "a double-quoted value";
         label AttrSq = "a single-quoted value";
         label Comment = "a comment";
+        label TopComment = "a comment";
         label Cdata = "a CDATA section";
         label PI = "a processing instruction";
-        // The scanner↔parser bridge (C1): every exact terminal linked
-        // to the token that produces it. The vocabulary is free —
-        // `</` is the grammar's `\`, `/>` its `?`, a text `/` its
-        // `/` — and first-char equality is deliberately NOT a
-        // check (`Lt`/`LtSlash` share `<`, `Slash`/`SlashGt` share
-        // `/`); the closure proof runs on kinds, not bytes.
-        terminal '<' = Lt;
-        terminal '\\' = LtSlash;
-        terminal '?' = SlashGt;
-        terminal '>' = Gt;
+        label TopPI = "a processing instruction";
+        // The scanner↔parser bridge (C1): every exact terminal linked to the token that
+        // produces it, in a free vocabulary.
+        terminal '<' = Open;
+        terminal '(' = Child;
+        terminal '\\' = Closing;
+        terminal '?' = Empty;
+        terminal '>' = Enter;
+        terminal ')' = End;
         terminal '=' = Eq;
-        terminal '/' = Slash;
+        terminal 'D' = DocOpen;
+        terminal '!' = DocEnd;
+        terminal '[' = Subset;
+        terminal ']' = SubEnd;
+        terminal 'g' = SubGt;
+        terminal 'e' = SubEntity;
+        terminal 'l' = SubElement;
+        terminal 't' = SubAttlist;
+        terminal 'n' = SubNotation;
 
         rule document {
             misc element misc = "document",
+            misc doctype misc element misc = "doctyped",
         }
         rule misc {
                      = "nil",
             mitem misc = "cons",
         }
         rule mitem {
-            Comment = "comment",
-            PI      = "pi",
+            TopComment = "comment",
+            TopPI      = "pi",
+        }
+        rule doctype {
+            'D' docitems '!' = "doctype",
+        }
+        rule docitems {
+                     = "nil",
+            docitem docitems = "cons",
+        }
+        rule docitem {
+            DocText = "text",
+            DocDq   = "dq",
+            DocSq   = "sq",
+            '[' subitems ']' = "subset",
+        }
+        rule subitems {
+                     = "nil",
+            subitem subitems = "cons",
+        }
+        rule subitem {
+            SubText    = "text",
+            'g'        = "gt",
+            SubDq      = "dq",
+            SubSq      = "sq",
+            SubComment = "comment",
+            SubPI      = "pi",
+            'e'        = "entity",
+            'l'        = "element",
+            't'        = "attlist",
+            'n'        = "notation",
         }
         rule element {
-            '<' Word attrs '>' content '\\' Word '>' = "pair",
-            '<' Word attrs '?'                       = "empty",
+            '<' tag = "root",
+        }
+        rule child {
+            '(' tag = "child",
+        }
+        rule tag {
+            Name attrs '>' content '\\' EndName ')' = "pair",
+            Name attrs '?'                          = "empty",
         }
         rule attrs {
                      = "nil",
             attr attrs = "cons",
         }
         rule attr {
-            Word '=' value = "attr",
+            Name '=' value = "attr",
         }
         rule value {
             AttrDq = "dq",
@@ -233,10 +270,8 @@ grammar! {
             item content = "cons",
         }
         rule item {
-            element = "elem",
-            Word    = "word",
-            '='     = "eq",
-            '/'     = "slash",
+            child   = "elem",
+            Text    = "text",
             Entity  = "entity",
             Comment = "comment",
             Cdata   = "cdata",
@@ -253,28 +288,22 @@ pub fn grammar(
 }
 
 /// An XML payload token: the tokens whose text the consumer reads.
-/// The variant names double as the payload *names* the CFG matches on.
+/// The names double as the payload names the CFG matches on. A DOCTYPE's
+/// tokens are all [`XmlTok::Doctype`], since nothing reads them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum XmlTok<'a> {
-    Word(&'a str),
+    Name(&'a str),
+    EndName(&'a str),
+    Text(&'a str),
     Entity(&'a str),
     AttrDq(&'a str),
     AttrSq(&'a str),
     Comment(&'a str),
+    TopComment(&'a str),
     Cdata(&'a str),
     PI(&'a str),
-}
-
-fn convert(t: &XmlTok<'_>) -> &'static str {
-    match t {
-        XmlTok::Word(_) => "Word",
-        XmlTok::Entity(_) => "Entity",
-        XmlTok::AttrDq(_) => "AttrDq",
-        XmlTok::AttrSq(_) => "AttrSq",
-        XmlTok::Comment(_) => "Comment",
-        XmlTok::Cdata(_) => "Cdata",
-        XmlTok::PI(_) => "PI",
-    }
+    TopPI(&'a str),
+    Doctype(&'static str, &'a str),
 }
 
 impl Xml {
@@ -310,15 +339,28 @@ impl Xml {
                 ))
             })?;
             let t = match xmllex::kind_of(s.kind) {
-                K::Word => Tok::Payload(XmlTok::Word(text)),
+                K::Name => Tok::Payload(XmlTok::Name(text)),
+                K::EndName => Tok::Payload(XmlTok::EndName(text)),
+                K::Text => Tok::Payload(XmlTok::Text(text)),
                 K::Entity => Tok::Payload(XmlTok::Entity(text)),
                 K::AttrDq => Tok::Payload(XmlTok::AttrDq(text)),
                 K::AttrSq => Tok::Payload(XmlTok::AttrSq(text)),
                 K::Comment => Tok::Payload(XmlTok::Comment(text)),
+                K::TopComment => Tok::Payload(XmlTok::TopComment(text)),
                 K::Cdata => Tok::Payload(XmlTok::Cdata(text)),
                 K::PI => Tok::Payload(XmlTok::PI(text)),
-                K::Eq | K::Slash | K::Lt | K::LtSlash | K::Gt
-                | K::SlashGt => match term {
+                K::TopPI => Tok::Payload(XmlTok::TopPI(text)),
+                K::DocText => Tok::Payload(XmlTok::Doctype("DocText", text)),
+                K::DocDq => Tok::Payload(XmlTok::Doctype("DocDq", text)),
+                K::DocSq => Tok::Payload(XmlTok::Doctype("DocSq", text)),
+                K::SubText => Tok::Payload(XmlTok::Doctype("SubText", text)),
+                K::SubDq => Tok::Payload(XmlTok::Doctype("SubDq", text)),
+                K::SubSq => Tok::Payload(XmlTok::Doctype("SubSq", text)),
+                K::SubComment => Tok::Payload(XmlTok::Doctype("SubComment", text)),
+                K::SubPI => Tok::Payload(XmlTok::Doctype("SubPI", text)),
+                K::Open | K::Child | K::Closing | K::Empty | K::Enter | K::End
+                | K::Eq | K::DocOpen | K::DocEnd | K::Subset | K::SubEnd | K::SubGt
+                | K::SubEntity | K::SubElement | K::SubAttlist | K::SubNotation => match term {
                     Term::Exact(c) => Tok::Exact(*c),
                     Term::Payload(_) => {
                         return Err(Error::custom(format!(
@@ -464,7 +506,7 @@ impl Xml {
     /// emitted `lex` returns the struct-of-arrays shape, zipped here
     /// for the public `Spanned` list).
     pub fn lex(&self, input: &str) -> Result<Vec<Spanned>, Error> {
-        xmllex::lex(input)
+        xmllex::structural(input)
             .map(|s| {
                 s.spans
                     .iter()
@@ -476,7 +518,7 @@ impl Xml {
                     })
                     .collect()
             })
-            .map_err(Error::from_lex)
+            .map_err(Error::from_moded)
     }
 
     /// The streaming event walk — the flagship path. The document is
@@ -485,8 +527,8 @@ impl Xml {
     /// faster: baked tables, no construction) and the walk then runs
     /// over memory, so the returned cursor borrows only the input.
     /// Events borrow from the input (names, comment/CDATA bodies,
-    /// entity-free text runs are zero-copy); lexing failures surface
-    /// on the first pull.
+    /// entity-free text runs are zero-copy); a lexing failure surfaces
+    /// when the walk reaches it, as it does when streaming.
     pub fn events<'a>(&self, input: &'a str) -> Events<'a> {
         Events::new(input, self.max_depth)
     }
@@ -498,7 +540,18 @@ impl Xml {
         &self,
         input: &'a str,
     ) -> Result<Ast<XmlTok<'a>, xml_grammar::Node, xml_grammar::Prod>, Error> {
-        let spans = self.lex(input)?;
+        // Ending inside a mode is left to the parser, which can say what it expected.
+        let scanned = xmllex::structural_open(input).map_err(Error::from_moded)?.0;
+        let spans: Vec<Spanned> = scanned
+            .spans
+            .iter()
+            .zip(&scanned.kinds)
+            .map(|(&(start, end), &k)| Spanned {
+                kind: k as usize,
+                start: start as usize,
+                len: (end - start) as usize,
+            })
+            .collect();
         let tokens = self.map_tokens(input, &spans)?;
         // The direct-coded tier: same decisions and errors as `Lr::parse`
         // (tests/direct_lr.rs), and the grammar is LR(1) by its own pin.
@@ -525,14 +578,16 @@ impl Xml {
     }
 
     /// The lexer this handle was built from (already checked).
-    pub fn lexer(&self) -> &'static Lexer<char> {
+    pub fn lexer(&self) -> &'static ModedLexer<char> {
         lexer()
     }
 
-    /// `print_tokens` after `lex`: the value-normalizing round trip.
+    /// `print_tokens` after `lex`: whitespace inside tags normalizes and text comes
+    /// back exactly. `None` is out of reach from a lex, by the second law.
     pub fn round_trip(&self, input: &str) -> Result<String, Error> {
         let spans = self.lex(input)?;
-        Ok(print_tokens(input, &spans))
+        print_tokens(input, &spans)
+            .ok_or_else(|| Error::custom("a lexed document always prints"))
     }
 }
 
@@ -549,22 +604,16 @@ impl Default for Xml {
 /// own separator, the smallest whitespace character.
 pub const SEPARATOR: char = '\t';
 
-/// Re-joins token texts with a single separator — the engine's
-/// reversible printing, value-normalizing by construction: whitespace
-/// runs between tokens collapse to one separator, token-internal
-/// whitespace (attribute values, comments, CDATA, PIs) survives.
-/// `lex(print_tokens(input, &spans))` re-lexes to the same token
-/// sequence (the separator shifts byte starts; kinds and lengths are
-/// the identity), and printing again is a fixpoint.
-pub fn print_tokens(input: &str, spans: &[Spanned]) -> String {
-    let mut out = String::with_capacity(input.len());
-    for (i, s) in spans.iter().enumerate() {
-        if i > 0 {
-            out.push(SEPARATOR);
-        }
-        out.push_str(&input[s.start..s.start + s.len]);
-    }
-    out
+/// Prints tokens through the modes: one separator between tokens in a mode with
+/// whitespace, nothing in the raw modes, so tag whitespace normalizes while text,
+/// attribute values, comments, CDATA and PIs come back exactly. `None` for a sequence
+/// that doesn't replay through the modes or wouldn't lex back.
+pub fn print_tokens(input: &str, spans: &[Spanned]) -> Option<String> {
+    let tokens: Vec<_> = spans
+        .iter()
+        .map(|s| (s.kind, input[s.start..s.start + s.len].chars().collect::<Vec<char>>()))
+        .collect();
+    lexer().print(&tokens).map(|chars| chars.into_iter().collect())
 }
 
 // ---------------------------------------------------------------------
@@ -608,12 +657,23 @@ impl Error {
 
     /// A lexing failure, carrying the engine's expected set and found
     /// byte.
-    fn from_lex(e: LexError) -> Error {
+    pub(crate) fn from_lex(e: LexError) -> Error {
         Error {
             kind: ErrorKind::Syntax {
                 offset: e.offset,
                 what: e.detail(),
             },
+        }
+    }
+
+    /// A failure of the modal scan.
+    pub(crate) fn from_moded(e: ModedLexError) -> Error {
+        match e {
+            ModedLexError::Stuck(e) => Error::from_lex(e),
+            ModedLexError::PopAtBase { offset } => {
+                Error::syntax(offset, "closes nothing that is open")
+            }
+            ModedLexError::Unclosed { .. } => Error::custom(e.to_string()),
         }
     }
 

@@ -7,53 +7,95 @@
 //!   whole-document batch, lexed on the first pull (the receipts'
 //!   winner for full walks — "interleaving scanner branches with the
 //!   walk thrashes locality, batch beats interleaved");
-//! * [`ScanTokSource`] — the compiled pull core
-//!   (`parso_core::source::ScanSource<XmlLex>`): one `scan_one` per
-//!   token, zero allocation, tokens materializing exactly when the
-//!   walk asks — the early-exit tier (a batch lexes the whole
-//!   document even when the consumer stops at the first match; pulls
-//!   stop when the walk stops).
+//! * [`ScanTokSource`] — one step of the byte engine per token, tokens
+//!   materializing exactly when the walk asks — the early-exit tier (a
+//!   batch lexes the whole document even when the consumer stops at the
+//!   first match; pulls stop when the walk stops).
 //!
 //! Both serve the same [`TokSource`] contract: `TK_END` + sticky
 //! error, spans and verdicts identical to the emitted scanner —
 //! pinned by the token-tier differential in `tests/xml.rs`.
 
 use crate::{Error, Spanned};
-use parso_core::scanner::Scanner;
+use parso_core::lex::Step;
+use parso_core::modes::{ModeStack, ModedByteLexer, ModedLexError};
 use parso_core::source::{Tok, TokSource, TK_END};
 
-/// The grammar's baked scanner (the compiled one-token core).
-use crate::xmllex::XmlLex as Sc;
+/// One token per pull over the byte engine, with the mode stack beside it. No batch and
+/// no allocation past the stack.
+pub struct ScanTokSource<'a> {
+    input: &'a str,
+    engine: &'static ModedByteLexer,
+    modes: ModeStack,
+    pos: u64,
+    sticky: Option<Error>,
+}
 
-/// The xml binding of the compiled pull core — `ScanSource` over the
-/// emitted `XmlLex` tables, the error mapped at the sticky boundary.
-pub type ScanTokSource<'a> = parso_core::source::ScanSource<'a, Sc>;
+impl<'a> ScanTokSource<'a> {
+    pub fn new(input: &'a str) -> Self {
+        ScanTokSource {
+            input,
+            engine: crate::xmllex::stepper(),
+            modes: ModeStack::new(),
+            pos: 0,
+            sticky: None,
+        }
+    }
+}
 
 /// The offset contract the event cursor's `byte_offset` rides: the
 /// NEXT token's start (ws skipped — what the next pull would skip),
 /// or the end of input. Batch and pull sources must agree on it.
 impl<'a> TokSource<'a, Error> for ScanTokSource<'a> {
-    #[inline]
     fn next_tok(&mut self) -> Tok {
-        parso_core::source::ScanSource::next_tok(self)
+        if self.sticky.is_some() {
+            return Tok { kind: TK_END, start: 0, len: 0 };
+        }
+        match self.engine.scan_step(
+            self.modes.current(),
+            self.input.as_bytes(),
+            0,
+            &mut self.pos,
+            true,
+        ) {
+            Step::Token { kind, start, end } => {
+                if self.modes.apply(self.engine.transition(kind)).is_err() {
+                    self.sticky = Some(Error::from_moded(ModedLexError::PopAtBase {
+                        offset: start as usize,
+                    }));
+                    return Tok { kind: TK_END, start: 0, len: 0 };
+                }
+                Tok { kind: kind as u8, start: start as u32, len: (end - start) as u32 }
+            }
+            Step::Stuck(e) => {
+                self.sticky = Some(Error::from_lex(e));
+                Tok { kind: TK_END, start: 0, len: 0 }
+            }
+            Step::Done | Step::NeedInput { .. } => Tok { kind: TK_END, start: 0, len: 0 },
+        }
     }
     fn take_sticky(&mut self) -> Option<Error> {
-        parso_core::source::ScanSource::take_sticky(self)
-            .map(Error::from_lex)
+        self.sticky.clone()
     }
     fn clear_sticky(&mut self) {
-        parso_core::source::ScanSource::clear_sticky(self);
+        self.sticky = None;
     }
     fn offset(&self) -> usize {
-        let b = self.input().as_bytes();
-        let mut p = parso_core::source::ScanSource::offset(self);
-        while p < b.len() && Sc::is_ws(b[p]) {
-            p += 1;
+        let mut pos = self.pos;
+        match self.engine.scan_step(
+            self.modes.current(),
+            self.input.as_bytes(),
+            0,
+            &mut pos,
+            true,
+        ) {
+            Step::Token { start, .. } => start as usize,
+            Step::Stuck(e) => e.offset,
+            _ => self.input.len(),
         }
-        p
     }
     fn text(&self, span: Spanned) -> &str {
-        parso_core::source::ScanSource::text(self, span)
+        &self.input[span.start..span.start + span.len]
     }
     fn pairs(&self) -> &[(u32, u32)] {
         &[]
@@ -62,28 +104,29 @@ impl<'a> TokSource<'a, Error> for ScanTokSource<'a> {
         &[]
     }
     fn input(&self) -> &'a str {
-        parso_core::source::ScanSource::input(self)
+        self.input
     }
     fn index(&self) -> usize {
-        parso_core::source::ScanSource::index(self)
+        self.pos as usize
     }
+    /// Moves the position and not the modes, so going back needs the stack it had there.
     fn set_index(&mut self, i: usize) {
-        parso_core::source::ScanSource::set_index(self, i);
+        self.pos = i as u64;
     }
 }
 
-/// The token batch: lexed whole on the first pull, so construction
-/// stays infallible and lexing failures replay byte-exact from
-/// [`BatchSource::next_tok`] (the sticky protocol's idempotent
-/// `take_sticky`) instead of surfacing at construction. Stored in the
+/// The token batch: lexed whole on the first pull, so construction stays infallible. A
+/// lex that fails goes back to the start on the pull tier, so the walk sees the tokens
+/// before the failure and its own complaint about them comes first, as it does when
+/// streaming: with modes, a tag's bad shape can sit before a later stuck byte. Stored in the
 /// raw protocol's own format — parallel `(start, end)` pairs and
 /// kinds — so the raw fast path (`pairs`/`kinds`) indexes what is
 /// already there, no conversion.
-enum Batch {
+enum Batch<'a> {
     /// Not yet materialized.
     Pending,
-    /// The batch lex failed; the error replays on every pull.
-    Failed(Error),
+    /// The batch lex failed; the pull tier serves up to the failure and replays it.
+    Failed(Box<ScanTokSource<'a>>),
     Ready {
         spans: Vec<(u32, u32)>,
         kinds: Vec<u8>,
@@ -97,7 +140,7 @@ enum Batch {
 /// handle's runtime tables.
 pub struct BatchSource<'a> {
     input: &'a str,
-    batch: Batch,
+    batch: Batch<'a>,
     i: usize,
 }
 
@@ -121,30 +164,24 @@ impl<'a> BatchSource<'a> {
         BatchSource { input, batch, i: 0 }
     }
 
-    /// Lexes the batch on first use; afterwards a no-op check.
-    fn materialize(&mut self) -> Result<(), Error> {
+    /// Lexes the batch on first use; afterwards a no-op.
+    fn materialize(&mut self) {
         if matches!(self.batch, Batch::Pending) {
             self.batch = match emitted_batch(self.input) {
                 Ok((spans, kinds)) => Batch::Ready { spans, kinds },
-                Err(e) => Batch::Failed(e),
+                Err(_) => Batch::Failed(Box::new(ScanTokSource::new(self.input))),
             };
-        }
-        match &self.batch {
-            Batch::Ready { .. } => Ok(()),
-            Batch::Failed(e) => Err(e.clone()),
-            Batch::Pending => unreachable!("just materialized"),
         }
     }
 }
 
 impl<'a> TokSource<'a, Error> for BatchSource<'a> {
     fn next_tok(&mut self) -> Tok {
-        if self.materialize().is_err() {
-            // the failed lex replays through the sticky channel
-            return Tok { kind: TK_END, start: 0, len: 0 };
-        }
-        let Batch::Ready { spans, kinds } = &self.batch else {
-            unreachable!("materialize checked")
+        self.materialize();
+        let (spans, kinds) = match &mut self.batch {
+            Batch::Ready { spans, kinds } => (spans, kinds),
+            Batch::Failed(pull) => return pull.next_tok(),
+            Batch::Pending => unreachable!("just materialized"),
         };
         match spans.get(self.i) {
             Some(&(start, end)) => {
@@ -156,8 +193,8 @@ impl<'a> TokSource<'a, Error> for BatchSource<'a> {
         }
     }
     fn take_sticky(&mut self) -> Option<Error> {
-        match &self.batch {
-            Batch::Failed(e) => Some(e.clone()),
+        match &mut self.batch {
+            Batch::Failed(pull) => pull.take_sticky(),
             _ => None,
         }
     }
@@ -167,7 +204,8 @@ impl<'a> TokSource<'a, Error> for BatchSource<'a> {
                 .get(self.i)
                 .map(|&(s, _)| s as usize)
                 .unwrap_or(self.input.len()),
-            _ => 0,
+            Batch::Failed(pull) => pull.offset(),
+            Batch::Pending => 0,
         }
     }
     fn text(&self, span: Spanned) -> &str {
@@ -206,14 +244,9 @@ impl<'a> TokSource<'a, Error> for BatchSource<'a> {
     }
 }
 
-/// The batch producer: the emitted scanner (baked tables, zero
-/// construction) — now natively in the raw protocol's own arrays (the
-/// emitted `lex` returns `Structural`), so this is a pass-through; the
-/// array-of-structs intermediate it used to remap profiled at a tenth
-/// of the events walk.
-fn emitted_batch(input: &str) -> Result<(Vec<(u32, u32)>, Vec<u8>), Error> {
-    crate::xmllex::structural(input)
-        .map(|s| (s.spans, s.kinds))
-        .map_err(Error::from_lex)
+/// The batch producer: the emitted scan, natively in the raw protocol's own arrays. An
+/// input that ends inside modes keeps its tokens: the walk says which element was left
+/// open, where the scan could only count them.
+fn emitted_batch(input: &str) -> Result<(Vec<(u32, u32)>, Vec<u8>), ModedLexError> {
+    crate::xmllex::structural_open(input).map(|(s, _)| (s.spans, s.kinds))
 }
-
