@@ -50,10 +50,17 @@ const PLAIN: [Option<u8>; 128] = {
 /// what made escaped strings read slower (measured; BENCHMARKS.md history,
 /// "Numbers and escapes").
 pub fn unescape(raw: &str) -> Result<Cow<'_, str>> {
+    match backslash(raw.as_bytes(), 0) {
+        None => Ok(Cow::Borrowed(raw)),
+        Some(first) => unescape_from(raw, first),
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn unescape_from(raw: &str, first: usize) -> Result<Cow<'_, str>> {
     let bytes = raw.as_bytes();
-    let Some(mut i) = backslash(bytes, 0) else {
-        return Ok(Cow::Borrowed(raw));
-    };
+    let mut i = first;
     let mut out = String::with_capacity(raw.len());
     out.push_str(&raw[..i]);
     loop {
@@ -137,7 +144,7 @@ pub(crate) fn escaped(token: &[u8], mut n: usize) -> std::ops::Range<usize> {
 /// time and then one: most strings are a dozen bytes with none, which a
 /// search set up for long haystacks spends longer starting than looking.
 #[inline]
-fn backslash(bytes: &[u8], from: usize) -> Option<usize> {
+pub(crate) fn backslash(bytes: &[u8], from: usize) -> Option<usize> {
     const ONES: u64 = 0x0101_0101_0101_0101;
     const HIGH: u64 = 0x8080_8080_8080_8080;
     let mut i = from;

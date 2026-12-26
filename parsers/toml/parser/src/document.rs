@@ -197,7 +197,7 @@ pub(crate) fn parse(input: &str, depth: usize) -> Result<Node<'_>, Error> {
     let mut builder = Builder::new(input, depth);
     // An input that ends in a mode ends in a comment, or the grammar refuses it.
     match toml_grammar::semantics::parse_tokens(input, &scan.spans, &scan.kinds, &mut builder) {
-        Ok(()) => Ok(Node::new(0, How::Header, What::Table(builder.root))),
+        Ok(()) => Ok(Node::new(0, How::Header, What::Table(builder.finish()))),
         Err(semantics::Error::Semantic(e)) => Err(e),
         Err(semantics::Error::Syntax(_)) => {
             toml_grammar::parse_kinds(&scan.kinds, &mut Vec::new()).map_err(|e| refused(input, &scan, &e))?;
@@ -264,7 +264,7 @@ enum PathStep {
 
 enum Frame<'i> {
     Array { at: u32, items: Vec<Node<'i>>, date: Option<usize>, comma: bool },
-    Inline { at: u32, table: Table<'i>, comma: bool },
+    Inline { at: u32, table: Table<'i>, comma: bool, has_dotted: bool },
 }
 
 pub(crate) struct PendingPair {
@@ -301,10 +301,11 @@ fn current_table<'t, 'i>(root: &'t mut Table<'i>, path: &[PathStep]) -> &'t mut 
     cur
 }
 
-fn active_table<'t, 'i>(root: &'t mut Table<'i>, path: &[PathStep], open: &'t mut [Frame<'i>]) -> &'t mut Table<'i> {
+#[inline]
+fn active_table<'t, 'i>(active: &'t mut Table<'i>, open: &'t mut [Frame<'i>]) -> &'t mut Table<'i> {
     match open.last_mut() {
         Some(Frame::Inline { table, .. }) => table,
-        _ => current_table(root, path),
+        _ => active,
     }
 }
 
@@ -312,10 +313,12 @@ struct Builder<'i> {
     input: &'i str,
     max: usize,
     root: Table<'i>,
+    active: Table<'i>,
     current_path: Vec<PathStep>,
     level: usize,
     open: Vec<Frame<'i>>,
-    key_buf: Vec<(PartKind, &'i str, usize)>,
+    first_key: Option<(PartKind, &'i str, usize)>,
+    key_rest: Vec<(PartKind, &'i str, usize)>,
     dotted_stack: Vec<usize>,
 }
 
@@ -325,11 +328,32 @@ impl<'i> Builder<'i> {
             input,
             max,
             root: Table::new(),
+            active: Table::new(),
             current_path: Vec::new(),
             level: 0,
             open: Vec::new(),
-            key_buf: Vec::new(),
+            first_key: None,
+            key_rest: Vec::new(),
             dotted_stack: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn flush_active(&mut self) {
+        if self.current_path.is_empty() {
+            self.root = std::mem::take(&mut self.active);
+        } else {
+            *current_table(&mut self.root, &self.current_path) = std::mem::take(&mut self.active);
+        }
+    }
+
+    #[inline]
+    fn finish(mut self) -> Table<'i> {
+        if self.current_path.is_empty() {
+            self.active
+        } else {
+            *current_table(&mut self.root, &self.current_path) = self.active;
+            self.root
         }
     }
 
@@ -344,45 +368,55 @@ impl<'i> Builder<'i> {
     #[inline]
     fn push_part(&mut self, kind: PartKind, span: Span, text: &'i str) -> Result<(), Error> {
         let at = span.start as usize;
-        if self.key_buf.is_empty() {
+        if self.first_key.is_none() {
             if let Some(Frame::Inline { comma: false, .. }) = self.open.last() {
                 return Err(Error::syntax(at, "',' between an inline table's keys", word_at(self.input, at)));
             }
+            self.first_key = Some((kind, text, at));
+        } else {
+            self.key_rest.push((kind, text, at));
         }
-        self.key_buf.push((kind, text, at));
         Ok(())
     }
 
     fn header_impl(&mut self, at: usize, tables: bool) -> Result<(), Error> {
+        self.flush_active();
         self.current_path.clear();
-        let n = self.key_buf.len();
+        let first = self.first_key.take().expect("a key part");
+        let n = 1 + self.key_rest.len();
         let level = self.nest(at, 0, n)?;
         let mut within = &mut self.root;
-        for idx in 0..n - 1 {
-            let (kind, token, name_at) = self.key_buf[idx];
-            let name = decode_part(kind, token, name_at)?;
-            let slot = match within.entry_slot(name) {
-                EntrySlot::Vacant(vacant) => vacant.insert_at(table(at, How::Passed)),
-                EntrySlot::Occupied(slot, _) => slot,
-            };
-            within = match &mut within.pairs[slot].1 {
-                Node { how: How::Passed | How::Header | How::Dotted, what: What::Table(table), .. } => {
-                    self.current_path.push(PathStep::Key(slot));
-                    table
-                }
-                Node { how: How::Header, what: What::Array(items), .. } => match items.last_mut() {
-                    Some(Node { what: What::Table(table), .. }) => {
-                        self.current_path.push(PathStep::ArrayLast(slot));
+        let last = if self.key_rest.is_empty() {
+            first
+        } else {
+            let last_idx = self.key_rest.len() - 1;
+            let intermediates = std::iter::once(first).chain(self.key_rest[..last_idx].iter().copied());
+            for (kind, token, name_at) in intermediates {
+                let name = decode_part(kind, token, name_at)?;
+                let slot = match within.entry_slot(name) {
+                    EntrySlot::Vacant(vacant) => vacant.insert_at(table(at, How::Passed)),
+                    EntrySlot::Occupied(slot, _) => slot,
+                };
+                within = match &mut within.pairs[slot].1 {
+                    Node { how: How::Passed | How::Header | How::Dotted, what: What::Table(table), .. } => {
+                        self.current_path.push(PathStep::Key(slot));
                         table
                     }
-                    _ => unreachable!("an array by headers holds tables, and one at least"),
-                },
-                node => {
-                    return Err(Error::mismatch(name_at, format!("{} to be a table to add to", shown(self.input, name_at)), held(node)));
-                }
-            };
-        }
-        let (kind, token, name_at) = self.key_buf[n - 1];
+                    Node { how: How::Header, what: What::Array(items), .. } => match items.last_mut() {
+                        Some(Node { what: What::Table(table), .. }) => {
+                            self.current_path.push(PathStep::ArrayLast(slot));
+                            table
+                        }
+                        _ => unreachable!("an array by headers holds tables, and one at least"),
+                    },
+                    node => {
+                        return Err(Error::mismatch(name_at, format!("{} to be a table to add to", shown(self.input, name_at)), held(node)));
+                    }
+                };
+            }
+            self.key_rest[last_idx]
+        };
+        let (kind, token, name_at) = last;
         let name = decode_part(kind, token, name_at)?;
         let slot = match within.entry_slot(name) {
             EntrySlot::Vacant(vacant) => {
@@ -409,13 +443,22 @@ impl<'i> Builder<'i> {
                 slot
             }
         };
-        match &within.pairs[slot].1.what {
-            What::Table(_) => self.current_path.push(PathStep::Key(slot)),
-            What::Array(_) => self.current_path.push(PathStep::ArrayLast(slot)),
+        self.active = match &mut within.pairs[slot].1.what {
+            What::Table(t) => {
+                self.current_path.push(PathStep::Key(slot));
+                std::mem::take(t)
+            }
+            What::Array(items) => {
+                self.current_path.push(PathStep::ArrayLast(slot));
+                match items.last_mut() {
+                    Some(Node { what: What::Table(t), .. }) => std::mem::take(t),
+                    _ => unreachable!("an array by headers holds tables, and one at least"),
+                }
+            }
             _ => unreachable!("a header makes a table or an array of them"),
-        }
+        };
         self.level = level;
-        self.key_buf.clear();
+        self.key_rest.clear();
         Ok(())
     }
 
@@ -452,7 +495,7 @@ impl<'i> Builder<'i> {
     #[inline]
     fn begin_value_inline(&mut self, at: usize) -> Result<(), Error> {
         self.level = self.nest(at, self.level, 1)?;
-        self.open.push(Frame::Inline { at: at as u32, table: Table::new(), comma: true });
+        self.open.push(Frame::Inline { at: at as u32, table: Table::new(), comma: true, has_dotted: false });
         Ok(())
     }
 
@@ -465,7 +508,7 @@ impl<'i> Builder<'i> {
         }
         self.level = self.nest(at, self.level, 1)?;
         let frame = if inline {
-            Frame::Inline { at: at as u32, table: Table::new(), comma: true }
+            Frame::Inline { at: at as u32, table: Table::new(), comma: true, has_dotted: false }
         } else {
             Frame::Array { at: at as u32, items: Vec::new(), date: None, comma: true }
         };
@@ -486,8 +529,10 @@ impl<'i> Builder<'i> {
     fn pop_inline(&mut self) -> Node<'i> {
         self.level -= 1;
         match self.open.pop() {
-            Some(Frame::Inline { at, mut table, .. }) => {
-                close(&mut table);
+            Some(Frame::Inline { at, mut table, has_dotted, .. }) => {
+                if has_dotted {
+                    close(&mut table);
+                }
                 Node::new(at as usize, How::Value, What::Table(table))
             }
             _ => unreachable!("an inline table frame was opened"),
@@ -545,14 +590,28 @@ impl<'i> Semantics<'i> for Builder<'i> {
     #[inline]
     fn pair_key(&mut self, _span: Span) -> Result<PendingPair, Error> {
         let saved_level = self.level;
-        if let Some(Frame::Inline { comma, .. }) = self.open.last_mut() {
+        let first = self.first_key.take().expect("a key part");
+        let dotted_len = self.key_rest.len();
+        if let Some(Frame::Inline { comma, has_dotted, .. }) = self.open.last_mut() {
             *comma = false;
+            if dotted_len > 0 {
+                *has_dotted = true;
+            }
         }
-        let n = self.key_buf.len();
+        let mut within = active_table(&mut self.active, &mut self.open);
+        if dotted_len == 0 {
+            let (kind, token, name_at) = first;
+            let name = decode_part(kind, token, name_at)?;
+            let slot = match within.entry_slot(name) {
+                EntrySlot::Vacant(vacant) => vacant.insert_at(Node::new(0, How::Value, What::Boolean(false))),
+                EntrySlot::Occupied(_, was) => return Err(twice(self.input, name_at, "key", was.at())),
+            };
+            return Ok(PendingPair { saved_level, dotted_len: 0, slot });
+        }
         let mut level = self.level;
-        let mut within = active_table(&mut self.root, &self.current_path, &mut self.open);
-        for idx in 0..n - 1 {
-            let (kind, token, name_at) = self.key_buf[idx];
+        let last_idx = dotted_len - 1;
+        let intermediates = std::iter::once(first).chain(self.key_rest[..last_idx].iter().copied());
+        for (kind, token, name_at) in intermediates {
             let name = decode_part(kind, token, name_at)?;
             level = match level + 1 {
                 next if next > self.max => return Err(too_deep(name_at, self.max)),
@@ -575,20 +634,20 @@ impl<'i> Semantics<'i> for Builder<'i> {
                 }
             };
         }
-        let (kind, token, name_at) = self.key_buf[n - 1];
+        let (kind, token, name_at) = self.key_rest[last_idx];
         let name = decode_part(kind, token, name_at)?;
         let slot = match within.entry_slot(name) {
             EntrySlot::Vacant(vacant) => vacant.insert_at(Node::new(0, How::Value, What::Boolean(false))),
             EntrySlot::Occupied(_, was) => return Err(twice(self.input, name_at, "key", was.at())),
         };
         self.level = level;
-        self.key_buf.clear();
-        Ok(PendingPair { saved_level, dotted_len: n - 1, slot })
+        self.key_rest.clear();
+        Ok(PendingPair { saved_level, dotted_len, slot })
     }
 
     #[inline]
     fn pair_pair(&mut self, _span: Span, pending: PendingPair, node: Node<'i>) -> Result<(), Error> {
-        let mut within = active_table(&mut self.root, &self.current_path, &mut self.open);
+        let mut within = active_table(&mut self.active, &mut self.open);
         if pending.dotted_len > 0 {
             let start = self.dotted_stack.len() - pending.dotted_len;
             for &slot in &self.dotted_stack[start..] {

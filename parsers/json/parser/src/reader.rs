@@ -146,7 +146,7 @@ pub struct Reader<'i> {
     /// A replay of the tokens for an error's path, kept where the last
     /// untagged enum's tries began (`floor`): the paths of the errors
     /// its tries throw away go on from it, and not from the first token.
-    path: std::cell::RefCell<PathAt>,
+    path: std::cell::RefCell<Option<Box<PathAt>>>,
     floor: usize,
 }
 
@@ -221,10 +221,11 @@ impl<'i> Reader<'i> {
     /// is kept where the tries of the last untagged enum began.
     #[cold]
     fn path_to(&self, to: usize) -> Vec<(String, Option<usize>)> {
-        let mut kept = self.path.borrow_mut();
-        let mut walk = if kept.at <= to { kept.clone() } else { PathAt::default() };
+        let mut slot = self.path.borrow_mut();
+        let kept = slot.get_or_insert_with(|| Box::new(PathAt::default()));
+        let mut walk = if kept.at <= to { (**kept).clone() } else { PathAt::default() };
         if let Some(at_floor) = walk.replay(self.src.spans(), self.src.kinds(), to, self.src.input(), self.floor) {
-            *kept = at_floor;
+            **kept = at_floor;
         }
         walk.segs
     }
@@ -714,7 +715,7 @@ impl<'i> Reader<'i> {
     pub fn key_is(&self, span: Spanned, lit: &str) -> bool {
         let raw = self.text_at(span);
         raw.len() >= 2
-            && !raw.as_bytes().contains(&b'\\')
+            && crate::string::backslash(raw.as_bytes(), 0).is_none()
             && &raw[1..raw.len() - 1] == lit
     }
 

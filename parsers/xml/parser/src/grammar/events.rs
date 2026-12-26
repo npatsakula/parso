@@ -120,7 +120,7 @@ pub fn batch_walk<'i>(input: &'i str, max_depth: u32) -> Built<'i> {
 /// alone, for a number with the lexing left out.
 #[doc(hidden)]
 pub fn batch_walk_tokens<'i>(input: &'i str, spans: &[(u32, u32)], kinds: &[u8], max_depth: u32) -> Built<'i> {
-    let mut builder = Builder::new(input, max_depth);
+    let mut builder = Builder::with_capacity(input, max_depth, kinds.len() / 3);
     let result = semantics::parse_tokens(input, spans, kinds, &mut builder).map_err(error);
     Built { events: builder.events, result }
 }
@@ -137,7 +137,7 @@ pub fn batch_lr<'i>(input: &'i str, max_depth: u32) -> Built<'i> {
 /// [`batch_lr`] over tokens lexed already ([`batch_tokens`]).
 #[doc(hidden)]
 pub fn batch_lr_tokens<'i>(input: &'i str, spans: &[(u32, u32)], kinds: &[u8], max_depth: u32) -> Built<'i> {
-    let mut builder = Builder::new(input, max_depth);
+    let mut builder = Builder::with_capacity(input, max_depth, kinds.len() / 3);
     let result = semantics::__parso_parse_tokens_lr(input, spans, kinds, &mut builder).map_err(error);
     Built { events: builder.events, result }
 }
@@ -232,7 +232,7 @@ impl<'i> Session<'i> {
             phase: Phase::Tokens,
             error: None,
             cursor: None,
-            builder: Builder::new(input, max_depth),
+            builder: Builder::with_capacity(input, max_depth, budget as usize + 2),
             parser: semantics::Parser::with_tokens(input, spans, kinds),
         }
     }
@@ -593,7 +593,6 @@ struct Builder<'i> {
     max_depth: u32,
     events: Vec<Event<'i>>,
     stack: Vec<&'i str>,
-    depth: u32,
     attrs: Vec<Attr<'i>>,
     opened_name: &'i str,
     opened_refused: bool,
@@ -602,14 +601,13 @@ struct Builder<'i> {
 }
 
 impl<'i> Builder<'i> {
-    fn new(input: &'i str, max_depth: u32) -> Self {
+    fn with_capacity(input: &'i str, max_depth: u32, events_cap: usize) -> Self {
         Builder {
             input,
             max_depth,
-            events: Vec::new(),
-            stack: Vec::new(),
-            depth: 0,
-            attrs: Vec::new(),
+            events: Vec::with_capacity(events_cap),
+            stack: Vec::with_capacity(16),
+            attrs: Vec::with_capacity(8),
             opened_name: "",
             opened_refused: false,
             seen_root: false,
@@ -695,6 +693,12 @@ impl<'i> Builder<'i> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn dup_err(span: Span, name: &str) -> Error {
+    Error::at(span.range().start, checks::duplicate(name))
+}
+
 fn push_piece(input: &str, out: &mut String, text: &str, entity: bool) -> Result<(), Error> {
     if entity {
         let at = text.as_ptr() as usize - input.as_ptr() as usize;
@@ -749,11 +753,10 @@ impl<'i> semantics::Semantics<'i> for Builder<'i> {
     #[inline]
     fn start(&mut self, _span: Span) -> Result<(), Error> {
         let name = self.opened_name;
-        let attrs = std::mem::take(&mut self.attrs);
-        self.depth += 1;
-        if self.depth > self.max_depth {
+        if self.stack.len() >= self.max_depth as usize {
             return Err(self.too_deep_err(name));
         }
+        let attrs = std::mem::take(&mut self.attrs);
         self.stack.push(name);
         self.seen_root = true;
         self.events.push(Event::StartTag { name, attrs, self_closing: false });
@@ -772,7 +775,6 @@ impl<'i> semantics::Semantics<'i> for Builder<'i> {
     #[inline]
     fn end(&mut self, _span: Span, _start: (), end_name: &'i str) -> Result<(), Error> {
         let open = self.stack.pop().expect("an end tag is content, so an element is open");
-        self.depth -= 1;
         if open != end_name {
             return Err(self.mismatched_err(open, end_name));
         }
@@ -783,7 +785,7 @@ impl<'i> semantics::Semantics<'i> for Builder<'i> {
     #[inline]
     fn dup(&mut self, span: Span, name: &'i str) -> Result<&'i str, Error> {
         if checks::among_first(&self.attrs, name) {
-            return Err(Error::at(span.range().start, checks::duplicate(name)));
+            return Err(dup_err(span, name));
         }
         Ok(name)
     }
@@ -794,10 +796,12 @@ impl<'i> semantics::Semantics<'i> for Builder<'i> {
         Ok(())
     }
 
+    #[inline]
     fn value_dq(&mut self, span: Span, text: &'i str) -> Result<Cow<'i, str>, Error> {
         attr_value(text, span.range().start)
     }
 
+    #[inline]
     fn value_sq(&mut self, span: Span, text: &'i str) -> Result<Cow<'i, str>, Error> {
         attr_value(text, span.range().start)
     }

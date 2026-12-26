@@ -20,7 +20,7 @@ use crate::grammar::json_grammar::spelling as sp;
 use std::borrow::Cow;
 
 use crate::number::{parse_f64, write_f32, write_f64};
-use crate::string::{unescape, write_json_string};
+use crate::string::write_json_string;
 use crate::write::room_unknown;
 use crate::{Error, Json, Read, Reader, Write};
 #[cfg(feature = "serde")]
@@ -312,11 +312,11 @@ impl<'i> Read<'i, Json> for Value<'i> {
             Choice_value::string(at) => {
                 let (t, done) = step!(cur, at, t);
                 let body = cur.borrow_range(t.start + 1, t.start + t.len - 1);
-                if !body.as_bytes().contains(&b'\\') {
-                    done.give(Value::String(Cow::Borrowed(body)))
-                } else {
-                    done.give(Value::String(unescape(body)?))
-                }
+                let s = match crate::string::backslash(body.as_bytes(), 0) {
+                    None => Cow::Borrowed(body),
+                    Some(first) => crate::string::unescape_from(body, first)?,
+                };
+                done.give(Value::String(s))
             }
             Choice_value::array(at) => {
                 let at = step!(cur, at, t);
@@ -357,10 +357,9 @@ impl<'i> Read<'i, Json> for Value<'i> {
                             let Choice_pair::pair(at) = step!(cur, choose before.enter(), t);
                             let (t_key, at) = step!(cur, at, t);
                             let raw = cur.borrow_range(t_key.start + 1, t_key.start + t_key.len - 1);
-                            let key = if raw.as_bytes().contains(&b'\\') {
-                                unescape(raw)?
-                            } else {
-                                Cow::Borrowed(raw)
+                            let key = match crate::string::backslash(raw.as_bytes(), 0) {
+                                None => Cow::Borrowed(raw),
+                                Some(first) => crate::string::unescape_from(raw, first)?,
                             };
                             let at = step!(cur, at, pull(cur));
                             let v = Value::read(cur)?;
@@ -459,9 +458,7 @@ impl Dynamic for Json {
         Ok(match c {
             Content::Null => Value::Null,
             Content::Bool(b) => Value::Bool(*b),
-            Content::Int(n) => Value::Number(
-                NumText::new(&n.to_string()).expect("an integer's decimal text is a number token"),
-            ),
+            Content::Int(n) => Value::Number(NumText::from_scanner(Cow::Owned(n.to_string()))),
             Content::F32(f) => {
                 let mut out = String::new();
                 // write_f32's output is grammar-valid by construction,

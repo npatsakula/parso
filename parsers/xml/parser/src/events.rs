@@ -259,15 +259,25 @@ pub(crate) fn check_attr_value(quoted: &str, offset: usize) -> Result<(), Error>
 /// apply attribute-value whitespace normalization (each whitespace
 /// character becomes a space — runs survive, per the no-DTD rules).
 /// Borrows when there is nothing to do.
+#[inline]
 pub(crate) fn attr_value<'a>(quoted: &'a str, offset: usize) -> Result<Cow<'a, str>, Error> {
     let body = &quoted[1..quoted.len() - 1];
     let needles = [b'&', b'\t', b'\n', b'\r'];
-    if parso_core::scan::find_any_of::<2>(body.as_bytes(), 0, &needles) >= body.len() {
+    let first = parso_core::scan::find_any_of::<2>(body.as_bytes(), 0, &needles);
+    if first >= body.len() {
         return Ok(Cow::Borrowed(body));
     }
-    let mut out = String::with_capacity(body.len());
+    attr_value_slow(body, first, offset)
+}
+
+#[cold]
+#[inline(never)]
+fn attr_value_slow<'a>(body: &'a str, first: usize, offset: usize) -> Result<Cow<'a, str>, Error> {
+    let needles = [b'&', b'\t', b'\n', b'\r'];
     let bytes = body.as_bytes();
-    let mut i = 0usize;
+    let mut out = String::with_capacity(body.len());
+    out.push_str(&body[..first]);
+    let mut i = first;
     while i < bytes.len() {
         match bytes[i] {
             b'&' => {
@@ -284,13 +294,9 @@ pub(crate) fn attr_value<'a>(quoted: &'a str, offset: usize) -> Result<Cow<'a, s
                 i += 1;
             }
             _ => {
-                let start = i;
-                while i < bytes.len()
-                    && !matches!(bytes[i], b'&' | b'\t' | b'\n' | b'\r')
-                {
-                    i += 1;
-                }
-                out.push_str(&body[start..i]);
+                let next = parso_core::scan::find_any_of::<2>(bytes, i, &needles);
+                out.push_str(&body[i..next]);
+                i = next;
             }
         }
     }

@@ -119,7 +119,22 @@ pub(crate) fn escaped(raw: &[u8], mut n: usize) -> std::ops::Range<usize> {
 /// An integer's token: decimal with a sign or none, or `0x`, `0o`, `0b`,
 /// `_` between digits.
 pub(crate) fn integer(token: &str, at: usize) -> Result<i64, Error> {
-    let (negative, digits, radix) = match token.as_bytes() {
+    let bytes = token.as_bytes();
+    if bytes.len() <= 19 {
+        let (negative, rest) = match bytes {
+            [b'-', rest @ ..] => (true, rest),
+            [b'+', rest @ ..] => (false, rest),
+            _ => (false, bytes),
+        };
+        if !rest.is_empty() && rest.len() <= 18 && rest.iter().all(|b| b.is_ascii_digit()) {
+            let mut n = 0i64;
+            for &b in rest {
+                n = n * 10 + i64::from(b - b'0');
+            }
+            return Ok(if negative { -n } else { n });
+        }
+    }
+    let (negative, digits, radix) = match bytes {
         [b'0', b'x', ..] => (false, &token[2..], 16),
         [b'0', b'o', ..] => (false, &token[2..], 8),
         [b'0', b'b', ..] => (false, &token[2..], 2),
@@ -129,8 +144,13 @@ pub(crate) fn integer(token: &str, at: usize) -> Result<i64, Error> {
     };
     // Counted down, since the least `i64` has no positive twin.
     let mut n = 0i64;
-    for digit in digits.bytes().filter(|&b| b != b'_') {
-        let digit = (digit as char).to_digit(radix).expect("digits by the lexer") as i64;
+    for b in digits.bytes().filter(|&b| b != b'_') {
+        let digit = match b {
+            b'0'..=b'9' => i64::from(b - b'0'),
+            b'a'..=b'f' => i64::from(b - b'a' + 10),
+            b'A'..=b'F' => i64::from(b - b'A' + 10),
+            _ => unreachable!("digits by the lexer"),
+        };
         n = match n.checked_mul(radix as i64).and_then(|n| n.checked_sub(digit)) {
             Some(n) => n,
             None => return Err(Error::range(at, token, "a 64-bit integer")),
@@ -145,9 +165,21 @@ pub(crate) fn integer(token: &str, at: usize) -> Result<i64, Error> {
 /// A float's token, `inf` and `nan` among them; one written in digits
 /// that is past the type is refused, and not `inf`.
 pub(crate) fn float(token: &str, at: usize) -> Result<f64, Error> {
-    let parsed: f64 = match token.contains('_') {
-        true => token.replace('_', "").parse(),
-        false => token.parse(),
+    let bytes = token.as_bytes();
+    let parsed: f64 = if !bytes.contains(&b'_') {
+        token.parse()
+    } else if bytes.len() <= 64 {
+        let mut buf = [0u8; 64];
+        let mut n = 0;
+        for &b in bytes {
+            if b != b'_' {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+        std::str::from_utf8(&buf[..n]).expect("ASCII float by the lexer").parse()
+    } else {
+        token.replace('_', "").parse()
     }
     .expect("a float by the lexer");
     match parsed.is_infinite() && !token.ends_with("inf") {
