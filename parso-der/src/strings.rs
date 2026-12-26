@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 /// Whether `c` is one of a `PrintableString`'s (X.680 §41.4, table 10).
-fn printable(c: u8) -> bool {
+pub(crate) fn printable(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b" '()+,-./:=?".contains(&c)
 }
 

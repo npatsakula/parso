@@ -177,12 +177,14 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
         Data::Struct(data) => {
             let mut reads = Vec::new();
             let mut names = Vec::new();
+            let mut tags: Vec<(bool, String, &syn::Type)> = Vec::new();
             for (place, field) in data.fields.iter().enumerate() {
                 let Marks { tagged, default, .. } = match marks(&field.attrs, Place::Field) {
                     Ok(m) => m,
                     Err(e) => return e.to_compile_error(),
                 };
                 let (optional, inner) = option_inner(&field.ty);
+                tags.push((optional || default.is_some(), tag_of(inner.as_ref().unwrap_or(&field.ty), &tagged), &field.ty));
                 if optional && default.is_some() {
                     return syn::Error::new_spanned(
                         &field.ty,
@@ -238,6 +240,19 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     None => quote! { #held },
                 });
             }
+            // X.680: the tags of each run of OPTIONAL or DEFAULT fields
+            // and of the field after it are distinct, or a value is read
+            // as the wrong field's.
+            for (i, (absent, tag, _)) in tags.iter().enumerate() {
+                let after = tags[i + 1..].iter().position(|t| !t.0).map_or(tags.len(), |k| i + 2 + k);
+                if let Some((_, _, ty)) = tags[i + 1..after].iter().find(|t| *absent && t.1 == *tag) {
+                    return syn::Error::new_spanned(
+                        ty,
+                        format!("an OPTIONAL or DEFAULT field before this one is under the same tag, {tag}, and would read this one's value: put one of them under a tag of its own, `#[der(explicit = N)]`"),
+                    )
+                    .to_compile_error();
+                }
+            }
             let made = match &data.fields {
                 Fields::Named(_) => quote! { #name { #(#names),* } },
                 Fields::Unnamed(_) => quote! { #name(#(#names),*) },
@@ -260,11 +275,21 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
         Data::Enum(data) => {
             let mut ats = Vec::new();
             let mut arms = Vec::new();
+            let mut tags = Vec::new();
             for (place, variant) in data.variants.iter().enumerate() {
                 let (ty, tagged) = match held_by(variant) {
                     Ok(held) => held,
                     Err(e) => return e.to_compile_error(),
                 };
+                let tag = tag_of(ty, &tagged);
+                if tags.contains(&tag) {
+                    return syn::Error::new_spanned(
+                        ty,
+                        format!("a variant before this one is under the same tag, {tag}, and would read this one's value: a CHOICE's tags are distinct, so put one under a tag of its own, `#[der(explicit = N)]`"),
+                    )
+                    .to_compile_error();
+                }
+                tags.push(tag);
                 if matches!(tagged, Tagged::Own) && place + 1 < data.variants.len() && is_any(ty) {
                     return syn::Error::new_spanned(
                         ty,
@@ -318,6 +343,23 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
 
             #own_tag
         };
+    }
+}
+
+/// The tag a value of `ty` is under, as far as its spelling says: a
+/// context tag's number, the universal tag of a Rust type the crate
+/// reads as one, else the type's spelling, which two fields share only
+/// where they are one type.
+fn tag_of(ty: &syn::Type, tagged: &Tagged) -> String {
+    let own = match tagged {
+        Tagged::Explicit(n) | Tagged::Implicit(n) => return format!("[{n}]"),
+        Tagged::Own => quote! { #ty }.to_string().replace(' ', ""),
+    };
+    match own.as_str() {
+        "i8" | "i16" | "i32" | "i64" | "i128" | "u8" | "u16" | "u32" | "u64" | "u128" | "isize" | "usize" => "INTEGER".into(),
+        "bool" => "BOOLEAN".into(),
+        s if s == "String" || s.starts_with('&') && s.ends_with("str") || s.starts_with("Cow<") && s.ends_with(",str>") => "a string's".into(),
+        _ => format!("`{own}`'s"),
     }
 }
 

@@ -8,6 +8,10 @@ refuse_der_default_oid.rs:8:8-8:19 an `Option` is OPTIONAL, absent as `None`; a 
 refuse_der_implicit_choice.rs:11:10-11:17 `Name` has no tag of its own for `IMPLICIT` to replace
 refuse_der_optional_any.rs:13:9-13:16 an ANY is whatever value stands here, and no variant after it would be read: it is the last variant, or under a tag, `#[der(explicit = N)]`
 refuse_der_optional_any.rs:7:12-7:27 an optional ANY takes whatever value comes next: it is the last field, or under a tag, `#[der(explicit = N)]`
+refuse_der_tags.rs:17:8-17:20 an OPTIONAL or DEFAULT field before this one is under the same tag, [0], and would read this one's value: put one of them under a tag of its own, `#[der(explicit = N)]`
+refuse_der_tags.rs:24:13-24:16 an OPTIONAL or DEFAULT field before this one is under the same tag, INTEGER, and would read this one's value: put one of them under a tag of its own, `#[der(explicit = N)]`
+refuse_der_tags.rs:30:7-30:10 a variant before this one is under the same tag, INTEGER, and would read this one's value: a CHOICE's tags are distinct, so put one under a tag of its own, `#[der(explicit = N)]`
+refuse_der_tags.rs:9:8-9:11 an OPTIONAL or DEFAULT field before this one is under the same tag, INTEGER, and would read this one's value: put one of them under a tag of its own, `#[der(explicit = N)]`
 refuse_derive_shared.rs:11:13-11:17 `nmae` is no attribute of a field here (did you mean `name`?); it may be one of: default, name, alias, skip, skip_if, keep_none, with, flatten, prefix, key, rest, bytes
 refuse_derive_shared.rs:18:13-18:22 TOML has no null to write a `None` as
 refuse_derive_shared.rs:24:8-24:11 `ext` is MessagePack's alone; `#[json(...)]` has no such key: say it in `#[msgpack(...)]`, or in `#[parso(...)]`, which the other formats' derives pass over
@@ -56,4 +60,4 @@ refuse_parser_tier_overlap.rs:9:30-9:35 a production of another tree of it: `e â
 refuse_parser_token_overlap.rs:3:1-14:2 cannot find function `structural` in module `token`
 refuse_parser_token_overlap.rs:7:9-7:13 the lexer fails construction: tokens `Id` and `Word` both match some text, and no order decides between tokens: make them disjoint (a keyword that is also a name is read as the name and told apart after)
 refuse_parser_unknown_rule.rs:9:16-9:20 `tail` is no rule and no token of the lexer
-types.rs:534:67-534:100 evaluation panicked: an object identifier's first number is 0, 1 or 2
+types.rs:542:67-542:100 evaluation panicked: an object identifier's first number is 0, 1 or 2

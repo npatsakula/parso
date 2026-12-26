@@ -6,6 +6,7 @@ use der::asn1::AnyRef;
 use der::{Decode, Encode, Tagged};
 use parso_der::grammar::der as grammar;
 use parso_der::grammar::der::token;
+use parso_der::x509::{KeyUsage, Time};
 use parso_der::{
     read, write, BitString, Class, Explicit, GeneralizedTime, Implicit, Integer, OctetString, Oid, Raw, Der, Read,
     Reader, SetOf, Tag, UtcTime, Value, Write,
@@ -298,7 +299,14 @@ fn the_traps() {
     typed::<()>(&[0x05, 0x01, 0x00], "0: expected a NULL of no bytes, found one of bytes");
     typed::<u8>(&[0x01, 0x01, 0xFF], "0: expected INTEGER, found BOOLEAN");
     typed::<&str>(&[0x0C, 0x01, 0xFF], "0: expected UTF-8 text, found bytes that are not UTF-8");
-    typed::<&str>(&[0x13, 0x02, 0xC3, 0xA9], "0: expected a PrintableString in ASCII, found bytes that are not ASCII");
+    let printable = "0: expected a PrintableString: letters, digits, space and ' ( ) + , - . / : = ? (X.680 §41.4), found another character";
+    typed::<&str>(&[0x13, 0x02, 0xC3, 0xA9], printable);
+    // Not ASCII alone: a wildcard, an at sign, a control.
+    typed::<&str>(&[0x13, 0x03, b'*', b'.', b'a'], printable);
+    typed::<String>(&[0x13, 0x01, b'@'], printable);
+    typed::<&str>(&[0x13, 0x02, b'a', b'\n'], printable);
+    typed::<&str>(&[0x16, 0x01, 0xC3], "0: expected a IA5String in ASCII, found bytes that are not ASCII");
+    assert_eq!(read::<&str>(&[0x16, 0x03, b'*', b'@', b'_']).unwrap(), "*@_");
     typed::<Vec<u8>>(&[0x31, 0x00], "0: expected SEQUENCE, found SET");
     typed::<(u8, u8)>(&[0x30, 0x09, 2, 1, 1, 2, 1, 2, 2, 1, 3], "8: expected the end of a value's bytes, found more in it");
     typed::<(u8, u8)>(&[0x30, 0x03, 2, 1, 1], "5: expected INTEGER, found the end of a value's bytes");
@@ -312,19 +320,40 @@ fn the_traps() {
     typed::<Oid<'_>>(&[0x06, 0x02, 0x2A, 0x80], numbers);
     typed::<Oid<'_>>(&[0x06, 0x03, 0x2A, 0x80, 0x01], numbers);
     typed::<Oid<'_>>(&[0x06, 0x00], numbers);
+    // A number past 64 bits: ten bytes are seventy, the first six zero.
+    typed::<Oid<'_>>(&[&[0x06u8, 0x0B, 0x2A][..], &[0xFF; 9], &[0x7F]].concat(), numbers);
+    typed::<Oid<'_>>(&[&[0x06u8, 0x0B, 0x2A, 0x83][..], &[0x80; 8], &[0x7F]].concat(), numbers);
+    let widest = [&[0x06u8, 0x0B, 0x2A, 0x81][..], &[0x80; 8], &[0x7F]].concat();
+    assert_eq!(read::<Oid<'_>>(&widest).unwrap().to_string(), format!("1.2.{}", (1u64 << 63) + 127));
     typed::<Explicit<0, u8>>(&[0xA0, 0x06, 2, 1, 1, 2, 1, 2], "5: expected the end of a value's bytes, found more in it");
     typed::<Explicit<0, u8>>(&[0xA1, 0x03, 2, 1, 1], "0: expected [0], found [1]");
     typed::<Implicit<0, u8>>(&[0x02, 0x01, 0x01], "0: expected [0], found INTEGER");
     let any = "a value of any kind has no tag of its own for another to stand in place of";
     // `Implicit<0, Raw>` is not read at all: a `Raw` has no `OwnTag`.
     typed::<UtcTime<'_>>(&[0x18, 0x01, b'Z'], "0: expected UTCTime, found GeneralizedTime");
-    typed::<GeneralizedTime<'_>>(&[0x18, 0x01, 0xFF], "0: expected a time in ASCII, found bytes that are not ASCII");
+    let generalized = "0: expected a GeneralizedTime of a date, YYYYMMDDHHMMSS[.f]Z with no trailing zero (X.690 §11.7), found another";
+    typed::<GeneralizedTime<'_>>(&[0x18, 0x01, 0xFF], generalized);
+    typed::<GeneralizedTime<'_>>(&[&[0x18u8, 0x0F][..], b"2050010100000Z!"].concat(), generalized);
+    let utc = "0: expected a UTCTime of a date, YYMMDDHHMMSSZ (X.690 §11.8), found another";
+    typed::<UtcTime<'_>>(&[0x17, 0x01, b'x'], utc);
+    typed::<UtcTime<'_>>(&[&[0x17u8, 0x0B][..], b"7001010000Z"].concat(), utc);
+    typed::<UtcTime<'_>>(&[&[0x17u8, 0x0D][..], b"700132000000Z"].concat(), utc);
+    assert_eq!(read::<UtcTime<'_>>(&[&[0x17u8, 0x0D][..], b"700101000000Z"].concat()).unwrap(), UtcTime("700101000000Z"));
+    // DER drops a named bit list's trailing zero bits: digitalSignature is
+    // `07 80`, and `00 80` is not DER.
+    typed::<KeyUsage>(&[0x03, 0x02, 0x00, 0x80], "0: expected a KeyUsage of nine bits at most, its last bit set (X.690 §11.2.2), found another");
+    assert!(read::<KeyUsage>(&[0x03, 0x02, 0x07, 0x80]).unwrap().has(KeyUsage::DIGITAL_SIGNATURE));
 
     // What is not written.
     let unwritten = |made: parso_der::Result<Vec<u8>>| made.unwrap_err().to_string();
     assert_eq!(unwritten(write(&Integer(Cow::Borrowed(&[0, 1])))), "expected an INTEGER in the fewest bytes that say it, found one in more");
     assert_eq!(unwritten(write(&BitString { unused: 9, bytes: Cow::Borrowed(&[1]) })), "a BIT STRING is a count of unused bits, 0 to 7, and bytes whose unused bits are zero");
     assert_eq!(unwritten(write(&Implicit::<0, Raw<'_>>(Raw(&[5, 0])))), any);
+    assert_eq!(unwritten(write(&UtcTime("x"))), "`x` is not a UTCTime of a date, YYMMDDHHMMSSZ (X.690 §11.8)");
+    assert!(write(&GeneralizedTime("99991231235959Z")).is_ok());
+    // A year a GeneralizedTime has no four digits for.
+    let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(253_402_300_800);
+    assert_eq!(unwritten(write(&Time::Generalized(past))), "a GeneralizedTime holds the years 1 to 9999");
 }
 
 /// An optional value is there if its tag is, and the values a time and

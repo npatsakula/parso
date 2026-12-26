@@ -437,7 +437,7 @@ fn civil(z: i64) -> (i64, u32, u32) {
 /// The moment `text` says, or `None`: digits for the year (two where
 /// `utc`, four else), month, day, hour, minute, second, a fraction
 /// where not `utc` (no trailing zero), and `Z`.
-fn parse_time(text: &str, utc: bool) -> Option<SystemTime> {
+pub(crate) fn parse_time(text: &str, utc: bool) -> Option<SystemTime> {
     let b = text.as_bytes();
     let year_len = if utc { 2 } else { 4 };
     let digits = |from: usize, n: usize| -> Option<u32> {
@@ -521,10 +521,14 @@ impl Write<Der> for Time {
             Time::Utc(_) => Tag::UTC_TIME,
             Time::Generalized(_) => Tag::GENERALIZED_TIME,
         };
-        if let Time::Utc(t) = self
-            && !(1950..=2049).contains(&civil(unix_seconds(*t).div_euclid(86_400)).0)
-        {
-            return Err(Error::custom("a UTCTime holds the years 1950 to 2049"));
+        let (year, ..) = civil(unix_seconds(match self {
+            Time::Utc(t) | Time::Generalized(t) => *t,
+        })
+        .div_euclid(86_400));
+        match (self, year) {
+            (Time::Utc(_), 1950..=2049) | (Time::Generalized(_), 1..=9999) => {}
+            (Time::Utc(_), _) => return Err(Error::custom("a UTCTime holds the years 1950 to 2049")),
+            (Time::Generalized(_), _) => return Err(Error::custom("a GeneralizedTime holds the years 1 to 9999")),
         }
         out.primitive(tag, self.to_text().as_bytes())
     }
@@ -589,7 +593,9 @@ impl<'i> Read<'i, Der> for KeyUsage {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
         let bits = BitString::read(cur)?;
-        if bits.bytes.len() > 2 || bits.bytes.last() == Some(&0) {
+        // DER drops a named bit list's trailing zero bits, and says how many
+        // of the last byte's are no bits: as many as it ends in zeros.
+        if bits.bytes.len() > 2 || bits.bytes.last().is_some_and(|last| u32::from(bits.unused) != last.trailing_zeros()) {
             return Err(Error::syntax(at, "a KeyUsage of nine bits at most, its last bit set (X.690 §11.2.2)", "another"));
         }
         let mut n = 0u16;

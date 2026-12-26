@@ -65,15 +65,17 @@ of_bytes! {
             }
             _ => Err(Error::syntax(at, "a BIT STRING: a count of unused bits, 0 to 7, and bytes whose unused bits are zero", "another")),
         })
-    (UtcTime<'i>, UTC_TIME, |body, at| ascii(body, at).map(UtcTime))
-    (GeneralizedTime<'i>, GENERALIZED_TIME, |body, at| ascii(body, at).map(GeneralizedTime))
+    (UtcTime<'i>, UTC_TIME, |body, at| time(body, true).map(UtcTime).ok_or_else(|| Error::syntax(at, UTC, "another")))
+    (GeneralizedTime<'i>, GENERALIZED_TIME,
+        |body, at| time(body, false).map(GeneralizedTime).ok_or_else(|| Error::syntax(at, GENERALIZED, "another")))
 }
 
-fn ascii(body: &[u8], at: usize) -> Result<&str, Error> {
-    match std::str::from_utf8(body) {
-        Ok(text) if text.is_ascii() => Ok(text),
-        _ => Err(Error::syntax(at, "a time in ASCII", "bytes that are not ASCII")),
-    }
+const UTC: &str = "a UTCTime of a date, YYMMDDHHMMSSZ (X.690 §11.8)";
+const GENERALIZED: &str = "a GeneralizedTime of a date, YYYYMMDDHHMMSS[.f]Z with no trailing zero (X.690 §11.7)";
+
+/// The text of a time written as DER writes one, or `None`.
+fn time(body: &[u8], utc: bool) -> Option<&str> {
+    std::str::from_utf8(body).ok().filter(|text| crate::x509::parse_time(text, utc).is_some())
 }
 
 impl Write<Der> for Integer<'_> {
@@ -104,13 +106,15 @@ impl Write<Der> for BitString<'_> {
 
 impl Write<Der> for UtcTime<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        out.primitive(Tag::UTC_TIME, self.0.as_bytes())
+        let text = time(self.0.as_bytes(), true).ok_or_else(|| Error::custom(format!("`{}` is not {UTC}", self.0)))?;
+        out.primitive(Tag::UTC_TIME, text.as_bytes())
     }
 }
 
 impl Write<Der> for GeneralizedTime<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        out.primitive(Tag::GENERALIZED_TIME, self.0.as_bytes())
+        let text = time(self.0.as_bytes(), false).ok_or_else(|| Error::custom(format!("`{}` is not {GENERALIZED}", self.0)))?;
+        out.primitive(Tag::GENERALIZED_TIME, text.as_bytes())
     }
 }
 
@@ -144,13 +148,17 @@ impl<'i> Oid<'i> {
     /// The identifier these bytes are, or `None`: each number seven
     /// bits a byte with no zero byte before it, and none past 64 bits.
     pub fn from_bytes(bytes: &'i [u8]) -> Option<Oid<'i>> {
-        let mut groups = 0;
+        let (mut groups, mut lead) = (0, 0);
         for &byte in bytes {
-            if groups == 0 && byte == 0x80 {
-                return None;
+            if groups == 0 {
+                if byte == 0x80 {
+                    return None;
+                }
+                lead = byte;
             }
             groups = if byte & 0x80 != 0 { groups + 1 } else { 0 };
-            if groups > 9 {
+            // Ten bytes are seventy bits, of which the first six are zero.
+            if groups > 9 || groups == 9 && lead > 0x81 {
                 return None;
             }
         }

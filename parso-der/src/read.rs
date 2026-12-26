@@ -140,14 +140,17 @@ impl<'i> At<'i> for () {
 /// The strings whose bytes are their text as UTF-8 reads it.
 const TEXT: [Tag; 3] = [Tag::UTF8_STRING, Tag::PRINTABLE_STRING, Tag::IA5_STRING];
 
-/// A `UTF8String`, or a `PrintableString` or an `IA5String`, which are
-/// ASCII.
+/// A `UTF8String`, or a `PrintableString` of its characters (X.680
+/// §41.4), or an `IA5String`, which is ASCII.
 impl<'i> Read<'i, Der> for &'i str {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
         let tag = TEXT.into_iter().find(|tag| cur.at(*tag)).unwrap_or(Tag::UTF8_STRING);
         let body = cur.primitive(tag)?;
-        if tag != Tag::UTF8_STRING && !body.is_ascii() {
+        if tag == Tag::PRINTABLE_STRING && !body.iter().all(|c| crate::strings::printable(*c)) {
+            return Err(Error::syntax(at, "a PrintableString: letters, digits, space and ' ( ) + , - . / : = ? (X.680 §41.4)", "another character"));
+        }
+        if tag == Tag::IA5_STRING && !body.is_ascii() {
             return Err(Error::syntax(at, format!("a {tag} in ASCII"), "bytes that are not ASCII"));
         }
         std::str::from_utf8(body).map_err(|_| Error::syntax(at, "UTF-8 text", "bytes that are not UTF-8"))
