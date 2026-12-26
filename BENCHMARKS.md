@@ -1575,3 +1575,90 @@ XML typed numbers general.
 Reading real data also showed that `Option` fields reject `null` by design, `ReadJson`
 has no map impl, and `ReadXml` takes children in document order with no skip type, so
 the structs here avoid nullable fields and capture skipped children through `mixed`.
+
+**A correction to the table above.** Its "cursor" column skips the whole document,
+and a typed read doesn't do that: it skips only the fields a struct leaves out. So
+"10–21% of typed time" overstated what the cursor costs a typed read. Sampling typed
+reads on `twitter`, `canada`, `random` and `citm_catalog` puts the time in the scan
+(25–66% before counting string bodies), then `dec2flt` on `canada` (30%), allocation
+on `canada` and `random` (18–20%), and `skip_value` only where a struct skips a lot
+(`twitter` 16%, `citm_catalog` 1%).
+
+### Skipping by kinds, and where a digit walk pays
+
+`skip_value` over a batch now reads kinds alone, 16 at a time while no close in the
+chunk can reach the depth the value started at. `staged_run` gets words only for a run
+in an optional stage, a fraction or an exponent, and an integer keeps bytes.
+
+MB/s against the last commit, the same 5 rounds of alternating binaries in one layout,
+so the 7% floor applies to any single row:
+
+| | scan | | walk | | typed | |
+|---|---:|---:|---:|---:|---:|---:|
+| `canada` | 2,215 → 2,874 | +30% | 1,606 → 2,758 | +72% | 655 → 688 | +5.0% |
+| `numbers` | 2,081 → 2,370 | +14% | 1,614 → 2,304 | +43% | 755 → 807 | +6.9% |
+| `mesh` | 1,810 → 2,140 | +18% | 1,342 → 1,953 | +46% | 783 → 819 | +4.6% |
+| `mesh.pretty` | 2,207 → 2,566 | +16% | 1,815 → 2,445 | +35% | 1,223 → 1,330 | +8.7% |
+| `github_events` | 3,713 → 3,785 | +2% | 2,747 → 3,713 | +35% | 2,214 → 2,431 | +9.8% |
+| `twitter` | 3,215 → 3,253 | +1% | 2,353 → 3,164 | +34% | 1,899 → 2,046 | +7.7% |
+| `twitterescaped` | 1,992 → 1,974 | −1% | 1,600 → 1,936 | +21% | 1,133 → 1,199 | +5.8% |
+| `citm_catalog` | 2,864 → 2,800 | −2% | 2,213 → 2,741 | +24% | 1,925 → 1,934 | +0.5% |
+| `random` | 2,416 → 2,419 | 0% | 1,598 → 2,326 | +46% | 810 → 796 | −1.7% |
+
+Only `github_events` and `mesh.pretty` clear 7% clearly on typed, and `twitter` barely.
+The rest of the typed column can't be told from layout on this evidence. `rpm_primary`
+typed reads 448 → 434 with no XML change, which shows what that noise looks like.
+
+**Digit sites,** 8 shuffled layouts and 5 rounds, `structural` time against bytes, with
+each document's own floor:
+
+| | both sites, head 4 | integer only | fraction only | floor |
+|---|---:|---:|---:|---:|
+| `canada` | −24.1% | +1.8% | −22.3% | 3–4% |
+| `numbers` | −11.2% | −0.3% | −12.1% | 6–7% |
+| `mesh.pretty` | −11.7% | −1.8% | −11.0% | 5–6% |
+| `mesh` | −11.2% | +1.0% | −7.4% | 5% |
+| `random` | **+4.0%** | **+3.2%** | −0.2% | 2% |
+
+`random.json`'s numbers are integers of 1 to 4 digits, with no fractions. So the plan's
+rule, one walk chosen from the byte set alone, fails: the same `0..9` wins at one site
+and loses at another. The rule shipped goes by position in the grammar. It was read off
+JSON, the only real grammar here with a staged token, so it has predicted nothing it
+wasn't fitted to. With it, forcing bytes back costs `canada` +32.9%, `numbers` +15.3%,
+`mesh.pretty` +12.5% and `mesh` +9.8% (floor 10.6%), and no document gains past its
+floor. Exponents move nothing either way. A head of 8 was no better than 4 and gives up
+more on `mesh`, so the other heads were deleted as shapes.
+
+Counters agree. Forcing bytes back adds instructions (`numbers` +21.1%, `canada` +18.7%,
+`mesh.pretty` +9.0%, `mesh` +7.9%) and misses (+0.024 to +0.049 per token), and on the
+documents where timing doesn't move, instructions don't either, apart from `marine_ik`,
+which runs 2.8% fewer instructions on bytes at a timing inside its floor. Three rows pass
+the screen's verdict; `mesh`'s timing stays inside its 10.6% floor.
+
+What the counters don't cover: `random`'s loss came from the integer site, which this
+comparison leaves on bytes in both binaries, so that loss is still timing only. And the
+exponent site's instructions round to +0.0% on every document, so the rule's reach to
+exponents has no evidence for it or against it.
+
+Fraction length lines up with the instruction change: mean fraction digits are 14.6 on
+`canada`, 13.5 on `mesh.pretty`, 12.0 on `numbers`, 10.3 on `mesh` and 5.7 on
+`marine_ik`, the one document where words cost instructions. The corpus has only 626
+exponents, 620 of them in `marine_ik`, which is why that site can't be read.
+
+**Whitespace** stays the table loop. A head of 2 or 8 bytes in front of the kernel, 4
+layouts: `structural` loses on most documents (`apache_builds` +60%, `github_events`
++37%, `mesh.pretty` +31%, `twitter` +25% at head 2; `medium.svg` +22% at head 8), though
+`lex` gains on `citm_catalog` (−21%) and `gigantic.svg` (−25%). Why the same walk goes
+opposite ways on the two surfaces is not explained. The option is gone from the plan.
+
+**Numbers on `lex`:** the gate at `shape.rs` still rests on a 508 vs 640 MiB/s reading
+that no longer holds in that direction. `structural` reads `canada` at 2,966 MB/s to
+`lex`'s 655, and `numbers` at 2,364 to 633, though the surfaces differ in more than
+numbers. Typed reads don't use `lex`, and stages have no group emission, so this stays
+a measurement.
+
+**Receipts:** `skip_value` is compared with the token loop on the same tokens, its batch
+hidden, for result, position and error: malformed sequences, closes around every chunk
+boundary at depths 1–20, 4,096 random token sequences and lex errors after a prefix.
+Six seeded mutants are caught. A seventh, narrowing the known-kinds check, only sends
+more work to the slower path and rightly changes nothing. All one M4 Max.

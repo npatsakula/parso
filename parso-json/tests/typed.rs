@@ -1331,3 +1331,73 @@ assert_eq!(
         "verdict parity on the trailing comma"
     );
 }
+
+#[derive(Debug, PartialEq, ReadJson, Deserialize)]
+struct WithMaps {
+    id: u64,
+    labels: std::collections::BTreeMap<String, String>,
+    nested: std::collections::HashMap<String, Vec<u32>>,
+}
+
+#[test]
+fn maps_read_what_serde_reads() {
+    use std::collections::BTreeMap;
+    let doc = r#"{"id":1,"labels":{"a":"x","b\n":"y","\u00e9":"z"},"nested":{"p":[1,2],"q":[],"":[3]}}"#;
+    let ours: WithMaps = read(doc).unwrap();
+    assert_eq!(ours, serde_json::from_str::<WithMaps>(doc).unwrap());
+    assert_eq!(read::<BTreeMap<String, u32>>(" { } ").unwrap(), BTreeMap::new());
+    assert_eq!(
+        read::<BTreeMap<String, BTreeMap<String, BTreeMap<String, u32>>>>(r#"{"a":{"b":{"c":1}}}"#).unwrap(),
+        serde_json::from_str(r#"{"a":{"b":{"c":1}}}"#).unwrap(),
+    );
+}
+
+#[test]
+fn maps_refuse_what_objects_refuse() {
+    use std::collections::{BTreeMap, HashMap};
+    for doc in [
+        "{", r#"{"a""#, r#"{"a":"#, r#"{"a":1"#, r#"{"a":1,"#, r#"{"a":1,}"#, r#"{,"a":1}"#,
+        r#"{"a":1 "b":2}"#, r#"{1:2}"#, r#"{"a" 1}"#, "[]", "null", r#"{"a":"x"}"#, r#"{"a":1]"#,
+    ] {
+        assert!(read::<BTreeMap<String, u32>>(doc).is_err(), "btree took {doc}");
+        assert!(read::<HashMap<String, u32>>(doc).is_err(), "hash took {doc}");
+        assert!(serde_json::from_str::<BTreeMap<String, u32>>(doc).is_err(), "serde took {doc}");
+    }
+    assert!(read::<BTreeMap<String, u32>>(r#"{"a":1}x"#).is_err());
+}
+
+/// Where this differs from `serde_json`, on purpose: a derived struct refuses a
+/// repeated field too.
+#[test]
+fn a_repeated_map_key_is_an_error() {
+    use std::collections::{BTreeMap, HashMap};
+    for doc in [r#"{"a":1,"a":2}"#, r#"{"a":1,"\u0061":2}"#] {
+        let e = read::<BTreeMap<String, u32>>(doc).unwrap_err().to_string();
+        assert!(e.contains("duplicate key `a`"), "{e}");
+        let e = read::<HashMap<String, u32>>(doc).unwrap_err().to_string();
+        assert!(e.contains("duplicate key `a`"), "{e}");
+        assert!(serde_json::from_str::<BTreeMap<String, u32>>(doc).is_ok());
+    }
+}
+
+#[test]
+fn maps_keep_the_depth_limit_balanced() {
+    use std::collections::BTreeMap;
+    // Empty and full maps each leave the depth where they found it, so a long list of
+    // them stays within the limit.
+    let doc = format!("[{}]", vec![r#"{"a":1}"#, "{}"].repeat(400).join(","));
+    assert_eq!(read::<Vec<BTreeMap<String, u32>>>(&doc).unwrap().len(), 800);
+}
+
+#[test]
+fn maps_write_and_read_back() {
+    use std::collections::{BTreeMap, HashMap};
+    let m: BTreeMap<String, Vec<u32>> =
+        [("b\"q".to_string(), vec![1, 2]), ("a".to_string(), vec![])].into_iter().collect();
+    let text = parso_json::write(&m).unwrap();
+    assert_eq!(text, serde_json::to_string(&m).unwrap());
+    assert_eq!(read::<BTreeMap<String, Vec<u32>>>(&text).unwrap(), m);
+    let h: HashMap<String, u32> = [("k".to_string(), 7)].into_iter().collect();
+    assert_eq!(parso_json::write(&h).unwrap(), r#"{"k":7}"#);
+    assert_eq!(parso_json::write(&BTreeMap::<String, u32>::new()).unwrap(), "{}");
+}

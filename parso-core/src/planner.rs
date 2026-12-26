@@ -207,31 +207,28 @@ fn dump_arm(a: &StructuralArm) -> String {
 // every shape and holds tokens and errors identical.
 
 /// How a run of one contiguous ASCII range is walked in a staged token.
+///
+/// The class alone can't choose. On real JSON the same `0..9` gains 7–22% at a
+/// fraction, whose runs are long, and nothing at an integer, whose runs are short,
+/// where it loses 3% on `random.json`. So [`decide`] goes by where the run sits: a run
+/// in an optional stage gets words, a leading run keeps bytes. That was read off one
+/// grammar and is labelled so in BENCHMARKS.md. No head, 2 and 8 lost or tied, so they
+/// aren't shapes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunWalk {
     /// One byte per iteration.
     Bytes,
-    /// Word at a time from the first byte.
-    Swar,
-    /// Up to two bytes singly, then words.
-    Head2,
     /// Up to four bytes singly, then words.
     Head4,
-    /// Up to eight bytes singly, then words.
-    Head8,
 }
 
 impl RunWalk {
-    pub const ALL: [RunWalk; 5] =
-        [RunWalk::Bytes, RunWalk::Swar, RunWalk::Head2, RunWalk::Head4, RunWalk::Head8];
+    pub const ALL: [RunWalk; 2] = [RunWalk::Bytes, RunWalk::Head4];
 
     pub fn name(self) -> &'static str {
         match self {
             RunWalk::Bytes => "bytes",
-            RunWalk::Swar => "swar",
-            RunWalk::Head2 => "head2",
             RunWalk::Head4 => "head4",
-            RunWalk::Head8 => "head8",
         }
     }
 
@@ -243,10 +240,7 @@ impl RunWalk {
     pub fn head(self) -> Option<usize> {
         match self {
             RunWalk::Bytes => None,
-            RunWalk::Swar => Some(0),
-            RunWalk::Head2 => Some(2),
             RunWalk::Head4 => Some(4),
-            RunWalk::Head8 => Some(8),
         }
     }
 }
@@ -440,18 +434,19 @@ impl PlanOverrides {
     }
 }
 
-/// The run classes of a staged token, in the order the emitter walks them.
-pub fn staged_run_classes(st: &Staged) -> Vec<&[char]> {
-    let mut out: Vec<&[char]> = Vec::new();
+/// The runs of a staged token, in the order the emitter walks them, each with
+/// whether it sits in an optional stage.
+pub fn staged_runs_of(st: &Staged) -> Vec<(&[char], bool)> {
+    let mut out: Vec<(&[char], bool)> = Vec::new();
     for stage in &st.stages {
         match stage {
             Stage::OptChar(_) => {}
-            Stage::Run(cs) => out.push(cs),
-            Stage::FirstDigit { rest, .. } => out.push(rest),
+            Stage::Run(cs) => out.push((cs, false)),
+            Stage::FirstDigit { rest, .. } => out.push((rest, false)),
             Stage::OptSeq(parts) => {
                 for part in parts {
                     if let SeqPart::Run { class, .. } = part {
-                        out.push(class);
+                        out.push((class, true));
                     }
                 }
             }
@@ -498,11 +493,13 @@ pub fn decide(
         }
         match arm {
             StructuralArm::Staged(st) => {
-                staged_runs.extend(staged_run_classes(st).into_iter().map(|class| {
+                staged_runs.extend(staged_runs_of(st).into_iter().map(|(class, optional)| {
+                    let range = ascii_range(class);
+                    let words = optional && range.is_some();
                     StagedRunSite {
                         arm: k,
-                        range: ascii_range(class),
-                        walk: RunWalk::Bytes,
+                        range,
+                        walk: if words { RunWalk::Head4 } else { RunWalk::Bytes },
                     }
                 }));
             }
@@ -661,10 +658,11 @@ mod decision_tests {
     }
 
     #[test]
-    fn the_default_is_todays_behaviour() {
+    fn the_default_walks_words_only_in_an_optional_stage() {
         let d = with(PlanOverrides::default()).unwrap();
         assert_eq!(d.staged_runs.len(), 2);
-        assert!(d.staged_runs.iter().all(|s| s.walk == RunWalk::Bytes));
+        assert_eq!(d.staged_runs[0].walk, RunWalk::Bytes);
+        assert_eq!(d.staged_runs[1].walk, RunWalk::Head4);
         assert_eq!(d.staged_runs[0].range, Some((b'0', b'9')));
         assert_eq!(d.merged_arms, vec![1, 2]);
         assert_eq!(d.body_skip, BodySkip::Head2);
@@ -674,18 +672,18 @@ mod decision_tests {
     fn a_site_override_beats_the_general_one() {
         let d = with(PlanOverrides {
             staged_run: Some(RunWalk::Head4),
-            staged_run_at: vec![(1, RunWalk::Swar)],
+            staged_run_at: vec![(1, RunWalk::Bytes)],
             ..Default::default()
         })
         .unwrap();
         assert_eq!(d.staged_runs[0].walk, RunWalk::Head4);
-        assert_eq!(d.staged_runs[1].walk, RunWalk::Swar);
+        assert_eq!(d.staged_runs[1].walk, RunWalk::Bytes);
     }
 
     #[test]
     fn choices_that_cant_apply_are_errors() {
         let e = with(PlanOverrides {
-            staged_run_at: vec![(9, RunWalk::Swar)],
+            staged_run_at: vec![(9, RunWalk::Head4)],
             ..Default::default()
         })
         .unwrap_err();
@@ -719,7 +717,7 @@ mod decision_tests {
         let e = decide(
             &lex,
             st.as_ref(),
-            &PlanOverrides { staged_run: Some(RunWalk::Swar), ..Default::default() },
+            &PlanOverrides { staged_run: Some(RunWalk::Head4), ..Default::default() },
         )
         .unwrap_err();
         assert!(e.contains("no staged run"), "{e}");

@@ -17,6 +17,8 @@
 
 use crate::{Error, Spanned};
 use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::BuildHasher;
 
 // ---------------------------------------------------------------------
 // The source: raw protocol + pulls.
@@ -345,6 +347,36 @@ impl<T: WriteJson> WriteJson for Option<T> {
             ::core::option::Option::Some(v) => v.write(out)?,
         }
         Ok(())
+    }
+}
+
+fn write_map<'a, V: WriteJson + 'a>(
+    entries: impl Iterator<Item = (&'a String, &'a V)>,
+    out: &mut String,
+) -> Result<(), Error> {
+    out.push('{');
+    for (i, (k, v)) in entries.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        k.write(out)?;
+        out.push(':');
+        v.write(out)?;
+    }
+    out.push('}');
+    Ok(())
+}
+
+impl<V: WriteJson> WriteJson for BTreeMap<String, V> {
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        write_map(self.iter(), out)
+    }
+}
+
+/// In the map's own iteration order, so not stable across runs.
+impl<V: WriteJson, H> WriteJson for HashMap<String, V, H> {
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        write_map(self.iter(), out)
     }
 }
 
@@ -1454,6 +1486,36 @@ pub(crate) const K_TRUE: usize = crate::jsontoken::K_True as usize;
 pub(crate) const K_FALSE: usize = crate::jsontoken::K_False as usize;
 pub(crate) const K_NULL: usize = crate::jsontoken::K_Null as usize;
 
+const SKIP_OTHER: u8 = 0;
+const SKIP_OPEN: u8 = 1;
+const SKIP_CLOSE: u8 = 2;
+const SKIP_VALUE: u8 = 3;
+const SKIP_SEPARATOR: u8 = 4;
+const SKIP_CHUNK: usize = 16;
+const SKIP_MAX_KIND: usize = {
+    let mut k = 255;
+    while SKIP_CLASS[k] == SKIP_OTHER {
+        k -= 1;
+    }
+    k
+};
+/// What `skip_value` does with each kind.
+const SKIP_CLASS: [u8; 256] = {
+    let mut t = [SKIP_OTHER; 256];
+    t[K_LBRACE] = SKIP_OPEN;
+    t[K_LBRACKET] = SKIP_OPEN;
+    t[K_RBRACE] = SKIP_CLOSE;
+    t[K_RBRACKET] = SKIP_CLOSE;
+    t[K_STRING] = SKIP_VALUE;
+    t[K_NUMBER] = SKIP_VALUE;
+    t[K_TRUE] = SKIP_VALUE;
+    t[K_FALSE] = SKIP_VALUE;
+    t[K_NULL] = SKIP_VALUE;
+    t[K_COMMA] = SKIP_SEPARATOR;
+    t[K_COLON] = SKIP_SEPARATOR;
+    t
+};
+
 /// The depth-error sentinel: err_at's path reconstruction runs at the
 /// ERROR index — the driver never mutates the source for errors (all
 /// error construction is `&self`; the index used for the path is the
@@ -2000,6 +2062,68 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     /// Skips one value (the driver-based readers' unknown-field walk).
     pub fn skip_value(&mut self) -> Result<(), Error> {
         let mut depth = 0i64;
+        // Over a batch, walk the kinds alone. It stops short of anything that needs
+        // an answer, which the loop below then gives, so the two can't disagree.
+        if self.pending.is_none()
+            && let Some((_, kinds)) = self.src.raw()
+        {
+            let mut i = self.src.index();
+            let mut done = false;
+            'walk: while !done {
+                // Whole chunks, for as long as no close in one can reach the depth
+                // the value started at and every kind in it is a known one.
+                while depth > 0
+                    && let Some(c) = kinds.get(i..).and_then(|r| r.first_chunk::<SKIP_CHUNK>())
+                {
+                    let (mut opens, mut closes, mut known) = (0i64, 0i64, true);
+                    for &k in c {
+                        opens += (k as usize == K_LBRACE || k as usize == K_LBRACKET) as i64;
+                        closes += (k as usize == K_RBRACE || k as usize == K_RBRACKET) as i64;
+                        known &= (k as usize) <= SKIP_MAX_KIND;
+                    }
+                    if !known || closes >= depth {
+                        break;
+                    }
+                    depth += opens - closes;
+                    i += SKIP_CHUNK;
+                }
+                let rest = kinds.get(i..).unwrap_or(&[]);
+                if rest.is_empty() {
+                    break;
+                }
+                for &k in rest.iter().take(SKIP_CHUNK) {
+                    match SKIP_CLASS[k as usize] {
+                        SKIP_OPEN => depth += 1,
+                        SKIP_CLOSE => {
+                            if depth <= 1 {
+                                done = depth == 1;
+                                i += done as usize;
+                                break 'walk;
+                            }
+                            depth -= 1;
+                        }
+                        SKIP_VALUE => {
+                            if depth == 0 {
+                                done = true;
+                                i += 1;
+                                break 'walk;
+                            }
+                        }
+                        SKIP_SEPARATOR => {}
+                        _ => break 'walk,
+                    }
+                    i += 1;
+                    // Opening a value is where a chunk can start.
+                    if depth > 0 && SKIP_CLASS[k as usize] == SKIP_OPEN {
+                        break;
+                    }
+                }
+            }
+            self.src.set_index(i);
+            if done {
+                return Ok(());
+            }
+        }
         loop {
             let t = match self.pull_opt()? {
                 Some(t) => t,
@@ -2156,6 +2280,75 @@ impl<'i, T: ReadJson<'i>> ReadJson<'i> for Vec<T> {
                 return Ok(out);
             }
         }
+    }
+}
+
+/// One object into a map. A repeated key is an error, the same as a repeated field in
+/// a derived struct, where `serde_json` keeps the last one. `insert` hands a repeated
+/// key back.
+fn read_map<'i, S: JsonSource<'i>, V: ReadJson<'i>>(
+    cur: &mut JsonTyped<'i, S>,
+    mut insert: impl FnMut(String, V) -> Option<String>,
+) -> Result<(), Error> {
+    if !cur.begin_object()? {
+        return Ok(());
+    }
+    loop {
+        let at = cur.pos();
+        let t = cur.expect(K_STRING, "a string key")?;
+        let key = cur.decode_key(t)?;
+        cur.expect(K_COLON, "':'")?;
+        let value = cur.value::<V>()?;
+        if let Some(key) = insert(key, value) {
+            return Err(cur.err_at(at, format!("duplicate key `{key}`")));
+        }
+        let Some(t) = cur.pull_opt()? else {
+            return Err(cur.error_here("expected ',' or '}', found end of input"));
+        };
+        match t.kind {
+            K_RBRACE => {
+                cur.depth -= 1;
+                return Ok(());
+            }
+            K_COMMA => {}
+            _ => {
+                let found = cur.src.text(t);
+                return Err(cur.error_here(format!(
+                    "expected ',' or '}}', found `{}`",
+                    found.escape_debug()
+                )));
+            }
+        }
+    }
+}
+
+impl<'i, V: ReadJson<'i>> ReadJson<'i> for BTreeMap<String, V> {
+    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
+        use std::collections::btree_map::Entry;
+        let mut out = BTreeMap::new();
+        read_map(cur, |k, v| match out.entry(k) {
+            Entry::Occupied(e) => Some(e.key().clone()),
+            Entry::Vacant(e) => {
+                e.insert(v);
+                None
+            }
+        })?;
+        Ok(out)
+    }
+}
+
+impl<'i, V: ReadJson<'i>, H: BuildHasher + Default> ReadJson<'i> for HashMap<String, V, H> {
+    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
+        use std::collections::hash_map::Entry;
+        let mut out = HashMap::default();
+        read_map(cur, |k, v| match out.entry(k) {
+            Entry::Occupied(e) => Some(e.key().clone()),
+            Entry::Vacant(e) => {
+                e.insert(v);
+                None
+            }
+        })?;
+        Ok(out)
     }
 }
 

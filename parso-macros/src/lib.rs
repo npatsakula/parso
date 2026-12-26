@@ -182,7 +182,7 @@ fn parse_plan_attr(
         match key.to_string().as_str() {
             "staged_run" => {
                 let walk = RunWalk::from_name(&shape)
-                    .ok_or_else(|| bad("bytes, swar, head2, head4, head8"))?;
+                    .ok_or_else(|| bad("bytes, head4"))?;
                 match site {
                     Some((at, _)) => o.staged_run_at.push((at, walk)),
                     None => o.staged_run = Some(walk),
@@ -536,7 +536,9 @@ fn to_tokens(expr: &Expr, runtime: &TokenStream2) -> TokenStream2 {
 /// under every vector width). This is the survey's regime boundary
 /// verbatim: the ws skip's win is architectural (classify-once, where
 /// the skip stops existing), not a guarded kernel. `first_not_in_set`
-/// stays in the scan stratum for that rung.
+/// stays in the scan stratum for that rung. Re-screened over shuffled layouts
+/// with a head of 2 and 8 bytes before the kernel: `structural` loses on most real
+/// documents, up to 60%.
 fn ws_skip_code(
     _runtime: &TokenStream2,
     _ws_all_ascii: bool,
@@ -3547,7 +3549,7 @@ mod plan_attr_tests {
     #[test]
     fn the_default_keeps_byte_loops_and_two_inline_words() {
         let e = numbers(quote! {});
-        assert!(!e.contains("range_run_end"), "default must not use word walks");
+        assert_eq!(e.matches("range_run_end").count(), 1, "words only in the optional stage");
         assert!(e.contains("find_any_of :: < 2usize >"));
         assert!(e.contains("KINDS"), "default merges single-byte arms");
     }
@@ -3556,11 +3558,8 @@ mod plan_attr_tests {
     fn forced_shapes_reach_the_emission() {
         let e = numbers(quote! { #[plan(staged_run = head4)] });
         assert_eq!(e.matches("range_run_end :: < 4usize >").count(), 2);
-        let e = numbers(quote! { #[plan(staged_run = swar)] });
-        assert_eq!(e.matches("range_run_end :: < 0usize >").count(), 2);
-        let e = numbers(quote! { #[plan(staged_run(1) = head8)] });
-        assert_eq!(e.matches("range_run_end").count(), 1);
-        assert!(e.contains("range_run_end :: < 8usize >"));
+        let e = numbers(quote! { #[plan(staged_run = bytes)] });
+        assert!(!e.contains("range_run_end"));
         let e = numbers(quote! { #[plan(body_skip = dispatch)] });
         assert!(e.contains("find_any_of :: < 0usize >"));
         assert!(!e.contains("find_any_of :: < 2usize >"));
@@ -3571,7 +3570,7 @@ mod plan_attr_tests {
     #[test]
     fn refusals_name_the_problem() {
         for (attr, want) in [
-            (quote! { #[plan(staged_run(7) = swar)] }, "out of range"),
+            (quote! { #[plan(staged_run(7) = head4)] }, "out of range"),
             (quote! { #[plan(staged_run = fast)] }, "takes one of"),
             (quote! { #[plan(body_skip(1) = head1)] }, "has no sites"),
             (quote! { #[plan(nonsense = head1)] }, "keys are"),

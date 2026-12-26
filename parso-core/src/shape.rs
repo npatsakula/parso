@@ -805,6 +805,11 @@ fn seq_parts(parts: &[Re<char>]) -> Option<Vec<SeqPart>> {
 /// structure on the short runs numbers are made of. The recognition
 /// ([`staged`]) and reference scan ([`scan_staged`]) stay published for
 /// a smarter future emission.
+///
+/// That measurement is out of date. On real documents the structural pass, which
+/// does run stage code, reads `canada.json` at 2,966 MB/s against `lex`'s 655 and
+/// `numbers.json` at 2,364 against 633. Those two surfaces differ in more than
+/// numbers, and no group emission for stages exists yet, so nothing here has changed.
 pub fn member(kind: usize, re: &Re<char>) -> Option<Member> {
     if let Some(lit) = literal(re) {
         return Some(Member::Lit { kind, lit });

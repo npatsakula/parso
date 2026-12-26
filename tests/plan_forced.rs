@@ -57,21 +57,18 @@ macro_rules! rich {
 
 rich!(RichDefault);
 rich!(RichBytes, staged_run = bytes);
-rich!(RichSwar, staged_run = swar);
-rich!(RichHead2, staged_run = head2);
 rich!(RichHead4, staged_run = head4);
-rich!(RichHead8, staged_run = head8);
-rich!(RichSite0, staged_run(0) = swar);
-rich!(RichSite1, staged_run(1) = head4);
-rich!(RichSite2, staged_run(2) = head8, staged_run(0) = head2);
+rich!(RichSite0, staged_run(0) = head4);
+rich!(RichSite1, staged_run(1) = bytes);
+rich!(RichSite2, staged_run(2) = bytes, staged_run(0) = head4);
 rich!(RichSplit, single_byte_arms = split);
 rich!(RichMerged, single_byte_arms = merged);
 rich!(RichDispatch, body_skip = dispatch);
 rich!(RichBody1, body_skip = head1);
 rich!(RichBody2, body_skip = head2);
 rich!(RichBody4, body_skip = head4);
-rich!(RichAll, staged_run = swar, single_byte_arms = split, body_skip = dispatch);
-rich!(RichAll2, staged_run = head8, body_skip = head4);
+rich!(RichAll, staged_run = head4, single_byte_arms = split, body_skip = dispatch);
+rich!(RichAll2, staged_run = bytes, body_skip = head4);
 
 /// A required run, a run in a non-ASCII-range class beside it, and a different
 /// range, so word walks meet other bounds than the digits.
@@ -90,9 +87,9 @@ macro_rules! other_ranges {
 }
 
 other_ranges!(OtherDefault);
-other_ranges!(OtherSwar, staged_run = swar);
+other_ranges!(OtherBytes, staged_run = bytes);
 other_ranges!(OtherHead4, staged_run = head4);
-other_ranges!(OtherSite, staged_run(0) = head2);
+other_ranges!(OtherSite, staged_run(0) = head4);
 other_ranges!(OtherSplit, single_byte_arms = split);
 
 /// A text run over a class of many ranges that continues through high bytes:
@@ -342,8 +339,7 @@ fn corpus(seed: u64, token: fn(&mut Rng, &mut String), n: usize) -> Vec<String> 
 
 fn rich_variants() -> Vec<Surfaces> {
     vec![
-        surfaces!(richbytes), surfaces!(richswar), surfaces!(richhead2),
-        surfaces!(richhead4), surfaces!(richhead8), surfaces!(richsite0),
+        surfaces!(richbytes), surfaces!(richhead4), surfaces!(richsite0),
         surfaces!(richsite1), surfaces!(richsite2), surfaces!(richsplit),
         surfaces!(richmerged), surfaces!(richdispatch), surfaces!(richbody1),
         surfaces!(richbody2), surfaces!(richbody4), surfaces!(richall),
@@ -382,7 +378,7 @@ fn every_forced_shape_matches_the_default_on_other_ranges() {
     let base = surfaces!(otherdefault);
     let ok = docs.iter().filter(|d| (base.structural)(d).is_ok()).count();
     assert!(ok > 40 && ok < 260, "both paths: {ok} of {}", docs.len());
-    for v in [surfaces!(otherswar), surfaces!(otherhead4), surfaces!(othersite), surfaces!(othersplit)] {
+    for v in [surfaces!(otherbytes), surfaces!(otherhead4), surfaces!(othersite), surfaces!(othersplit)] {
         if let Some(d) = first_divergence(&base, &v, &docs) {
             panic!("{d}");
         }

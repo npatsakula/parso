@@ -24,8 +24,8 @@ LEXERS = {
 }
 BODY = [("body-dispatch", "dispatch"), ("body-head1", "head1"), ("body-head4", "head4")]
 VARIANTS = [("default", None, "")]
-VARIANTS += [(f"digits-{w}", "json", f"staged_run = {w}") for w in ["swar", "head2", "head4", "head8"]]
-VARIANTS += [(f"digits-site{i}-head4", "json", f"staged_run({i}) = head4") for i in range(3)]
+VARIANTS += [(f"digits-{w}", "json", f"staged_run = {w}") for w in ["bytes", "head4"]]
+VARIANTS += [(f"digits-site{i}-{w}", "json", f"staged_run({i}) = {w}") for i, w in [(0, "head4"), (1, "bytes"), (2, "bytes")]]
 VARIANTS += [(f"{g}-arms-split", g, "single_byte_arms = split") for g in LEXERS]
 # XML has no plain delimited body, so `#[plan]` refuses a body skip there.
 VARIANTS += [(f"json-{n}", "json", f"body_skip = {v}") for n, v in BODY]

@@ -151,6 +151,10 @@ struct RpmVersion {
 struct Bench<'a> { k: &'a Option<parso_plan_lab::counters::Kpc>, passes: usize }
 impl Bench<'_> {
     fn row(&self, doc: &str, stage: &str, size: usize, tokens: usize, mut f: impl FnMut()) {
+        // LAB_ONLY=doc/stage narrows the run, to hold one stage under a profiler.
+        if let Ok(only) = std::env::var("LAB_ONLY") && only != format!("{doc}/{stage}") {
+            return;
+        }
         let t: Vec<f64> = (0..self.passes).map(|_| {
             let t0 = Instant::now();
             f();
