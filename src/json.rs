@@ -900,6 +900,31 @@ struct Ser<'a> {
     out: &'a mut String,
 }
 
+/// Digits emitted by hand: `fmt`'s machinery costs several times a
+/// two-instruction divide loop.
+fn write_u64(out: &mut String, mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&buf[i..]).expect("digits are ascii"));
+}
+
+fn write_i64(out: &mut String, v: i64) {
+    if v < 0 {
+        out.push('-');
+        write_u64(out, v.unsigned_abs());
+    } else {
+        write_u64(out, v as u64);
+    }
+}
+
 impl<'a> serde::Serializer for Ser<'a> {
     type Ok = ();
     type Error = Error;
@@ -917,35 +942,35 @@ impl<'a> serde::Serializer for Ser<'a> {
     }
 
     fn serialize_i8(self, v: i8) -> Result<()> {
-        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        write_i64(self.out, v as i64);
         Ok(())
     }
     fn serialize_i16(self, v: i16) -> Result<()> {
-        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        write_i64(self.out, v as i64);
         Ok(())
     }
     fn serialize_i32(self, v: i32) -> Result<()> {
-        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        write_i64(self.out, v as i64);
         Ok(())
     }
     fn serialize_i64(self, v: i64) -> Result<()> {
-        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        write_i64(self.out, v);
         Ok(())
     }
     fn serialize_u8(self, v: u8) -> Result<()> {
-        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        write_u64(self.out, v as u64);
         Ok(())
     }
     fn serialize_u16(self, v: u16) -> Result<()> {
-        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        write_u64(self.out, v as u64);
         Ok(())
     }
     fn serialize_u32(self, v: u32) -> Result<()> {
-        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        write_u64(self.out, v as u64);
         Ok(())
     }
     fn serialize_u64(self, v: u64) -> Result<()> {
-        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        write_u64(self.out, v);
         Ok(())
     }
     fn serialize_f32(self, v: f32) -> Result<()> {
