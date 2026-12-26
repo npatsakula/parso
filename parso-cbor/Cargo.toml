@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 parso-core = { path = "../parso-core", version = "0.1.0" }
 parso-macros = { path = "../parso-macros", version = "0.1.0" }
-parso-cbor-derive = { path = "../parso-cbor-derive", version = "0.1.0" }
+parso-record-derive = { path = "../parso-record-derive", version = "0.1.0" }
 
 [dev-dependencies]
 proptest = "1"

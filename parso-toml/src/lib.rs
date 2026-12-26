@@ -112,7 +112,7 @@ pub use document::MAX_DEPTH;
 pub use edit::{Editor, Overlay, Source};
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_core::format::{Format, Key, Limits, Read, Write};
-pub use parso_toml_derive::{ReadToml, WriteToml};
+pub use parso_record_derive::{ReadToml, WriteToml};
 pub use read::{read, read_with, Document};
 pub use reader::{Items, Reader, Record};
 pub use value::Value;

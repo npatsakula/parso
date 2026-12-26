@@ -29,16 +29,17 @@ std type's read as `<f64 as Read<'_, Json>>::read(cur)` or
 tell it from the cursor once two formats are linked. XML stays apart,
 `ReadXml`, its model being a head and a body over any event source.
 
-A format's derives are a proc-macro crate of their own beside it,
-`parso-<format>-derive`, re-exported by the format crate next to the
-traits; `parso-macros` has `lexer!`, `grammar!`, `parser!` and the
+A format's derives are a proc-macro crate beside it,
+`parso-<format>-derive` (or `parso-record-derive`, which holds those of
+MessagePack, CBOR, BSON and TOML), re-exported by the format crate next
+to the traits; `parso-macros` has `lexer!`, `grammar!`, `parser!` and the
 record derives and nothing of any format. A derive crate depends on
 `parso-derive`, an ordinary library: `model` for fields, variants and
 attributes, `names` for `rename_all`, `with_stand_in` so a refused
 derive is one error. It emits absolute paths into its format crate,
 `<T as ::parso_json::Read<'i, ::parso_json::Json>>::read(cur)`,
 `::parso_json::Write::<::parso_json::Json>::write(v, out)`.
-`parso-msgpack-derive` is the small one to read.
+`parso-record-derive` is the small one to read.
 
 ## Work in this order
 
@@ -374,7 +375,7 @@ The derives are not written per format: `parso_derive::record` is the
 whole derive of a format whose structs are maps or arrays, and a derive
 crate names its format's crate and marker to it, `Format { krate, name:
 "Cbor", fmt: Fmt::Cbor }`, and calls `record::derive_read`/`derive_write`
-(`parso-cbor-derive`, 30 lines); the format's `Reader` then has the
+(`parso-record-derive`, a few lines a format); the format's `Reader` then has the
 words listed at the top of `record.rs`, `begin_record`, `more`, `key`,
 `begin_variant`.
 

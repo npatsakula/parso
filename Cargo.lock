@@ -1174,21 +1174,13 @@ version = "0.1.0"
 dependencies = [
  "bson",
  "libc",
- "parso-bson-derive",
  "parso-core",
  "parso-json",
  "parso-macros",
+ "parso-record-derive",
  "proptest",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "parso-bson-derive"
-version = "0.1.0"
-dependencies = [
- "parso-derive",
- "quote",
 ]
 
 [[package]]
@@ -1196,19 +1188,11 @@ name = "parso-cbor"
 version = "0.1.0"
 dependencies = [
  "ciborium",
- "parso-cbor-derive",
  "parso-core",
  "parso-macros",
+ "parso-record-derive",
  "proptest",
  "serde",
-]
-
-[[package]]
-name = "parso-cbor-derive"
-version = "0.1.0"
-dependencies = [
- "parso-derive",
- "quote",
 ]
 
 [[package]]
@@ -1354,21 +1338,11 @@ version = "0.1.0"
 dependencies = [
  "parso-core",
  "parso-macros",
- "parso-msgpack-derive",
+ "parso-record-derive",
  "proptest",
  "rmp-serde",
  "rmpv",
  "serde",
-]
-
-[[package]]
-name = "parso-msgpack-derive"
-version = "0.1.0"
-dependencies = [
- "parso-derive",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -1464,26 +1438,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "parso-record-derive"
+version = "0.1.0"
+dependencies = [
+ "parso-derive",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "parso-toml"
 version = "0.1.0"
 dependencies = [
  "parso-core",
  "parso-macros",
- "parso-toml-derive",
+ "parso-record-derive",
  "proptest",
  "serde",
  "serde_json",
  "toml",
  "toml-test-data",
  "toml_edit",
-]
-
-[[package]]
-name = "parso-toml-derive"
-version = "0.1.0"
-dependencies = [
- "parso-derive",
- "quote",
 ]
 
 [[package]]

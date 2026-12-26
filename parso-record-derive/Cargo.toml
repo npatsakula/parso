@@ -1,8 +1,8 @@
 [package]
-name = "parso-msgpack-derive"
+name = "parso-record-derive"
 version = "0.1.0"
 edition = "2024"
-description = "The derives of parso-msgpack, which re-exports them: ReadMsgpack and WriteMsgpack"
+description = "The derives of the formats whose structs are maps or arrays, which those crates re-export: MessagePack, CBOR, BSON and TOML"
 
 [lib]
 proc-macro = true
