@@ -487,3 +487,42 @@ fn an_adjacent_tag_is_the_variant_index() {
         assert_eq!(read::<Op>(&write(&op).unwrap()).unwrap(), op);
     }
 }
+
+/// A struct flattens a map, which takes every key no field takes, and a
+/// tagged enum, whose tag and fields stand among the struct's, the tag
+/// before or after them — before, neither had fields to flatten (the
+/// review's j05, j06).
+#[test]
+fn a_struct_flattens_a_map_and_a_tagged_enum() {
+    use std::collections::BTreeMap;
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    #[parso(tag = "kind")]
+    enum Kind {
+        A { a: u32 },
+        B { b: u32, #[parso(default)] note: String },
+        Plain,
+    }
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    struct Job {
+        name: String,
+        #[parso(flatten)]
+        kind: Kind,
+        #[parso(flatten)]
+        extra: BTreeMap<String, u32>,
+    }
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    struct Flat {
+        name: String,
+        b: u32,
+        x: u32,
+        kind: String,
+    }
+    for kind in [Kind::A { a: 1 }, Kind::B { b: 2, note: "n".to_string() }, Kind::Plain] {
+        let job = Job { name: "j".to_string(), kind, extra: [("x".to_string(), 9)].into() };
+        assert_eq!(read::<Job>(&write(&job).unwrap()).unwrap(), job);
+    }
+    // The tag after the variant's fields, and a key no field takes in the map.
+    let flat = write(&Flat { name: "j".to_string(), b: 2, x: 7, kind: "B".to_string() }).unwrap();
+    let job = Job { name: "j".to_string(), kind: Kind::B { b: 2, note: String::new() }, extra: [("x".to_string(), 7)].into() };
+    assert_eq!(read::<Job>(&flat).unwrap(), job);
+}

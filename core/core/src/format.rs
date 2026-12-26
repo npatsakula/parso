@@ -138,6 +138,99 @@ impl<F: Format, T: WriteFields<F>> WriteFields<F> for Option<T> {
     }
 }
 
+/// The keys of a flattened map: every one offered.
+const ALL: Keys = Keys { own: &[], flat: &[], rest: false, all: true };
+
+/// A flattened map takes each key no field before it took, its value
+/// read as `V`; an integer key is taken as its digits.
+fn offer_to_map<'i, F: Format, K: FromTextKey<'i>, V: Read<'i, F>>(
+    key: Key<'_>,
+    at: usize,
+    cur: &mut F::Reader<'i>,
+    mut insert: impl FnMut(K, V) -> bool,
+) -> Result<bool, crate::error::Error> {
+    let text = match key {
+        Key::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        Key::Int(n) => n.to_string(),
+        _ => return Ok(false),
+    };
+    let k = K::from_text(Cow::Owned(text.clone())).map_err(|e| crate::error::Error::custom(e).with_span(at..at))?;
+    match insert(k, V::read(cur)?) {
+        true => Ok(true),
+        false => Err(crate::error::Error::duplicate(at, "key", text)),
+    }
+}
+
+impl<'i, F: Format, K: FromTextKey<'i> + Ord, V: Read<'i, F>> Fields<'i, F> for std::collections::BTreeMap<K, V> {
+    type Slots = Self;
+    fn slots() -> Self {
+        Self::new()
+    }
+    fn offer(slots: &mut Self, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, crate::error::Error> {
+        offer_to_map::<F, K, V>(key, at, cur, |k, v| slots.insert(k, v).is_none())
+    }
+    fn finish(slots: Self, _: &mut F::Reader<'i>, _: usize, _: &str) -> Result<Self, crate::error::Error> {
+        Ok(slots)
+    }
+    fn names(_: &str, _: &mut Vec<String>) {}
+    const KEYS: Keys = ALL;
+}
+
+impl<'i, F, K, V, S> Fields<'i, F> for std::collections::HashMap<K, V, S>
+where
+    F: Format,
+    K: FromTextKey<'i> + Eq + std::hash::Hash,
+    V: Read<'i, F>,
+    S: std::hash::BuildHasher + Default,
+{
+    type Slots = Self;
+    fn slots() -> Self {
+        Self::default()
+    }
+    fn offer(slots: &mut Self, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, crate::error::Error> {
+        offer_to_map::<F, K, V>(key, at, cur, |k, v| slots.insert(k, v).is_none())
+    }
+    fn finish(slots: Self, _: &mut F::Reader<'i>, _: usize, _: &str) -> Result<Self, crate::error::Error> {
+        Ok(slots)
+    }
+    fn names(_: &str, _: &mut Vec<String>) {}
+    const KEYS: Keys = ALL;
+}
+
+/// A format's [`WriteFields`] for a flattened `BTreeMap` and `HashMap`:
+/// each pair a key, after the prefix, as `$put(out, key)` writes it,
+/// and the value.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! write_fields_of_maps {
+    ($fmt:ty, $put:path) => {
+        impl<K: $crate::format::TextKey, V: $crate::format::Write<$fmt>> $crate::format::WriteFields<$fmt> for ::std::collections::BTreeMap<K, V> {
+            fn count(&self) -> usize {
+                self.len()
+            }
+            fn write_fields(&self, out: &mut <$fmt as $crate::format::Format>::Writer, prefix: &str) -> ::core::result::Result<(), <$fmt as $crate::format::Format>::WriteError> {
+                for (k, v) in self {
+                    $put(out, &[prefix, &k.to_text()].concat())?;
+                    v.write(out)?;
+                }
+                ::core::result::Result::Ok(())
+            }
+        }
+        impl<K: $crate::format::TextKey, V: $crate::format::Write<$fmt>, S> $crate::format::WriteFields<$fmt> for ::std::collections::HashMap<K, V, S> {
+            fn count(&self) -> usize {
+                self.len()
+            }
+            fn write_fields(&self, out: &mut <$fmt as $crate::format::Format>::Writer, prefix: &str) -> ::core::result::Result<(), <$fmt as $crate::format::Format>::WriteError> {
+                for (k, v) in self {
+                    $put(out, &[prefix, &k.to_text()].concat())?;
+                    v.write(out)?;
+                }
+                ::core::result::Result::Ok(())
+            }
+        }
+    };
+}
+
 /// The keys a derived struct's map is read by: its own fields' names and
 /// aliases (an integer key as a NUL and its digits, which no prefix
 /// goes before), each flattened field's after its prefix, and whether
@@ -148,6 +241,8 @@ pub struct Keys {
     pub own: &'static [&'static str],
     pub flat: &'static [(&'static str, &'static Keys)],
     pub rest: bool,
+    /// It takes every key it is offered: a flattened map.
+    pub all: bool,
 }
 
 /// A key as the pieces it is written in, prefixes first.
@@ -162,6 +257,16 @@ impl Keys {
         let (prefix, flat) = self.flat[at];
         if flat.rest {
             return Some("a flattened struct keeps no `rest`: the keys no field takes are the outer struct's, so put `rest` there");
+        }
+        let mut f = 0;
+        while f < at {
+            if self.flat[f].1.takes_all() {
+                return Some("a flattened map before this field takes every key it is offered: flatten the map last");
+            }
+            f += 1;
+        }
+        if self.rest && flat.takes_all() {
+            return Some("a flattened map takes every key no field takes, so `rest` would keep none");
         }
         let mut i = 0;
         while i < flat.count() {
@@ -189,6 +294,30 @@ impl Keys {
             i += 1;
         }
         None
+    }
+
+    /// Whether a field of it reads `key`, its own or a flattened one's
+    /// after its prefix: what a flattened enum takes before it knows
+    /// its variant.
+    pub fn has(&self, key: Key<'_>) -> bool {
+        let own = match key {
+            Key::Text(t) => self.own.iter().any(|o| o.as_bytes() == t),
+            Key::Int(n) => self.own.iter().any(|o| o.strip_prefix('\0') == Some(n.to_string().as_str())),
+            Key::Other => false,
+        };
+        self.all || own || self.flat.iter().any(|(prefix, flat)| key.strip(prefix).is_some_and(|k| flat.has(k)))
+    }
+
+    /// Whether it, or a field flattened into it, takes every key.
+    const fn takes_all(&self) -> bool {
+        let mut f = 0;
+        while f < self.flat.len() {
+            if self.flat[f].1.takes_all() {
+                return true;
+            }
+            f += 1;
+        }
+        self.all
     }
 
     const fn count(&self) -> usize {

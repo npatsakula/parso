@@ -11,3 +11,6 @@ parso_core::write_entry_points! {
 }
 
 parso_core::std_writes!(Msgpack);
+
+// A flattened map writes its pairs among the struct's own.
+parso_core::write_fields_of_maps!(crate::Msgpack, crate::grammar::put::str);

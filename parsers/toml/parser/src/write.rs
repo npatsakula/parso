@@ -464,3 +464,6 @@ pub(crate) fn key_text<S: AsRef<str>>(parts: &[S]) -> String {
     }
     out
 }
+
+// A flattened map writes its pairs among the struct's own.
+parso_core::write_fields_of_maps!(crate::Toml, crate::grammar::put::str);

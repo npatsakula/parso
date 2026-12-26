@@ -42,6 +42,7 @@ refuse_flatten.rs:32:5-32:6 evaluation panicked: a key of this flattened field i
 refuse_flatten.rs:40:5-40:6 evaluation panicked: a key of this flattened field is read by another flattened field too
 refuse_flatten.rs:54:5-54:11 evaluation panicked: a key of this flattened field is read by another field too
 refuse_flatten.rs:69:5-69:8 evaluation panicked: a key of this flattened field is read by another field too
+refuse_flatten.rs:81:5-81:10 evaluation panicked: a flattened map before this field takes every key it is offered: flatten the map last
 refuse_grammar_ambiguous.rs:16:23-16:28 the grammar is ambiguous: `Id '+' Id '+' Id` parses to two or more trees note: it is read as Id '+' (Id '+' Id) and as (Id '+' Id) '+' Id note: one token of lookahead does not decide: after `e '+' e`, with '+' next, the LR(1) tables can end `e → e '+' e` ("add") or read '+', going on in `e → e • '+' e` ("add") note: the DSL takes only grammars it proves unambiguous; `parso_core::cfg::Grammar` with the forest engine is the permissive tier help: say how "add" groups by a tier at the head of `rule e { … }`: `left { e '+' e = "add" }` groups it to the left, `right { … }` to the right, and `none { … }` not at all
 refuse_grammar_no_start.rs:12:15-12:22 start names no rule
 refuse_grammar_palindrome.rs:11:19-11:22 another production the same token does not decide: `s → 'a'` ("a")

@@ -322,3 +322,16 @@ impl Write<Json> for parso_core::format::Raw<'_> {
         }
     }
 }
+
+/// A key among a struct's pairs, a flattened map's: the comma where a
+/// pair is before it, the key, the colon.
+fn put_key(out: &mut String, key: &str) -> Result<(), Error> {
+    if !out.ends_with('{') {
+        crate::spell!(out, sp::Comma);
+    }
+    key.write(out)?;
+    crate::spell!(out, sp::Colon);
+    Ok(())
+}
+
+parso_core::write_fields_of_maps!(crate::Json, put_key);

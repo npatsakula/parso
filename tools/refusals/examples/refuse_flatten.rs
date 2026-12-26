@@ -70,3 +70,13 @@ struct Keyed {
 }
 
 fn main() {}
+
+// A flattened map takes every key offered to it, so a field flattened
+// after it would see none.
+#[derive(ReadJson)]
+struct MapFirst {
+    #[parso(flatten)]
+    extra: std::collections::BTreeMap<String, i64>,
+    #[parso(flatten)]
+    inner: Inner,
+}

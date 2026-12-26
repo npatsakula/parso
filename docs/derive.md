@@ -48,7 +48,7 @@ the key, with the nearest valid key suggested.
 | `skip_if = path` | field | not written when `path(&field)` returns `true` |
 | `keep_none` | field | a `None` is written as null instead of left out |
 | `required` | `Option` field | a missing key is an error; a `None` is written as null |
-| `flatten`, `prefix = "…"` | field | the field's own fields are read and written as the parent's; of an `Option`, `None` where none of them is there |
+| `flatten`, `prefix = "…"` | field | the field's own fields are read and written as the parent's; of an `Option`, `None` where none of them is there; a map takes the keys left |
 | `rest` | field | keeps the pairs no field took, and writes them back |
 | `with = module` | field | read by `module::read(cur)`, written by `module::write(&v, out)`; of an `Option`, what it holds, a null `None` |
 | `key = n` | field | an integer key; in protobuf, the field number |
@@ -131,7 +131,12 @@ assert_eq!(parso::json::write(&Event::LinearGradient).unwrap(), r#""linear-gradi
 A `flatten` field's own fields are read and written as keys of the
 parent, with `prefix` prepended to each. Nothing is buffered: the parent
 offers each key it does not know to its flattened fields. Two fields that
-read the same key are a compile error. A `rest` field, of type
+read the same key are a compile error. A flattened `BTreeMap` or
+`HashMap` takes every key no field before it took, so it comes after
+the other flattened fields. A flattened enum with `tag` has its tag
+among the parent's keys, before or after its variant's: its keys'
+values are skipped where they stand and, once the tag is known, read
+again from there by the variant it names. A `rest` field, of type
 `parso::format::Rest<'i>`, keeps every pair no field took as its bytes
 in the input, and the writer writes them back unchanged.
 

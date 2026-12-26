@@ -248,22 +248,7 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
                     (None, MShape::Named(fields)) if c.array.is_some() => array_body(fields, &by_self),
                     (None, MShape::Named(fields)) => {
                         let blocks: Vec<TokenStream2> = fields.iter().map(|f| field_block(f, by_self(f))).collect();
-                        let count = fields.iter().filter(|f| !f.skip()).map(|f| {
-                            let a = by_self(f);
-                            let n = if f.flatten().is_some() {
-                                quote! { #KRATE::__private::WriteFields::<#KRATE::Json>::count(#a) }
-                            } else if f.rest() {
-                                quote! { (#a).len() }
-                            } else if f.optional() && !f.keep_none {
-                                quote! { usize::from(::core::option::Option::is_some(#a)) }
-                            } else {
-                                quote! { 1usize }
-                            };
-                            match &f.skip_if {
-                                Some(p) => quote! { if #p(#a) { 0usize } else { #n } },
-                                None => n,
-                            }
-                        });
+                        let count = fields.iter().filter(|f| !f.skip()).map(|f| field_count(f, by_self(f)));
                         fields_impl = quote! {
                             impl #impl_generics #KRATE::__private::WriteFields<#KRATE::Json> for #name #ty_generics #where_clause {
                                 fn count(&self) -> usize {
@@ -287,7 +272,10 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
                 let skipped = c.skipped_arms(&quote! { #KRATE::Error });
                 match &c.tagging {
                     Tagging::Untagged => untagged_body(name, vars, &by_bind, &skipped)?,
-                    Tagging::Internal(tag) => tagged_write_body(name, vars, tag, &by_bind, &skipped),
+                    Tagging::Internal(tag) => {
+                        fields_impl = tagged_write_fields(c, vars, tag, &by_bind, &skipped);
+                        tagged_write_body(name, vars, tag, &by_bind, &skipped)
+                    }
                     Tagging::Adjacent(tag, content) => adjacent_write_body(name, vars, tag, content, &by_bind, &skipped),
                     Tagging::External => enum_body(name, vars, &by_bind, &skipped),
                 }
@@ -385,6 +373,79 @@ fn tagged_write_body(name: &Ident, vars: &[Var], tag: &str, by_bind: &dyn Fn(&Fi
 
 /// The externally tagged four-form `match`; struct variants use the
 /// shared `object_body`.
+/// How many pairs a field writes into its struct's object.
+fn field_count(f: &Field, a: TokenStream2) -> TokenStream2 {
+    let n = if f.flatten().is_some() {
+        quote! { #KRATE::__private::WriteFields::<#KRATE::Json>::count(#a) }
+    } else if f.rest() {
+        quote! { (#a).len() }
+    } else if f.optional() && !f.keep_none {
+        quote! { usize::from(::core::option::Option::is_some(#a)) }
+    } else {
+        quote! { 1usize }
+    };
+    match &f.skip_if {
+        Some(p) => quote! { if #p(#a) { 0usize } else { #n } },
+        None => n,
+    }
+}
+
+/// `WriteFields` for an enum with `tag`, flattened into a struct: the
+/// tag pair, its key after the prefix, then the variant's fields.
+fn tagged_write_fields(c: &Container, vars: &[Var], tag: &str, by_bind: &dyn Fn(&Field) -> TokenStream2, skipped: &TokenStream2) -> TokenStream2 {
+    let name = &c.ident;
+    let (impl_generics, ty_generics, _) = c.input.generics.split_for_impl();
+    let where_clause = model::where_clause(c, |_| quote! { #KRATE::Write<#KRATE::Json> });
+    let (mut counts, mut writes) = (Vec::new(), Vec::new());
+    for v in vars {
+        let vident = &v.ident;
+        let (pat, text, fields) = match Container::holds_name(v) {
+            true => (quote! { (__n) }, quote! { ::core::convert::AsRef::<str>::as_ref(__n) }, &[][..]),
+            false => {
+                let vname = &v.name;
+                (bind(v), quote! { #vname }, v.shape.fields())
+            }
+        };
+        let named = tag_value(v, &text);
+        let count = fields.iter().filter(|f| !f.skip()).map(|f| field_count(f, by_bind(f)));
+        counts.push(quote! { #name::#vident #pat => 1usize #(+ #count)*, });
+        let blocks = fields.iter().map(|f| field_block(f, by_bind(f)));
+        writes.push(quote! {
+            #name::#vident #pat => {
+                if !first {
+                    #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Comma);
+                }
+                first = false;
+                #KRATE::__private::write_json_string(&[__prefix, #tag].concat(), out);
+                #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Colon);
+                #named
+                #(#blocks)*
+            }
+        });
+    }
+    let skipped_count = match c.skipped.is_empty() {
+        true => quote! {},
+        false => quote! { _ => 0usize, },
+    };
+    quote! {
+        impl #impl_generics #KRATE::__private::WriteFields<#KRATE::Json> for #name #ty_generics #where_clause {
+            #[allow(unused_variables)]
+            fn count(&self) -> usize {
+                match self { #(#counts)* #skipped_count }
+            }
+            #[allow(unused_variables, unused_assignments, clippy::all)]
+            fn write_fields(&self, out: &mut ::std::string::String, __prefix: &str) -> ::core::result::Result<(), #KRATE::Error> {
+                let mut first = out.ends_with('{');
+                match self {
+                    #(#writes)*
+                    #skipped
+                }
+                ::core::result::Result::Ok(())
+            }
+        }
+    }
+}
+
 /// A variant's tag: its `index` as a number where it has one, else its
 /// name (`text`) as a string.
 fn tag_value(v: &Var, text: &TokenStream2) -> TokenStream2 {

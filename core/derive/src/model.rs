@@ -1689,16 +1689,17 @@ pub fn keys(
     life: &TokenStream2,
     of: impl Fn(&syn::Type, &TokenStream2) -> TokenStream2,
     ints: bool,
+    tag: Option<&str>,
 ) -> (TokenStream2, TokenStream2, TokenStream2) {
     let read = fields.iter().filter(|f| f.is_keyed());
-    let own: Vec<String> = read
+    let own: Vec<String> = tag.map(str::to_owned).into_iter().chain(read
         .flat_map(|f| {
             let first = match (ints, f.key) {
                 (true, Some(n)) => format!("\0{n}"),
                 _ => f.name.clone(),
             };
             std::iter::once(first).chain(f.aliases.iter().cloned())
-        })
+        }))
         .collect();
     let flat: Vec<(&Field, &str)> = fields.iter().filter_map(|f| Some((f, f.flatten()?))).collect();
     let pairs = flat.iter().map(|(f, prefix)| {
@@ -1707,7 +1708,7 @@ pub fn keys(
     });
     let rest = fields.iter().any(Field::rest);
     let konst = quote! {
-        const KEYS: #private::Keys = #private::Keys { own: &[#(#own),*], flat: &[#(#pairs),*], rest: #rest };
+        const KEYS: #private::Keys = #private::Keys { own: &[#(#own),*], flat: &[#(#pairs),*], rest: #rest, all: false };
     };
     if flat.is_empty() {
         return (konst, quote! {}, quote! {});

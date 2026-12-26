@@ -660,6 +660,9 @@ impl Gen<'_> {
                     }
                 }
                 Body::Enum(vars) => {
+                    if let Tagging::Internal(tag) = &c.tagging {
+                        fields_impl = self.tagged_fields_impl(vars, tag, &header, &ty_generics, &where_clause);
+                    }
                     let v = match &c.tagging {
                         Tagging::External => self.read_external(vars),
                         Tagging::Internal(tag) => self.read_internal(vars, tag),
@@ -694,7 +697,7 @@ impl Gen<'_> {
         let build = self.build(quote! { Self }, fields);
         let all = self.names(fields);
         let ints = matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor);
-        let (keys, checks, held) = model::keys(self.c, fields, &quote! { #krate::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #marker>> }, ints);
+        let (keys, checks, held) = model::keys(self.c, fields, &quote! { #krate::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #marker>> }, ints, None);
         let fields_impl = quote! {
             #checks
             #header #krate::__private::Fields<#life, #marker> for #name #ty_generics #where_clause {
@@ -852,34 +855,9 @@ impl Gen<'_> {
             quote! { (::core::option::Option::None, #(#pats)|*) => #name::#vident, }
         });
         let known = vars.iter().filter(|v| !v.other).flat_map(|v| v.read_names().map(|n| Literal::byte_string(n.as_bytes())).collect::<Vec<_>>());
-        // The tag as text, or, where a variant has an `index`, as a key:
-        // an integer or text, the variant's name either way.
-        let tag_value = match self.f.fmt.int_keys() && vars.iter().any(|v| v.index.is_some()) {
-            false => quote! { cur.value::<::std::borrow::Cow<#life, str>>()? },
-            true => {
-                if let Some(o) = vars.iter().find(|v| Container::holds_name(v)) {
-                    return syn::Error::new(o.span, "an `other` that holds the name is read where the tag is text, not an `index`").to_compile_error();
-                }
-                let each = vars.iter().filter(|v| !v.other).map(|v| {
-                    let (pats, vname) = (self.var_pats(v), &v.name);
-                    quote! { #(#pats)|* => ::std::borrow::Cow::Borrowed(#vname), }
-                });
-                let unknown = match vars.iter().find(|v| v.other) {
-                    Some(o) => {
-                        let oname = &o.name;
-                        quote! { _ => ::std::borrow::Cow::Borrowed(#oname), }
-                    }
-                    None => {
-                        let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
-                        quote! {
-                            __other => return ::core::result::Result::Err(
-                                #krate::Error::unknown_among(__value_at, "variant", &__other.shown(), &[#(#names),*]),
-                            ),
-                        }
-                    }
-                };
-                quote! { match cur.key()? { #(#each)* #unknown } }
-            }
+        let tag_value = match self.tag_name(vars) {
+            Ok(read) => read,
+            Err(refused) => return refused,
         };
         let unknown = match vars.iter().find(|v| v.other) {
             Some(o) => {
@@ -959,6 +937,165 @@ impl Gen<'_> {
                 (::core::option::Option::None, _) => return ::core::result::Result::Err(#krate::Error::missing(__at, #content)),
             }
         }}
+    }
+
+    /// The tag's value, the variant's name: text, or, where a variant has
+    /// an `index`, a key, an integer or text, made the name either way;
+    /// `__value_at` where it stands.
+    fn tag_name(&self, vars: &[Var]) -> Result<TokenStream2, TokenStream2> {
+        let (krate, life) = (self.krate(), &self.life);
+        Ok(match self.f.fmt.int_keys() && vars.iter().any(|v| v.index.is_some()) {
+            false => quote! { cur.value::<::std::borrow::Cow<#life, str>>()? },
+            true => {
+                if let Some(o) = vars.iter().find(|v| Container::holds_name(v)) {
+                    return Err(syn::Error::new(o.span, "an `other` that holds the name is read where the tag is text, not an `index`").to_compile_error());
+                }
+                let each = vars.iter().filter(|v| !v.other).map(|v| {
+                    let (pats, vname) = (self.var_pats(v), &v.name);
+                    quote! { #(#pats)|* => ::std::borrow::Cow::Borrowed(#vname), }
+                });
+                let unknown = match vars.iter().find(|v| v.other) {
+                    Some(o) => {
+                        let oname = &o.name;
+                        quote! { _ => ::std::borrow::Cow::Borrowed(#oname), }
+                    }
+                    None => {
+                        let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
+                        quote! {
+                            __other => return ::core::result::Result::Err(
+                                #krate::Error::unknown_among(__value_at, "variant", &__other.shown(), &[#(#names),*]),
+                            ),
+                        }
+                    }
+                };
+                quote! { match cur.key()? { #(#each)* #unknown } }
+            }
+        })
+    }
+
+    /// `Fields` for an enum with `tag`, flattened into a struct: the tag
+    /// taken where it stands, and each key a variant reads noted with the
+    /// cursor at its value and skipped; at the end of the map the
+    /// variant the tag names reads the noted values, from where they
+    /// stood, as a struct's `Fields` reads them.
+    fn tagged_fields_impl(&self, vars: &[Var], tag: &str, header: &TokenStream2, ty_generics: &syn::TypeGenerics, where_clause: &TokenStream2) -> TokenStream2 {
+        let (krate, life, marker) = (self.krate(), &self.life, self.f.marker());
+        let name = &self.c.ident;
+        let tag_bytes = Literal::byte_string(tag.as_bytes());
+        let tag_name = match self.tag_name(vars) {
+            Ok(read) => read,
+            Err(refused) => return refused,
+        };
+        let all: Vec<Field> = vars.iter().flat_map(|v| v.shape.fields().iter().cloned()).collect();
+        let ints = matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor);
+        let of = |ty: &syn::Type, life: &TokenStream2| quote! { <#ty as #krate::__private::Fields<#life, #marker>> };
+        // Two variants may read one key: only one is read, so the keys'
+        // checks are each variant's, made where it is read.
+        let (keys, _, _) = model::keys(self.c, &all, &quote! { #krate::__private }, &quote! { #life }, of, ints, Some(tag));
+        let missing = match vars.iter().find(|v| v.default) {
+            Some(v) => {
+                let vname = &v.name;
+                quote! { ::std::string::String::from(#vname) }
+            }
+            None => quote! { return ::core::result::Result::Err(#krate::Error::missing(__at, #tag)) },
+        };
+        let arms = vars.iter().filter(|v| !v.other).map(|v| {
+            let vident = &v.ident;
+            let fields = v.shape.fields();
+            let names = Self::slot_names(fields);
+            let own: Vec<Ident> = names.iter().map(|n| format_ident!("{}_own", n)).collect();
+            let (tys, inits) = (self.slot_tys(fields), self.slot_inits(fields));
+            let offer = self.offer_block(fields);
+            let build = self.build(quote! { #name::#vident }, fields);
+            let pats = v.read_names().map(|n| Literal::byte_string(n.as_bytes()));
+            quote! {
+                #(#pats)|* => {
+                    #( let mut #own: #tys = #inits; )*
+                    for (__k, __key_at, mut __c) in __pending {
+                        let cur = &mut __c;
+                        let __key = match &__k {
+                            ::core::result::Result::Ok(__t) => #krate::Key::Text(__t),
+                            ::core::result::Result::Err(__n) => #krate::Key::Int(*__n),
+                        };
+                        let ( #(#names,)* ) = ( #(&mut #own,)* );
+                        let _ = #offer;
+                    }
+                    let ( #(#names,)* ) = ( #(#own,)* );
+                    #build
+                }
+            }
+        });
+        let unknown = match vars.iter().find(|v| v.other) {
+            Some(o) => {
+                let id = &o.ident;
+                match Container::holds_name(o) {
+                    true => quote! { _ => #name::#id(::core::convert::From::from(__name)), },
+                    false => quote! { _ => #name::#id, },
+                }
+            }
+            None => {
+                let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
+                quote! {
+                    _ => return ::core::result::Result::Err(#krate::Error::unknown_among(__at, "variant", &__name, &[#(#names),*])),
+                }
+            }
+        };
+        quote! {
+            #header #krate::__private::Fields<#life, #marker> for #name #ty_generics #where_clause {
+                #keys
+                type Slots = (
+                    ::core::option::Option<::std::string::String>,
+                    ::std::vec::Vec<(::core::result::Result<::std::vec::Vec<u8>, i64>, usize, #krate::Reader<#life>)>,
+                );
+                fn slots() -> Self::Slots {
+                    (::core::option::Option::None, ::std::vec::Vec::new())
+                }
+                #[allow(unused_variables, unreachable_code, clippy::all)]
+                fn offer(
+                    __slots: &mut Self::Slots,
+                    __key: #krate::Key<'_>,
+                    __key_at: usize,
+                    cur: &mut #krate::Reader<#life>,
+                ) -> ::core::result::Result<bool, #krate::Error> {
+                    if __key == #krate::Key::Text(#tag_bytes) {
+                        if __slots.0.is_some() {
+                            return ::core::result::Result::Err(#krate::Error::duplicate(__key_at, "field", #tag));
+                        }
+                        let __value_at = cur.pos();
+                        __slots.0 = ::core::option::Option::Some(::std::string::String::from(#tag_name));
+                        return ::core::result::Result::Ok(true);
+                    }
+                    let __k = match __key {
+                        _ if !<Self as #krate::__private::Fields<#life, #marker>>::KEYS.has(__key) => return ::core::result::Result::Ok(false),
+                        #krate::Key::Text(__t) => ::core::result::Result::Ok(__t.to_vec()),
+                        #krate::Key::Int(__n) => ::core::result::Result::Err(__n),
+                        _ => return ::core::result::Result::Ok(false),
+                    };
+                    __slots.1.push((__k, __key_at, ::core::clone::Clone::clone(&*cur)));
+                    cur.skip_value()?;
+                    ::core::result::Result::Ok(true)
+                }
+                #[allow(unused_variables, unused_mut, unreachable_code, unused_labels, clippy::all)]
+                fn finish(
+                    __slots: Self::Slots,
+                    cur: &mut #krate::Reader<#life>,
+                    __at: usize,
+                    __prefix: &str,
+                ) -> ::core::result::Result<Self, #krate::Error> {
+                    let (__tag, __pending) = __slots;
+                    let __name = match __tag {
+                        ::core::option::Option::Some(__n) => __n,
+                        ::core::option::Option::None => #missing,
+                    };
+                    ::core::result::Result::Ok(match __name.as_bytes() {
+                        #(#arms)*
+                        #unknown
+                    })
+                }
+                #[cold]
+                fn names(__prefix: &str, __out: &mut ::std::vec::Vec<::std::string::String>) {}
+            }
+        }
     }
 
     fn read_external(&self, vars: &[Var]) -> TokenStream2 {
@@ -1201,7 +1338,11 @@ impl Gen<'_> {
             stmts.push((
                 Some(text_key(tag)),
                 quote! {
-                    #krate::grammar::put::str(out, #tag)?;
+                    if __prefix.is_empty() {
+                        #krate::grammar::put::str(out, #tag)?;
+                    } else {
+                        #krate::grammar::put::str(out, &[__prefix, #tag].concat())?;
+                    }
                     #named
                 },
             ));
@@ -1379,7 +1520,25 @@ impl Gen<'_> {
                         (None, shape) => self.write_shape(shape, &by_self),
                     }
                 }
-                Body::Enum(vars) => self.write_enum(vars, &by_bind),
+                Body::Enum(vars) => {
+                    if let Tagging::Internal(tag) = &c.tagging {
+                        let (count, stmts) = self.tagged_write_fields(vars, tag, &by_bind);
+                        fields_impl = quote! {
+                            impl #impl_generics #krate::__private::WriteFields<#marker> for #name #ty_generics #where_clause {
+                                #[allow(unused_variables)]
+                                fn count(&self) -> usize {
+                                    #count
+                                }
+                                #[allow(unused_variables, clippy::all)]
+                                fn write_fields(&self, out: &mut #out, __prefix: &str) -> ::core::result::Result<(), #krate::Error> {
+                                    #stmts
+                                    ::core::result::Result::Ok(())
+                                }
+                            }
+                        };
+                    }
+                    self.write_enum(vars, &by_bind)
+                }
             }
         };
         quote! {
@@ -1392,6 +1551,39 @@ impl Gen<'_> {
             }
             #fields_impl
         }
+    }
+
+    /// A tagged enum's pairs among a struct's, flattened: the count of
+    /// each variant's and their statements, the tag after the prefix.
+    fn tagged_write_fields(&self, vars: &[Var], tag: &str, by_bind: &dyn Fn(&Field) -> TokenStream2) -> (TokenStream2, TokenStream2) {
+        let (krate, write) = (self.krate(), self.f.write_fn());
+        let name = &self.c.ident;
+        let (mut counts, mut writes) = (Vec::new(), Vec::new());
+        for v in vars {
+            let (vident, vname) = (&v.ident, &v.name);
+            let (pat, named, fields) = match Container::holds_name(v) {
+                true => (quote! { (__n) }, quote! { #krate::grammar::put::str(out, ::core::convert::AsRef::<str>::as_ref(__n))?; }, &[][..]),
+                false => {
+                    let named = match v.index {
+                        Some(i) if self.f.fmt.int_keys() => {
+                            let i = Literal::i64_suffixed(i);
+                            quote! { #write(&#i, out)?; }
+                        }
+                        _ => quote! { #krate::grammar::put::str(out, #vname)?; },
+                    };
+                    (Self::bind(v), named, v.shape.fields())
+                }
+            };
+            let (count, stmts) = self.write_map(fields, by_bind, Some((tag, &named)));
+            counts.push(quote! { #name::#vident #pat => #count, });
+            writes.push(quote! { #name::#vident #pat => { #stmts } });
+        }
+        let skipped = self.c.skipped_arms(&quote! { #krate::Error });
+        let skipped_count = match self.c.skipped.is_empty() {
+            true => quote! {},
+            false => quote! { _ => 0usize, },
+        };
+        (quote! { match self { #(#counts)* #skipped_count } }, quote! { match self { #(#writes)* #skipped } })
     }
 
     fn write_enum(&self, vars: &[Var], by_bind: &dyn Fn(&Field) -> TokenStream2) -> TokenStream2 {

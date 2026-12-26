@@ -27,3 +27,6 @@ impl Write<Cbor> for u128 {
         }
     }
 }
+
+// A flattened map writes its pairs among the struct's own.
+parso_core::write_fields_of_maps!(crate::Cbor, crate::grammar::put::str);

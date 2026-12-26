@@ -319,3 +319,6 @@ tuples! {
     (3; A 0, B 1, C 2)
     (4; A 0, B 1, C 2, D 3)
 }
+
+// A flattened map writes its pairs among the struct's own.
+parso_core::write_fields_of_maps!(crate::Bson, crate::grammar::put::str);

@@ -630,7 +630,10 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
             }
             Body::Enum(vars) => match &c.tagging {
                 Tagging::Untagged => untagged_body(&life, name, vars, c.allow_undecided, c.deny_unknown)?,
-                Tagging::Internal(tag) => tagged_body(&life, name, vars, c.deny_unknown, tag)?,
+                Tagging::Internal(tag) => {
+                    fields_impl = tagged_fields_impl(c, &life, vars, tag, &header, &ty_generics, &where_clause);
+                    tagged_body(&life, name, vars, c.deny_unknown, tag)?
+                }
                 Tagging::Adjacent(tag, content) => adjacent_body(&life, name, vars, c.deny_unknown, tag, content),
                 Tagging::External => enum_body(&life, name, vars, c.deny_unknown)?,
             },
@@ -733,34 +736,46 @@ fn tuple_read(life: &syn::Lifetime, path: TokenStream2, fields: &[Field], what: 
 /// `Fields` for a struct of named fields: what a struct that has it
 /// `flatten`ed offers each key its own fields do not take; and a
 /// statement the struct's read begins with (`model::keys`).
-fn fields_impl_of(
-    c: &Container,
-    life: &syn::Lifetime,
-    fields: &[Field],
-    header: &TokenStream2,
-    ty_generics: &syn::TypeGenerics,
-    where_clause: &TokenStream2,
-) -> (TokenStream2, TokenStream2) {
-    let name = &c.ident;
+/// A struct's or a variant's fields read one key at a time: each slot's
+/// type, start and local, the arms that read a key into its slot (each
+/// slot a `&mut` local), the offers to flattened fields, the names for
+/// "did you mean", and the value built at the end, `path { … }`.
+struct Slots {
+    tys: Vec<TokenStream2>,
+    inits: Vec<TokenStream2>,
+    slots: Vec<Ident>,
+    arms: Vec<TokenStream2>,
+    offers: Vec<TokenStream2>,
+    names: Vec<TokenStream2>,
+    built: TokenStream2,
+}
+
+fn slots_of(default: Option<&syn::Expr>, life: &syn::Lifetime, fields: &[Field], path: TokenStream2) -> Slots {
     let slotted: Vec<&Field> = fields.iter().filter(|f| f.slotted()).collect();
     let slots: Vec<Ident> = (0..slotted.len()).map(|k| format_ident!("__f{k}")).collect();
-    let tys = slotted.iter().map(|f| {
-        let ty = &f.ty;
-        if f.flatten().is_some() {
-            let of = fields_of(life, ty);
-            quote! { #of::Slots }
-        } else {
-            quote! { ::core::option::Option<#ty> }
-        }
-    });
-    let inits = slotted.iter().map(|f| {
-        if f.flatten().is_some() {
-            let of = fields_of(life, &f.ty);
-            quote! { #of::slots() }
-        } else {
-            quote! { ::core::option::Option::None }
-        }
-    });
+    let tys = slotted
+        .iter()
+        .map(|f| {
+            let ty = &f.ty;
+            if f.flatten().is_some() {
+                let of = fields_of(life, ty);
+                quote! { #of::Slots }
+            } else {
+                quote! { ::core::option::Option<#ty> }
+            }
+        })
+        .collect();
+    let inits = slotted
+        .iter()
+        .map(|f| {
+            if f.flatten().is_some() {
+                let of = fields_of(life, &f.ty);
+                quote! { #of::slots() }
+            } else {
+                quote! { ::core::option::Option::None }
+            }
+        })
+        .collect();
     let mut arms = Vec::new();
     let mut offers = Vec::new();
     let mut names = Vec::new();
@@ -822,12 +837,156 @@ fn fields_impl_of(
                 }
             }
         });
-        quote! { Self { #(#members),* } }
+        quote! { #path { #(#members),* } }
     };
     let alone: Vec<TokenStream2> =
         fields.iter().filter(|f| f.slotted()).zip(&slots).filter(|(f, _)| f.read_alone()).map(|(_, s)| s.into_token_stream()).collect();
-    let built = model::with_default(c.default.as_ref(), fields, &alone, members);
-    let (keys, checks, held) = model::keys(c, fields, &quote! { #KRATE::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #KRATE::__private::Fields<#life, #KRATE::Json>> }, false);
+    let built = model::with_default(default, fields, &alone, members);
+    Slots { tys, inits, slots, arms, offers, names, built }
+}
+
+/// `Fields` for an enum with `tag`, flattened into a struct: the tag
+/// taken where it stands, and each key a variant reads noted with the
+/// cursor's mark at its value and skipped; at the end of the object the
+/// variant the tag names reads the noted values, rewound to each, as a
+/// struct's `Fields` reads them, and the cursor is put back.
+fn tagged_fields_impl(
+    c: &Container,
+    life: &syn::Lifetime,
+    vars: &[Var],
+    tag: &str,
+    header: &TokenStream2,
+    ty_generics: &syn::TypeGenerics,
+    where_clause: &TokenStream2,
+) -> TokenStream2 {
+    let name = &c.ident;
+    let tag_bytes = proc_macro2::Literal::byte_string(tag.as_bytes());
+    let all: Vec<Field> = vars.iter().flat_map(|v| v.shape.fields().iter().cloned()).collect();
+    // Two variants may read one key: only one is read, so the keys'
+    // checks are each variant's, made where it is read.
+    let (keys, _, _) = model::keys(c, &all, &quote! { #KRATE::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #KRATE::__private::Fields<#life, #KRATE::Json>> }, false, Some(tag));
+    let tag_name = index_tag(vars).unwrap_or_else(|| quote! { cur.value::<::std::string::String>()? });
+    let missing = match vars.iter().find(|v| v.default) {
+        Some(v) => {
+            let vname = &v.name;
+            quote! { ::std::string::String::from(#vname) }
+        }
+        None => quote! {
+            return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Missing { field: ::std::borrow::Cow::Borrowed(#tag) }))
+        },
+    };
+    let variant_names: Vec<&String> = vars.iter().map(|v| &v.name).collect();
+    let arms = vars.iter().filter(|v| !v.other).map(|v| {
+        let vident = &v.ident;
+        let Slots { tys, inits, slots, arms, offers, built, .. } = slots_of(None, life, v.shape.fields(), quote! { #name::#vident });
+        let names = v.read_names();
+        quote! {
+            #(#names)|* => {
+                let ( #(mut #slots,)* ): ( #(#tys,)* ) = ( #(#inits,)* );
+                for (__k, __mark) in &__pending {
+                    cur.rewind(*__mark);
+                    let __key = #KRATE::__private::Key::Text(__k);
+                    let __key_at = 0usize;
+                    let ( #(#slots,)* ) = ( #(&mut #slots,)* );
+                    let _ = '__offer: {
+                        match __key {
+                            #(#arms)*
+                            _ => {}
+                        }
+                        #(#offers)*
+                        false
+                    };
+                }
+                cur.rewind(__end);
+                #built
+            }
+        }
+    });
+    let unknown = match vars.iter().find(|v| v.other) {
+        Some(o) => {
+            let id = &o.ident;
+            match Container::holds_name(o) {
+                true => quote! { _ => #name::#id(::core::convert::From::from(__name)), },
+                false => quote! { _ => #name::#id, },
+            }
+        }
+        None => quote! {
+            _ => return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
+                what: "variant",
+                nearest: #KRATE::__private::nearest(&__name, &[#( #variant_names ),*]).map(::std::borrow::Cow::Borrowed),
+                name: __name,
+            })),
+        },
+    };
+    quote! {
+        #header #KRATE::__private::Fields<#life, #KRATE::Json> for #name #ty_generics #where_clause {
+            #keys
+            type Slots = (::core::option::Option<::std::string::String>, ::std::vec::Vec<(::std::vec::Vec<u8>, (usize, u32))>);
+            fn slots() -> Self::Slots {
+                (::core::option::Option::None, ::std::vec::Vec::new())
+            }
+            #[allow(unused_variables, unreachable_code, clippy::all)]
+            fn offer(
+                __slots: &mut Self::Slots,
+                __key: #KRATE::__private::Key<'_>,
+                __key_at: usize,
+                cur: &mut #KRATE::Reader<#life>,
+            ) -> ::core::result::Result<bool, #KRATE::Error> {
+                if __key == #KRATE::__private::Key::Text(#tag_bytes) {
+                    if __slots.0.is_some() {
+                        return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Duplicate {
+                            what: "field",
+                            name: ::std::string::String::from(#tag),
+                            first: ::core::option::Option::None,
+                        }));
+                    }
+                    __slots.0 = ::core::option::Option::Some(#tag_name);
+                    return ::core::result::Result::Ok(true);
+                }
+                match __key {
+                    #KRATE::__private::Key::Text(__t) if <Self as #KRATE::__private::Fields<#life, #KRATE::Json>>::KEYS.has(__key) => {
+                        __slots.1.push((__t.to_vec(), cur.checkpoint()));
+                        cur.skip_value()?;
+                        ::core::result::Result::Ok(true)
+                    }
+                    _ => ::core::result::Result::Ok(false),
+                }
+            }
+            #[allow(unused_variables, unused_mut, unreachable_code, unused_labels, clippy::all)]
+            fn finish(
+                __slots: Self::Slots,
+                cur: &mut #KRATE::Reader<#life>,
+                __at: usize,
+                __prefix: &str,
+            ) -> ::core::result::Result<Self, #KRATE::Error> {
+                let (__tag, __pending) = __slots;
+                let __name = match __tag {
+                    ::core::option::Option::Some(__n) => __n,
+                    ::core::option::Option::None => #missing,
+                };
+                let __end = cur.checkpoint();
+                ::core::result::Result::Ok(match __name.as_str() {
+                    #(#arms)*
+                    #unknown
+                })
+            }
+            #[cold]
+            fn names(__prefix: &str, __out: &mut ::std::vec::Vec<::std::string::String>) {}
+        }
+    }
+}
+
+fn fields_impl_of(
+    c: &Container,
+    life: &syn::Lifetime,
+    fields: &[Field],
+    header: &TokenStream2,
+    ty_generics: &syn::TypeGenerics,
+    where_clause: &TokenStream2,
+) -> (TokenStream2, TokenStream2) {
+    let name = &c.ident;
+    let Slots { tys, inits, slots, arms, offers, names, built } = slots_of(c.default.as_ref(), life, fields, quote! { Self });
+    let (keys, checks, held) = model::keys(c, fields, &quote! { #KRATE::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #KRATE::__private::Fields<#life, #KRATE::Json>> }, false, None);
     let fields_impl = quote! {
         #checks
         #header #KRATE::__private::Fields<#life, #KRATE::Json> for #name #ty_generics #where_clause {
