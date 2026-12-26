@@ -11,7 +11,7 @@ with bounds >5% off the mean as machine noise and discard it.
 | engine | throughput |
 |---|---|
 | `lexer!` delimited strings (`dsl/strs/emitted`) | **4.06 GiB/s** |
-| `lexer!` emitted codegen (`dsl/emitted`) | **991 MiB/s** |
+| `lexer!` emitted codegen (`dsl/emitted`) | **959 MiB/s** (inline const fallback) |
 | byte tables (merged automaton + SWAR runs) | **528 MiB/s** |
 | char engine (merged, streaming) | 78 MiB/s |
 | derivative reference | 1.05 MiB/s |
@@ -32,7 +32,7 @@ in front of the automaton's SWAR run skipping (measured 235 vs 515).
 
 | target | parso | serde_json | gap |
 |---|---|---|---|
-| typed parse | 2.88 ms / **316 MiB/s** | 1.70 ms / ~505 MiB/s | **1.70×** |
+| typed parse | 2.84 ms / **321 MiB/s** | 1.70 ms / ~505 MiB/s | **1.67×** |
 | typed to_string | 1.55 ms / **~600 MiB/s** | 0.81 ms / 1.10 GiB/s | **1.85×** |
 | `Value` parse | 5.69 ms / 160 MiB/s | 3.38 ms / 270 MiB/s | 1.68× |
 | small doc | 273 ns | ~193 ns | 1.4× |
@@ -55,6 +55,13 @@ tree) — benchmarking through `Value` mostly benchmarks `Value`.
 - **Serialize 1.85×**: fmt formatting vs hand-rolled emission.
 - Structural cure for both: the proc-macro front end, specializing
   grammars the way serde_json's authors specialized JSON by hand.
+
+## The inline const fallback
+
+When the merged automaton fits the state cap, `lexer!` inlines its
+tables as consts and the runtime engine is never built — the fallback
+category is deleted, not optimized. Number-heavy documents went from
+losing to the tables (505 vs 686) to beating them (942 vs 693 MiB/s).
 
 ## Negative results worth remembering
 

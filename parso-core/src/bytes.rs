@@ -572,6 +572,20 @@ fn skip_ws_run(bytes: &[u8], mut pos: usize, ws: &[u8]) -> usize {
     pos
 }
 
+/// A read-only view of the merged automaton's tables, for
+/// compile-time emission (`lexer!` inlines these as consts).
+#[derive(Debug, Clone)]
+pub struct MergedAutomatonData {
+    /// Flat `[state][byte]` transition table; state 0 is the sink.
+    pub transitions: Vec<u32>,
+    /// Per state: `Some(kind)` when accepting.
+    pub accepting: Vec<Option<usize>>,
+    /// Per state: (needle bytes, needle count, high-bytes-exit).
+    pub runs: Vec<([u8; 3], u8, bool)>,
+    pub any_runs: bool,
+    pub start: u32,
+}
+
 /// A byte-level fast lexer compiled from a [`Lexer<char>`]; see the
 /// [module](self) docs for the construction. Construct via
 /// [`Lexer::compile_bytes`].
@@ -612,6 +626,27 @@ pub(crate) fn compile(lexer: &Lexer<char>) -> Option<ByteLexer> {
 }
 
 impl ByteLexer {
+    /// The merged automaton's tables, when it fit the state cap.
+    pub fn merged_automaton_data(&self) -> Option<MergedAutomatonData> {
+        let merged = self.merged.as_ref()?;
+        Some(MergedAutomatonData {
+            transitions: merged.transitions.clone(),
+            accepting: merged.accepting.clone(),
+            runs: merged
+                .runs
+                .iter()
+                .map(|r| {
+                    r.map(|run| (run.needles, run.n_needles, run.high_exits))
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|opt| opt.unwrap_or(([0; 3], 0, false)))
+                .collect(),
+            any_runs: merged.any_runs,
+            start: merged.start,
+        })
+    }
+
     /// Lexes a UTF-8 string into byte-offset spans. Errors carry byte
     /// offsets. Semantics are identical to the char-level
     /// [`Lexer::lex_spans`] with byte-length spans; enforced by

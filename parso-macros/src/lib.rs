@@ -422,6 +422,13 @@ pub fn lexer(input: TokenStream) -> TokenStream {
         .to_compile_error()
         .into();
     }
+    // The merged automaton for inline emission: when it fit the state
+    // cap, the fallback becomes const tables and the runtime engine is
+    // not built at all; otherwise the runtime fallback stays.
+    let merged_tables = Lexer::new(ws_out, to_re(&parsed.ws), lowered.clone())
+        .ok()
+        .and_then(|l| l.compile_bytes())
+        .and_then(|b| b.merged_automaton_data());
 
     // -----------------------------------------------------------------
     // Group planning: the same planner the runtime uses, over the
@@ -1010,7 +1017,178 @@ pub fn lexer(input: TokenStream) -> TokenStream {
             }
         })
         .collect();
-    let swar_helper = any_delimited.then(|| quote! {
+    // The fallback: inline const tables when the merged automaton fit
+    // the cap — same algorithm as `MergedByteDfa::scan_at`, with the
+    // run-state SWAR chunk skip emitted when the automaton has run
+    // states — else the runtime engine behind a OnceLock.
+    let once_lock = if merged_tables.is_none() {
+        quote! {
+            #[allow(non_upper_case_globals)]
+            static #lexers_ident: ::std::sync::OnceLock<(
+                #runtime::lex::Lexer<char>,
+                #runtime::lex::ByteLexer,
+            )> = ::std::sync::OnceLock::new();
+        }
+    } else {
+        quote! {}
+    };
+
+    let fallback_code = match &merged_tables {
+        Some(m) => {
+            let n_states = m.accepting.len();
+            let trans = &m.transitions;
+            let acc: Vec<u32> = m
+                .accepting
+                .iter()
+                .map(|a| a.map_or(0, |k| (k + 1) as u32))
+                .collect();
+            let run_count: Vec<u8> = m.runs.iter().map(|(_, n, _)| *n).collect();
+            let run_needles: Vec<TokenStream2> = m
+                .runs
+                .iter()
+                .map(|(ns, _, _)| quote! { [#(#ns),*] })
+                .collect();
+            let run_hi: Vec<bool> = m.runs.iter().map(|(_, _, h)| *h).collect();
+            let start = m.start;
+            let run_state_code = if m.any_runs {
+                quote! {
+                    if __PARSO_M_RUN_COUNT[state as usize] != 0 {
+                        let ns = __PARSO_M_RUN_NEEDLES[state as usize];
+                        let cnt = __PARSO_M_RUN_COUNT[state as usize] as usize;
+                        let hi = __PARSO_M_RUN_HI[state as usize];
+                        let mut j = i;
+                        'chunks: while j + 8 <= bytes.len() {
+                            let mut buf = [0u8; 8];
+                            buf.copy_from_slice(&bytes[j..j + 8]);
+                            let v = u64::from_le_bytes(buf);
+                            let mut exit = hi && (v & 0x8080_8080_8080_8080) != 0;
+                            let mut k = 0;
+                            while !exit && k < cnt {
+                                if __PARSO_HAS_ZERO(
+                                    v ^ (ns[k] as u64)
+                                        * 0x0101_0101_0101_0101u64,
+                                ) {
+                                    exit = true;
+                                }
+                                k += 1;
+                            }
+                            if exit {
+                                break 'chunks;
+                            }
+                            j += 8;
+                        }
+                        while j < bytes.len() {
+                            let b = bytes[j];
+                            let mut is_exit = hi && b >= 0x80;
+                            let mut k = 0;
+                            while !is_exit && k < cnt {
+                                if b == ns[k] {
+                                    is_exit = true;
+                                }
+                                k += 1;
+                            }
+                            if is_exit {
+                                break;
+                            }
+                            j += 1;
+                        }
+                        let acc = __PARSO_M_ACC[state as usize];
+                        if acc != 0 {
+                            best = ::core::option::Option::Some((
+                                (acc - 1) as usize,
+                                j - start,
+                            ));
+                        }
+                        if j >= bytes.len() {
+                            break 'scan;
+                        }
+                        i = j;
+                    }
+                }
+            } else {
+                quote! {}
+            };
+            quote! {
+                #[allow(non_upper_case_globals)]
+                const __PARSO_M_T: [u32; #n_states * 256] = [#(#trans),*];
+                #[allow(non_upper_case_globals)]
+                const __PARSO_M_ACC: [u32; #n_states] = [#(#acc),*];
+                #[allow(non_upper_case_globals)]
+                const __PARSO_M_RUN_COUNT: [u8; #n_states] =
+                    [#(#run_count),*];
+                #[allow(non_upper_case_globals)]
+                const __PARSO_M_RUN_NEEDLES: [[u8; 3]; #n_states] =
+                    [#(#run_needles),* ];
+                #[allow(non_upper_case_globals)]
+                const __PARSO_M_RUN_HI: [bool; #n_states] = [#(#run_hi),*];
+                #[allow(non_upper_case_globals)]
+                const __PARSO_M_START: u32 = #start;
+
+                let mut state: u32 = __PARSO_M_START;
+                let mut best: ::core::option::Option<(usize, usize)> =
+                    ::core::option::Option::None;
+                let mut i = start;
+                'scan: while i < bytes.len() {
+                    #run_state_code
+                    let entry =
+                        __PARSO_M_T[state as usize * 256 + bytes[i] as usize];
+                    if entry == 0 {
+                        break 'scan;
+                    }
+                    state = entry;
+                    i += 1;
+                    let acc = __PARSO_M_ACC[state as usize];
+                    if acc != 0 {
+                        best = ::core::option::Option::Some((
+                            (acc - 1) as usize,
+                            i - start,
+                        ));
+                    }
+                }
+                match best {
+                    ::core::option::Option::Some((kind, len)) => {
+                        out.push((kind_of(kind), start..start + len));
+                        pos = start + len;
+                        continue 'outer;
+                    }
+                    ::core::option::Option::None => {
+                        return ::core::result::Result::Err(
+                            #runtime::lex::LexError { offset: start },
+                        );
+                    }
+                }
+            }
+        }
+        None => quote! {
+            let (_, engine) = #lexers_ident.get_or_init(|| {
+                let lexer = #runtime::lex::Lexer::new(
+                    #ws_out,
+                    #runtime_ws,
+                    ::std::vec![#(#runtime_regexes),*],
+                )
+                .expect("grammar validated at compile time");
+                let bytes = lexer
+                    .compile_bytes()
+                    .expect("automata compiled at compile time");
+                (lexer, bytes)
+            });
+            match engine.next_span(input, &mut pos) {
+                ::core::result::Result::Ok(Some(s)) => {
+                    out.push((kind_of(s.kind), s.start..s.start + s.len));
+                }
+                ::core::result::Result::Ok(None) => {
+                    return ::core::result::Result::Ok(out);
+                }
+                ::core::result::Result::Err(e) => {
+                    return ::core::result::Result::Err(e);
+                }
+            }
+        },
+    };
+
+    let need_inline_swar = any_delimited
+        || merged_tables.as_ref().is_some_and(|m| m.any_runs);
+    let swar_helper = need_inline_swar.then(|| quote! {
         #[inline]
         fn __PARSO_HAS_ZERO(v: u64) -> bool {
             v.wrapping_sub(0x0101_0101_0101_0101)
@@ -1033,11 +1211,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
             const DISPATCH: [u8; 256] = [#(#dispatch),*];
             #(#class_tables)*
 
-            #[allow(non_upper_case_globals)]
-            static #lexers_ident: ::std::sync::OnceLock<(
-                #runtime::lex::Lexer<char>,
-                #runtime::lex::ByteLexer,
-            )> = ::std::sync::OnceLock::new();
+            #once_lock
 
             #swar_helper
 
@@ -1071,30 +1245,10 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                         #(#group_arms)*
                         _ => {}
                     }
-                    // Fallback: maximal munch through the merged tables.
-                    let (_, engine) = #lexers_ident.get_or_init(|| {
-                        let lexer = #runtime::lex::Lexer::new(
-                            #ws_out,
-                            #runtime_ws,
-                            ::std::vec![#(#runtime_regexes),*],
-                        )
-                        .expect("grammar validated at compile time");
-                        let bytes = lexer
-                            .compile_bytes()
-                            .expect("automata compiled at compile time");
-                        (lexer, bytes)
-                    });
-                    match engine.next_span(input, &mut pos) {
-                        ::core::result::Result::Ok(Some(s)) => {
-                            out.push((kind_of(s.kind), s.start..s.start + s.len));
-                        }
-                        ::core::result::Result::Ok(None) => {
-                            return ::core::result::Result::Ok(out);
-                        }
-                        ::core::result::Result::Err(e) => {
-                            return ::core::result::Result::Err(e);
-                        }
-                    }
+                    // Fallback: maximal munch — inline const tables
+                    // when the merged automaton fit the cap, the
+                    // runtime engine otherwise.
+                    #fallback_code
                 }
             }
         }
