@@ -355,11 +355,12 @@ fn bench_xml(c: &mut Criterion) {
     group.bench_function("dom", |b| {
         b.iter(|| xml.dom(black_box(&text)).unwrap().root.name)
     });
+    // `lex` now rides the emitted scanner (the handle dropped its
+    // runtime engine — the retired `lex-emitted` twin WAS the
+    // comparison; the emitted≡runtime equality is the test
+    // differential's job, self-constructed there).
     group.bench_function("lex", |b| {
         b.iter(|| xml.lex(black_box(&text)).unwrap().len())
-    });
-    group.bench_function("lex-emitted", |b| {
-        b.iter(|| parso_xml::xmllex::lex(black_box(&text)).unwrap().len())
     });
     // The token-tier pulls (rung 3/4): the compiled scan core, one
     // scan_one per token, and the degenerate mask tier over it (no

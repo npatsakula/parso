@@ -253,7 +253,6 @@ fn lr_error(
 /// depth, never more than once per process via [`Json::shared`]);
 /// [`Json::parse`] and [`Json::to_string`] reuse everything.
 pub struct Json {
-    byte_lexer: parso_core::lex::ByteLexer,
     grammar: Grammar<
         char,
         &'static str,
@@ -305,10 +304,6 @@ impl Json {
     }
 
     pub fn with_max_depth(max_depth: u32) -> Result<Json, Error> {
-        let lexer = jsontoken::lexer();
-        let byte_lexer = lexer
-            .compile_bytes()
-            .expect("the JSON lexer compiles a byte lexer");
         let grammar = grammar();
         grammar
             .validate(&json_grammar::START)
@@ -326,7 +321,6 @@ impl Json {
         .map_err(|e| Error::custom(format!("scanner↔parser bridge failed: {e}")))?;
         let lr = parso_core::lr::Lr::try_compile(&grammar, &json_grammar::START);
         Ok(Json {
-            byte_lexer,
             grammar,
             lr,
             bridge,
@@ -349,9 +343,9 @@ impl Json {
         Ast<JsonTok<'a>, json_grammar::Node, json_grammar::Prod>,
         Error,
     > {
-        // The byte-level lexer: spans and offsets are bytes, and it is
-        // the fast path anyway.
-        let spans: Vec<Spanned> = self.byte_lexer.lex_str(input).map_err(Error::from_lex)?;
+        // The emitted scanner (the runtime tables' equal, pinned by
+        // the differential; the handle carries no engine of its own).
+        let spans: Vec<Spanned> = scan(input).map_err(Error::from_lex)?;
         let tokens: Vec<Tok<char, JsonTok<'_>>> = self.map_tokens(input, &spans)?;
         let mut asts = match &self.lr {
             Some(lr) => match lr.parse(&convert, &tokens) {

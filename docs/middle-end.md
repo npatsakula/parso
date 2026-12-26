@@ -279,3 +279,34 @@ Recorded non-goals: the streaming tier keeps `scan_step` (window
 carry is orthogonal to the source trait), and `PathFrames` stays
 json-side (xml's errors carry offsets, not paths; a format that wants
 maintained paths moves it with a consumer).
+
+## Emitted-and-hoped → proved: vocabulary + one engine (2026-11-03)
+
+Two seams closed after `Scanner`/`TokSource`:
+
+- **The vocabulary, typed.** `grammar!` emits `Node`/`Prod` enums
+  (node and nonterminal namespaces coincide — every row's node IS its
+  nt); the runtime was already generic, the macro now instantiates
+  with types. The renamed production that would have SILENTLY
+  disabled xml's end-tag check (checks.rs's string matches fell into
+  a recursing catch-all) is now a compile error. `Pn` (payload
+  names) stays `&'static str` — that seam was already the markers' +
+  the bridge's; core's string instantiation stays the floor for
+  hand-built grammars. The vocabulary mirrors compare through a
+  Display projection (sorted — the typed `Ord` is declaration order
+  where strings sort alphabetically). Declined, named: lalrpop-style
+  typed terminals (the asymptote — retyping `Pn` buys no new proof).
+- **One engine in the handles.** The stateless-resumability of
+  `scan_step` (`NeedInput { carry_from }` + re-scan — maximal munch
+  is a pure function of (bytes, start)) let streaming move OFF the
+  handle: `lexer!` emits `stepper()`, the runtime engine behind a
+  OnceLock built on first streaming use, and `StreamEvents`/
+  `ReaderEvents` lost their lifetime parameters (the cursor owns its
+  whole state). The handles dropped `byte_lexer` — receipts:
+  **construct json −98.5% (1.53 ms → 22 µs), xml −98.8% (3.48 ms →
+  42 µs)** — the byte-DFA compile was the entire construct cost,
+  proven by removal. Declined, named: a const-backed stepper over
+  the baked `__PARSO_M_*` tables — `scan_step`'s exact expected-set
+  errors need the per-token tables the emission doesn't carry, and a
+  second walker to serve consts would be a twin. Also declined: the
+  escape-spec seam (pinned twice already — machinery, not proof).

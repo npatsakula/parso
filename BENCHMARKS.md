@@ -875,3 +875,27 @@ profiling to confirm sits behind `perf_event_paranoid`. The ladder's
 default stays `BatchSource` (batch still beats interleaved pulls);
 the early-exit tier and the protocol unification are what the percent
 bought.
+
+## One engine in the handles (2026-11-03)
+
+The handles stopped constructing a runtime `ByteLexer` (json's
+`parse_ast` and xml's `lex` ride the emitted scanner — their equality
+with the runtime tables is the test differentials' job, self-
+constructed there; streaming borrows the emitted module's lazy
+`stepper()`, built on first streaming use). Criterion, ambient ~20%
+(the deltas dwarf it), `--save-baseline` pair:
+
+| group | before | after | change |
+|---|---|---|---|
+| `json/stages/construct` | 1.526 ms | **22.2 µs** | **−98.5%** |
+| `xml/construct` | 3.482 ms | **41.6 µs** | **−98.8%** |
+| `xml/lex` | 4.370 ms | 2.013 ms | **−54.0%** |
+
+The byte-DFA compile WAS the construct cost — grammar validation and
+LR promotion are µs-scale without it (the "construct 5.9ms is the
+13-DFA compile" attribution, now proven by removal). `xml/lex` lands
+~9% above the retired `lex-emitted` twin's number (1.836 ms): the
+handle's `Vec<Spanned>` mapping (kind + span construction per token)
+the raw module call skips. The runtime engine remains core's product
+for non-macro users and the emitted-vs-runtime differentials' other
+half.

@@ -403,7 +403,6 @@ fn lr_error(
 /// once in [`Xml::new`]; [`Xml::events`], [`Xml::dom`] and
 /// [`Xml::parse_ast`] reuse everything.
 pub struct Xml {
-    byte_lexer: ByteLexer,
     grammar: Grammar<
         char,
         &'static str,
@@ -453,10 +452,6 @@ impl Xml {
     }
 
     pub fn with_max_depth(max_depth: u32) -> Result<Xml, Error> {
-        let lexer = xmllex::lexer();
-        let byte_lexer = lexer
-            .compile_bytes()
-            .expect("the XML lexer compiles a byte lexer");
         let grammar = grammar();
         grammar
             .validate(&xml_grammar::START)
@@ -476,7 +471,6 @@ impl Xml {
         })?;
         let lr = parso_core::lr::Lr::try_compile(&grammar, &xml_grammar::START);
         Ok(Xml {
-            byte_lexer,
             grammar,
             lr,
             bridge,
@@ -492,9 +486,21 @@ impl Xml {
         &self.bridge
     }
 
-    /// The byte-level token stream: spans and offsets are bytes.
+    /// The token stream: spans and offsets are bytes, from the
+    /// EMITTED scanner (the runtime tables' equal, pinned by the
+    /// differential; the handle carries no engine of its own).
     pub fn lex(&self, input: &str) -> Result<Vec<Spanned>, Error> {
-        self.byte_lexer.lex_str(input).map_err(Error::from_lex)
+        xmllex::lex(input)
+            .map(|v| {
+                v.into_iter()
+                    .map(|(k, r)| Spanned {
+                        kind: k.kind_index() as usize,
+                        start: r.start,
+                        len: r.end - r.start,
+                    })
+                    .collect()
+            })
+            .map_err(Error::from_lex)
     }
 
     /// The streaming event walk — the flagship path. The document is
