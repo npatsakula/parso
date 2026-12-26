@@ -977,3 +977,25 @@ red-handed with a perfect control; profiles show the same functions
 with shifted shares). Recorded as the phenomenon it is — it will reshuffle
 with the next commit that touches the module; the causal instrument
 (scan flat, xml diag self-controlled) is the receipt that counts.
+
+## The text_run build cuts (2026-11-03, same conditions — the profile's
+walk-side follow-through)
+
+Two mechanism cuts in the text builder, both predicted by the events
+profile: (1) the raw regime knows the run's whole extent from the
+arrays, so the built `String` is allocated once at the exact upper
+bound (every gap of N input bytes emits one space, entities decode
+shorter — `run_capacity` walks the pairs without consuming; the pull
+tier keeps its incremental reserves) and every `Built`-creation site
+reserves from it — the growth ladder (`grow_amortized` 0.82 s cum,
+mimalloc realloc 0.52 s) and the `format!("{w}{t}")` joins die; (2) the
+verbatim probe's 1-byte gap check is two compares instead of a slice
+`!= b" "` — the libc `memcmp` the profile showed per gap.
+
+Receipts (alternated, three passes, diag min-of-200; structural phase
+the internal control, flat): **walk-only 3.62 → 2.98 ms (−17.5%)**,
+**events 5.52 → 4.83 ms (−12.4%)**, lex flat. Criterion pair agrees:
+`xml/events` 5.54 → 5.04 ms (−9.1%, disjunct intervals). Day total for
+the two rungs: events 5.99 → 4.83 ms (**−19.4%**), walk 4.12 → 2.98 ms
+(−28%), events now 3.7× quick-xml (from 4.4× this morning, caveat
+unchanged: 102004 vs 144008 events — granularity differs).

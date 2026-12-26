@@ -505,8 +505,15 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
                     verbatim = false; // decodes: the slice would be raw
                     break 'probe;
                 }
-                if verbatim_end < s.start
-                    && &self.input.as_bytes()[verbatim_end..s.start] != b" "
+                // One byte of exactly-space keeps the run verbatim;
+                // anything wider (or a different single byte, which
+                // the normalization rewrites) forces the build. Two
+                // compares, no libc memcmp — the profile put the
+                // slice compare's call at 1.5% of the whole walk.
+                let gap = s.start - verbatim_end;
+                if gap > 1
+                    || (gap == 1
+                        && self.input.as_bytes()[verbatim_end] != b' ')
                 {
                     verbatim = false; // a wider gap normalizes
                     break 'probe;
@@ -520,6 +527,15 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
             let text = Cow::Borrowed(&self.input[first.start..verbatim_end]);
             return Ok(Some(Event::Text(text)));
         }
+        // The build's one allocation, sized up front: in the raw
+        // regime the arrays carry the run's whole extent, and every
+        // gap of N input bytes emits one space while entities decode
+        // shorter — so the input extent is an exact upper bound. The
+        // growth ladder this replaces (reserve + realloc per
+        // fragment) was a fifth of the text builder in the events
+        // profile. Zero outside the raw regime: the pull tier keeps
+        // its incremental reserves.
+        let cap = self.run_capacity(first.start);
         enum Acc<'x> {
             None,
             Word(&'x str),
@@ -537,7 +553,8 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
             // The pre-scan rejected `first` itself.
             (Acc::None, first.start, first)
         } else {
-            let prefix = self.input[first.start..verbatim_end].to_string();
+            let mut prefix = String::with_capacity(cap.max(verbatim_end - first.start));
+            prefix.push_str(&self.input[first.start..verbatim_end]);
             let next = self
                 .peek()?
                 .expect("the probe peeked the violating span");
@@ -550,7 +567,8 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
                 match &mut acc {
                     Acc::None => {} // leading whitespace of the run: dropped
                     Acc::Word(w) => {
-                        let mut s = String::from(*w);
+                        let mut s = String::with_capacity(cap.max(w.len() + 1));
+                        s.push_str(w);
                         s.push(' ');
                         acc = Acc::Built(s);
                     }
@@ -563,7 +581,15 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
                     match acc {
                         Acc::None => acc = Acc::Word(t),
                         Acc::Word(w) => {
-                            acc = Acc::Built(format!("{w}{t}"));
+                            // The join without the fmt machinery —
+                            // the format! call was visible in the
+                            // profile for what is two copies into a
+                            // pre-sized buffer.
+                            let mut s =
+                                String::with_capacity(cap.max(w.len() + t.len()));
+                            s.push_str(w);
+                            s.push_str(t);
+                            acc = Acc::Built(s);
                         }
                         Acc::Built(ref mut s) => s.push_str(t),
                     }
@@ -571,9 +597,14 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
                 K::Entity => {
                     let c = expand_entity(self.text(span), span.start)?;
                     match acc {
-                        Acc::None => acc = Acc::Built(c.to_string()),
+                        Acc::None => {
+                            let mut s = String::with_capacity(cap.max(4));
+                            s.push(c);
+                            acc = Acc::Built(s);
+                        }
                         Acc::Word(w) => {
-                            let mut s = String::with_capacity(w.len() + 1);
+                            let mut s =
+                                String::with_capacity(cap.max(w.len() + 1));
                             s.push_str(w);
                             s.push(c);
                             acc = Acc::Built(s);
@@ -589,9 +620,14 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
                         '/'
                     };
                     match acc {
-                        Acc::None => acc = Acc::Built(c.to_string()),
+                        Acc::None => {
+                            let mut s = String::with_capacity(cap.max(1));
+                            s.push(c);
+                            acc = Acc::Built(s);
+                        }
                         Acc::Word(w) => {
-                            let mut s = String::with_capacity(w.len() + 1);
+                            let mut s =
+                                String::with_capacity(cap.max(w.len() + 1));
                             s.push_str(w);
                             s.push(c);
                             acc = Acc::Built(s);
@@ -623,6 +659,34 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
             Acc::Built(s) => Cow::Owned(s),
         };
         Ok(Some(Event::Text(text)))
+    }
+
+    /// The byte extent from `from` through the last run-kind token at
+    /// or after the cursor — the raw regime's exact upper bound for
+    /// the text a run builds (gaps shrink to one space, entities
+    /// decode shorter). Zero outside the raw regime: the pull tier
+    /// cannot look ahead without consuming, so its builds keep the
+    /// incremental reserves.
+    fn run_capacity(&self, from: usize) -> usize {
+        if !self.in_raw {
+            return 0;
+        }
+        let Some((pairs, kinds)) = self.src.raw() else {
+            return 0;
+        };
+        let mut end = from;
+        let mut i = self.raw_i;
+        while i < pairs.len() {
+            if !matches!(
+                kind_of(kinds[i] as usize),
+                K::Word | K::Entity | K::Eq | K::Slash
+            ) {
+                break;
+            }
+            end = pairs[i].1 as usize;
+            i += 1;
+        }
+        end.saturating_sub(from)
     }
 
     fn cdata(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
