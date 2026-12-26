@@ -1713,9 +1713,11 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
 // itself an unambiguity proof — those grammars pay nothing more.
 // A grammar that derives no terminal string is a compile error (the
 // exact productivity fixed point — an LR-promotable grammar can
-// still be useless). Anything the promotion declines gets the
-// budgeted `check_ambiguity`, and a found ambiguity is a compile
-// error naming a witness string. The core `Grammar` with its forest
+// still be useless). Anything the promotion declines must pass the
+// noncanonical test (`parso_core::nu`), a proof reaching past LR(1).
+// Whatever no proof clears is a compile error, naming a witness string
+// when the search finds one and the unresolved conflict when it does
+// not; a clean bounded search is not acceptance. The core `Grammar` with its forest
 // engine remains the permissive tier — ambiguity surfaced as a
 // multi-parse, never ordered away — for callers that want it.
 
@@ -2199,22 +2201,36 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     // LR-promotable grammar can still derive nothing. Then: LR(1)-
     // conflict-free promotion is itself an unambiguity proof — those
     // grammars pay nothing more. Anything the promotion declines (a
-    // conflict, or the state cap) gets the budgeted check, and an
-    // ambiguous grammar is a COMPILE ERROR; the core `Grammar` +
-    // forest engine remain the permissive tier for callers that want
-    // ambiguity surfaced instead of rejected.
+    // conflict, or the state cap) must pass the noncanonical test, a
+    // proof that reaches past LR(1). What no proof clears is a COMPILE
+    // ERROR, with a witness when the search finds one: a clean bounded
+    // search is not acceptance, or a grammar ambiguous one token past
+    // the bound would slip through. The core `Grammar` + forest engine
+    // remain the permissive tier for callers that want ambiguity
+    // surfaced instead of rejected.
     let dump = std::env::var_os("PARSO_DUMP").is_some();
     let start_nt = start_str.as_str();
-    if grammar.language_is_empty(&start_nt) {
-        return syn::Error::new(
-            parsed.name.span(),
-            "the grammar derives no terminal string \
-             (empty language)",
-        )
-        .to_compile_error();
-    }
-    match parso_core::lr::Lr::try_compile(&grammar, &start_nt) {
-        Some(_) => {
+    let describe_sym = |sym: &parso_core::cfg::Sym<char, &str, &str>| match sym {
+        parso_core::cfg::Sym::Exact(c) => format!("'{c}'"),
+        parso_core::cfg::Sym::Payload(p) => p.to_string(),
+        parso_core::cfg::Sym::NonTerm(n) => n.to_string(),
+    };
+    let describe_position = |pos: &parso_core::nu::Position<char, &str, &str>| {
+        let mut parts: Vec<String> =
+            pos.rhs.iter().map(&describe_sym).collect();
+        parts.insert(pos.dot.min(parts.len()), "•".to_string());
+        format!("{} → {}", pos.lhs.unwrap_or("start"), parts.join(" "))
+    };
+    match grammar.certify(&start_nt) {
+        parso_core::nu::Certificate::EmptyLanguage => {
+            return syn::Error::new(
+                parsed.name.span(),
+                "the grammar derives no terminal string \
+                 (empty language)",
+            )
+            .to_compile_error();
+        }
+        parso_core::nu::Certificate::Lr1 => {
             if dump {
                 eprintln!(
                     "grammar {}: LR(1)-clean — unambiguous by construction",
@@ -2222,66 +2238,58 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                 );
             }
         }
-        None => {
-            let verdict = grammar
-                .check_ambiguity(&start_nt, 6)
-                .expect("the ambiguity budget is 6 >= 1");
-            match verdict {
-                parso_core::cfg::Ambiguity::Ambiguous(witness) => {
-                    let w = witness
-                        .iter()
-                        .map(|t| match t {
-                            parso_core::cfg::Tok::Exact(c) => {
-                                format!("'{c}'")
-                            }
-                            parso_core::cfg::Tok::Payload(p) => {
-                                p.to_string()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    return syn::Error::new(
-                        parsed.name.span(),
-                        format!(
-                            "the grammar is ambiguous: `{w}` parses to \
-                             two or more trees (LR(1) promotion declined; \
-                             the DSL rejects ambiguous grammars — \
-                             parso_core::cfg::Grammar with the forest \
-                             engine is the permissive tier)"
-                        ),
-                    )
-                    .to_compile_error();
-                }
-                parso_core::cfg::Ambiguity::EmptyLang => {
-                    return syn::Error::new(
-                        parsed.name.span(),
-                        "the grammar derives no terminal string \
-                         (empty language)",
-                    )
-                    .to_compile_error();
-                }
-                parso_core::cfg::Ambiguity::Inconclusive { reached } => {
-                    return syn::Error::new(
-                        parsed.name.span(),
-                        format!(
-                            "cannot check the grammar for ambiguity: the \
-                             search stopped after strings of {reached} \
-                             tokens (LR(1) promotion declined)"
-                        ),
-                    )
-                    .to_compile_error();
-                }
-                parso_core::cfg::Ambiguity::SeemsUnambiguous => {
-                    if dump {
-                        eprintln!(
-                            "grammar {}: LR(1) promotion declined; the \
-                             budgeted ambiguity check found none — the \
-                             forest engine serves this grammar",
-                            parsed.name
-                        );
-                    }
-                }
+        parso_core::nu::Certificate::Noncanonical { lookahead } => {
+            if dump {
+                eprintln!(
+                    "grammar {}: not LR(1); proven unambiguous by the \
+                     noncanonical test with {lookahead} lookahead — the \
+                     forest engine serves this grammar",
+                    parsed.name
+                );
             }
+        }
+        parso_core::nu::Certificate::Ambiguous(witness) => {
+            let w = witness
+                .iter()
+                .map(|t| match t {
+                    parso_core::cfg::Tok::Exact(c) => format!("'{c}'"),
+                    parso_core::cfg::Tok::Payload(p) => p.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            return syn::Error::new(
+                parsed.name.span(),
+                format!(
+                    "the grammar is ambiguous: `{w}` parses to two or \
+                     more trees (the DSL rejects ambiguous grammars — \
+                     parso_core::cfg::Grammar with the forest engine is \
+                     the permissive tier)"
+                ),
+            )
+            .to_compile_error();
+        }
+        parso_core::nu::Certificate::Unproven { conflict, searched } => {
+            let at = match &conflict {
+                Some((x, y)) => format!(
+                    "the positions `{}` and `{}` may be two trees of one \
+                     sentence",
+                    describe_position(x),
+                    describe_position(y)
+                ),
+                None => "the proof ran out of budget".to_string(),
+            };
+            return syn::Error::new(
+                parsed.name.span(),
+                format!(
+                    "cannot prove the grammar unambiguous: it is not \
+                     LR(1), and {at}; no ambiguous string of up to \
+                     {searched} tokens was found, which is not a proof \
+                     (the DSL accepts only proven grammars — \
+                     parso_core::cfg::Grammar with the forest engine is \
+                     the permissive tier)"
+                ),
+            )
+            .to_compile_error();
         }
     }
 
@@ -2797,6 +2805,120 @@ mod grammar_tests {
             out.contains("cannot be both an exact terminal and a payload"),
             "{out}"
         );
+    }
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::*;
+    use quote::quote;
+
+    fn expand(src: proc_macro2::TokenStream) -> String {
+        let parsed: GrammarInput = syn::parse2(src).expect("parses");
+        expand_grammar(parsed).to_string()
+    }
+
+    /// The grammar of Safin's post, which the old budgeted check waved
+    /// through as `SeemsUnambiguous`. `:` is `::`, `>` is `==>`, `!` is
+    /// `!!`.
+    #[test]
+    fn the_posts_grammar_is_rejected_with_its_witness() {
+        let out = expand(quote! {
+            pts {
+                start t0;
+                rule t0 {
+                    t1 = "up",
+                    '!' Id ':' t0 '.' t0 = "pi",
+                }
+                rule t1 {
+                    t2 = "up",
+                    t2 '>' t1 = "imp",
+                }
+                rule t2 { t3 = "up", }
+                rule t3 {
+                    t4 = "up",
+                    t4 ':' t0 = "ann",
+                    '%' Id ':' t0 '.' t3 = "lam",
+                }
+                rule t4 { t999 = "up", }
+                rule t999 {
+                    t1000 = "up",
+                    t999 t1000 = "app",
+                }
+                rule t1000 {
+                    Id = "id",
+                    '(' t0 ')' = "par",
+                }
+            }
+        });
+        assert!(out.contains("compile_error"), "{out}");
+        assert!(out.contains("ambiguous"), "{out}");
+        assert!(out.contains("Id ':' Id '>' Id"), "{out}");
+    }
+
+    #[test]
+    fn the_fixed_grammar_is_accepted() {
+        let out = expand(quote! {
+            pts {
+                start t3;
+                rule t3 {
+                    t1000 = "up",
+                    t1000 ':' t3 = "ann",
+                }
+                rule t1000 { Id = "id", }
+            }
+        });
+        assert!(!out.contains("compile_error"), "{out}");
+    }
+
+    /// Past LR(1): the proof accepts what the tables cannot.
+    #[test]
+    fn an_lr2_grammar_is_accepted() {
+        let out = expand(quote! {
+            two {
+                start s;
+                rule s {
+                    a 'x' 'y' = "left",
+                    b 'x' 'z' = "right",
+                }
+                rule a { 'q' = "q", }
+                rule b { 'q' = "q", }
+            }
+        });
+        assert!(!out.contains("compile_error"), "{out}");
+    }
+
+    /// No proof and no witness is still a rejection: it names the
+    /// conflict and says the clean search proves nothing.
+    #[test]
+    fn an_unprovable_grammar_is_rejected_with_its_conflict() {
+        let out = expand(quote! {
+            pal {
+                start s;
+                rule s {
+                    'a' s 'a' = "aa",
+                    'b' s 'b' = "bb",
+                    'a' = "a",
+                    'b' = "b",
+                    = "empty",
+                }
+            }
+        });
+        assert!(out.contains("compile_error"), "{out}");
+        assert!(out.contains("cannot prove"), "{out}");
+        assert!(out.contains("•"), "{out}");
+        assert!(out.contains("not a proof"), "{out}");
+    }
+
+    #[test]
+    fn an_empty_language_is_rejected() {
+        let out = expand(quote! {
+            none {
+                start s;
+                rule s { 'a' s = "more", }
+            }
+        });
+        assert!(out.contains("empty language"), "{out}");
     }
 }
 

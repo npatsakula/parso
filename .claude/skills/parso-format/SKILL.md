@@ -173,6 +173,11 @@ parso::lexer! {                       // parso_macros::lexer! in members
   it only disqualifies the *structural* fast path (its gate wants
   pairwise-disjoint first bytes); the grammar then rides the merged
   tables + group emission. Document; don't contort tokens to qualify.
+- `grammar!` accepts only what it can prove unambiguous: LR(1) tables,
+  else the noncanonical test (`parso_core::nu`), which reaches past
+  LR(1) but serves the grammar on the cubic forest engine. Anything else
+  is a compile error, with a witness when the search finds one. A clean
+  bounded search is not a proof; `Grammar` at runtime stays permissive.
 - `grammar!`: `tokens <module>; start <rule>; label T = "…";` then
   `rule name { seq = "prod", … }`; items are `'c'`, token/rule
   idents, `[ x ]` optional, `( x )*`/`( x )+`, `( a | b )` groups

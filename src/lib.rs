@@ -16,6 +16,25 @@
 //! * [`grammar!`] (feature `macros`) — cfg rules over `lexer!` token
 //!   names, validated at compile time, with labels for parse errors.
 
+//!
+//! `grammar!` accepts only what it can prove unambiguous. This one has
+//! two trees for `a + a + a`, so it does not compile:
+//!
+//! ```compile_fail
+//! parso::lexer! { Words { ws = [' ']; Id = ['a'..='z']+; } }
+//! parso::grammar! {
+//!     sum {
+//!         tokens words;
+//!         start e;
+//!         rule e {
+//!             e '+' e = "add",
+//!             Id      = "id",
+//!         }
+//!     }
+//! }
+//! # fn main() {}
+//! ```
+
 #![forbid(unsafe_code)]
 
 pub use parso_core::cfg;
