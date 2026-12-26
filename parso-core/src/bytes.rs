@@ -599,7 +599,7 @@ fn stuck_error_lex(
 /// Product-BFS over the per-token byte automata. Returns `None` past
 /// the state cap (caller falls back to the per-token scan) or for an
 /// empty token set.
-pub(crate) fn compile_merged(tokens: &[ByteDfa]) -> Option<MergedByteDfa> {
+fn compile_merged(tokens: &[ByteDfa]) -> Option<MergedByteDfa> {
     let n = tokens.len();
     if n == 0 {
         return None;

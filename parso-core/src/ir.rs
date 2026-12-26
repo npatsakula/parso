@@ -26,7 +26,7 @@
 
 use std::borrow::Cow;
 
-use crate::bytes::{ByteLexer, MergedByteDfa};
+use crate::bytes::{ByteDfa, ByteLexer, MergedByteDfa};
 use crate::lex::{ByteSet, Expected, LexError, Lexer};
 use crate::modes::{ModeStack, ModedByteLexer, ModedLexError, ModedLexer, Transition};
 
@@ -41,6 +41,8 @@ pub enum Alphabet {
 /// Why a lexer has no IR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoIr {
+    /// A token's own automaton is of more states than a table numbers,
+    /// or has none: the lexer has no engine over bytes either.
     /// The merged automaton of a mode is over its cap of states.
     States,
 }
@@ -85,6 +87,73 @@ pub struct Automaton {
     ways: Cow<'static, [Way]>,
 }
 
+/// A mode's tokens as automata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tables {
+    /// One automaton of all the tokens, which is what a lexer has where
+    /// it is within the cap of states.
+    Merged(Automaton),
+    /// Past the cap: each token's own automaton, of one kind, the
+    /// longest of their tokens being the mode's.
+    Apart(Cow<'static, [Automaton]>),
+}
+
+impl Tables {
+    fn all(&self) -> &[Automaton] {
+        match self {
+            Tables::Merged(one) => std::slice::from_ref(one),
+            Tables::Apart(all) => all,
+        }
+    }
+
+    /// [`Automaton::token`] of the mode.
+    #[inline(always)]
+    fn token(&self, bytes: &[u8], from: usize, whole: bool) -> (bool, Option<(usize, usize)>) {
+        match self {
+            Tables::Merged(one) => one.token(bytes, from, whole),
+            Tables::Apart(all) => all.iter().enumerate().fold((false, None), |(live, best), (kind, one)| {
+                let (alive, token) = one.token(bytes, from, whole);
+                let best = match (token, best) {
+                    (Some((_, end)), Some((_, most))) if end < most => best,
+                    (Some((_, end)), _) => Some((kind, end)),
+                    (None, _) => best,
+                };
+                (live || alive, best)
+            }),
+        }
+    }
+
+    /// [`Automaton::stuck`] of the mode: the tokens walked together to
+    /// where the last of them ends, and what any of them could have
+    /// gone on by there.
+    fn stuck(&self, bytes: &[u8], from: usize) -> LexError {
+        let all = self.all();
+        let mut states: Vec<usize> = all.iter().map(|one| one.start as usize).collect();
+        let mut i = from;
+        loop {
+            let live = all.iter().zip(&states).fold(ByteSet::empty(), |set, (one, state)| {
+                (0..=255u8).filter(|b| one.row(*state)[*b as usize] != 0).fold(set, |set, b| set.union(ByteSet::single(b)))
+            });
+            let next: Vec<usize> = match bytes.get(i) {
+                Some(b) => all.iter().zip(&states).map(|(one, state)| one.row(*state)[*b as usize] as usize).collect(),
+                None => Vec::new(),
+            };
+            if next.iter().all(|state| *state == 0) {
+                return LexError { offset: from, expected: Expected::Bytes(live), found: bytes.get(i).copied() };
+            }
+            (states, i) = (next, i + 1);
+        }
+    }
+
+    /// The kind in the mode that the whole of `text` is, if it is one.
+    fn kind_of(&self, text: &[u8]) -> Option<usize> {
+        match self {
+            Tables::Merged(one) => (one.accept[one.end_of(text)] as usize).checked_sub(1),
+            Tables::Apart(all) => all.iter().rposition(|one| one.accept[one.end_of(text)] != 0),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModeIr {
     /// What is printed between two tokens; none in a raw mode, whose
@@ -99,7 +168,7 @@ pub struct ModeIr {
     /// The flat kind of the mode's first token, and how many it has.
     first_kind: u32,
     kinds: u32,
-    automaton: Automaton,
+    automaton: Tables,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,14 +286,27 @@ impl Automaton {
     /// The automaton of merged tables: trimmed, each state given its
     /// way, and numbered plain, passed, final.
     pub(crate) fn of(merged: &MergedByteDfa, alphabet: Alphabet) -> Automaton {
-        let n = merged.accepting.len();
-        let accepts = |s: usize| merged.accepting[s].is_some();
+        Automaton::of_tables(&merged.transitions, &merged.accepting, merged.start, alphabet).expect("the cap of merged states is under a table's")
+    }
+
+    /// The automaton of one token alone, or of the whitespace.
+    fn of_one(dfa: &ByteDfa, alphabet: Alphabet) -> Option<Automaton> {
+        let accepting: Vec<Option<usize>> = dfa.accepting.iter().map(|accepts| accepts.then_some(0)).collect();
+        Automaton::of_tables(&dfa.transitions, &accepting, dfa.start, alphabet)
+    }
+
+    fn of_tables(transitions: &[u32], accepting: &[Option<usize>], start: u32, alphabet: Alphabet) -> Option<Automaton> {
+        let n = accepting.len();
+        if n > u16::MAX as usize {
+            return None;
+        }
+        let accepts = |s: usize| accepting[s].is_some();
         // What reaches an accepting state; the rest is dead.
         let mut reaches: Vec<bool> = (0..n).map(accepts).collect();
         loop {
             let mut grew = false;
             for s in (1..n).rev() {
-                if !reaches[s] && merged.transitions[s * 256..s * 256 + 256].iter().any(|to| reaches[*to as usize]) {
+                if !reaches[s] && transitions[s * 256..s * 256 + 256].iter().any(|to| reaches[*to as usize]) {
                     reaches[s] = true;
                     grew = true;
                 }
@@ -234,15 +316,15 @@ impl Automaton {
             }
         }
         let trimmed = |s: usize, b: usize| {
-            let to = merged.transitions[s * 256 + b] as usize;
+            let to = transitions[s * 256 + b] as usize;
             if reaches[to] { to } else { 0 }
         };
         // The states in the old numbering, to ask a row of before the
         // ways are known.
         let old = Automaton {
             trans: (0..n * 256).map(|at| trimmed(at / 256, at % 256) as u16).collect(),
-            accept: (0..n).map(|s| merged.accepting[s].map_or(0, |kind| kind as u16 + 1)).collect(),
-            start: merged.start as u16,
+            accept: (0..n).map(|s| accepting[s].map_or(0, |kind| kind as u16 + 1)).collect(),
+            start: start as u16,
             plain: 0,
             first_final: 0,
             ways: Cow::Borrowed(&[]),
@@ -289,14 +371,14 @@ impl Automaton {
             }
             accept[at] = old.accept[*s];
         }
-        Automaton {
+        Some(Automaton {
             trans: trans.into(),
             accept: accept.into(),
-            start: new[merged.start as usize],
+            start: new[start as usize],
             plain: count(0),
             first_final: count(0) + count(1) + 1,
             ways: order.iter().filter_map(|s| way[*s]).collect(),
-        }
+        })
     }
 
     /// The longest token at `from`, its kind in the mode and where it
@@ -371,21 +453,6 @@ impl Automaton {
             }
         }
         (true, best)
-    }
-
-    /// Where the lexer is stuck at `from`, a token having started there
-    /// that nothing ends: the bytes that could have gone on, and the one
-    /// that did not. Cold.
-    fn stuck(&self, bytes: &[u8], from: usize) -> LexError {
-        let (mut state, mut i) = (self.start as usize, from);
-        while let Some(&b) = bytes.get(i)
-            && self.row(state)[b as usize] != 0
-        {
-            state = self.row(state)[b as usize] as usize;
-            i += 1;
-        }
-        let live = (0..=255u8).filter(|b| self.row(state)[*b as usize] != 0).fold(ByteSet::empty(), |set, b| set.union(ByteSet::single(b)));
-        LexError { offset: from, expected: Expected::Bytes(live), found: bytes.get(i).copied() }
     }
 
     /// The state the whole of `text` leads to from the start.
@@ -508,8 +575,9 @@ impl LexIr {
     /// the final ones.
     pub fn census(&self) -> [usize; 3] {
         self.modes.iter().fold([0; 3], |[states, passed, finals], mode| {
-            let a = &mode.automaton;
-            [states + a.states() - 1, passed + a.ways.len(), finals + a.states() - a.first_final as usize]
+            mode.automaton.all().iter().fold([states, passed, finals], |[states, passed, finals], a| {
+                [states + a.states() - 1, passed + a.ways.len(), finals + a.states() - a.first_final as usize]
+            })
         })
     }
 
@@ -527,7 +595,17 @@ impl LexIr {
                 return Err(format!("mode {at}: its kinds do not follow the mode's before"));
             }
             next += mode.kinds;
-            mode.automaton.verify(self.alphabet, mode.kinds).map_err(|e| format!("mode {at}: {e}"))?;
+            match &mode.automaton {
+                Tables::Merged(one) => one.verify(self.alphabet, mode.kinds).map_err(|e| format!("mode {at}: {e}"))?,
+                Tables::Apart(all) => {
+                    if all.len() != mode.kinds as usize {
+                        return Err(format!("mode {at}: not an automaton a kind"));
+                    }
+                    for (kind, one) in all.iter().enumerate() {
+                        one.verify(self.alphabet, 1).map_err(|e| format!("mode {at}, kind {kind}: {e}"))?;
+                    }
+                }
+            }
             if let Some(gap) = &mode.gap {
                 gap.verify(self.alphabet, 1).map_err(|e| format!("mode {at}, its whitespace: {e}"))?;
                 if !mode.ws.is_empty() {
@@ -610,7 +688,7 @@ impl LexIr {
         for (index, (kind, text)) in tokens.iter().enumerate() {
             let mode = &self.modes[stack.current()];
             let local = kind.checked_sub(mode.first_kind as usize).filter(|local| *local < mode.kinds as usize)?;
-            if mode.automaton.accept[mode.automaton.end_of(text)] as usize != local + 1 {
+            if mode.automaton.kind_of(text) != Some(local) {
                 return None;
             }
             if index > 0
@@ -642,15 +720,24 @@ impl LexIr {
         let bytes = |set: &ByteSet| set.ranges().iter().map(|(lo, hi)| if lo == hi { format!("{lo:02x}") } else { format!("{lo:02x}-{hi:02x}") }).collect::<Vec<_>>().join(" ");
         let mut out = format!("lexer ir: {}, {} kinds\n", if self.alphabet == Alphabet::Utf8 { "text" } else { "bytes" }, self.then.len());
         for (at, mode) in self.modes.iter().enumerate() {
-            let a = &mode.automaton;
-            let digest = a.trans.iter().chain(a.accept.iter()).fold(0xcbf2_9ce4_8422_2325u64, |hash, word| (hash ^ *word as u64).wrapping_mul(0x0100_0000_01b3));
+            let digest = |a: &Automaton| a.trans.iter().chain(a.accept.iter()).fold(0xcbf2_9ce4_8422_2325u64, |hash, word| (hash ^ *word as u64).wrapping_mul(0x0100_0000_01b3));
             let sep = mode.sep.as_ref().map_or("none".to_string(), |sep| sep.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
             let ws = match &mode.gap {
                 Some(gap) => format!("an automaton of {} states", gap.states() - 1),
                 None => bytes(&mode.ws),
             };
             writeln!(out, "mode {at}: kinds {}..{}, sep {sep}, ws {ws}", mode.first_kind, mode.first_kind + mode.kinds).unwrap();
-            writeln!(out, "  {} states: plain 1..={}, passed, final from {}; start {}; tables {digest:016x}", a.states() - 1, a.plain, a.first_final, a.start).unwrap();
+            let a = match &mode.automaton {
+                Tables::Merged(one) => one,
+                Tables::Apart(all) => {
+                    writeln!(out, "  past the cap of states, an automaton a kind:").unwrap();
+                    for (kind, a) in all.iter().enumerate() {
+                        writeln!(out, "  kind {}: {} states, {} passed; tables {:016x}", mode.first_kind as usize + kind, a.states() - 1, a.ways.len(), digest(a)).unwrap();
+                    }
+                    continue;
+                }
+            };
+            writeln!(out, "  {} states: plain 1..={}, passed, final from {}; start {}; tables {:016x}", a.states() - 1, a.plain, a.first_final, a.start, digest(a)).unwrap();
             for (s, way) in (a.plain as usize + 1..).zip(&*a.ways) {
                 let accept = if a.accept[s] == 0 { String::new() } else { format!(", ends kind {}", mode.first_kind + a.accept[s] as u32 - 1) };
                 match way {
@@ -697,7 +784,11 @@ pub mod baked {
         Automaton { trans: Cow::Borrowed(trans), accept: Cow::Borrowed(accept), start, plain, first_final, ways: Cow::Borrowed(ways) }
     }
 
-    pub const fn mode(sep: Option<&'static [u8]>, ws: ByteSet, gap: Option<Automaton>, first_kind: u32, kinds: u32, automaton: Automaton) -> ModeIr {
+    pub const fn apart(all: &'static [Automaton]) -> Tables {
+        Tables::Apart(Cow::Borrowed(all))
+    }
+
+    pub const fn mode(sep: Option<&'static [u8]>, ws: ByteSet, gap: Option<Automaton>, first_kind: u32, kinds: u32, automaton: Tables) -> ModeIr {
         let sep = match sep {
             Some(sep) => Some(Cow::Borrowed(sep)),
             None => None,
@@ -722,7 +813,6 @@ impl LexIr {
         let list = |items: &[u16]| items.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
         // The modes in a static of their own: a value of them is not one
         // a constant may drop.
-        let mut out = format!("{{ static MODES: [{core}::ir::ModeIr; {}] = [", self.modes.len());
         let automaton = |a: &Automaton| {
             let ways: Vec<String> = a
                 .ways
@@ -735,10 +825,22 @@ impl LexIr {
                 .collect();
             format!("{core}::ir::baked::automaton(&[{}], &[{}], {}, {}, {}, &[{}])", list(&a.trans), list(&a.accept), a.start, a.plain, a.first_final, ways.join(","))
         };
-        for mode in &*self.modes {
+        let mut out = "{ ".to_string();
+        for (at, mode) in self.modes.iter().enumerate() {
+            if let Tables::Apart(all) = &mode.automaton {
+                let all: Vec<String> = all.iter().map(&automaton).collect();
+                write!(out, "static APART_{at}: [{core}::ir::Automaton; {}] = [{}]; ", all.len(), all.join(",")).unwrap();
+            }
+        }
+        write!(out, "static MODES: [{core}::ir::ModeIr; {}] = [", self.modes.len()).unwrap();
+        for (at, mode) in self.modes.iter().enumerate() {
+            let tables = match &mode.automaton {
+                Tables::Merged(one) => format!("{core}::ir::Tables::Merged({})", automaton(one)),
+                Tables::Apart(_) => format!("{core}::ir::baked::apart(&APART_{at})"),
+            };
             let sep = mode.sep.as_ref().map_or("None".to_string(), |sep| format!("Some(&{:?})", &**sep));
             let gap = mode.gap.as_ref().map_or("None".to_string(), |gap| format!("Some({})", automaton(gap)));
-            write!(out, "{core}::ir::baked::mode({sep}, {}, {gap}, {}, {}, {}),", set(&mode.ws), mode.first_kind, mode.kinds, automaton(&mode.automaton)).unwrap();
+            write!(out, "{core}::ir::baked::mode({sep}, {}, {gap}, {}, {}, {}),", set(&mode.ws), mode.first_kind, mode.kinds, tables).unwrap();
         }
         write!(out, "]; {core}::ir::baked::ir({core}::ir::Alphabet::{:?}, &MODES, &[", self.alphabet).unwrap();
         for then in &*self.then {
@@ -775,11 +877,14 @@ impl ModeIr {
             // A raw mode skips nothing.
             (None, None) => (ByteSet::empty(), None),
             (None, Some(_)) => {
-                let merged = crate::bytes::compile_merged(std::slice::from_ref(&bytes.ws)).ok_or(NoIr::States)?;
-                (ByteSet::empty(), Some(Automaton::of(&merged, alphabet)))
+                (ByteSet::empty(), Some(Automaton::of_one(&bytes.ws, alphabet).ok_or(NoIr::States)?))
             }
         };
-        Ok(ModeIr { sep: sep.map(Cow::Owned), ws, skips: skips_of(ws), gap, first_kind: first_kind as u32, kinds: bytes.tokens.len() as u32, automaton: bytes.fast.clone().ok_or(NoIr::States)? })
+        let automaton = match &bytes.fast {
+            Some(one) => Tables::Merged(one.clone()),
+            None => Tables::Apart(bytes.tokens.iter().map(|token| Automaton::of_one(token, alphabet)).collect::<Option<Vec<_>>>().ok_or(NoIr::States)?.into()),
+        };
+        Ok(ModeIr { sep: sep.map(Cow::Owned), ws, skips: skips_of(ws), gap, first_kind: first_kind as u32, kinds: bytes.tokens.len() as u32, automaton })
     }
 }
 
@@ -818,7 +923,7 @@ mod tests {
         assert!(passed >= 3 && finals >= 2 && states > passed + finals, "{}", ir.dump());
         // A string takes characters past ASCII, so some states are inside
         // one, and none of those has a way or ends a token.
-        let a = &ir.modes[0].automaton;
+        let a = &ir.modes[0].automaton.all()[0];
         let inside = a.inside_a_character();
         assert!(inside.iter().any(|at| *at));
         assert!((1..a.states()).all(|s| !inside[s] || (s <= a.plain as usize && a.accept[s] == 0)));
@@ -862,15 +967,49 @@ mod tests {
         assert!(bad.verify().is_err());
     }
 
+    /// A lexer whose tokens merged are past the cap of states: its IR is
+    /// an automaton a token, and lexes as the engine's walk of every
+    /// token's automaton does, the errors equal.
+    #[test]
+    fn a_mode_past_the_cap_is_an_automaton_a_token() {
+        let ab = || Re::set(['a', 'b']);
+        // An `a` thirteen from the end: 2^13 states to know it by.
+        let late = (0..12).fold(ab().star().concat(Re::sym('a')), |re, _| re.concat(ab()));
+        let string = Re::sym('"').concat(Re::not_set(['"']).star()).concat(Re::sym('"'));
+        let lexer = Lexer::new(' ', Re::sym(' '), vec![late, Re::set('0'..='9').plus(), string, s("<<"), s("<")]).unwrap();
+        let engine = lexer.compile_bytes().unwrap();
+        assert!(engine.merged.is_none() && engine.fast.is_none());
+        let ir = LexIr::of_text(&lexer).unwrap();
+        ir.verify().unwrap();
+        assert!(matches!(&ir.modes[0].automaton, Tables::Apart(all) if all.len() == 5));
+        assert!(ir.dump().contains("past the cap of states") && ir.bake("parso_core").contains("parso_core::ir::baked::apart(&APART_0)"));
+        let long = format!("{} 12 <<< \"é\" {}", "ab".repeat(20), "b".repeat(13));
+        for input in [long.as_str(), "abbbbbbbbbbbb 7", "abbbbbbbbbbbbb", "bbbbbbbbbbbbb", "ab", "12 \"open", "<<<<", "12x", "", "  ", "?"] {
+            let want = engine.lex_str(input).map(|spans| spans.iter().map(|t| (t.kind, t.start, t.start + t.len)).collect::<Vec<_>>());
+            match (tokens(&ir, input), want) {
+                (Ok((ours, 0)), Ok(theirs)) => assert_eq!(ours, theirs, "{input:?}"),
+                (Err(ModedLexError::Stuck(ours)), Err(theirs)) => assert_eq!(ours, theirs, "{input:?}"),
+                (ours, theirs) => panic!("{input:?}: {ours:?} and {theirs:?}"),
+            }
+        }
+        // Tokens print to the text that lexes back, and one automaton fewer is refused.
+        assert_eq!(ir.print(&[(1, b"12"), (4, b"<"), (3, b"<<")]).as_deref(), Some(&b"12 < <<"[..]));
+        assert_eq!(ir.print(&[(1, b"<")]), None);
+        let mut bad = ir.clone();
+        let Tables::Apart(all) = &mut bad.modes.to_mut()[0].automaton else { unreachable!() };
+        all.to_mut().pop();
+        assert!(bad.verify().is_err());
+    }
+
     #[test]
     fn a_way_that_is_not_its_row_is_refused() {
         let ir = LexIr::of_text(&lexer()).unwrap();
-        let ways = ir.modes[0].automaton.ways.len();
+        let ways = ir.modes[0].automaton.all()[0].ways.len();
         let mut refused = 0;
         for at in 0..ways {
             for damage in 0..4 {
                 let mut bad = ir.clone();
-                let a = &mut bad.modes.to_mut()[0].automaton;
+                let Tables::Merged(a) = &mut bad.modes.to_mut()[0].automaton else { unreachable!() };
                 a.ways.to_mut()[at] = match (a.ways[at], damage) {
                     // A needle fewer: a byte that leaves is skipped.
                     (Way::Needles { needles, n, high }, 0) if n > 0 => Way::Needles { needles, n: n - 1, high },
@@ -881,14 +1020,14 @@ mod tests {
                     (Way::Loop(stay), 2) => Way::Loop(stay.union(ByteSet::single(b'"'))),
                     _ => continue,
                 };
-                assert!(bad.verify().is_err(), "way {at} damaged as {damage} is taken: {:?}", bad.modes[0].automaton.ways[at]);
+                assert!(bad.verify().is_err(), "way {at} damaged as {damage} is taken: {:?}", bad.modes[0].automaton.all()[0].ways[at]);
                 refused += 1;
             }
         }
         assert!(refused >= 4, "{refused} of {ways} ways damaged");
         // A final state that leads on, a state past the last, a kind past
         // the last, and tables cut short.
-        let a = &ir.modes[0].automaton;
+        let a = &ir.modes[0].automaton.all()[0];
         let (last, start) = (a.states() - 1, a.start);
         let damaged: [&dyn Fn(&mut Automaton); 5] = [
             &|a| a.trans.to_mut()[last * 256 + b'x' as usize] = start,
@@ -899,7 +1038,8 @@ mod tests {
         ];
         for (at, damage) in damaged.iter().enumerate() {
             let mut bad = ir.clone();
-            damage(&mut bad.modes.to_mut()[0].automaton);
+            let Tables::Merged(a) = &mut bad.modes.to_mut()[0].automaton else { unreachable!() };
+            damage(a);
             assert!(bad.verify().is_err(), "damage {at} is taken");
         }
     }
