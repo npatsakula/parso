@@ -73,6 +73,94 @@ pub enum Way {
     Range { lo: u8, hi: u8 },
 }
 
+/// How many needles a search holds at most: a way's bytes that leave,
+/// asked each alone, a string's body by its exits or a name's body by
+/// the few bytes off its set.
+pub const NEEDLES: usize = 6;
+
+/// A [`Way`] lowered once to the form every back end matches — the
+/// interpreter, the code the macros emit and the JIT each held a copy
+/// of this, disagreeing at the seams — saying what the state is
+/// passed by. [`Search::Needles`] says it as every byte but at most
+/// [`NEEDLES`] needles and those below `below`, the bytes past ASCII
+/// passing too where `high`; [`Search::HighBit`] as every byte below
+/// ASCII and none past it; [`Search::Range`] as the bytes of `lo..=hi`;
+/// [`Search::Class`] as the bytes of a set; [`Search::Every`] as all of
+/// them. [`Way::passes`] answers one byte of the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Search<'a> {
+    /// To the first of the first `n` of `needles`, of the first byte
+    /// below `below`, or — where not `high` — the first past ASCII.
+    Needles { needles: [u8; NEEDLES], n: usize, below: u8, high: bool },
+    /// To the first byte past ASCII: every byte below it stays.
+    HighBit,
+    /// While the byte is of `lo..=hi`.
+    Range { lo: u8, hi: u8 },
+    /// While the byte is of the set.
+    Class(&'a ByteSet),
+    /// To the end: every byte stays.
+    Every,
+}
+
+impl Way {
+    /// Whether `byte` keeps the state the way passes: the one
+    /// definition, which the back ends asked each its own way of
+    /// before.
+    pub fn passes(&self, byte: u8) -> bool {
+        match *self {
+            Way::Needles { needles, n, below, high } => {
+                let needles = &needles[..(n as usize).min(needles.len())];
+                !needles.contains(&byte) && byte >= below && (byte < 0x80 || high)
+            }
+            Way::Loop(stay) => stay.contains(byte),
+            Way::Range { lo, hi } => byte >= lo && byte <= hi,
+        }
+    }
+
+    /// The one lowering of this way to a search form: see [`Search`].
+    /// A way that says a needle or a bound it cannot hold is lowered
+    /// as the needles its own array does: [`LexIr::verify`] refuses it.
+    pub fn search(&self) -> Search<'_> {
+        match self {
+            Way::Needles { needles, n, below, high } => {
+                let n = (*n as usize).min(needles.len());
+                if n == 0 && *below == 0 {
+                    return if *high { Search::Every } else { Search::HighBit };
+                }
+                let mut out = [0u8; NEEDLES];
+                out[..n].copy_from_slice(&needles[..n]);
+                Search::Needles { needles: out, n, below: *below, high: *high }
+            }
+            Way::Loop(stay) => {
+                // The bytes off the set below ASCII, a search's needles
+                // where they are few; more of them, or a set that holds
+                // some bytes past ASCII and refuses some, no one form of
+                // the needles says.
+                let mut needles = [0u8; NEEDLES];
+                let mut n = 0usize;
+                for b in 0u8..0x80 {
+                    if !stay.contains(b) {
+                        if n == NEEDLES {
+                            return Search::Class(stay);
+                        }
+                        needles[n] = b;
+                        n += 1;
+                    }
+                }
+                let (all, none) = ((0x80..=0xFFu8).all(|b| stay.contains(b)), (0x80..=0xFFu8).all(|b| !stay.contains(b)));
+                match (n, all, none) {
+                    (0, true, _) => Search::Every,
+                    (_, true, _) => Search::Needles { needles, n, below: 0, high: true },
+                    (0, _, true) => Search::HighBit,
+                    (_, _, true) => Search::Needles { needles, n, below: 0, high: false },
+                    _ => Search::Class(stay),
+                }
+            }
+            Way::Range { lo, hi } => Search::Range { lo: *lo, hi: *hi },
+        }
+    }
+}
+
 /// A walk past the last token that ended at least this long is
 /// learnt from: shorter, it costs what its states are many at most.
 pub const FAR_TAIL: usize = 32;
@@ -583,12 +671,31 @@ impl Automaton {
                 if state >= first_final {
                     return (false, Some((accept[state] as usize - 1, i)));
                 }
-                match ways[state - plain - 1] {
-                    Way::Needles { needles, n, below, high } => {
-                        let (needles, high) = (&needles[..n as usize], high && whole);
-                        if needles.is_empty() && below == 0 && high {
-                            i = len;
-                        } else if high {
+                match ways[state - plain - 1].search() {
+                    Search::Every => {
+                        i = len;
+                    }
+                    Search::HighBit => {
+                        while i < len && bytes[i] < 0x80 {
+                            i += 1;
+                        }
+                    }
+                    Search::Class(stay) => {
+                        while i < len && stay.contains(bytes[i]) {
+                            i += 1;
+                        }
+                    }
+                    Search::Range { lo, hi } => {
+                        while i < len && bytes[i].wrapping_sub(lo) <= hi - lo {
+                            i += 1;
+                        }
+                    }
+                    Search::Needles { needles, n, below, high } => {
+                        // A way that passes the bytes past ASCII as
+                        // whole characters alone is taken only where the
+                        // bytes are whole, as the high bit is asked.
+                        let (needles, high) = (&needles[..n], high && whole);
+                        if high {
                             // The byte the state is entered at is asked
                             // first: an escape is most often followed by
                             // another, or by the end.
@@ -611,16 +718,6 @@ impl Automaton {
                             while i < len && bytes[i] < 0x80 && bytes[i] >= below && !needles.contains(&bytes[i]) {
                                 i += 1;
                             }
-                        }
-                    }
-                    Way::Loop(stay) => {
-                        while i < len && stay.contains(bytes[i]) {
-                            i += 1;
-                        }
-                    }
-                    Way::Range { lo, hi } => {
-                        while i < len && bytes[i].wrapping_sub(lo) <= hi - lo {
-                            i += 1;
                         }
                     }
                 }
@@ -684,15 +781,25 @@ impl Automaton {
         }
         for (s, way) in (plain + 1..first_final).zip(&*self.ways) {
             let stays = |b: u8| self.row(s)[b as usize] as usize == s;
-            let ok = match *way {
-                Way::Needles { needles, n, below, high } => {
-                    n <= 3
-                        && below <= 0x80
-                        && (0..0x80).all(|b| needles[..n as usize].contains(&b) || b < below || stays(b))
-                        && (!high || (0x80..=0xFF).all(stays) || (alphabet == Alphabet::Utf8 && !inside[s] && self.utf8_closed(s)))
+            // A way's own bounds, which its search reads as far as the
+            // array it has.
+            if let Way::Needles { n, below, .. } = *way && (n > 3 || below > 0x80) {
+                return Err(format!("state {s} is not passed as it says: {way:?}"));
+            }
+            // The bytes past ASCII may be passed as whole characters
+            // alone, which is sound only of text the state is not
+            // inside a character in.
+            let text_high = || alphabet == Alphabet::Utf8 && !inside[s] && self.utf8_closed(s);
+            let ok = match way.search() {
+                Search::Every => {
+                    (0..0x80).all(|b| way.passes(b as u8) && stays(b)) && ((0x80..=0xFF).all(stays) || text_high())
                 }
-                Way::Loop(stay) => (0..=255u8).all(|b| !stay.contains(b) || stays(b)),
-                Way::Range { lo, hi } => lo <= hi && (lo..=hi).all(stays),
+                Search::Needles { high, .. } => {
+                    (0..0x80).all(|b| !way.passes(b as u8) || stays(b)) && (!high || (0x80..=0xFF).all(stays) || text_high())
+                }
+                Search::HighBit => (0..0x80).all(stays),
+                Search::Range { lo, hi } => lo <= hi && (lo..=hi).all(stays),
+                Search::Class(stay) => (0..=255u8).all(|b| !stay.contains(b) || stays(b)),
             };
             if !ok {
                 return Err(format!("state {s} is not passed as it says: {way:?}"));

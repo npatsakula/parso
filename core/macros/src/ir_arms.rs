@@ -16,7 +16,7 @@
 //! Past a budget of states, and where the states have no such layout,
 //! the walk goes on by the IR's tables, `LexIr::resume`.
 
-use parso_core::ir::{Automaton, Way};
+use parso_core::ir::{Automaton, NEEDLES, Search, Way};
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 
@@ -152,8 +152,6 @@ enum Pass {
     Table([bool; 256]),
 }
 
-/// A search has at most this many needles.
-const NEEDLES: usize = 6;
 /// A span has at most this many holes, and is of this many bytes or more:
 /// a body, not a name.
 const HOLES: usize = 4;
@@ -162,20 +160,35 @@ const SPAN: usize = 64;
 const SPAN_HEAD: usize = 16;
 
 /// `text`, of a lexer of text, is which states are inside a character.
+/// A way is lowered once by [`Way::search`], which this matches as
+/// Rust: the one lowering the JIT and the interpreter take as theirs.
 fn pass_of(a: &Automaton, s: usize, text: Option<&[bool]>) -> Pass {
-    match a.way(s) {
+    let way = a.way(s);
+    let search = way.as_ref().map(Way::search);
+    // Text: a character past ASCII leads back to the state, by its row
+    // or through states of its own, which the IR says.
+    let passes_text = || text.is_some_and(|inside| a.passes_text(s, inside));
+    match search {
         None => Pass::None,
-        Some(Way::Needles { n: 0, below: 0, high: true, .. }) => Pass::All,
-        Some(Way::Needles { needles, n, below, high: true }) => Pass::Search(needles[..n as usize].to_vec(), below),
-        Some(Way::Needles { needles, n, below, high: false }) => {
-            Pass::Table(std::array::from_fn(|b| (below as usize..0x80).contains(&b) && !needles[..n as usize].contains(&(b as u8))))
+        Some(Search::Every) => Pass::All,
+        Some(Search::HighBit) => {
+            if passes_text() {
+                Pass::All
+            } else {
+                Pass::Table(std::array::from_fn(|b| b < 0x80))
+            }
         }
-        Some(Way::Range { lo, hi }) => Pass::Range { lo, hi },
-        Some(Way::Loop(set)) => {
+        Some(Search::Range { lo, hi }) => Pass::Range { lo, hi },
+        Some(Search::Needles { needles, n, below, high }) => {
+            if high || passes_text() {
+                Pass::Search(needles[..n].to_vec(), below)
+            } else {
+                Pass::Table(std::array::from_fn(|b| (below as usize..0x80).contains(&b) && !needles[..n].contains(&(b as u8))))
+            }
+        }
+        Some(Search::Class(set)) => {
             let off: Vec<u8> = (0..0x80).filter(|b| !set.contains(*b)).collect();
-            // Text: a character past ASCII leads back to the state, by
-            // its row or through states of its own, which the IR says.
-            if off.len() <= NEEDLES && ((0x80..=0xFF).all(|b| set.contains(b)) || text.is_some_and(|inside| a.passes_text(s, inside))) {
+            if off.len() <= NEEDLES && passes_text() {
                 return if off.is_empty() { Pass::All } else { Pass::Search(off, 0) };
             }
             let stays: [bool; 256] = std::array::from_fn(|b| set.contains(b as u8));

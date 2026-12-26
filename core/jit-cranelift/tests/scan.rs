@@ -393,3 +393,39 @@ fn a_walk_that_backs_up_far_is_lexed_alike() {
         assert!(scanned_alike(&scans, input), "{input:?}");
     }
 }
+
+/// A way of every byte, `Way::Loop` of the full set, which no lexer's
+/// IR has — a body's own bytes are what a way is of — but a hand-made
+/// one may hold: it passes `ir::verify`, and the interpreter passes it
+/// to the end of the input. The JIT lowered the way itself and asked
+/// for a needle or the bytes past ASCII of a set that has none,
+/// `expect`ing one at scan.rs's `Needles` arm: a panic on the parent,
+/// gone now the ways are lowered once — `Way::search` — which every
+/// back end matches, the way of every byte being `Search::Every`.
+#[test]
+fn a_way_of_every_byte_is_passed_to_the_end_as_it_is_by_the_interpreter() {
+    use parso_core::ir::{Alphabet, Tables, Way, baked};
+    use parso_core::lex::ByteSet;
+    use parso_core::modes::Transition;
+
+    // A token `'a' [any byte]*`: state 1 the start, state 2 the run,
+    // which every byte keeps and which ends the token where the input
+    // does. Raw: no whole character is asked of it.
+    let mut trans = vec![0u16; 3 * 256];
+    trans[256 + b'a' as usize] = 2;
+    trans[512..].fill(2);
+    let ir = baked::ir(
+        Alphabet::Raw,
+        vec![baked::mode(None, ByteSet::empty(), None, 0, 1, Tables::Merged(baked::automaton(trans.leak(), vec![0u16, 0, 1].leak(), 1, 1, 3, vec![Way::Loop(ByteSet::full())].leak())))].leak(),
+        vec![Transition::Stay].leak(),
+    );
+    ir.verify().unwrap();
+    let scans = scans(ir);
+    let long = format!("a{}b", "x\u{fffd}\u{10ffff} ".repeat(300));
+    for input in ["", "a", "abc", "a b c", "a\u{80}\u{fffd}\u{10ffff}", "ab\0\0", long.as_str()] {
+        assert!(scanned_alike(&scans, input), "{input:?}");
+    }
+    for input in ["b", "ba", " a"] {
+        assert!(!scanned_alike(&scans, input), "{input:?}");
+    }
+}

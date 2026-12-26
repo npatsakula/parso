@@ -28,7 +28,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, Block, BlockArg, InstBuilder, JumpTableData, MemFlagsData, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{Linkage, Module};
-use parso_core::ir::{Automaton, CompiledScan, FAR_TAIL, LexIr, Tables, Way};
+use parso_core::ir::{Automaton, CompiledScan, FAR_TAIL, LexIr, Search, Tables, Way};
 use parso_core::ir_walk::{Backend as _, Declined, Interp};
 use parso_core::modes::{ModedLexError, Transition};
 use std::collections::HashMap;
@@ -357,48 +357,14 @@ fn kinds_of(a: &Automaton) -> usize {
     (1..a.states()).filter_map(|s| a.accepts(s)).max().map_or(0, |most| most + 1)
 }
 
-/// How a way is passed in code.
-enum Skip {
-    /// To the end of the input.
-    All,
-    /// By words, to the first of these bytes or below `below`, or the
-    /// first past ASCII where `high` is not.
-    Needles { needles: Vec<u8>, below: u8, high: bool },
-    /// By words, to the first byte outside `lo..=hi`, which is ASCII.
-    Range { lo: u8, hi: u8 },
-    /// A byte at a time, by the set's table.
-    Table([bool; 256]),
-}
-
-/// A set that is ASCII but a few bytes is passed as a string's body is,
-/// by its needles.
-const NEEDLES: usize = 6;
-
-fn skip_of(way: Way) -> Skip {
-    match way {
-        Way::Needles { n: 0, below: 0, high: true, .. } => Skip::All,
-        Way::Needles { needles, n, below, high } => Skip::Needles { needles: needles[..n as usize].to_vec(), below, high },
-        Way::Range { lo, hi } if hi < 0x80 => Skip::Range { lo, hi },
-        Way::Range { lo, hi } => Skip::Table(std::array::from_fn(|byte| (lo as usize..=hi as usize).contains(&byte))),
-        Way::Loop(set) => {
-            let needles: Vec<u8> = (0..0x80).filter(|byte| !set.contains(*byte)).collect();
-            let high = (0x80..=0xFFu8).filter(|byte| set.contains(*byte)).count();
-            match needles.len() <= NEEDLES && (high == 0 || high == 0x80) {
-                true => Skip::Needles { needles, below: 0, high: high != 0 },
-                false => Skip::Table(std::array::from_fn(|byte| set.contains(byte as u8))),
-            }
-        }
-    }
-}
-
 /// The words a way reads.
-fn words_of(way: Way) -> Vec<u64> {
-    match skip_of(way) {
-        Skip::Needles { needles, below, .. } => {
-            std::iter::once(LO).chain(needles.iter().map(|needle| *needle as u64 * LO)).chain((below > 0).then_some(below as u64 * LO)).collect()
+fn words_of(search: &Search<'_>) -> Vec<u64> {
+    match *search {
+        Search::Needles { needles, n, below, .. } => {
+            std::iter::once(LO).chain(needles[..n].iter().map(|needle| *needle as u64 * LO)).chain((below > 0).then_some(below as u64 * LO)).collect()
         }
-        Skip::Range { lo, hi } => vec![lo as u64 * LO, (0x7F - hi) as u64 * LO],
-        Skip::All | Skip::Table(_) => Vec::new(),
+        Search::Range { lo, hi } if hi < 0x80 => vec![lo as u64 * LO, (0x7F - hi) as u64 * LO],
+        _ => Vec::new(),
     }
 }
 
@@ -703,10 +669,10 @@ impl<'a> Gen<'a, '_> {
         }
     }
 
-    /// The way past a state: `i` left at the first byte that does not
-    /// keep the automaton in it, to `hit` with that byte where it is
-    /// read, or to `miss`.
-    fn way(&mut self, way: Way, hit: Block, miss: Block) {
+    /// The way past a state, its one lowering [`Search`]: `i` left at
+    /// the first byte that does not keep the automaton in it, to `hit`
+    /// with that byte where it is read, or to `miss`.
+    fn way(&mut self, search: Search<'_>, hit: Block, miss: Block) {
         let [words, word, found, tail, last, step] = [(); 6].map(|()| self.b.create_block());
         // `marks`: the bytes of a word that leave, by their high bits;
         // `stays`: whether one byte does not.
@@ -743,53 +709,69 @@ impl<'a> Gen<'a, '_> {
             g.b.def_var(g.i, next);
             g.b.ins().jump(tail, &[]);
         };
-        match skip_of(way) {
-            Skip::All => {
+        match search {
+            Search::Every => {
                 self.b.def_var(self.i, self.len);
                 self.b.ins().jump(miss, &[]);
             }
-            Skip::Needles { needles, below, high } => {
-                let needles = &needles[..];
+            // The bytes past ASCII leave: their high bits mark them.
+            Search::HighBit => {
+                self.b.ins().jump(words, &[]);
+                by_words(
+                    self,
+                    &|g, w| {
+                        let hi = g.b.ins().iconst(types::I64, HI as i64);
+                        g.b.ins().band(w, hi)
+                    },
+                    &|g, c| g.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, c, 0x80),
+                );
+            }
+            Search::Needles { needles, n, below, high } => {
+                let needles = &needles[..n];
                 self.b.ins().jump(words, &[]);
                 by_words(
                     self,
                     // A byte that is a needle is nothing once the needle
                     // is taken from it, and a borrow marks only above one;
-                    // a byte below `below` borrows itself.
+                    // a byte below `below` borrows itself; where the bytes
+                    // past ASCII leave, their high bits mark them.
                     &|g, w| {
-                        let mut all = if high { None } else { Some(w) };
+                        let mut all = if high { g.b.ins().iconst(types::I64, 0) } else { w };
                         if below > 0 {
                             let spread = g.konst(below as u64 * LO);
                             let less = g.b.ins().isub(w, spread);
                             let under = g.b.ins().band_not(less, w);
-                            all = Some(all.map_or(under, |all| g.b.ins().bor(all, under)));
+                            all = g.b.ins().bor(all, under);
                         }
                         for needle in needles {
                             let (spread, lo) = (g.konst(*needle as u64 * LO), g.konst(LO));
                             let x = g.b.ins().bxor(w, spread);
                             let less = g.b.ins().isub(x, lo);
                             let zero = g.b.ins().band_not(less, x);
-                            all = Some(all.map_or(zero, |all| g.b.ins().bor(all, zero)));
+                            all = g.b.ins().bor(all, zero);
                         }
                         let hi = g.b.ins().iconst(types::I64, HI as i64);
-                        g.b.ins().band(all.expect("a needle or the high bytes"), hi)
+                        g.b.ins().band(all, hi)
                     },
                     &|g, c| {
-                        let mut leaves = if high { None } else { Some(g.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, c, 0x80)) };
+                        let mut leaves = if high {
+                            g.b.ins().iconst(types::I8, 0)
+                        } else {
+                            g.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, c, 0x80)
+                        };
                         if below > 0 {
                             let under = g.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, c, below as i64);
-                            leaves = Some(leaves.map_or(under, |leaves| g.b.ins().bor(leaves, under)));
+                            leaves = g.b.ins().bor(leaves, under);
                         }
                         for needle in needles {
                             let is = g.b.ins().icmp_imm_u(IntCC::Equal, c, *needle as i64);
-                            leaves = Some(leaves.map_or(is, |leaves| g.b.ins().bor(leaves, is)));
+                            leaves = g.b.ins().bor(leaves, is);
                         }
-                        let leaves = leaves.expect("a needle or the high bytes");
                         g.b.ins().icmp_imm_u(IntCC::Equal, leaves, 0)
                     },
                 );
             }
-            Skip::Range { lo, hi } => {
+            Search::Range { lo, hi } if hi < 0x80 => {
                 // The byte the state is entered at first: a run is
                 // often of one.
                 let (peek, at) = (self.b.create_block(), self.b.use_var(self.i));
@@ -820,36 +802,47 @@ impl<'a> Gen<'a, '_> {
                     &|g, c| within(g, c),
                 );
             }
-            Skip::Table(set) => {
-                // Where the table is, once before the loop.
-                let table = self.pool.set(&set);
-                let table = self.b.ins().iadd_imm_s(self.tables, table as i64);
-                self.b.ins().jump(tail, &[]);
-                self.b.switch_to_block(tail);
-                let at = self.b.use_var(self.i);
-                let more = self.b.ins().icmp(IntCC::UnsignedLessThan, at, self.len);
-                self.b.ins().brif(more, last, &[], miss, &[]);
-                self.b.switch_to_block(last);
-                let c = self.byte(at);
-                let addr = self.b.ins().iadd(table, c);
-                let stays = self.b.ins().load(types::I8, self.flags, addr, 0);
-                self.b.ins().brif(stays, step, &[], hit, &[BlockArg::Value(c)]);
-                self.b.switch_to_block(step);
-                let next = self.b.ins().iadd_imm_s(at, 1);
-                self.b.def_var(self.i, next);
-                self.b.ins().jump(tail, &[]);
+            // A range that reaches past ASCII: a byte at a time, by the
+            // table of the bytes that keep the state.
+            Search::Range { lo, hi } => {
+                let set = std::array::from_fn(|byte| (lo as usize..=hi as usize).contains(&byte));
+                self.by_table(&set, (tail, last, step), hit, miss);
+            }
+            // A set of bytes: a byte at a time, by the table of those
+            // that keep the state.
+            Search::Class(set) => {
+                let set = std::array::from_fn(|byte| set.contains(byte as u8));
+                self.by_table(&set, (tail, last, step), hit, miss);
             }
         }
     }
 
-    /// The bytes a way has passed, which the state is not shown after it.
-    fn passed(way: Option<Way>) -> [bool; 256] {
-        std::array::from_fn(|byte| match way {
-            None => false,
-            Some(Way::Needles { needles, n, below, high }) => !needles[..n as usize].contains(&(byte as u8)) && byte >= below as usize && (byte < 0x80 || high),
-            Some(Way::Loop(set)) => set.contains(byte as u8),
-            Some(Way::Range { lo, hi }) => (lo as usize..=hi as usize).contains(&byte),
-        })
+    /// A way's bytes that stay, a byte at a time by their table: where
+    /// the table is, once before the loop, over the loop's blocks of
+    /// `way`'s.
+    fn by_table(&mut self, set: &[bool; 256], (tail, last, step): (Block, Block, Block), hit: Block, miss: Block) {
+        let table = self.pool.set(set);
+        let table = self.b.ins().iadd_imm_s(self.tables, table as i64);
+        self.b.ins().jump(tail, &[]);
+        self.b.switch_to_block(tail);
+        let at = self.b.use_var(self.i);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, at, self.len);
+        self.b.ins().brif(more, last, &[], miss, &[]);
+        self.b.switch_to_block(last);
+        let c = self.byte(at);
+        let addr = self.b.ins().iadd(table, c);
+        let stays = self.b.ins().load(types::I8, self.flags, addr, 0);
+        self.b.ins().brif(stays, step, &[], hit, &[BlockArg::Value(c)]);
+        self.b.switch_to_block(step);
+        let next = self.b.ins().iadd_imm_s(at, 1);
+        self.b.def_var(self.i, next);
+        self.b.ins().jump(tail, &[]);
+    }
+
+    /// The bytes a way has passed, which the state is not shown after it:
+    /// `Way::passes`, a byte each.
+    fn passed(way: Option<&Way>) -> [bool; 256] {
+        std::array::from_fn(|byte| way.is_some_and(|way| way.passes(byte as u8)))
     }
 
     /// State `s` of unit `u`, entered with `i` past the byte that led
@@ -872,8 +865,9 @@ impl<'a> Gen<'a, '_> {
             }
         };
         let way = a.way(s);
-        match way {
-            Some(way) => self.way(way, hit, step),
+        let search = way.as_ref().map(Way::search);
+        match search {
+            Some(search) => self.way(search, hit, step),
             None => {
                 self.b.ins().jump(step, &[]);
             }
@@ -903,7 +897,7 @@ impl<'a> Gen<'a, '_> {
         let next = self.b.ins().iadd_imm_s(at, 1);
         self.b.def_var(self.i, next);
         let to: [To; 256] = std::array::from_fn(|byte| self.led(u, s, byte));
-        let passed = Self::passed(way);
+        let passed = Self::passed(way.as_ref());
         self.fan(c, &to, &std::array::from_fn(|byte| !passed[byte]));
     }
 
@@ -1137,7 +1131,7 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
         for m in 0..ir.modes() {
             let (mode, ws) = (ir.mode(m), ir.mode(m).whitespace());
             let spaces = (0..256u64).filter(|byte| ws[*byte as usize]).map(|byte| byte * LO);
-            let ways = mode.tables().all().iter().chain(mode.gap()).flat_map(|a| (1..a.first_final()).filter_map(|s| a.way(s))).flat_map(words_of);
+            let ways = mode.tables().all().iter().chain(mode.gap()).flat_map(|a| (1..a.first_final()).filter_map(|s| a.way(s))).flat_map(|way| words_of(&way.search()));
             for word in spaces.filter(|_| ws.iter().filter(|is| **is).count() <= SPACES).chain(ways) {
                 if !wanted.contains(&word) {
                     wanted.push(word);
