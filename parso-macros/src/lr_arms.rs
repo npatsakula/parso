@@ -293,6 +293,13 @@ pub(super) fn direct_lr(
         };
         static __PARSO_ACTIONS: [u32; #n_actions] = [#(#actions),*];
         static __PARSO_GOTOS: [u32; #n_gotos] = [#(#gotos),*];
+        static __PARSO_ROWS: #runtime::lr::Rows<'static> = #runtime::lr::Rows {
+            actions: &__PARSO_ACTIONS,
+            gotos: &__PARSO_GOTOS,
+            cols: #cols,
+            nts: #nts,
+            initial: #initial_rows,
+        };
         const __PARSO_TERMS: [#runtime::lr::ExpectedTerm<char, &'static str>; #cols] = [#(#terms),*];
         /// Each nonterminal's rule, as an error names what it was parsing.
         #[allow(dead_code)]
@@ -318,36 +325,24 @@ pub(super) fn direct_lr(
             kinds: &[u8],
             pos: usize,
         ) -> #runtime::lr::ParseError<char, &'static str> {
-            let rows = #runtime::lr::Rows {
-                actions: &__PARSO_ACTIONS,
-                gotos: &__PARSO_GOTOS,
-                cols: #cols,
-                nts: #nts,
-                initial: #initial_rows,
-            };
-            let expected = #runtime::lr::Walk::expected(&rows, #cols, pos, |i| __PARSO_COL[kinds[i] as usize] as usize);
+            let expected = #runtime::lr::Walk::expected(&__PARSO_ROWS, #cols, pos, |i| __PARSO_COL[kinds[i] as usize] as usize);
             #runtime::lr::ParseError {
                 pos,
                 expected: expected.into_iter().map(|c| __PARSO_TERMS[c].clone()).collect(),
             }
         }
 
-        /// The rules in progress at `pos`, innermost first: the tokens
-        /// before it walked again and the parse finished by the tables.
+        /// What an error at `pos` says: what could have stood there, the
+        /// rules that stand for some of it and the rules in progress,
+        /// innermost first, of the tokens before it walked again once.
         /// Asked only where an error is said, so a `ParseError` stays as
         /// small as it was.
         #[cold]
         #[inline(never)]
         #[allow(dead_code)]
-        fn __parso_frames(kinds: &[u8], pos: usize) -> ::std::vec::Vec<#runtime::lr::Frame> {
-            let rows = #runtime::lr::Rows {
-                actions: &__PARSO_ACTIONS,
-                gotos: &__PARSO_GOTOS,
-                cols: #cols,
-                nts: #nts,
-                initial: #initial_rows,
-            };
-            #runtime::lr::Walk::frames(&rows, #cols, pos, |i: usize| __PARSO_COL[kinds[i] as usize] as usize)
+        fn __parso_explain(kinds: &[u8], pos: usize) -> #runtime::lr::Explained {
+            #runtime::lr::Walk::explain(&__PARSO_ROWS, #cols, pos, |i: usize| __PARSO_COL[kinds[i] as usize] as usize, &__PARSO_FIRST, &__PARSO_RANK)
+                .unwrap_or_default()
         }
 
         /// The tables as data, the lexer's kinds as their columns and
@@ -357,32 +352,10 @@ pub(super) fn direct_lr(
         #[allow(dead_code)]
         pub fn __parso_tables() -> #runtime::recover::Tables<'static> {
             #runtime::recover::Tables {
-                rows: #runtime::lr::Rows {
-                    actions: &__PARSO_ACTIONS,
-                    gotos: &__PARSO_GOTOS,
-                    cols: #cols,
-                    nts: #nts,
-                    initial: #initial_rows,
-                },
+                rows: __PARSO_ROWS,
                 col: &__PARSO_COL,
                 terms: &__PARSO_TERMS,
             }
-        }
-
-        /// Of the columns `expected` at `pos`, the rules that stand for
-        /// them, each with the columns it covers. Cold, as the frames are.
-        #[cold]
-        #[inline(never)]
-        #[allow(dead_code)]
-        fn __parso_rules(kinds: &[u8], pos: usize, expected: &[usize]) -> ::std::vec::Vec<(usize, ::std::vec::Vec<usize>)> {
-            let rows = #runtime::lr::Rows {
-                actions: &__PARSO_ACTIONS,
-                gotos: &__PARSO_GOTOS,
-                cols: #cols,
-                nts: #nts,
-                initial: #initial_rows,
-            };
-            #runtime::lr::Walk::expected_rules(&rows, pos, |i: usize| __PARSO_COL[kinds[i] as usize] as usize, expected, &__PARSO_FIRST, &__PARSO_RANK)
         }
     };
     let parse_kinds = if tabled {

@@ -19,7 +19,7 @@ use parso_core::counted::CountedEngine;
 use parso_core::ir::{CompiledScan, LexIr, NoIr};
 use parso_core::ir_walk::{self, Backend, CompiledWalk, Interp, ParseIr};
 use parso_core::lex::Spanned;
-use parso_core::lr::{ExpectedTerm, Lr};
+use parso_core::lr::{ExpectedTerm, Explained, Lr};
 use parso_core::modes::ModedLexError;
 // The input's error, beside the crate's own of a grammar.
 use parso_core::error::Error as SyntaxError;
@@ -443,20 +443,25 @@ impl Handle {
             None => (end, None),
         };
         let mut tape = Vec::new();
-        if let Err(e) = self.parse_kinds(&scan.kinds, &mut tape) {
-            let (offset, found) = at(e.pos);
+        if let Err(pos) = self.walk.walk(&scan.kinds, &mut tape) {
             let plan = self.lr.plan();
-            let col_of = |term: &parso_core::lr::ExpectedTerm<char, String>| (0..self.said.len()).find(|col| plan.term(*col) == *term).expect("a column of the tables");
-            let expected_cols: Vec<usize> = e.expected.iter().map(col_of).collect();
-            // The rules in progress and the rules that could stand, walked
-            // for on this cold path only.
-            let before: Vec<u32> = scan.kinds[..e.pos].iter().map(|kind| self.cols.get(*kind as usize).copied().unwrap_or(u32::MAX)).collect();
-            let col = |i: usize| before[i] as usize;
+            // What could have stood there, the rules that could, and the
+            // rules in progress: the tokens before it walked again once,
+            // on this cold path only.
+            let before: Vec<u32> = scan.kinds[..pos].iter().map(|kind| self.cols.get(*kind as usize).copied().unwrap_or(u32::MAX)).collect();
             let (first, rank) = self.lr.rule_facts(|name| parso_core::lr::said_rule(name));
-            let rules = parso_core::lr::Walk::expected_rules(&*self.lr, e.pos, col, &expected_cols, &first, &rank);
+            let (pos, Explained { expected, rules, frames }) = match parso_core::lr::Walk::explain(&*self.lr, plan.cols(), pos, |i: usize| before[i] as usize, &first, &rank) {
+                Some(explained) => (pos, explained),
+                // Tables that are no grammar's: they say it in their way.
+                None => {
+                    let e = self.parse_kinds(&scan.kinds, &mut tape).expect_err("refused by the walk");
+                    let col_of = |t: &ExpectedTerm<char, String>| (0..self.said.len()).find(|&c| plan.term(c) == *t).expect("a column of the tables");
+                    (e.pos, Explained { expected: e.expected.iter().map(col_of).collect(), ..Explained::default() })
+                }
+            };
+            let (offset, found) = at(pos);
             let covered: Vec<usize> = rules.iter().flat_map(|(_, cs)| cs.iter().copied()).collect();
-            let tokens: Vec<String> = expected_cols.iter().filter(|c| !covered.contains(c)).map(|&c| self.said[c].clone()).collect();
-            let frames = parso_core::lr::Walk::frames(&*self.lr, plan.cols(), e.pos, col);
+            let tokens: Vec<String> = expected.iter().filter(|c| !covered.contains(c)).map(|&c| self.said[c].clone()).collect();
             let last = frames.len().wrapping_sub(1);
             let contexts = frames
                 .iter()

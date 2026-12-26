@@ -1428,7 +1428,7 @@ pub(super) fn ast_mod(
                         ::core::option::Option::None => (input.len(), ::core::option::Option::None),
                     };
                     #too_deep_said
-                    let frames = super::__parso_frames(&scan.kinds, e.pos);
+                    let #runtime::lr::Explained { expected, rules, frames } = super::__parso_explain(&scan.kinds, e.pos);
                     let last = frames.len().wrapping_sub(1);
                     let contexts = frames
                         .iter()
@@ -1444,14 +1444,10 @@ pub(super) fn ast_mod(
                             }
                         })
                         .collect();
-                    let cols: ::std::vec::Vec<usize> = e.expected.iter().map(|t| super::__PARSO_TERMS.iter().position(|x| x == t).expect("a column")).collect();
-                    let rules = super::__parso_rules(&scan.kinds, e.pos, &cols);
-                    let tokens: ::std::vec::Vec<::std::string::String> = e
-                        .expected
+                    let tokens: ::std::vec::Vec<::std::string::String> = expected
                         .iter()
-                        .zip(&cols)
-                        .filter(|(_, c)| !rules.iter().any(|(_, cs)| cs.contains(c)))
-                        .map(|(t, _)| super::describe_expected(t))
+                        .filter(|c| !rules.iter().any(|(_, cs)| cs.contains(c)))
+                        .map(|&c| super::describe_expected(&super::__PARSO_TERMS[c]))
                         .collect();
                     let error = if rules.is_empty() {
                         #runtime::syntax::unexpected(offset, tokens, found)

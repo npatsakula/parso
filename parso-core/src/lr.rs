@@ -338,6 +338,46 @@ pub enum Step<S> {
     Error,
 }
 
+/// The hashing of the small keys a walk for an error keeps, a word at a
+/// time (FxHash): the default's is the most of what the walk costs.
+type Fx = std::hash::BuildHasherDefault<FxHasher>;
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_u64(b.into()));
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(n.into());
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+/// What an error says, found by [`Walk::explain`]: the columns that
+/// could have stood where it is, the rules said in place of some of
+/// them, each with the columns it covers, and the rules in progress,
+/// innermost first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Explained {
+    pub expected: Vec<usize>,
+    pub rules: Vec<(usize, Vec<usize>)>,
+    pub frames: Vec<Frame>,
+}
+
 /// LR tables as a walk needs them, for what an error says.
 pub trait Walk {
     type State: Copy + Eq + std::hash::Hash;
@@ -358,26 +398,29 @@ pub trait Walk {
     /// end in its shift.
     fn expected(&self, cols: usize, pos: usize, col: impl Fn(usize) -> usize) -> Vec<usize> {
         match self.replay(pos, col) {
-            Some(stack) => self.expected_over(cols, &stack),
+            Some(stack) => self.expected_over(cols, &stack.iter().map(|e| e.0).collect::<Vec<_>>()),
             None => Vec::new(),
         }
     }
 
     /// The states after the first `pos` tokens, whose columns `col`
-    /// gives, have been shifted; `None` if the tables refuse one.
-    fn replay(&self, pos: usize, col: impl Fn(usize) -> usize) -> Option<Vec<Self::State>> {
-        let mut stack = vec![self.initial()];
+    /// gives, have been shifted, each with the token its symbol starts
+    /// at; `None` if the tables refuse one.
+    fn replay(&self, pos: usize, col: impl Fn(usize) -> usize) -> Option<Vec<(Self::State, usize)>> {
+        let mut stack = vec![(self.initial(), 0usize)];
         for i in 0..pos {
             let c = col(i);
             loop {
-                match self.step(*stack.last().expect("a state"), c) {
+                let top = stack.last().expect("a state").0;
+                match self.step(top, c) {
                     Step::Shift(next) => {
-                        stack.push(next);
+                        stack.push((next, i));
                         break;
                     }
                     Step::Reduce(len, nt, _) => {
+                        let start = if len == 0 { i } else { stack[stack.len() - len].1 };
                         stack.truncate(stack.len() - len);
-                        stack.push(self.goto(*stack.last().expect("a state"), nt));
+                        stack.push((self.goto(stack.last().expect("a state").0, nt), start));
                     }
                     Step::Accept | Step::Error => return None,
                 }
@@ -386,9 +429,45 @@ pub trait Walk {
         Some(stack)
     }
 
-    /// Of the columns `expected` that could stand after the first `pos`
-    /// tokens, those a rule stands for, each rule with the columns it
-    /// covers: what an error names as `expr` and not as its tokens.
+    /// Where `col` comes to by the reductions it sets off over `stack`,
+    /// which is left as it is: they take it down to `stack[..left]` and
+    /// put `above` on that. Returned are the step it ends in, a shift,
+    /// the end or a refusal, the state on top that steps so, and `left`.
+    fn settle(&self, stack: &[Self::State], above: &mut Vec<Self::State>, col: usize) -> (Step<Self::State>, Self::State, usize) {
+        let mut left = stack.len();
+        above.clear();
+        loop {
+            let top = *above.last().unwrap_or(&stack[left - 1]);
+            match self.step(top, col) {
+                Step::Reduce(len, nt, _) => {
+                    let off = len.min(above.len());
+                    above.truncate(above.len() - off);
+                    left -= len - off;
+                    let under = *above.last().unwrap_or(&stack[left - 1]);
+                    above.push(self.goto(under, nt));
+                }
+                end => return (end, top, left),
+            }
+        }
+    }
+
+    /// What an error at `pos` says, of one walk of the tokens before it,
+    /// whose columns `col` gives: the columns that could have stood
+    /// there ([`Walk::expected`]), the rules said in place of some of
+    /// them ([`Walk::expected_rules`], by `first` and `rank`) and the
+    /// rules in progress ([`Walk::frames`]); `None` if the tables refuse
+    /// a token before `pos`. Cold: asked only where an error is said.
+    fn explain<F: AsRef<[u16]>>(&self, cols: usize, pos: usize, col: impl Fn(usize) -> usize, first: &[F], rank: &[u16]) -> Option<Explained> {
+        let stack = self.replay(pos, col)?;
+        let states: Vec<Self::State> = stack.iter().map(|e| e.0).collect();
+        let expected = self.expected_over(cols, &states);
+        let rules = self.expected_rules(&states, &expected, first, rank);
+        Some(Explained { frames: self.frames(cols, &stack), expected, rules })
+    }
+
+    /// Of the columns `expected` that could stand over `stack`, those a
+    /// rule stands for, each rule with the columns it covers: what an
+    /// error names as `expr` and not as its tokens.
     ///
     /// A column is followed through the reductions it sets off to the
     /// state that shifts it. There a rule can stand if the state goes
@@ -397,38 +476,13 @@ pub trait Walk {
     /// state shifts of `expected`. Of rules that cover the same, the
     /// one of most columns, then of least `rank` (the outermost by
     /// left corners) is said; a `rank` of `u16::MAX` is a rule never
-    /// said, a helper the grammar made. Cold: asked only where an
-    /// error is said.
-    fn expected_rules<F: AsRef<[u16]>>(
-        &self,
-        pos: usize,
-        col: impl Fn(usize) -> usize,
-        expected: &[usize],
-        first: &[F],
-        rank: &[u16],
-    ) -> Vec<(usize, Vec<usize>)> {
-        let Some(stack) = self.replay(pos, col) else { return Vec::new() };
+    /// said, a helper the grammar made.
+    fn expected_rules<F: AsRef<[u16]>>(&self, stack: &[Self::State], expected: &[usize], first: &[F], rank: &[u16]) -> Vec<(usize, Vec<usize>)> {
         // The state each column is shifted in, and the columns of each.
         let mut shifted_in: Vec<(Self::State, Vec<usize>)> = Vec::new();
         let mut above = Vec::new();
         for &c in expected {
-            let mut left = stack.len();
-            above.clear();
-            let at = loop {
-                let top = *above.last().unwrap_or(&stack[left - 1]);
-                match self.step(top, c) {
-                    Step::Shift(_) => break Some(top),
-                    Step::Accept | Step::Error => break None,
-                    Step::Reduce(len, nt, _) => {
-                        let off = len.min(above.len());
-                        above.truncate(above.len() - off);
-                        left -= len - off;
-                        let under = *above.last().unwrap_or(&stack[left - 1]);
-                        above.push(self.goto(under, nt));
-                    }
-                }
-            };
-            if let Some(at) = at {
+            if let (Step::Shift(_), at, _) = self.settle(stack, &mut above, c) {
                 match shifted_in.iter_mut().find(|(s, _)| *s == at) {
                     Some((_, cs)) => cs.push(c),
                     None => shifted_in.push((at, vec![c])),
@@ -454,46 +508,28 @@ pub trait Walk {
         said
     }
 
-    /// The rules in progress after the first `pos` tokens, innermost
-    /// first, each with the token it started at: what an error says it
-    /// was parsing.
+    /// The rules in progress over `stack`, as [`Walk::replay`] leaves
+    /// it, innermost first, each with the token it started at: what an
+    /// error says it was parsing.
     ///
     /// The tables keep no items, so the parse is finished instead: the
-    /// tokens walked again, each with where its symbol started, and then
-    /// the shortest way on to an accept, by fewest tokens shifted, found
+    /// shortest way on to an accept, by fewest tokens shifted, found
     /// breadth first over the tables alone: a state that reduces alike
     /// whatever comes is reduced at once, and of two ways as deep into
     /// the stack as it was, as high above it and in the same state, the
     /// first is kept, for every way can be finished and the first is the
-    /// shorter (16384 ways at most, else none is said). Each reduction
-    /// on that way of two symbols or more that takes in tokens both from
-    /// before `pos` and from the way on is a rule those were in and had
-    /// not finished. Cold, as `expected` is.
-    fn frames(&self, cols: usize, pos: usize, col: impl Fn(usize) -> usize) -> Vec<Frame> {
-        let mut stack = vec![(self.initial(), 0usize)];
-        for i in 0..pos {
-            let c = col(i);
-            loop {
-                let top = stack.last().expect("a state").0;
-                match self.step(top, c) {
-                    Step::Shift(next) => {
-                        stack.push((next, i));
-                        break;
-                    }
-                    Step::Reduce(len, nt, _) => {
-                        let start = if len == 0 { i } else { stack[stack.len() - len].1 };
-                        stack.truncate(stack.len() - len);
-                        stack.push((self.goto(stack.last().expect("a state").0, nt), start));
-                    }
-                    Step::Accept | Step::Error => return Vec::new(),
-                }
-            }
-        }
+    /// shorter (16384 ways at most, else none is said). A column that
+    /// the tables refuse once its reductions are made, or that leads to
+    /// a way kept already, is passed by before its way is copied. Each
+    /// reduction on that way of two symbols or more that takes in tokens
+    /// both from before the error and from the way on is a rule those
+    /// were in and had not finished.
+    fn frames(&self, cols: usize, stack: &[(Self::State, usize)]) -> Vec<Frame> {
         // A way on: how much of the stack as it was is `left`, the states
         // above it, and the frames so far. Each state above says whether
         // it holds a token of the way on, and where it starts if it holds
-        // one from before `pos` (a rule made again of those holds no new
-        // token, and starts where they did). The frames are a chain in
+        // one from before the error (a rule made again of those holds no
+        // new token, and starts where they did). The frames are a chain in
         // `said`, each its frame and the one before, shared by the ways
         // that go on from it.
         #[derive(Clone)]
@@ -529,7 +565,7 @@ pub trait Walk {
         let top = |way: &Way<Self::State>| way.above.last().map_or(stack[way.left - 1].0, |e| e.0);
         // Of a state, the one reduction it makes whatever comes, if it is
         // so, and the columns it does not refuse; each found once.
-        let mut known: std::collections::HashMap<Self::State, (Option<(usize, usize, usize)>, std::rc::Rc<[usize]>)> = Default::default();
+        let mut known: std::collections::HashMap<Self::State, (Option<(usize, usize, usize)>, std::rc::Rc<[usize]>), Fx> = Default::default();
         let mut of = |state: Self::State| {
             known
                 .entry(state)
@@ -560,10 +596,34 @@ pub trait Walk {
             out
         };
         const MOST: usize = 1 << 14;
-        let mut seen = std::collections::HashSet::from([(stack.len(), 0, stack[stack.len() - 1].0)]);
+        let mut seen: std::collections::HashSet<_, Fx> = [(stack.len(), 0, stack[stack.len() - 1].0)].into_iter().collect();
         let mut queue = std::collections::VecDeque::from([Way { left: stack.len(), above: Vec::new(), frames: None }]);
+        // A way's states as one stack, and a column's reductions over it,
+        // its shift and the reductions that follow it: what tells a column
+        // refused, or its way one kept already, before the way is copied.
+        let (mut states, mut over) = (Vec::new(), Vec::new());
         while let Some(from) = queue.pop_front() {
+            states.clear();
+            states.extend(stack[..from.left].iter().map(|e| e.0).chain(from.above.iter().map(|e| e.0)));
             for &c in of(top(&from)).1.iter() {
+                match self.settle(&states, &mut over, c) {
+                    (Step::Error, ..) => continue,
+                    (Step::Shift(next), _, mut left) => {
+                        over.push(next);
+                        while let (Some((len, nt, _)), _) = of(*over.last().expect("a state")) {
+                            let off = len.min(over.len());
+                            over.truncate(over.len() - off);
+                            left -= len - off;
+                            let under = *over.last().unwrap_or(&states[left - 1]);
+                            over.push(self.goto(under, nt));
+                        }
+                        let kept = left.min(from.left);
+                        if seen.len() >= MOST || seen.contains(&(kept, left - kept + over.len(), *over.last().expect("a state"))) {
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
                 let mut way = from.clone();
                 loop {
                     match self.step(top(&way), c) {
@@ -593,29 +653,8 @@ pub trait Walk {
     /// [`Walk::expected`] asks after its replay, for a caller that has
     /// the stack.
     fn expected_over(&self, cols: usize, stack: &[Self::State]) -> Vec<usize> {
-        // A column's reductions over the stack as it stands: how much of
-        // it is left, and what they put on it.
         let mut above = Vec::new();
-        (0..cols)
-            .filter(|&c| {
-                let mut left = stack.len();
-                above.clear();
-                loop {
-                    let top = *above.last().unwrap_or(&stack[left - 1]);
-                    match self.step(top, c) {
-                        Step::Shift(_) | Step::Accept => return true,
-                        Step::Error => return false,
-                        Step::Reduce(len, nt, _) => {
-                            let off = len.min(above.len());
-                            above.truncate(above.len() - off);
-                            left -= len - off;
-                            let under = *above.last().unwrap_or(&stack[left - 1]);
-                            above.push(self.goto(under, nt));
-                        }
-                    }
-                }
-            })
-            .collect()
+        (0..cols).filter(|&c| matches!(self.settle(stack, &mut above, c).0, Step::Shift(_) | Step::Accept)).collect()
     }
 }
 
@@ -653,6 +692,7 @@ impl<Ex, Pn, Pr, Nd> Walk for Lr<Ex, Pn, Pr, Nd> {
 /// a reduction, the end; a shift then has the state it leads to, and a
 /// reduction its rule, from bit 16 how long it is and from bit 22 the
 /// nonterminal. A cell of `gotos` is a state.
+#[derive(Clone, Copy)]
 pub struct Rows<'a> {
     pub actions: &'a [u32],
     pub gotos: &'a [u32],

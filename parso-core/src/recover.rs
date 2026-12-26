@@ -81,7 +81,8 @@ pub struct Recovered {
 enum Drove {
     Shifted,
     Accepted,
-    Refused,
+    /// By this state, after the reductions the look set off.
+    Refused(u32),
 }
 
 impl Tables<'_> {
@@ -101,43 +102,36 @@ impl Tables<'_> {
         (0..=255u8).find(|&k| self.column(k) == col)
     }
 
-    fn step(&self, state: u32, col: usize) -> Step<u32> {
+    /// Reduces on `col` and shifts it, or accepts or refuses it; the
+    /// reductions are made on `above`, beside `stack`, which they change
+    /// only once the column is shifted.
+    fn drive(&self, stack: &mut Vec<u32>, above: &mut Vec<u32>, col: usize) -> Drove {
         if col >= self.rows.cols {
-            return Step::Error;
+            return Drove::Refused(*stack.last().expect("a state"));
         }
-        self.rows.step(state, col)
-    }
-
-    /// Reduces on `col` and shifts it, or accepts or refuses it.
-    fn drive(&self, stack: &mut Vec<u32>, col: usize) -> Drove {
-        loop {
-            match self.step(*stack.last().expect("a state"), col) {
-                Step::Shift(next) => {
-                    stack.push(next);
-                    return Drove::Shifted;
-                }
-                Step::Reduce(len, nt, _) => {
-                    stack.truncate(stack.len() - len);
-                    let under = *stack.last().expect("a state");
-                    stack.push(self.rows.goto(under, nt));
-                }
-                Step::Accept => return Drove::Accepted,
-                Step::Error => return Drove::Refused,
+        match self.rows.settle(stack, above, col) {
+            (Step::Shift(next), _, left) => {
+                stack.truncate(left);
+                stack.extend_from_slice(above);
+                stack.push(next);
+                Drove::Shifted
             }
+            (Step::Accept, ..) => Drove::Accepted,
+            (_, top, _) => Drove::Refused(top),
         }
     }
 
     /// The state `kinds` are refused in and where: `None` if the tables
     /// take them whole.
     pub fn refused(&self, kinds: &[u8]) -> Option<(usize, u32)> {
-        let mut stack = vec![self.rows.initial];
+        let (mut stack, mut above) = (vec![self.rows.initial], Vec::new());
         let eof = self.eof();
         for at in 0..=kinds.len() {
             let col = kinds.get(at).map_or(eof, |&k| self.column(k));
-            match self.drive(&mut stack, col) {
+            match self.drive(&mut stack, &mut above, col) {
                 Drove::Shifted => {}
                 Drove::Accepted => return None,
-                Drove::Refused => return Some((at, Self::key(&stack))),
+                Drove::Refused(top) => return Some((at, Self::key(top))),
             }
         }
         None
@@ -145,8 +139,8 @@ impl Tables<'_> {
 
     /// The state an error is keyed by: the row of actions of the state
     /// that refused the token, after the reductions its look set off.
-    fn key(stack: &[u32]) -> u32 {
-        stack.last().expect("a state") & Rows::ROW
+    fn key(top: u32) -> u32 {
+        top & Rows::ROW
     }
 
     /// Parses `kinds`, repairing each error it meets, `most` at most.
@@ -154,13 +148,13 @@ impl Tables<'_> {
         let eof = self.eof();
         let col = |at: usize| kinds.get(at).map_or(eof, |&k| self.column(k));
         let mut out = Recovered { kinds: Vec::with_capacity(kinds.len()), from: Vec::with_capacity(kinds.len()), ..Recovered::default() };
-        let mut stack = vec![self.rows.initial];
+        // A repair puts in the first kind of a column.
+        let kind_of: Vec<Option<u8>> = (0..self.rows.cols).map(|c| self.kind_of(c)).collect();
+        let (mut stack, mut above) = (vec![self.rows.initial], Vec::new());
         let mut at = 0usize;
         loop {
-            let mut tried = stack.clone();
-            match self.drive(&mut tried, col(at)) {
+            match self.drive(&mut stack, &mut above, col(at)) {
                 Drove::Shifted => {
-                    stack = tried;
                     out.kinds.push(kinds[at]);
                     out.from.push(Some(at as u32));
                     at += 1;
@@ -169,10 +163,10 @@ impl Tables<'_> {
                     out.whole = true;
                     return out;
                 }
-                Drove::Refused => {
-                    let state = Self::key(&tried);
+                Drove::Refused(top) => {
+                    let state = Self::key(top);
                     let expected = self.rows.expected_over(self.rows.cols, &stack);
-                    let edits = if out.repairs.len() < most { self.search(&stack, at, kinds) } else { None };
+                    let edits = if out.repairs.len() < most { self.search(&stack, at, kinds, &kind_of) } else { None };
                     let found = edits.is_some();
                     out.repairs.push(Repair { at, state, expected, edits: edits.clone().unwrap_or_default() });
                     if !found {
@@ -181,9 +175,9 @@ impl Tables<'_> {
                     for edit in edits.unwrap_or_default() {
                         match edit {
                             Edit::Insert(c) => {
-                                let shifted = matches!(self.drive(&mut stack, c), Drove::Shifted);
+                                let shifted = matches!(self.drive(&mut stack, &mut above, c), Drove::Shifted);
                                 debug_assert!(shifted, "a repair's insertion is shifted");
-                                out.kinds.push(self.kind_of(c).expect("a column of a kind"));
+                                out.kinds.push(kind_of[c].expect("a column of a kind"));
                                 out.from.push(None);
                             }
                             Edit::Delete => {
@@ -198,21 +192,24 @@ impl Tables<'_> {
     }
 
     /// The fewest edits at `at` after which the parse goes on.
-    fn search(&self, stack: &[u32], at: usize, kinds: &[u8]) -> Option<Vec<Edit>> {
+    fn search(&self, stack: &[u32], at: usize, kinds: &[u8], kind_of: &[Option<u8>]) -> Option<Vec<Edit>> {
         let eof = self.eof();
         let col = |i: usize| kinds.get(i).map_or(eof, |&k| self.column(k));
+        let (mut probe, mut above) = (Vec::new(), Vec::new());
         // Whether the parse takes `AHEAD` tokens from `i`, or the rest.
-        let goes = |stack: &[u32], i: usize| {
-            let mut stack = stack.to_vec();
+        let mut goes = |stack: &[u32], i: usize| {
+            probe.clear();
+            probe.extend_from_slice(stack);
             for j in i..i + AHEAD {
-                match self.drive(&mut stack, col(j)) {
+                match self.drive(&mut probe, &mut above, col(j)) {
                     Drove::Shifted => {}
                     Drove::Accepted => return true,
-                    Drove::Refused => return false,
+                    Drove::Refused(_) => return false,
                 }
             }
             true
         };
+        let mut over = Vec::new();
         let mut level: Vec<(Vec<u32>, usize, Vec<Edit>)> = vec![(stack.to_vec(), at, Vec::new())];
         let mut tried = 0usize;
         let mut seen = std::collections::HashSet::new();
@@ -221,11 +218,11 @@ impl Tables<'_> {
             for (stack, i, edits) in &level {
                 let mut ways: Vec<(Vec<u32>, usize, Edit)> = Vec::new();
                 for c in self.rows.expected_over(self.rows.cols, stack) {
-                    if c == eof || self.kind_of(c).is_none() {
+                    if c == eof || kind_of[c].is_none() {
                         continue;
                     }
                     let mut s = stack.clone();
-                    if let Drove::Shifted = self.drive(&mut s, c) {
+                    if let Drove::Shifted = self.drive(&mut s, &mut over, c) {
                         ways.push((s, *i, Edit::Insert(c)));
                     }
                 }
