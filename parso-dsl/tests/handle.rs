@@ -1,8 +1,7 @@
 //! A parser built while a program runs, from its text: what it lexes
 //! and the tree it parses to.
 
-use parso_core::tape::Child;
-use parso_dsl::handle::{Event, Handle, Tree};
+use parso_dsl::handle::{Child, Event, Handle, Side, Tree};
 use parso_dsl::text;
 
 const CALC: &str = r#"calc {
@@ -274,8 +273,9 @@ fn an_extension_is_refused() {
     let base = Handle::build(&text::parser(TIERS).unwrap()).unwrap();
     let refused = |more: &str| {
         let Err(refused) = base.extend(more) else { panic!("taken: {more}") };
-        assert!(refused.in_extension, "{refused}");
-        (more[refused.at.0 as usize..more.len().min(refused.at.0 as usize + 6)].to_string(), refused.message)
+        assert_eq!(refused.side, Side::Extension, "{refused}");
+        let at = refused.error.at.0 as usize;
+        (more[at..more.len().min(at + 6)].to_string(), refused.error.to_string())
     };
     let cases = [
         ("more { rule expr { expr \"-\" expr = \"sub\" } }", "\"sub\" ", "the grammar is ambiguous: `'(' Id '-' Id '*' Id ')'` parses to two or more trees"),
@@ -305,12 +305,17 @@ fn an_extension_is_refused() {
         assert_eq!(said_at, at, "{more}");
         assert!(said.starts_with(message), "{more}: {said}");
     }
+    // Drawn over the extension's text, as any refusal of a description is.
+    let more = "more { start expr; }";
+    let Err(refused) = base.extend(more) else { panic!("taken") };
+    let drawn = refused.error.render(more, "more", &parso_core::diagnostic::Config::default());
+    assert!(drawn.contains("more:1:14") && drawn.contains("start expr;"), "{drawn}");
     let apart = Handle::from_parts(
         &parso_dsl::parser::Tokens::Text(text::lexer("T { ws = [' ']; A = \"a\"; }").unwrap()),
         &text::grammar("g { start s; terminal 'a' = A; tokens T; rule s { 'a' = \"a\" } }").unwrap(),
     );
     let refused = apart.unwrap().extend("more { }").err().expect("a handle of parts");
-    assert!(!refused.in_extension);
+    assert_eq!(refused.side, Side::Parser);
     assert_eq!(refused.to_string(), "the parser extended is refused: a handle of a lexer and a grammar written apart is not extended");
 }
 

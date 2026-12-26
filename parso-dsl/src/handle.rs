@@ -24,7 +24,7 @@ use parso_core::modes::ModedLexError;
 // The input's error, beside the crate's own of a grammar.
 use parso_core::error::Error as SyntaxError;
 use parso_core::syntax::{Found, Lexing};
-use parso_core::tape::{Child, Reduction, RuleSym};
+use parso_core::tape::{Reduction, RuleSym};
 
 use std::borrow::Cow;
 
@@ -33,10 +33,28 @@ use crate::parser::{Parser, Split, Tokens, split};
 use crate::{Error, Pos, text};
 use std::sync::Arc;
 
-enum Scanner {
+/// A lexer as built of its description, before a back end scans by it.
+enum Lexer {
     /// A lexer of text, by its IR.
-    Ir(LexIr),
-    Counted(CountedEngine),
+    Text(Arc<LexIr>),
+    Counted(Arc<CountedEngine>),
+}
+
+/// How a handle lexes: a lexer of text by its IR and the scan a back end
+/// made of it, or one over bytes that counts.
+#[derive(Clone)]
+enum Scanning {
+    Text { ir: Arc<LexIr>, scan: Arc<dyn CompiledScan> },
+    Counted(Arc<CountedEngine>),
+}
+
+impl Scanning {
+    fn lexer(&self) -> Lexer {
+        match self {
+            Scanning::Text { ir, .. } => Lexer::Text(ir.clone()),
+            Scanning::Counted(engine) => Lexer::Counted(engine.clone()),
+        }
+    }
 }
 
 /// The tokens of an input: the kind of each, and where it starts and ends.
@@ -47,52 +65,84 @@ pub struct Scan {
     pub spans: Vec<(u32, u32)>,
 }
 
+/// A parser built while a program runs: what it is made of, shared by
+/// the handles of it with another back end, and how this one lexes and
+/// walks.
 #[derive(Clone)]
 pub struct Handle {
+    built: Arc<Built>,
+    lexing: Scanning,
+    /// The walk of the tables, by the back end the handle was built
+    /// with or the interpreter where that declined.
+    walk: Arc<dyn CompiledWalk>,
+    backend: Arc<dyn Backend>,
+    declined: Option<Declined>,
+}
+
+/// What a handle is made of whatever walks it.
+struct Built {
     /// The description, where the handle is of one parser.
     parser: Option<Parser>,
     /// Its lexer, as the scanner was built of it.
     tokens: Tokens,
     names: Vec<String>,
-    scanner: Arc<Scanner>,
     ignored: Vec<bool>,
-    lr: Arc<Lr<char, String, String, String>>,
+    lr: Lr<char, String, String, String>,
     /// Of each nonterminal what it begins with and its rank, as an
     /// error says rules ([`Lr::rule_facts`]).
-    facts: Arc<(Vec<Vec<u16>>, Vec<u16>)>,
-    /// The walk of the tables, by the back end the handle was built
-    /// with or the interpreter where that declined.
-    walk: Arc<dyn CompiledWalk>,
-    /// The scan of a lexer of text, by the back end or the interpreter
-    /// where that declined.
-    scan: Option<Arc<dyn CompiledScan>>,
-    backend: Arc<dyn Backend>,
-    declined: Option<String>,
+    facts: (Vec<Vec<u16>>, Vec<u16>),
     /// A kind's column of the tables, `u32::MAX` for a token no rule names.
     cols: Vec<u32>,
     /// A column as an error says it, by the grammar's `label`s.
     said: Vec<String>,
     /// The grammar's `label`s of names, a rule's the words an error says
     /// it in.
-    words: Arc<Vec<(String, String)>>,
-    rules: Arc<Vec<Rule>>,
+    words: Vec<(String, String)>,
+    rules: Vec<Rule>,
     nesting: Option<u32>,
 }
 
-/// What an extension of a handle is refused for, and whether it is said
-/// of the extension's text, `at` a byte of it, or of the parser's own.
+/// Why a back end made no walk of a handle's tables, or no scan of its
+/// lexer, the interpreter doing it instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Declined {
+    pub walk: Option<String>,
+    pub scan: Option<String>,
+}
+
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let said: Vec<String> = [("the walk", &self.walk), ("the scan", &self.scan)]
+            .into_iter()
+            .filter_map(|(what, why)| why.as_ref().map(|why| format!("{what}: {why}")))
+            .collect();
+        f.write_str(&said.join("; "))
+    }
+}
+
+/// Whose text an extension's refusal is said of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// The extension's: the error's places are bytes of its text.
+    Extension,
+    /// The parser extended, as it was or with the extension in it.
+    Parser,
+}
+
+/// What an extension of a handle is refused for, the error said of the
+/// extension's text where `side` is it, so that `error.render` draws it
+/// over that text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refused {
-    pub in_extension: bool,
-    pub at: Pos,
-    pub message: String,
+    pub side: Side,
+    pub error: Error,
 }
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.in_extension {
-            true => write!(f, "the extension is refused: {}", self.message),
-            false => write!(f, "the parser extended is refused: {}", self.message),
+        match self.side {
+            Side::Extension => write!(f, "the extension is refused: {}", self.error),
+            Side::Parser => write!(f, "the parser extended is refused: {}", self.error),
         }
     }
 }
@@ -122,29 +172,41 @@ impl Found for Said {
     }
 }
 
-/// The tokens' names, a kind's at its number, and the scanner of a
-/// lexer: of text by `ir` where that is given, else by its IR built here.
-fn scanner_of(tokens: &Tokens, ir: Option<&LexIr>) -> Result<(Vec<String>, Arc<Scanner>), Error> {
+/// What a handle is assembled of: a grammar proved, its tables, and its
+/// lexer as built.
+struct Parts<'a> {
+    parser: Option<Parser>,
+    tokens: &'a Tokens,
+    grammar: &'a Grammar,
+    lowered: &'a crate::grammar::Lowered,
+    names: Vec<String>,
+    lexer: Lexer,
+    lr: Lr<char, String, String, String>,
+}
+
+/// The tokens' names, a kind's at its number, and the lexer: of text by
+/// `ir` where that is given, else by its IR built here.
+fn lexer_of(tokens: &Tokens, ir: Option<&LexIr>) -> Result<(Vec<String>, Lexer), Error> {
     let over_cap = |pos| Error::new(pos, "the lexer's automata are over their cap of states");
     match tokens {
         Tokens::Text(lexer) => {
             let lowered = lexer.lower()?;
             let names = lowered.modes.iter().flat_map(|mode| &mode.tokens).map(|token| token.name.clone()).collect();
-            let scanner = match ir {
-                Some(ir) => Scanner::Ir(ir.clone()),
+            let ir = match ir {
+                Some(ir) => ir.clone(),
                 None => match lowered.ir()? {
-                    Ok(ir) => Scanner::Ir(ir),
+                    Ok(ir) => ir,
                     Err(NoIr::States) => return Err(over_cap(lexer.pos)),
                 },
             };
-            Ok((names, Arc::new(scanner)))
+            Ok((names, Lexer::Text(Arc::new(ir))))
         }
         Tokens::Bytes(lexer) => {
             let lowered = lexer.lower()?;
             let mut names: Vec<String> = lowered.tokens.iter().map(|token| token.name.clone()).collect();
             names.extend(lowered.end.iter().map(|(name, _)| name.clone()));
             let engine = lowered.checked()?.compile().ok_or_else(|| over_cap(lexer.pos))?;
-            Ok((names, Arc::new(Scanner::Counted(engine))))
+            Ok((names, Lexer::Counted(Arc::new(engine))))
         }
     }
 }
@@ -158,33 +220,38 @@ fn walk_of(ir: &ParseIr, cols: &[u32], backend: &dyn Backend) -> (Arc<dyn Compil
     }
 }
 
-/// The back end's scan of a lexer of text, or the interpreter's and why
-/// where it declines; none of a lexer over bytes that counts.
-fn scan_of(scanner: &Scanner, ignored: &[bool], backend: &dyn Backend) -> (Option<Arc<dyn CompiledScan>>, Option<String>) {
-    let Scanner::Ir(ir) = scanner else { return (None, None) };
-    match backend.scan(ir, ignored) {
-        Ok(scan) => (Some(scan), None),
-        Err(why) => (Interp.scan(ir, ignored).ok(), Some(why.0)),
+/// How a lexer lexes by the back end: a lexer of text by its scan, or
+/// the interpreter's and why where it declines.
+fn lexing_of(lexer: Lexer, ignored: &[bool], backend: &dyn Backend) -> (Scanning, Option<String>) {
+    match lexer {
+        Lexer::Counted(engine) => (Scanning::Counted(engine), None),
+        Lexer::Text(ir) => {
+            let (scan, declined) = match backend.scan(&ir, ignored) {
+                Ok(scan) => (scan, None),
+                Err(why) => (Interp.scan(&ir, ignored).expect("the interpreter scans every IR"), Some(why.0)),
+            };
+            (Scanning::Text { ir, scan }, declined)
+        }
     }
 }
 
-impl Handle {
-    /// A parser's handle. Refused for what `parser!` refuses the
-    /// description for, in the same words.
-    pub fn build(parser: &Parser) -> Result<Handle, Error> {
-        Handle::build_with(parser, Arc::new(Interp))
-    }
+/// What a walk and a scan declined, none where neither did.
+fn declined(walk: Option<String>, scan: Option<String>) -> Option<Declined> {
+    (walk.is_some() || scan.is_some()).then_some(Declined { walk, scan })
+}
 
-    /// [`Handle::build`], the tables walked as `backend` has them: the
-    /// interpreter, or a back end that compiles them. Where the back
-    /// end declines the handle walks by the interpreter, and
-    /// [`Handle::declined`] says why. A handle extended keeps its back
-    /// end.
-    pub fn build_with(parser: &Parser, backend: Arc<dyn Backend>) -> Result<Handle, Error> {
+/// `input` as text, a lexer of text taking bytes as UTF-8.
+fn utf8(input: &[u8]) -> Result<&str, SyntaxError> {
+    std::str::from_utf8(input).map_err(|e| SyntaxError::syntax(e.valid_up_to(), "UTF-8", parso_core::error::Found::Byte(input[e.valid_up_to()])))
+}
+
+impl Handle {
+    /// A parser's handle, lexed and walked by the interpreter; another
+    /// back end is [`Handle::with_backend`]'s. Refused for what
+    /// `parser!` refuses the description for, in the same words.
+    pub fn build(parser: &Parser) -> Result<Handle, Error> {
         let Split { tokens, grammar, spelling } = split(parser)?;
-        let mut handle = Handle::of(&tokens, &grammar, &spelling, None, backend)?;
-        handle.parser = Some(parser.clone());
-        Ok(handle)
+        Handle::of(Some(parser.clone()), &tokens, &grammar, &spelling, None, Arc::new(Interp))
     }
 
     /// The handle of this parser with the statements of `more` added,
@@ -193,60 +260,62 @@ impl Handle {
     /// it was. Where no token is added the lexer is this one's, and
     /// only the grammar is built.
     pub fn extend(&self, more: &str) -> Result<Handle, Refused> {
-        let refused = |e: Error| match e.at.0 >= text::EXTENSION {
-            true => Refused { in_extension: true, at: Pos(e.at.0 - text::EXTENSION), message: e.to_string() },
-            false => Refused { in_extension: false, at: e.at, message: e.to_string() },
+        // An error at the extension's text is at its bytes, and so are
+        // the other places it is about there.
+        let rebased = |pos: Pos| if pos.0 >= text::EXTENSION { Pos(pos.0 - text::EXTENSION) } else { pos };
+        let refused = |mut error: Error| {
+            let side = if error.at.0 >= text::EXTENSION { Side::Extension } else { Side::Parser };
+            error.at = rebased(error.at);
+            error.labels.iter_mut().for_each(|(pos, _)| *pos = rebased(*pos));
+            Refused { side, error }
         };
-        let Some(parser) = &self.parser else {
-            return Err(Refused {
-                in_extension: false,
-                at: Pos(0),
-                message: "a handle of a lexer and a grammar written apart is not extended".to_string(),
-            });
+        let Some(parser) = &self.built.parser else {
+            return Err(refused(Error::new(Pos(0), "a handle of a lexer and a grammar written apart is not extended")));
         };
         let more = text::extension(more).map_err(refused)?;
         let parser = parser.extended(&more).map_err(refused)?;
         let Split { tokens, grammar, spelling } = split(&parser).map_err(refused)?;
-        let mut handle = Handle::of(&tokens, &grammar, &spelling, Some(self), self.backend.clone()).map_err(refused)?;
-        handle.parser = Some(parser);
-        Ok(handle)
+        Handle::of(Some(parser), &tokens, &grammar, &spelling, Some(self), self.backend.clone()).map_err(refused)
     }
 
     /// The handle of a lexer and a grammar written apart, as `lexer!`
     /// and `grammar!` take them.
     pub fn from_parts(tokens: &Tokens, grammar: &Grammar) -> Result<Handle, Error> {
-        Handle::of(tokens, grammar, &[], None, Arc::new(Interp))
+        Handle::of(None, tokens, grammar, &[], None, Arc::new(Interp))
     }
 
-    /// [`Handle::from_parts`] with a back end, as [`Handle::build_with`].
-    pub fn from_parts_with(tokens: &Tokens, grammar: &Grammar, backend: Arc<dyn Backend>) -> Result<Handle, Error> {
-        Handle::of(tokens, grammar, &[], None, backend)
-    }
-
-    /// This handle with its tables walked as `backend` has them:
-    /// nothing is built again but the walk.
+    /// This handle with its lexer scanned and its tables walked as
+    /// `backend` has them: the interpreter, or a back end that compiles
+    /// them. Where the back end declines the handle does it by the
+    /// interpreter, and [`Handle::declined`] says why. Nothing is built
+    /// again but the scan and the walk, and a handle extended keeps its
+    /// back end.
     pub fn with_backend(&self, backend: Arc<dyn Backend>) -> Handle {
-        let ir = ParseIr::of(&self.lr).expect("a handle's tables have their IR");
-        let (walk, declined) = walk_of(&ir, &self.cols, &*backend);
-        let (scan, no_scan) = scan_of(&self.scanner, &self.ignored, &*backend);
-        Handle { walk, scan, declined: declined.or(no_scan), backend, ..self.clone() }
+        let ir = ParseIr::of(&self.built.lr).expect("a handle's tables have their IR");
+        let (walk, no_walk) = walk_of(&ir, &self.built.cols, &*backend);
+        let (lexing, no_scan) = lexing_of(self.lexing.lexer(), &self.built.ignored, &*backend);
+        Handle { built: self.built.clone(), lexing, walk, backend, declined: declined(no_walk, no_scan) }
     }
 
     /// Why the back end the handle was built with made no walk of its
-    /// tables, the handle walking by the interpreter; `None` where it
-    /// made one.
-    pub fn declined(&self) -> Option<&str> {
-        self.declined.as_deref()
+    /// tables or no scan of its lexer, the handle doing it by the
+    /// interpreter; `None` where it made both.
+    pub fn declined(&self) -> Option<&Declined> {
+        self.declined.as_ref()
     }
 
     /// `before` is a handle whose lexer is taken if it is this one.
-    fn of(tokens: &Tokens, grammar: &Grammar, spelling: &[(char, String)], before: Option<&Handle>, backend: Arc<dyn Backend>) -> Result<Handle, Error> {
-        let (names, scanner): (Vec<String>, Arc<Scanner>) = match tokens {
-            _ if before.is_some_and(|before| before.tokens == *tokens) => {
-                let before = before.expect("just seen");
-                (before.names.clone(), before.scanner.clone())
-            }
-            _ => scanner_of(tokens, None)?,
+    fn of(
+        parser: Option<Parser>,
+        tokens: &Tokens,
+        grammar: &Grammar,
+        spelling: &[(char, String)],
+        before: Option<&Handle>,
+        backend: Arc<dyn Backend>,
+    ) -> Result<Handle, Error> {
+        let (names, lexer) = match before {
+            Some(before) if before.built.tokens == *tokens => (before.built.names.clone(), before.lexing.lexer()),
+            _ => lexer_of(tokens, None)?,
         };
         // The grammar is held to what the macro holds it to: its names
         // first, at the name, and then its proof.
@@ -267,45 +336,36 @@ impl Handle {
             return Err(Error::new(grammar.pos, "the grammar is not LR(1), and a handle parses by LR(1) tables"));
         };
         let lr = lr.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
-        Handle::assemble(tokens, grammar, &lowered, names, scanner, lr, backend)
+        Handle::assemble(Parts { parser, tokens, grammar, lowered: &lowered, names, lexer, lr }, backend)
     }
 
     /// A parser's handle of what `parser!` baked: its description as
     /// text, its lexer's `IR` where it is a lexer of text, and its tables
-    /// as [`crate::baked`] wrote them. Nothing is proved again, the macro
-    /// having proved it, and no table is built: what `handle()` of a
-    /// `parser!` module is made by. No API.
+    /// as [`crate::baked`] wrote them. No table is built, and the
+    /// grammar is not proved again, the macro having proved it; a lexer
+    /// over bytes is checked again as its engine is built: what
+    /// `handle()` of a `parser!` module is made by. No API.
     #[doc(hidden)]
     pub fn from_baked(dsl: &str, ir: Option<&LexIr>, tables: &str) -> Handle {
         let parser = text::parser(dsl).expect("a parser's own text reads back");
         let Split { tokens, grammar, .. } = split(&parser).expect("a parser's own text splits");
-        let (names, scanner) = scanner_of(&tokens, ir).expect("a parser's own lexer builds");
+        let (names, lexer) = lexer_of(&tokens, ir).expect("a parser's own lexer builds");
         let lowered = grammar.lower().expect("a parser's own grammar lowers");
         let lr = Lr::from_parts(crate::baked::decode(tables));
-        let mut handle =
-            Handle::assemble(&tokens, &grammar, &lowered, names, scanner, lr, Arc::new(Interp)).expect("a parser's own tables walk");
-        handle.parser = Some(parser);
-        handle
+        let parts = Parts { parser: Some(parser.clone()), tokens: &tokens, grammar: &grammar, lowered: &lowered, names, lexer, lr };
+        Handle::assemble(parts, Arc::new(Interp)).expect("a parser's own tables walk")
     }
 
     /// This handle's tables as [`crate::baked`] writes them, which
     /// [`Handle::from_baked`] reads. No API.
     #[doc(hidden)]
     pub fn baked_tables(&self) -> String {
-        crate::baked::encode(&self.lr.to_parts())
+        crate::baked::encode(&self.built.lr.to_parts())
     }
 
     /// The handle of a grammar held to its checks, and its tables.
-    #[allow(clippy::too_many_arguments)]
-    fn assemble(
-        tokens: &Tokens,
-        grammar: &Grammar,
-        lowered: &crate::grammar::Lowered,
-        names: Vec<String>,
-        scanner: Arc<Scanner>,
-        lr: Lr<char, String, String, String>,
-        backend: Arc<dyn Backend>,
-    ) -> Result<Handle, Error> {
+    fn assemble(parts: Parts<'_>, backend: Arc<dyn Backend>) -> Result<Handle, Error> {
+        let Parts { parser, tokens, grammar, lowered, names, lexer, lr } = parts;
         let mut ignored = vec![false; names.len()];
         for name in &grammar.ignores {
             if let Some(kind) = names.iter().position(|token| *token == name.name) {
@@ -348,27 +408,34 @@ impl Handle {
         let Some(ir) = ParseIr::of(&lr) else {
             return Err(Error::new(grammar.pos, "the grammar's tables are past what a walk's cells hold"));
         };
-        let (walk, declined) = walk_of(&ir, &cols, &*backend);
-        let (scan, no_scan) = scan_of(&scanner, &ignored, &*backend);
-        let declined = declined.or(no_scan);
-        let facts = Arc::new(lr.rule_facts(|name| parso_core::lr::said_rule(name)));
-        Ok(Handle { parser: None, tokens: tokens.clone(), names, scanner, ignored, lr: Arc::new(lr), facts, walk, scan, backend, declined, cols, said, words: Arc::new(grammar.token_labels.clone()), rules: Arc::new(rules), nesting: grammar.nesting })
+        let (walk, no_walk) = walk_of(&ir, &cols, &*backend);
+        let (lexing, no_scan) = lexing_of(lexer, &ignored, &*backend);
+        let facts = lr.rule_facts(|name| parso_core::lr::said_rule(name));
+        let words = grammar.token_labels.clone();
+        let built = Built { parser, tokens: tokens.clone(), names, ignored, lr, facts, cols, said, words, rules, nesting: grammar.nesting };
+        Ok(Handle { built: Arc::new(built), lexing, walk, backend, declined: declined(no_walk, no_scan) })
     }
 
     /// The tokens' names, a kind's at its number.
     pub fn kinds(&self) -> &[String] {
-        &self.names
+        &self.built.names
+    }
+
+    /// A kind's column of the tables, `u32::MAX` for one no rule names
+    /// or that is no kind.
+    fn col(&self, kind: u32) -> u32 {
+        self.built.cols.get(kind as usize).copied().unwrap_or(u32::MAX)
     }
 
     /// The tokens of `input` the grammar sees.
     pub fn lex(&self, input: &str) -> Result<Scan, SyntaxError> {
         let end = input.len();
-        let (tokens, open) = match &*self.scanner {
-            Scanner::Ir(_) => {
+        let (tokens, open) = match &self.lexing {
+            Scanning::Text { scan: by, .. } => {
                 // The kinds and the spans straight from the scan, what
                 // `ignore` names left out as it is read.
                 let mut scan = Scan { kinds: Vec::with_capacity(end / 8 + 1), spans: Vec::with_capacity(end / 8 + 1) };
-                let seen = self.scan.as_ref().expect("a lexer of text has a scan").scan(input, &mut scan.kinds, &mut scan.spans);
+                let seen = by.scan(input, &mut scan.kinds, &mut scan.spans);
                 let (open, last_ignored) = seen.map_err(|e| e.into_syntax(end))?;
                 // A comment may be the last thing there is, with nothing to end it.
                 if open > 1 || (open == 1 && !last_ignored) {
@@ -376,22 +443,19 @@ impl Handle {
                 }
                 return Ok(scan);
             }
-            Scanner::Counted(engine) => (engine.lex(input.as_bytes()).map_err(|e| e.into_syntax(end))?, 0),
+            Scanning::Counted(engine) => (engine.lex(input.as_bytes()).map_err(|e| e.into_syntax(end))?, 0),
         };
         self.seen(tokens, open, end)
     }
 
     /// [`Handle::lex`] of bytes; a lexer over text takes them as UTF-8.
     pub fn lex_bytes(&self, input: &[u8]) -> Result<Scan, SyntaxError> {
-        match &*self.scanner {
-            Scanner::Counted(engine) => {
+        match &self.lexing {
+            Scanning::Counted(engine) => {
                 let tokens = engine.lex(input).map_err(|e| e.into_syntax(input.len()))?;
                 self.seen(tokens, 0, input.len())
             }
-            _ => match std::str::from_utf8(input) {
-                Ok(text) => self.lex(text),
-                Err(e) => Err(SyntaxError::syntax(e.valid_up_to(), "UTF-8", parso_core::error::Found::Byte(input[e.valid_up_to()]))),
-            },
+            Scanning::Text { .. } => self.lex(utf8(input)?),
         }
     }
 
@@ -404,11 +468,8 @@ impl Handle {
 
     /// [`Handle::parse`] of bytes; a lexer over text takes them as UTF-8.
     pub fn parse_bytes(&self, input: &[u8]) -> Result<Tree<'_>, SyntaxError> {
-        if !matches!(*self.scanner, Scanner::Counted(_)) {
-            return match std::str::from_utf8(input) {
-                Ok(text) => self.parse(text),
-                Err(e) => Err(SyntaxError::syntax(e.valid_up_to(), "UTF-8", parso_core::error::Found::Byte(input[e.valid_up_to()]))),
-            };
+        if let Scanning::Text { .. } = self.lexing {
+            return self.parse(utf8(input)?);
         }
         let scan = self.lex_bytes(input)?;
         self.tree(scan, input.len(), |from, to| input[from..to].found())
@@ -418,7 +479,6 @@ impl Handle {
     /// taken out, as the emitted `parse_kinds` gives them.
     pub fn parse_kinds(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), parso_core::lr::ParseError<char, String>> {
         let from = tape.len();
-        let cols = |kinds: &[u32]| -> Vec<u32> { kinds.iter().map(|kind| self.cols.get(*kind as usize).copied().unwrap_or(u32::MAX)).collect() };
         let walk = &self.walk;
         let pos = match walk.walk(kinds, tape) {
             Ok(()) => return Ok(()),
@@ -429,18 +489,10 @@ impl Handle {
         // cold.
         tape.truncate(from);
         match kinds.get(..pos).and_then(|before| walk.stack(before)) {
-            Some(stack) => Err(ir_walk::refused(&self.lr, &stack, pos.checked_sub(1).map(|at| cols(&kinds[at..=at])[0]), pos)),
+            Some(stack) => Err(ir_walk::refused(&self.built.lr, &stack, pos.checked_sub(1).map(|at| self.col(kinds[at])), pos)),
             // Tables that are no grammar's: they say it in their way.
-            None => self.lr.parse_cols(&cols(kinds), tape),
+            None => self.built.lr.parse_cols(&kinds.iter().map(|kind| self.col(*kind)).collect::<Vec<_>>(), tape),
         }
-    }
-
-    /// [`Handle::parse_kinds`] by the tables a handle's walk is made
-    /// of, step by step: what the walk is held to.
-    #[doc(hidden)]
-    pub fn parse_kinds_by_tables(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), parso_core::lr::ParseError<char, String>> {
-        let cols: Vec<u32> = kinds.iter().map(|kind| self.cols.get(*kind as usize).copied().unwrap_or(u32::MAX)).collect();
-        self.lr.parse_cols(&cols, tape)
     }
 
     /// `found` is a token's text as an error shows it, the token being
@@ -452,18 +504,18 @@ impl Handle {
         };
         let mut tape = Vec::new();
         if let Err(pos) = self.walk.walk(&scan.kinds, &mut tape) {
-            let plan = self.lr.plan();
+            let plan = self.built.lr.plan();
             // What could have stood there, the rules that could, and the
             // rules in progress: the tokens before it walked again once,
             // on this cold path only.
-            let before: Vec<u32> = scan.kinds[..pos].iter().map(|kind| self.cols.get(*kind as usize).copied().unwrap_or(u32::MAX)).collect();
-            let (first, rank) = &*self.facts;
-            let (pos, Explained { expected, rules, frames }) = match parso_core::lr::Walk::explain(&*self.lr, plan.cols(), pos, |i: usize| before[i] as usize, first, rank) {
+            let before: Vec<u32> = scan.kinds[..pos].iter().map(|kind| self.col(*kind)).collect();
+            let (first, rank) = &self.built.facts;
+            let (pos, Explained { expected, rules, frames }) = match parso_core::lr::Walk::explain(&self.built.lr, plan.cols(), pos, |i: usize| before[i] as usize, first, rank) {
                 Some(explained) => (pos, explained),
                 // Tables that are no grammar's: they say it in their way.
                 None => {
                     let e = self.parse_kinds(&scan.kinds, &mut tape).expect_err("refused by the walk");
-                    let col_of = |t: &ExpectedTerm<char, String>| (0..self.said.len()).find(|&c| plan.term(c) == *t).expect("a column of the tables");
+                    let col_of = |t: &ExpectedTerm<char, String>| (0..self.built.said.len()).find(|&c| plan.term(c) == *t).expect("a column of the tables");
                     (e.pos, Explained { expected: e.expected.iter().map(col_of).collect(), ..Explained::default() })
                 }
             };
@@ -476,7 +528,7 @@ impl Handle {
         let (mut nodes, mut kids): (Vec<Node>, Vec<u32>) = (Vec::with_capacity(tape.len()), Vec::new());
         let mut stack: Vec<(u32, u32, u32)> = Vec::new();
         for r in &tape {
-            let rule = &self.rules[r.rule as usize];
+            let rule = &self.built.rules[r.rule as usize];
             let (first, mut cursor, mut deep) = (kids.len(), r.end, 0u32);
             for sym in rule.syms.iter().rev() {
                 match sym {
@@ -497,9 +549,9 @@ impl Handle {
             // A rule's production is a level of the tree; a list or an
             // option is in its holder's.
             let deep = deep + u32::from(rule.level);
-            if self.nesting.is_some_and(|limit| deep > limit) {
+            if let Some(limit) = self.built.nesting.filter(|limit| deep > *limit) {
                 let (offset, _) = at((r.end as usize).saturating_sub(1));
-                return Err(SyntaxError::limit(offset, "nesting", self.nesting.unwrap_or(0) as usize));
+                return Err(SyntaxError::limit(offset, "nesting", limit as usize));
             }
             stack.push((nodes.len() as u32, cursor, deep));
             nodes.push(Node { rule: r.rule, kids: first as u32, from: cursor, to: r.end });
@@ -512,12 +564,13 @@ impl Handle {
     /// modes the input ends inside.
     fn seen(&self, tokens: Vec<Spanned>, open: usize, end: usize) -> Result<Scan, SyntaxError> {
         // A comment may be the last thing there is, with nothing to end it.
-        let last_ignored = tokens.last().is_some_and(|token| self.ignored[token.kind]);
+        let ignored = &self.built.ignored;
+        let last_ignored = tokens.last().is_some_and(|token| ignored[token.kind]);
         if open > 1 || (open == 1 && !last_ignored) {
             return Err(ModedLexError::Unclosed { depth: open }.into_syntax(end));
         }
         let mut scan = Scan::default();
-        for token in tokens.iter().filter(|token| !self.ignored[token.kind]) {
+        for token in tokens.iter().filter(|token| !ignored[token.kind]) {
             scan.kinds.push(token.kind as u32);
             scan.spans.push((token.start as u32, (token.start + token.len) as u32));
         }
@@ -536,12 +589,27 @@ struct Node {
     to: u32,
 }
 
+/// A node of a [`Tree`], by its place in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NodeId(pub u32);
+
+/// A token of a [`Tree`], by its place in the tokens the grammar saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TokenId(pub u32);
+
+/// A child of a node of a [`Tree`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Child {
+    Node(NodeId),
+    Token(TokenId),
+}
+
 /// What a walk of a [`Tree`] meets, in the order of the input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
-    Enter(u32),
-    Token(u32),
-    Leave(u32),
+    Enter(NodeId),
+    Token(TokenId),
+    Leave(NodeId),
 }
 
 /// A parse: the tokens the grammar saw and the productions over them.
@@ -564,18 +632,22 @@ pub struct Tree<'h> {
 
 impl Tree<'_> {
     /// The node of the start rule.
-    pub fn root(&self) -> u32 {
-        self.root
+    pub fn root(&self) -> NodeId {
+        NodeId(self.root)
+    }
+
+    fn of(&self, NodeId(node): NodeId) -> &Rule {
+        &self.handle.built.rules[self.nodes[node as usize].rule as usize]
     }
 
     /// The rule `node` is a production of.
-    pub fn rule(&self, node: u32) -> &str {
-        &self.handle.rules[self.nodes[node as usize].rule as usize].name
+    pub fn rule(&self, node: NodeId) -> &str {
+        &self.of(node).name
     }
 
     /// The label of `node`'s production.
-    pub fn label(&self, node: u32) -> &str {
-        self.handle.rules[self.nodes[node as usize].rule as usize].label.as_deref().unwrap_or("")
+    pub fn label(&self, node: NodeId) -> &str {
+        self.of(node).label.as_deref().unwrap_or("")
     }
 
     fn raw(&self, node: u32) -> &[u32] {
@@ -584,26 +656,22 @@ impl Tree<'_> {
         &self.kids[self.nodes[at].kids as usize..end]
     }
 
-    fn sugar(&self, node: u32) -> bool {
-        self.handle.rules[self.nodes[node as usize].rule as usize].sugar
-    }
-
     /// The children of `node`, left to right.
-    pub fn children(&self, node: u32) -> Vec<Child> {
+    pub fn children(&self, NodeId(node): NodeId) -> Vec<Child> {
         let mut out = Vec::new();
         let mut todo: Vec<u32> = self.raw(node).iter().rev().copied().collect();
         while let Some(child) = todo.pop() {
             match child {
-                token if token & TOKEN != 0 => out.push(Child::Token(token & !TOKEN)),
-                inner if self.sugar(inner) => todo.extend(self.raw(inner).iter().rev()),
-                inner => out.push(Child::Node(inner)),
+                token if token & TOKEN != 0 => out.push(Child::Token(TokenId(token & !TOKEN))),
+                inner if self.of(NodeId(inner)).sugar => todo.extend(self.raw(inner).iter().rev()),
+                inner => out.push(Child::Node(NodeId(inner))),
             }
         }
         out
     }
 
     /// The bytes of `node`, from its first token to the end of its last.
-    pub fn span(&self, node: u32) -> (u32, u32) {
+    pub fn span(&self, NodeId(node): NodeId) -> (u32, u32) {
         let Node { from, to, .. } = self.nodes[node as usize];
         match from == to {
             // A production of nothing is where the next token starts.
@@ -616,12 +684,12 @@ impl Tree<'_> {
     }
 
     /// The name of a token's kind.
-    pub fn kind(&self, token: u32) -> &str {
-        &self.handle.names[self.scan.kinds[token as usize] as usize]
+    pub fn kind(&self, TokenId(token): TokenId) -> &str {
+        &self.handle.built.names[self.scan.kinds[token as usize] as usize]
     }
 
     /// The bytes of a token.
-    pub fn token_span(&self, token: u32) -> (u32, u32) {
+    pub fn token_span(&self, TokenId(token): TokenId) -> (u32, u32) {
         self.scan.spans[token as usize]
     }
 
@@ -639,7 +707,7 @@ impl Tree<'_> {
     /// node left.
     pub fn events(&self) -> Vec<Event> {
         let mut out = Vec::new();
-        let mut todo = vec![Event::Enter(self.root)];
+        let mut todo = vec![Event::Enter(self.root())];
         while let Some(event) = todo.pop() {
             out.push(event);
             if let Event::Enter(node) = event {
@@ -663,7 +731,9 @@ impl Tree<'_> {
     pub fn sexpr(&self, input: &[u8], spans: bool) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();
-        // Of each node open, whether its children are all tokens.
+        let events = self.events();
+        // Of each node open, whether its children are all tokens: no
+        // event before its leaving enters a node.
         let mut open: Vec<bool> = Vec::new();
         let line = |out: &mut String, depth: usize| {
             if !out.is_empty() {
@@ -671,7 +741,7 @@ impl Tree<'_> {
             }
             out.extend(std::iter::repeat_n("  ", depth));
         };
-        for event in self.events() {
+        for (at, &event) in events.iter().enumerate() {
             match event {
                 Event::Enter(node) => {
                     line(&mut out, open.len());
@@ -684,7 +754,7 @@ impl Tree<'_> {
                         let (from, to) = self.span(node);
                         write!(out, " @{from}..{to}").unwrap();
                     }
-                    open.push(self.children(node).iter().all(|child| matches!(child, Child::Token(_))));
+                    open.push(events[at + 1..].iter().take_while(|e| **e != Event::Leave(node)).all(|e| matches!(e, Event::Token(_))));
                 }
                 Event::Token(token) => {
                     match open.last() {
@@ -722,19 +792,74 @@ impl Tree<'_> {
 /// A handle's grammar as its refusals say it.
 impl parso_core::syntax::Names for Handle {
     fn node(&self, nt: usize) -> Cow<'static, str> {
-        self.lr.plan().node(nt).clone().into()
+        self.built.lr.plan().node(nt).clone().into()
     }
     fn label(&self, rule: usize) -> Option<Cow<'static, str>> {
-        self.lr.plan().rule_prod(rule).cloned().map(Into::into)
+        self.built.lr.plan().rule_prod(rule).cloned().map(Into::into)
     }
     fn start(&self) -> Cow<'static, str> {
-        let plan = self.lr.plan();
+        let plan = self.built.lr.plan();
         plan.node(plan.start()).clone().into()
     }
     fn term(&self, col: usize) -> String {
-        self.said[col].clone()
+        self.built.said[col].clone()
     }
     fn words(&self, rule: &str) -> Option<Cow<'static, str>> {
-        self.words.iter().find(|(name, _)| name == rule).map(|(_, text)| text.clone().into())
+        self.built.words.iter().find(|(name, _)| name == rule).map(|(_, text)| text.clone().into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The interpreter's walk of a handle, and its refusals, held to the
+    /// tables walked a token at a time: every run of kinds up to five
+    /// long, kinds past the grammar's among them, and a long input with
+    /// each token dropped, doubled or made a stranger. A compiled walk is
+    /// held to the interpreter's (parso-jit-cranelift's tests).
+    #[test]
+    fn the_walk_is_the_tables() {
+        let calc = r#"calc {
+            ws = [' ']; Num = ['0'..='9']+; Id = ['a'..='z']+; start expr;
+            rule expr {
+                left { expr "+" expr = "add" }
+                left { expr "*" expr = "mul" }
+                Num = "num", Id = "id", "(" expr ")" = "paren", "[" list "]" = "list",
+            }
+            rule list { = "none", expr = "one", list "," expr = "more" }
+        }"#;
+        let handle = Handle::build(&text::parser(calc).unwrap()).unwrap();
+        let same = |kinds: &[u32]| {
+            let (mut walked, mut stepped) = (vec![Reduction { rule: 7, end: 7 }], vec![Reduction { rule: 7, end: 7 }]);
+            let by_walk = handle.parse_kinds(kinds, &mut walked).map(|()| walked);
+            let cols: Vec<u32> = kinds.iter().map(|kind| handle.col(*kind)).collect();
+            assert_eq!(by_walk, handle.built.lr.parse_cols(&cols, &mut stepped).map(|()| stepped), "{kinds:?}");
+            by_walk.is_ok()
+        };
+        let kinds = handle.kinds().len() as u32;
+        let alphabet: Vec<u32> = (0..kinds).chain([kinds, kinds + 3]).collect();
+        let mut taken = 0;
+        for len in 0..=5 {
+            for mut code in 0..alphabet.len().pow(len) {
+                let input: Vec<u32> = (0..len)
+                    .map(|_| {
+                        let kind = alphabet[code % alphabet.len()];
+                        code /= alphabet.len();
+                        kind
+                    })
+                    .collect();
+                taken += usize::from(same(&input));
+            }
+        }
+        assert!(taken > 100, "{taken}");
+        let input = format!("[{}]", (0..30).map(|i| format!("{}a + {i} * (b{})", "(".repeat(i % 7), ")".repeat(i % 7))).collect::<Vec<_>>().join(", "));
+        let kinds = handle.lex(&input).unwrap().kinds;
+        assert!(same(&kinds));
+        for at in 0..kinds.len() {
+            same(&[&kinds[..at], &kinds[at + 1..]].concat());
+            same(&[&kinds[..=at], &kinds[at..]].concat());
+            same(&[&kinds[..at], &[kinds.len() as u32 + 1], &kinds[at + 1..]].concat());
+        }
     }
 }

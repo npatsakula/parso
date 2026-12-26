@@ -255,7 +255,7 @@ fn json_is_read_as_emitted() {
         names_rules: false,
     };
     let (cases, taken) = parsed(&handle, &emitted, &docs, 60);
-    again(Handle::from_parts_with(&lexer, &text::grammar(json_grammar::DSL).unwrap(), compiled()).unwrap(), &emitted, &docs, 60, (cases, taken));
+    again(Handle::from_parts(&lexer, &text::grammar(json_grammar::DSL).unwrap()).unwrap().with_backend(compiled()), &emitted, &docs, 60, (cases, taken));
     println!("{taken} parsed of {cases}");
     assert!(cases > 400 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
 }
@@ -319,7 +319,7 @@ fn toml_is_read_as_emitted() {
         names_rules: true,
     };
     let (cases, taken) = parsed(&handle, &emitted, &docs, 40);
-    again(Handle::from_parts_with(&lexer, &text::grammar(toml_grammar::DSL).unwrap(), compiled()).unwrap(), &emitted, &docs, 40, (cases, taken));
+    again(Handle::from_parts(&lexer, &text::grammar(toml_grammar::DSL).unwrap()).unwrap().with_backend(compiled()), &emitted, &docs, 40, (cases, taken));
     println!("{taken} parsed of {cases}");
     assert!(cases > 800 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
 }
@@ -372,7 +372,7 @@ fn nix_is_read_as_emitted() {
         names_rules: true,
     };
     let (cases, taken) = parsed(&handle, &emitted, &docs, 30);
-    again(Handle::build_with(&text::parser(nix::DSL).unwrap(), compiled()).unwrap(), &emitted, &docs, 30, (cases, taken));
+    again(Handle::build(&text::parser(nix::DSL).unwrap()).unwrap().with_backend(compiled()), &emitted, &docs, 30, (cases, taken));
     println!("{taken} parsed of {cases}");
     assert!(cases > 500 && taken >= 6 && taken < cases, "{taken} of {cases}");
     let too_deep = handle.parse(&format!("{}x{}", "(".repeat(3000), ")".repeat(3000))).err().expect("past the limit");
@@ -433,7 +433,7 @@ fn msgpack_is_read_as_emitted() {
         names_rules: true,
     };
     let (cases, taken) = parsed(&handle, &emitted, &docs, 60);
-    again(Handle::build_with(&text::parser(msgpack::DSL).unwrap(), compiled()).unwrap(), &emitted, &docs, 60, (cases, taken));
+    again(Handle::build(&text::parser(msgpack::DSL).unwrap()).unwrap().with_backend(compiled()), &emitted, &docs, 60, (cases, taken));
     println!("{taken} parsed of {cases}");
     assert!(cases > 200 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
 }

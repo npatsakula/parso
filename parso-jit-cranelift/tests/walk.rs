@@ -6,6 +6,7 @@
 use parso_core::tape::Reduction;
 use parso_dsl::handle::Handle;
 use parso_dsl::text;
+use parso_core::ir_walk::{Backend, Interp};
 use parso_jit_cranelift::Cranelift;
 use std::sync::Arc;
 
@@ -25,7 +26,7 @@ const CALC: &str = r#"calc {
 fn handles(text: &str) -> [Handle; 3] {
     let parser = text::parser(text).unwrap();
     let [interp, jit, checked] =
-        [Handle::build(&parser), Handle::build_with(&parser, Arc::new(Cranelift::new())), Handle::build_with(&parser, Arc::new(Cranelift::checked()))].map(Result::unwrap);
+        [Arc::new(Interp) as Arc<dyn Backend>, Arc::new(Cranelift::new()), Arc::new(Cranelift::checked())].map(|backend| Handle::build(&parser).unwrap().with_backend(backend));
     assert_eq!((interp.declined(), jit.declined(), checked.declined()), (None, None, None));
     [interp, jit, checked]
 }
@@ -82,10 +83,6 @@ fn every_short_input(grammar: &str, most: u32) -> (usize, usize) {
                 })
                 .collect();
             let want = walked(&interp, &input);
-            // And as the tables say it, walked a token at a time.
-            let mut tape = vec![Reduction { rule: 7, end: 7 }];
-            let by_tables = interp.parse_kinds_by_tables(&input, &mut tape).map(|()| tape).map_err(|e| (e.pos, format!("{:?}", e.expected)));
-            assert_eq!(by_tables, want, "{input:?}");
             assert_eq!(walked(&jit, &input), want, "{input:?}");
             assert_eq!(walked(&checked, &input), want, "{input:?}");
             match want {
@@ -164,19 +161,17 @@ fn a_buffer_that_is_full_is_made_longer() {
         assert!(want.as_ref().map_or(true, |tape| tape.len() > scan.kinds.len() / 3));
         assert_eq!(walked(&jit, &scan.kinds), want);
         assert_eq!(walked(&checked, &scan.kinds), want);
-        let mut tape = vec![Reduction { rule: 7, end: 7 }];
-        let by_tables = interp.parse_kinds_by_tables(&scan.kinds, &mut tape).map(|()| tape).map_err(|e| (e.pos, format!("{:?}", e.expected)));
-        assert_eq!(by_tables, want);
     }
     assert!(walked(&jit, &interp.lex(&cut).unwrap().kinds).is_err());
 }
 
 /// Long inputs damaged at every token, one dropped, doubled or put a
 /// kind of no use in its place: the token refused and what could have
-/// stood there are the tables', said from the compiled walk's stack,
+/// stood there are the interpreter's (held to the tables in parso-dsl),
+/// said from the compiled walk's stack,
 /// deep in the stack and the tape past their first room.
 #[test]
-fn a_damaged_input_is_refused_as_the_tables_refuse_it() {
+fn a_damaged_input_is_refused_as_the_interpreter_refuses_it() {
     let [interp, jit, checked] = handles(CALC);
     let input = format!("[{}]", (0..60).map(|i| format!("{}a{i} + {i} * (b{})", "(".repeat(i % 7), ")".repeat(i % 7))).collect::<Vec<_>>().join(", "));
     let kinds = interp.lex(&input).unwrap().kinds;
@@ -187,9 +182,8 @@ fn a_damaged_input_is_refused_as_the_tables_refuse_it() {
         let doubled = [&kinds[..=at], &kinds[at..]].concat();
         let stranger = [&kinds[..at], &[stray], &kinds[at + 1..]].concat();
         for damaged in [dropped, doubled, stranger] {
-            let mut tape = vec![Reduction { rule: 7, end: 7 }];
-            let want = interp.parse_kinds_by_tables(&damaged, &mut tape).map(|()| tape).map_err(|e| (e.pos, format!("{:?}", e.expected)));
-            for handle in [&interp, &jit, &checked] {
+            let want = walked(&interp, &damaged);
+            for handle in [&jit, &checked] {
                 assert_eq!(walked(handle, &damaged), want, "{at}");
             }
             refused += want.is_err() as usize;
@@ -231,7 +225,7 @@ fn walks_run_while_others_are_compiled_and_freed() {
                 for round in 0..300 {
                     let own;
                     let handle = if thread % 2 == 0 {
-                        own = Handle::build_with(parser, Arc::new(Cranelift::new())).unwrap();
+                        own = Handle::build(parser).unwrap().with_backend(Arc::new(Cranelift::new()));
                         &own
                     } else {
                         jit

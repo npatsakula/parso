@@ -6,6 +6,7 @@
 
 use parso_dsl::handle::{Handle, Scan};
 use parso_dsl::text;
+use parso_core::ir_walk::{Backend, Interp};
 use parso_jit_cranelift::Cranelift;
 use std::sync::Arc;
 
@@ -46,7 +47,7 @@ const TPL: &str = r#"tpl {
 fn handles(text: &str) -> [Handle; 3] {
     let parser = text::parser(text).unwrap();
     let [interp, jit, checked] =
-        [Handle::build(&parser), Handle::build_with(&parser, Arc::new(Cranelift::new())), Handle::build_with(&parser, Arc::new(Cranelift::checked()))].map(Result::unwrap);
+        [Arc::new(Interp) as Arc<dyn Backend>, Arc::new(Cranelift::new()), Arc::new(Cranelift::checked())].map(|backend| Handle::build(&parser).unwrap().with_backend(backend));
     assert_eq!((interp.declined(), jit.declined(), checked.declined()), (None, None, None));
     [interp, jit, checked]
 }
@@ -358,7 +359,7 @@ fn scans_run_while_others_are_compiled_and_freed() {
                 for round in 0..200 {
                     let own;
                     let handle = if thread % 2 == 0 {
-                        own = Handle::build_with(parser, Arc::new(Cranelift::new())).unwrap();
+                        own = Handle::build(parser).unwrap().with_backend(Arc::new(Cranelift::new()));
                         &own
                     } else {
                         jit

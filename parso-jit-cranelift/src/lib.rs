@@ -10,7 +10,7 @@
 //! to, and a reduction reads the state under its rule and jumps by it.
 //!
 //! ```ignore
-//! let handle = Handle::build_with(&parser, Arc::new(Cranelift::new()))?;
+//! let handle = Handle::build(&parser)?.with_backend(Arc::new(Cranelift::new()));
 //! ```
 //!
 //! It compiles for aarch64 macOS and declines elsewhere, the handle

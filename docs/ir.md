@@ -121,9 +121,9 @@ fn scan(&self, ir: &LexIr, ignored: &[bool]) -> Result<Arc<dyn CompiledScan>, De
   is taken with no end after them. `ir_walk::refused` says the error
   from it.
 
-A handle is given a back end (`Handle::build_with`, `with_backend`) and
+A handle is given a back end (`Handle::with_backend`) and
 keeps what it makes. A back end that declines leaves the handle with
-the interpreter, and `Handle::declined` says why.
+the interpreter, and `Handle::declined` says why, of the walk and of the scan.
 
 | | lexer | walk | where |
 |---|---|---|---|

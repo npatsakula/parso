@@ -74,8 +74,8 @@ tables stop and what to write instead, at the productions involved
 (docs/errors.md, "A grammar refused"). The `parso_dsl::Error` has the
 label, the other places, the notes and the help as data, and
 `error.render(src, name, &Config)` draws it over the description's text.
-`Refused::message` of an extension is the whole text, notes and help after
-the message. A handle
+An extension's `Refused` holds that error, its places rebased to the
+extension's text where `Refused::side` is `Side::Extension`. A handle
 of a `lexer!` and a `grammar!` written apart is `Handle::from_parts`.
 
 It reads as the emitted parser of the same description reads: the same
@@ -86,7 +86,8 @@ JSON, TOML, Nix and MessagePack, on documents and on damaged ones.
 
 A `Tree` has no types to give, so a node is known by names: `rule` and
 `label` of a production, `children`, `span`; a token by `kind` and
-`token_span`. A tier's production is its rule's. What `x?`, `x*`, `x+`,
+`token_span`. A node is a `NodeId` and a token a `TokenId`, so one is
+not taken for the other. A tier's production is its rule's. What `x?`, `x*`, `x+`,
 a group and `sep` hold are children of the production they are written
 in. Text a rule says, `"+"`, is no child. `events` is the tree as enter,
 token, leave. `lex` is the tokens alone, and `tape` the reductions.
@@ -160,7 +161,7 @@ gets those. A mode the parser has gets the tokens. `ws`, `start` and
 the text with the statements added, and the handle extended is as it
 was.
 
-It is refused as a parser is, and `Refused::in_extension` says whether
+It is refused as a parser is, and `Refused::side` says whether
 the fault is at a byte of the extension's text: an ambiguity the new
 production makes is, with its witness. Removing something is an edit of
 the description, `Parser`'s fields being public, and no text.
@@ -234,8 +235,7 @@ There are two.
 
 ```rust
 let handle = Handle::build(&calc)?;                                   // the interpreter
-let handle = Handle::build_with(&calc, Arc::new(Cranelift::new()))?;  // code
-let faster = handle.with_backend(Arc::new(Cranelift::new()));         // the same handle, its scan and walk made again
+let faster = handle.with_backend(Arc::new(Cranelift::new()));         // code: the same handle, its scan and walk made again
 ```
 
 `Interp`, what `Handle::build` uses, lexes by the IR's automata and
@@ -267,7 +267,8 @@ touched; `Cranelift::checked()` runs Cranelift's verifier, keeps words
 past each buffer and holds every walk to the interpreter's, a panic
 where they differ. It compiles for aarch64 macOS. Elsewhere, and for
 tables it will not take, it declines: the handle walks by the
-interpreter and `Handle::declined` says why. Whitespace that is no set
+interpreter and `Handle::declined` says why, of the walk and of the
+scan. Whitespace that is no set
 of bytes, a comment or a space past ASCII, is compiled as an automaton
 of its own, and a mode past the cap of merged states as each token's
 automaton run in turn, the longest kept. A lexer with a token or
