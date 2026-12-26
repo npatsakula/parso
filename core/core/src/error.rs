@@ -445,17 +445,35 @@ impl Error {
     /// The same error of a text `by` bytes further on, for an input that
     /// was read from past its start.
     #[cold]
-    pub fn shifted(mut self, by: usize) -> Error {
+    pub fn shifted(self, by: usize) -> Error {
+        self.moved(|at| at.start + by..at.end + by)
+    }
+
+    /// The same error of a text read from inside another input, for an
+    /// adapter that reads a text out of a value — a string's of a
+    /// document — and reads the text as its own input: each place it
+    /// says, bytes of the text, is where `outer` says they stand in the
+    /// input, and one that says none is at `whole`, where the text
+    /// stood. What it says is kept.
+    #[cold]
+    pub fn within(self, whole: Range<usize>, outer: impl Fn(Range<usize>) -> Range<usize>) -> Error {
+        match self.0.span {
+            Some(_) => self.moved(outer),
+            None => self.with_span(whole),
+        }
+    }
+
+    fn moved(mut self, to: impl Fn(Range<usize>) -> Range<usize>) -> Error {
         if let Some(span) = &mut self.0.span {
-            *span = span.start + by..span.end + by;
+            *span = to(span.clone());
         }
         match &mut self.0.kind {
             ErrorKind::Duplicate { first: Some(first), .. } | ErrorKind::Eof { open: Some(Open { at: Some(first), .. }), .. } => {
-                *first = first.start + by..first.end + by;
+                *first = to(first.clone());
             }
             ErrorKind::Syntax { contexts, .. } => {
                 for at in contexts.iter_mut().filter_map(|c| c.at.as_mut()) {
-                    *at += by;
+                    *at = to(*at..*at).start;
                 }
             }
             _ => {}
@@ -974,6 +992,29 @@ mod tests {
         assert_eq!(Error::custom("boom").offset(), None);
         assert_eq!(said(Error::custom("boom")), "boom");
         assert_eq!(Error::range(7, 1, "u8").shifted(3).span(), Some(10..10));
+    }
+
+    #[test]
+    fn an_inner_error_is_placed_in_the_outer_input() {
+        // A text read out of bytes 10..17 of the whole, read as an input
+        // of its own: its error says places in the text's bytes.
+        let outer = |at: Range<usize>| 10 + at.start..10 + at.end;
+        let e = Error::unexpected(5, ["')'"], Some(Found::Text(";".into())))
+            .with_contexts(vec![Context::new("call", Some(4)), Context::new("expr", None)]);
+        let placed = e.within(10..17, outer);
+        assert_eq!(placed.span(), Some(15..15));
+        let ErrorKind::Syntax { contexts, .. } = placed.kind() else { panic!("{placed:?}") };
+        assert_eq!(contexts.iter().map(|c| (&*c.rule, c.at)).collect::<Vec<_>>(), [("call", Some(14)), ("expr", None)]);
+        let e = Error::at(6, ErrorKind::Duplicate { what: "key", name: "id".into(), first: Some(2..5) });
+        let placed = e.within(10..17, outer);
+        assert_eq!(placed.span(), Some(16..16));
+        let ErrorKind::Duplicate { first, .. } = placed.kind() else { panic!("{placed:?}") };
+        assert_eq!(first.clone(), Some(12..15));
+        let placed = Error::unclosed(7, "element `a`", Some(1..3)).within(10..17, outer);
+        assert_eq!(placed.span(), Some(17..17));
+        let ErrorKind::Eof { open: Some(open), .. } = placed.kind() else { panic!("{placed:?}") };
+        assert_eq!(open.at.clone(), Some(11..13));
+        assert_eq!(Error::custom("not a number").within(10..17, outer).span(), Some(10..17));
     }
 
     #[test]
