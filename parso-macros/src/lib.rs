@@ -875,10 +875,28 @@ pub fn lexer(input: TokenStream) -> TokenStream {
         Ok(p) => p,
         Err(e) => return e.to_compile_error().into(),
     };
+    expand_lexer(parsed).into()
+}
+
+/// The lexer! lowering (the `expand_grammar` shape — the proc-macro
+/// entry is bridge-locked outside an invocation, so the emission is
+/// unit-testable through this fn).
+fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     let runtime = match resolve_runtime() {
         Ok(r) => r,
-        Err(e) => return e.to_compile_error().into(),
+        Err(e) => return e.to_compile_error(),
     };
+    // The kind ABI's cap: a kind is a byte and 255 is the none
+    // sentinel (FIRST_KIND/TK_END) — the structural gate enforces
+    // this for the emission; the named consts make it lexical.
+    if parsed.tokens.len() > 254 {
+        return syn::Error::new(
+            parsed.name.span(),
+            "a lexer declares at most 254 tokens — kind 255 is the \
+             none sentinel (FIRST_KIND/TK_END)",
+        )
+        .to_compile_error();
+    }
 
     // Compile-time checking: run the real construction checks on the
     // lowered expressions.
@@ -887,7 +905,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     let regexes = lowered.clone();
     let ws_chars = match ws_chars(&parsed.ws) {
         Ok(c) => c,
-        Err(e) => return e.to_compile_error().into(),
+        Err(e) => return e.to_compile_error(),
     };
     let mut sorted = ws_chars.clone();
     sorted.sort_unstable();
@@ -902,8 +920,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                 parsed.name.span(),
                 format!("the lexer fails construction: {e}"),
             )
-            .to_compile_error()
-            .into();
+            .to_compile_error();
         }
     };
     // The ONE analysis: the canonical TokenFacts from the checked
@@ -967,6 +984,30 @@ pub fn lexer(input: TokenStream) -> TokenStream {
         .enumerate()
         .map(|(i, v)| quote! { #i => #name::#v, })
         .collect();
+    // The named kind ABI: one const per variant (declaration order —
+    // the index `structural`'s kinds and `kind_of` carry, now spelled)
+    // and its inverse on the enum.
+    let k_consts: Vec<TokenStream2> = variants
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let k = format_ident!("K_{}", v);
+            let i = i as u8;
+            quote! {
+                #[doc(hidden)]
+                #[allow(dead_code, non_upper_case_globals)]
+                pub const #k: u8 = #i;
+            }
+        })
+        .collect();
+    let kind_index_arms: Vec<TokenStream2> = variants
+        .iter()
+        .map(|v| {
+            let k = format_ident!("K_{}", v);
+            quote! { #name::#v => #k, }
+        })
+        .collect();
+    let kind_count = variants.len();
 
     let ws_all_ascii = ws_chars.iter().all(|c| (*c as u32) < 128);
     let ws_table: Vec<bool> = (0..256u32)
@@ -1351,6 +1392,42 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                 }
             }
 
+            #(#k_consts)*
+
+            /// The kind count (declaration order — `K_*` spans
+            /// `0 .. KIND_COUNT`).
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            pub const KIND_COUNT: usize = #kind_count;
+
+            impl #name {
+                /// The variant's kind index (declaration order — the
+                /// ABI the `K_*` constants spell).
+                #[allow(dead_code)]
+                pub const fn kind_index(self) -> u8 {
+                    match self {
+                        #(#kind_index_arms)*
+                    }
+                }
+            }
+
+            /// The runtime `Lexer<char>` from the same parsed rules
+            /// the construction checks validated at expansion (the
+            /// checks re-run here, deterministically Ok) — one source
+            /// for the DSL's rule list, never a hand mirror.
+            #[allow(dead_code)]
+            pub fn lexer()
+            -> ::core::result::Result<
+                #runtime::lex::Lexer<char>,
+                #runtime::lex::LexCtorError,
+            > {
+                #runtime::lex::Lexer::new(
+                    #ws_out,
+                    #runtime_ws,
+                    ::std::vec![#(#runtime_regexes),*],
+                )
+            }
+
             /// The grammar-data channel: the facts snapshot (exact
             /// first-kind table, per-token byte DFAs) from the same
             /// description the emission and the checks consumed —
@@ -1506,7 +1583,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     if std::env::var_os("PARSO_DUMP").is_some() {
         eprintln!("{expanded}");
     }
-    expanded.into()
+    expanded
 }
 
 // ---------------------------------------------------------------------
@@ -2108,5 +2185,56 @@ mod grammar_tests {
             out.contains("derives no terminal string"),
             "got: {out}"
         );
+    }
+}
+
+#[cfg(test)]
+mod lexer_tests {
+    use super::*;
+    use quote::quote;
+
+    fn expand(src: proc_macro2::TokenStream) -> String {
+        let parsed: LexerInput = syn::parse2(src).expect("parses");
+        expand_lexer(parsed).to_string()
+    }
+
+    /// The named kind ABI: one const per variant in declaration
+    /// order, the count, the enum's inverse, and the runtime lexer
+    /// fn — all from the same parsed rules.
+    #[test]
+    fn the_kind_abi_is_emitted() {
+        let out = expand(quote! {
+            Small {
+                ws = [' '];
+                A = "a";
+                B = 'b' 'b';
+            }
+        });
+        assert!(!out.contains("compile_error"), "{out}");
+        assert!(out.contains("K_A"), "{out}");
+        assert!(out.contains("K_B"), "{out}");
+        assert!(out.contains("KIND_COUNT"), "{out}");
+        assert!(out.contains("kind_index"), "{out}");
+        assert!(out.contains("pub fn lexer"), "{out}");
+    }
+
+    /// A kind is a byte and 255 is the none sentinel (FIRST_KIND/
+    /// TK_END) — the cap is a named error here, not a const-overflow
+    /// at the host crate.
+    #[test]
+    fn the_kind_cap_is_a_named_error() {
+        let mut decls = Vec::new();
+        for i in 0..255 {
+            let n = format_ident!("T{i}");
+            let lit = format!("t{i} ");
+            decls.push(quote! { #n = #lit; });
+        }
+        let out = expand(quote! {
+            Big {
+                ws = [' '];
+                #(#decls)*
+            }
+        });
+        assert!(out.contains("at most 254 tokens"), "{out}");
     }
 }

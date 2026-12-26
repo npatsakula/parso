@@ -79,7 +79,7 @@ mod core_mirror {
     use parso::lex::{ByteLexer, LexError, Lexer};
     use parso::re::Re;
 
-    fn build() -> (Lexer<char>, ByteLexer) {
+    pub fn build() -> (Lexer<char>, ByteLexer) {
         let ident_first: Vec<char> = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
             .chars()
             .collect();
@@ -123,18 +123,6 @@ mod core_mirror {
 
 #[test]
 fn emitted_lexer_agrees_with_tables() {
-    use kind::Kind;
-    fn index_of(k: Kind) -> usize {
-        match k {
-            Kind::Ident => 0,
-            Kind::Int => 1,
-            Kind::Let => 2,
-            Kind::In => 3,
-            Kind::Eq => 4,
-            Kind::Assign => 5,
-            Kind::Str => 6,
-        }
-    }
     let corpus = [
         "let", "in", "letx", "inlet", "x1", "_a", "Z_9", "42", "0", "007", "==", "=",
         "===", "\"\"", "\"a b\"", "\"a\\\"b\"", "\"unterminated", "let in", "a=b==c",
@@ -144,13 +132,67 @@ fn emitted_lexer_agrees_with_tables() {
     ];
     for doc in corpus {
         let emitted = kind::lex(doc).map(|v| {
-            v.into_iter().map(|(k, r)| (index_of(k), r)).collect::<Vec<_>>()
+            v.into_iter()
+                .map(|(k, r)| (k.kind_index() as usize, r))
+                .collect::<Vec<_>>()
         });
         let tables = core_mirror::lex(doc);
         match (emitted, tables) {
             (Ok(a), Ok(b)) => assert_eq!(a, b, "token divergence on {doc:?}"),
             (Err(e1), Err(e2)) => assert_eq!(e1, e2, "error divergence on {doc:?}"),
             (a, b) => panic!("verdict divergence on {doc:?}: {a:?} vs {b:?}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// The named kind ABI (the scanner↔parser bridge, rung 1): the
+// declaration-order indices `structural`'s kinds carry, spelled as
+// consts — and the runtime `Lexer<char>` emitted from the same
+// parsed rules (one source for the rule list, never a hand mirror).
+#[test]
+fn kind_abi_is_declaration_order() {
+    assert_eq!(kind::K_Ident, 0);
+    assert_eq!(kind::K_Int, 1);
+    assert_eq!(kind::K_Let, 2);
+    assert_eq!(kind::K_In, 3);
+    assert_eq!(kind::K_Eq, 4);
+    assert_eq!(kind::K_Assign, 5);
+    assert_eq!(kind::K_Str, 6);
+    assert_eq!(kind::KIND_COUNT, 7);
+    // the enum's inverse rides the same consts
+    assert_eq!(kind::Kind::Eq.kind_index(), kind::K_Eq);
+    // a second coexisting lexer carries its own ABI
+    assert_eq!(other::K_A, 0);
+    assert_eq!(other::K_B, 1);
+}
+
+#[test]
+fn emitted_lexer_equals_the_mirror() {
+    let emitted = kind::lexer().expect("the checks re-run, deterministically Ok");
+    let (mirror, _) = core_mirror::build();
+    // `Re: PartialEq` — rule for rule, order for order
+    assert_eq!(emitted.regexes(), mirror.regexes());
+    assert_eq!(emitted.whitespace(), mirror.whitespace());
+    // and its compiled byte engine over the differential corpus
+    let ebytes = emitted.compile_bytes().expect("compiles");
+    for doc in [
+        "let x1 == 42 in", "a=b==c", "\"a b\" 007 ==", "@", "é", "",
+    ] {
+        let a = ebytes.lex_str(doc).map(|s| {
+            s.iter()
+                .map(|t| (t.kind, t.start, t.len))
+                .collect::<Vec<_>>()
+        });
+        let b = kind::lex(doc).map(|v| {
+            v.into_iter()
+                .map(|(k, r)| (k.kind_index() as usize, r.start, r.len()))
+                .collect::<Vec<_>>()
+        });
+        match (a, b) {
+            (Ok(x), Ok(y)) => assert_eq!(x, y, "{doc}"),
+            (Err(x), Err(y)) => assert_eq!(x.offset, y.offset, "{doc}"),
+            (x, y) => panic!("verdict divergence on {doc}: {x:?} vs {y:?}"),
         }
     }
 }
@@ -317,11 +359,8 @@ fn strs_corpus_agrees() {
 }
 
 fn strs_index(k: strs::Strs) -> usize {
-    use strs::Strs::*;
-    match k {
-        Ident => 0,
-        Str => 1,
-    }
+    // the emitted ABI — never a hand index map
+    k.kind_index() as usize
 }
 
 #[cfg(test)]
@@ -459,12 +498,8 @@ fn nums_corpus_agrees() {
 }
 
 fn nums_index(k: nums::Nums) -> usize {
-    use nums::Nums::*;
-    match k {
-        Num => 0,
-        Ident => 1,
-        Comma => 2,
-    }
+    // the emitted ABI — never a hand index map
+    k.kind_index() as usize
 }
 
 #[cfg(test)]
