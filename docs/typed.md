@@ -163,6 +163,15 @@ not have it.)
    matched by the name as written, an unprefixed one being in no
    namespace. Not built: prefixed attributes by URI, and writing under
    a prefix.
+8. **A record at a time**: `Typed::each::<T>(&["rss", "channel"],
+   "item", |item| …)` and `parso_xml::each`, each `<item>` of the
+   element at that path read and handed over as it is read, nothing
+   kept, so over the streaming source a document of any length is read
+   in the memory of one record (tests/each.rs streams a million made as
+   they are read through a 4 KiB window). The elements on the way are
+   the first of their name among their siblings; everything else, and
+   everything after the records to the document element's end tag, is
+   passed over by the skip the derive uses for an unknown child.
 
 ## Non-goals (recorded, not forever)
 

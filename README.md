@@ -47,7 +47,7 @@ Depend on `parso` with a format's feature (`json`, `toml`, `msgpack`,
 | `parso-der` | ASN.1 DER | `parso_der::read::<Certificate>(&der)?` |
 | `parso-protobuf` | the protobuf wire format, a message a struct, or the types of a `.proto` by `include_proto!` | `parso_protobuf::read::<Person>(&bytes)?` |
 | `parso-protobuf-schema` | a `.proto` read by a `parser!`, what `include_proto!` expands from | `include_proto!("api.proto")` |
-| `parso-xml` | XML events, a DOM, typed reads and writes, streaming | `parso_xml::read::<Item>(text, "item")?`, `parso_xml::write(&item, "item")?` |
+| `parso-xml` | XML events, a DOM, typed reads and writes, streaming | `parso_xml::read::<Item>(text, "item")?`, `parso_xml::write(&item, "item")?`, `parso_xml::each::<Item>(text, &["rss", "channel"], "item", f)?` |
 | `parso-http` | HTTP/1 request and response heads | `parso_http::request(bytes)?` |
 | `parso-nix` | the Nix language, read into a tree | `parso_nix::parse("{ a = 1; }")?` |
 | `parso-cli` | `parso`, the command over a description in a file: check, report, ebnf, a tree as S-expressions | `parso parse calc.parso input.txt` |

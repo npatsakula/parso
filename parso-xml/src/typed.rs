@@ -716,6 +716,137 @@ impl<'p, S: EventSource> Typed<'p, S> {
 }
 
 // ---------------------------------------------------------------------
+// A record at a time.
+
+impl<'p, S: EventSource> Typed<'p, S> {
+    /// Each `<tag>` child of the element at `within`, the document
+    /// element's name first, read as `T` and handed to `f` as it is read,
+    /// none kept: over a streaming source a document of any length is
+    /// read in the memory of one record. The number read comes back.
+    ///
+    /// The elements on the way are found among their siblings by name,
+    /// the first of each; the children of the last that are not `tag`,
+    /// and everything after it to the document element's end tag, are
+    /// passed over. An error `f` returns ends the loop, as it is.
+    ///
+    /// ```
+    /// use parso_xml::{ReadXml, Typed, Xml};
+    ///
+    /// #[derive(ReadXml)]
+    /// struct Item { title: String }
+    ///
+    /// let doc = "<rss><channel><title>c</title><item><title>a</title></item><item><title>b</title></item></channel></rss>";
+    /// let mut titles = Vec::new();
+    /// let n = Typed::new(Xml::new().events_reader(doc.as_bytes()))
+    ///     .each::<Item>(&["rss", "channel"], "item", |item| Ok(titles.push(item.title)))?;
+    /// assert_eq!((n, titles), (2, vec!["a".to_string(), "b".to_string()]));
+    /// # Ok::<(), parso_xml::Error>(())
+    /// ```
+    pub fn each<T: ReadXml>(
+        &mut self,
+        within: &[&'p str],
+        tag: &'p str,
+        mut f: impl FnMut(T) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        let Some((&root, inner)) = within.split_first() else {
+            return Err(Error::custom("`each` is given the document element's name first"));
+        };
+        // The text a record's container holds beside its children: passed
+        // over, its runs one at a time.
+        let mut text = String::new();
+        let depth = self.path.len();
+        let mut open = self.open_root(root)?;
+        let mut count = 0;
+        // Down to the records' container.
+        for &want in inner {
+            if !open {
+                break;
+            }
+            loop {
+                text.clear();
+                match self.child(Some(&mut text), |head| Ok(head.name == want))? {
+                    Some((true, closed)) => {
+                        self.path.push(PathSeg { tag: want, index: None, at: self.child_at });
+                        open = !closed;
+                        break;
+                    }
+                    Some((false, closed)) => self.skip_child(closed)?,
+                    None => {
+                        self.end_consumed = false;
+                        return Err(self.error_in_element(ErrorKind::Missing { field: format!("<{want}>").into() }));
+                    }
+                }
+            }
+        }
+        // The records.
+        if open && self.path.len() == depth + within.len() {
+            loop {
+                text.clear();
+                let index = count;
+                let next = self.child(Some(&mut text), |head| match tag_in::<T>(head, tag, None) {
+                    Some(t) => T::head(head).map(|st| Some((st, t))).map_err(|e| (e, t, Some(index))),
+                    None => Ok(None),
+                })?;
+                match next {
+                    Some((Some((st, t)), closed)) => {
+                        f(self.child_body::<T>(st, closed, t, Some(index))?)?;
+                        count += 1;
+                    }
+                    Some((None, closed)) => self.skip_child(closed)?,
+                    None => break,
+                }
+            }
+            self.end_consumed = false;
+            self.path.pop();
+        } else if self.path.len() > depth {
+            // A container on the way closed as it opened: `<channel/>`.
+            self.path.pop();
+        }
+        // Up to the document element's end tag.
+        while self.path.len() > depth {
+            loop {
+                text.clear();
+                match self.child(Some(&mut text), |_| Ok(()))? {
+                    Some(((), closed)) => self.skip_child(closed)?,
+                    None => break,
+                }
+            }
+            self.end_consumed = false;
+            self.path.pop();
+        }
+        Ok(count)
+    }
+
+    /// The document element's start tag, named `root`, past the prolog: its
+    /// segment pushed where it has a body, whether it has one returned.
+    fn open_root(&mut self, root: &'p str) -> Result<bool, Error> {
+        let Typed { src, path, scope, .. } = self;
+        loop {
+            src.skip_blank()?;
+            let at = src.offset();
+            match src.next_event()? {
+                Some(Event::Comment(_) | Event::PI { .. }) => continue,
+                Some(Event::StartTag { name, attrs, self_closing }) if name == root => {
+                    enter(scope, path.len() + 1, &attrs);
+                    if !self_closing {
+                        path.push(PathSeg { tag: root, index: None, at });
+                    }
+                    return Ok(!self_closing);
+                }
+                Some(other) => return Err(err_at(path, at, wanted(format!("<{root}>"), Found::Named(format!("{other:?}").into())))),
+                None => return Err(err_at(path, at, wanted(format!("<{root}>"), Found::End))),
+            }
+        }
+    }
+}
+
+/// [`Typed::each`] over `input`: each `<tag>` child of the element at
+/// `within`, read as `T` and handed to `f`.
+pub fn each<T: ReadXml>(input: &str, within: &[&str], tag: &str, f: impl FnMut(T) -> Result<(), Error>) -> Result<usize, Error> {
+    Typed::new(crate::events(input)).each(within, tag, f)
+}
+
+// ---------------------------------------------------------------------
 // Primitives: text-bodied elements.
 
 macro_rules! text_element_via_from_str {
