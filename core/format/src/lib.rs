@@ -428,15 +428,29 @@ impl Keys {
     /// `tag` asserts of that value, that the tag is none of the keys
     /// its flattened fields read.
     pub const fn has_text(&self, key: &str) -> bool {
+        self.has_text_bytes(key.as_bytes())
+    }
+
+    const fn has_text_bytes(&self, key: &[u8]) -> bool {
         if self.all {
             return true;
         }
         let mut i = 0;
-        while i < self.count() {
-            if same_text(&self.key(i, ([""; 16], 0)), key) {
+        while i < self.own.len() {
+            if same_bytes(self.own[i].as_bytes(), key) {
                 return true;
             }
             i += 1;
+        }
+        let mut f = 0;
+        while f < self.flat.len() {
+            let (prefix, flat) = self.flat[f];
+            if let Some(rest) = strip_bytes(key, prefix.as_bytes()) {
+                if flat.has_text_bytes(rest) {
+                    return true;
+                }
+            }
+            f += 1;
         }
         false
     }
@@ -511,21 +525,34 @@ const fn same(a: &Pieces, b: &Pieces) -> bool {
     }
 }
 
-/// Whether the key in pieces is the text `key`: [`same`] against a
-/// key that is no pieces, [`Keys::has_text`]'s.
-const fn same_text(a: &Pieces, key: &str) -> bool {
-    let bytes = key.as_bytes();
-    let (mut ap, mut ab, mut kb) = (0, 0, 0);
-    loop {
-        while ap < a.1 && ab == a.0[ap].len() {
-            (ap, ab) = (ap + 1, 0);
-        }
-        match (ap < a.1, kb < bytes.len()) {
-            (false, false) => return true,
-            (true, true) if a.0[ap].as_bytes()[ab] == bytes[kb] => (ab, kb) = (ab + 1, kb + 1),
-            _ => return false,
-        }
+/// Whether two byte slices hold the same bytes.
+const fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Drops `prefix` from the front of `key` if present.
+const fn strip_bytes<'a>(key: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    if key.len() < prefix.len() {
+        return None;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if key[i] != prefix[i] {
+            return None;
+        }
+        i += 1;
+    }
+    Some(key.split_at(prefix.len()).1)
 }
 
 /// The key in pieces on a message: an integer key's NUL-and-digits

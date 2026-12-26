@@ -143,6 +143,25 @@ impl<'i> Reader<'i> {
         }
     }
 
+    /// Consumes a `null` element if one stands next.
+    #[doc(hidden)]
+    pub fn take_null(&mut self) -> Result<bool, Error> {
+        if self.peek_element() == Some(Prod::null) {
+            self.next("null")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Rewinds to `mark` for a second pass, charging `Rereads`.
+    #[cold]
+    pub fn reread(&mut self, mark: &Self) -> Result<(), Error> {
+        self.cur.reread(&mark.cur)?;
+        self.filter.clone_from(&mark.filter);
+        Ok(())
+    }
+
     /// After an untagged enum's variant failed with `e`: back to `mark`
     /// for the next to try, the grammar's cursor's
     /// `retry`, and what a projection lets through as it was there.

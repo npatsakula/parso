@@ -1,19 +1,19 @@
 parse plan: start document, predictive
   document: predictive
-    '<' 'D' "TopComment" "TopPI" -> document
+    '<' '\u{e000}' "Comment" "PI" -> document
   prolog: predictive
     '<' -> none
-    'D' -> doctyped
+    '\u{e000}' -> doctyped
   misc: predictive
-    '<' 'D' end -> nil
-    "TopComment" "TopPI" -> cons
+    '<' '\u{e000}' end -> nil
+    "Comment" "PI" -> cons
   mitem: predictive
-    "TopComment" -> comment
-    "TopPI" -> pi
+    "Comment" -> comment
+    "PI" -> pi
   doctype: predictive
-    'D' -> doctype
+    '\u{e000}' -> doctype
   docitems: predictive
-    '!' -> nil
+    '>' -> nil
     '[' "DocDq" "DocSq" "DocText" -> cons
   docitem: predictive
     "DocText" -> text
@@ -22,37 +22,37 @@ parse plan: start document, predictive
     '[' -> subset
   subitems: predictive
     ']' -> nil
-    'e' 'g' 'l' 'n' 't' "SubComment" "SubDq" "SubPI" "SubSq" "SubText" -> cons
+    '\u{e004}' '\u{e005}' '\u{e006}' '\u{e007}' '\u{e008}' "Comment" "PI" "SubDq" "SubSq" "SubText" -> cons
   subitem: predictive
-    "SubComment" -> comment
-    "SubPI" -> pi
+    "Comment" -> comment
+    "PI" -> pi
     "SubText" -> text
     "SubDq" -> dq
     "SubSq" -> sq
-    'g' -> gt
-    'e' -> entity
-    'l' -> element
-    't' -> attlist
-    'n' -> notation
+    '\u{e004}' -> gt
+    '\u{e005}' -> entity
+    '\u{e006}' -> element
+    '\u{e007}' -> attlist
+    '\u{e008}' -> notation
   element: predictive
     '<' -> root
   child: predictive
-    '(' -> child
+    '\u{e00a}' -> child
   tag_act1: predictive
     "Name" -> _action
   tag: predictive
     "Name" -> tag
   close_act2: predictive
-    '>' -> _action
+    '\u{e00b}' -> _action
   close_act3: predictive
-    '>' -> _action
+    '\u{e00b}' -> _action
   close: predictive
-    '>' -> pair
-    '?' -> empty
+    '\u{e00b}' -> pair
+    '\u{e00e}' -> empty
   close_act4: predictive
-    '?' -> _action
+    '\u{e00e}' -> _action
   attrs: predictive
-    '>' '?' -> nil
+    '\u{e00b}' '\u{e00e}' -> nil
     "Name" -> cons
   attr_act5: predictive
     "Name" -> _action
@@ -62,19 +62,19 @@ parse plan: start document, predictive
     "AttrDq" -> dq
     "AttrSq" -> sq
   content: predictive
-    '\\' -> nil
+    '\u{e00c}' -> nil
     "Text" -> text
     "Entity" -> entity
-    '(' "Cdata" "Comment" "PI" -> markup
+    '\u{e00a}' "Cdata" "Comment" "PI" -> markup
   content_act6: predictive
     "Text" -> _action
   content_act7: predictive
     "Entity" -> _action
   after: predictive
-    '\\' -> nil
-    '(' "Cdata" "Comment" "PI" -> markup
+    '\u{e00c}' -> nil
+    '\u{e00a}' "Cdata" "Comment" "PI" -> markup
   more: predictive
-    '(' '\\' "Cdata" "Comment" "PI" -> nil
+    '\u{e00a}' '\u{e00c}' "Cdata" "Comment" "PI" -> nil
     "Text" -> text
     "Entity" -> entity
   more_act8: predictive
@@ -84,5 +84,5 @@ parse plan: start document, predictive
   markup: predictive
     "Comment" -> comment
     "PI" -> pi
-    '(' -> elem
+    '\u{e00a}' -> elem
     "Cdata" -> cdata

@@ -135,7 +135,37 @@ pub struct Terminal {
     pub token: Named,
 }
 
-/// A grammar as it is written.
+/// The default nesting limit for text `parser!` when neither `nesting N;` nor
+/// `nesting unlimited;` is written. Byte `parser!` formats use their runtime
+/// `CountedEngine` / `Limits::depth` limit (also defaulting to 512).
+pub const DEFAULT_NESTING: u32 = 512;
+
+/// How deep a grammar's tree may nest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Nesting {
+    /// Not written: text `parser!` resolves this to [`DEFAULT_NESTING`], while
+    /// byte `parser!` (whose runtime engine enforces `Limits::depth`, default
+    /// 512) and standalone `grammar!` leave compile-time nesting unset.
+    #[default]
+    Default,
+    /// `nesting N;`: refuse trees nested deeper than `N`.
+    Limit(u32),
+    /// `nesting unlimited;`: explicitly opt out of the default limit.
+    Unlimited,
+}
+
+impl Nesting {
+    /// Resolves to an optional numeric limit, using `default` when
+    /// [`Nesting::Default`].
+    pub fn limit(self, default: Option<u32>) -> Option<u32> {
+        match self {
+            Nesting::Default => default,
+            Nesting::Limit(n) => Some(n),
+            Nesting::Unlimited => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grammar {
     pub name: String,
@@ -150,8 +180,8 @@ pub struct Grammar {
     pub terminals: Vec<Terminal>,
     /// `ignore Token, Token;`: tokens the lexer makes and no rule sees.
     pub ignores: Vec<Named>,
-    /// `nesting N;`: how deep the tree may be.
-    pub nesting: Option<u32>,
+    /// `nesting N;` or `nesting unlimited;`: how deep the tree may be.
+    pub nesting: Nesting,
     pub rules: Vec<Rule>,
     /// What the macros are asked to emit, which changes nothing of the
     /// language: `skip rule;`, `choose rule, rule;`, `tables;`, `ast;`,
@@ -164,6 +194,8 @@ pub struct Grammar {
     /// `ast spans;`: each node of the tree with where it stood, as a
     /// parser's always has.
     pub ast_spans: bool,
+    /// `no_ast;`: opt out of emitting the typed `ast` module in `parser!`.
+    pub no_ast: Option<At>,
     /// `semantics;`: the grammar gets a `Semantics` trait, a type per
     /// rule, inline group and positioned action, and a fallible method
     /// per production or action, for a user's own actions — where it is said.
@@ -336,28 +368,32 @@ fn check_label(label: &str, pos: At) -> Result<(), Error> {
     Err(Error::new(pos, "a label names a variant: a letter or `_`, then letters, digits and `_`"))
 }
 
-/// Names and actions stand on a production's own symbols and a group's
-/// alternatives', once each, and nowhere deeper.
-fn check_names(items: &[Item], own: bool) -> Result<(), Error> {
+/// Names stand on a production's own symbols and a group's alternatives',
+/// once each. Actions may also stand inside `?`, `*`, `+`, and a `sep`
+/// list's item, though never inside a `sep` separator (which carries no
+/// value).
+fn check_names(items: &[Item], allow_names: bool, allow_actions: bool, actions: &mut Vec<String>) -> Result<(), Error> {
     let mut seen: Vec<&str> = Vec::new();
-    let mut actions: Vec<&str> = Vec::new();
     for item in items {
         match item {
             Item::Action(action) => {
-                if !own {
-                    return Err(Error::new(action.pos, "an action stands directly in a production or group alternative, not inside a list, option or repetition"));
+                if !allow_actions {
+                    return Err(Error::new(
+                        action.pos,
+                        "an action cannot stand in a `sep` separator, which carries no value; place it in the item instead",
+                    ));
                 }
                 check_label(&action.name, action.pos)?;
-                if actions.contains(&action.name.as_str()) {
+                if actions.iter().any(|a| a == &action.name) {
                     return Err(Error::new(action.pos, format!("`@{}` names two actions of one production", action.name)));
                 }
-                actions.push(&action.name);
+                actions.push(action.name.clone());
             }
             Item::Named(name, inner) => {
                 if let Item::Action(action) = &**inner {
                     return Err(Error::new(name.pos, format!("an action is already named by `@{}` and cannot be a field", action.name)));
                 }
-                if !own {
+                if !allow_names {
                     return Err(Error::new(
                         name.pos,
                         format!("`{}` names a part of a list or an option: name the whole of it, `{}:[ … ]`, `{}:( … )*`", name.name, name.name, name.name),
@@ -370,25 +406,38 @@ fn check_names(items: &[Item], own: bool) -> Result<(), Error> {
                 if let Item::Named(again, _) = &**inner {
                     return Err(Error::new(again.pos, "a symbol has one name"));
                 }
-                check_names(std::slice::from_ref(&**inner), false)?;
+                check_names(std::slice::from_ref(&**inner), false, allow_actions, actions)?;
             }
             Item::Char(..) | Item::Ref(..) | Item::Text(..) | Item::Tier(_) => {}
-            Item::Opt(inner) | Item::Rep { items: inner, .. } => check_names(inner, false)?,
+            Item::Opt(inner) | Item::Rep { items: inner, .. } => check_names(inner, false, allow_actions, actions)?,
             Item::Sep { item, sep, .. } => {
-                check_names(item, false)?;
-                check_names(sep, false)?;
+                check_names(item, false, allow_actions, actions)?;
+                check_names(sep, false, false, actions)?;
             }
             Item::Group(alts) => {
-                let mut labels: Vec<&str> = Vec::new();
-                for alt in alts {
-                    if let Some(label) = &alt.label {
-                        check_label(&label.name, label.pos)?;
-                        if labels.contains(&label.name.as_str()) {
-                            return Err(Error::new(label.pos, format!("two alternatives of a group are `{}`", label.name)));
+                let mut labels: Vec<String> = Vec::with_capacity(alts.len());
+                for (i, alt) in alts.iter().enumerate() {
+                    let resolved = if let Some(label) = &alt.label {
+                        if label.name.is_empty() {
+                            return Err(Error::new(label.pos, "a group alternative label cannot be empty"));
                         }
-                        labels.push(&label.name);
+                        check_label(&label.name, label.pos)?;
+                        label.name.clone()
+                    } else {
+                        format!("alt{i}")
+                    };
+                    if labels.iter().any(|l| l == &resolved) {
+                        let fallback = labels
+                            .iter()
+                            .enumerate()
+                            .find(|(_, l)| *l == &resolved)
+                            .and_then(|(prev, _)| alts[prev].label.as_ref().map(|l| l.pos))
+                            .unwrap_or(At { at: 0, source: 0 });
+                        let at = alt.label.as_ref().map_or(fallback, |l| l.pos);
+                        return Err(Error::new(at, format!("two alternatives of a group are `{resolved}`")));
                     }
-                    check_names(&alt.items, true)?;
+                    labels.push(resolved);
+                    check_names(&alt.items, true, true, &mut Vec::new())?;
                 }
             }
         }
@@ -766,7 +815,7 @@ impl Grammar {
             }
             for alt in all() {
                 check_label(&alt.label, alt.pos)?;
-                check_names(&alt.items, true)?;
+                check_names(&alt.items, true, true, &mut Vec::new())?;
             }
         }
         let (rules, tiers) = self.tiers()?;

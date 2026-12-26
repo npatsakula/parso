@@ -561,3 +561,46 @@ fn map_merges_repeated_value_field_and_oneof_reports_field_path() {
     let e = read::<WithOneof>(&bad).unwrap_err();
     assert_eq!(e.path_text(), "pick", "{e}");
 }
+
+#[test]
+fn regression_group_depth_limit_and_generic_proto_derive() {
+    use parso_protobuf::{Field, Read, Reader, Write};
+
+    // Deeply nested proto2 groups respect Reader depth limit.
+    let depth = 4usize;
+    let mut bytes = Vec::new();
+    for _ in 0..=depth {
+        bytes.push((1 << 3) | 3); // field 1, start group
+    }
+    for _ in 0..=depth {
+        bytes.push((1 << 3) | 4); // field 1, end group
+    }
+    let mut cur = Reader::new(&bytes);
+    cur.lexer_mut().set_max_depth(depth);
+    let err = Vec::<Field>::read(&mut cur).unwrap_err();
+    assert!(matches!(err.kind(), parso_protobuf::ErrorKind::Limit { .. }), "{err}");
+
+    #[derive(Debug, Default, PartialEq, ReadProto, WriteProto)]
+    struct Boxed<T> {
+        #[parso(key = 1)]
+        val: T,
+    }
+    let b = Boxed { val: 99u32 };
+    let out = write(&b);
+    assert_eq!(read::<Boxed<u32>>(&out).unwrap(), b);
+
+    #[derive(Debug, PartialEq, ReadProto, WriteProto)]
+    enum GenOneof<T> {
+        #[proto(key = 1)]
+        Val(T),
+    }
+    #[derive(Debug, Default, PartialEq, ReadProto, WriteProto)]
+    struct Holder<T> {
+        #[proto(oneof)]
+        pick: Option<GenOneof<T>>,
+    }
+    let h = Holder { pick: Some(GenOneof::Val(7u32)) };
+    let mut buf = Vec::new();
+    h.write(&mut buf).unwrap();
+    assert_eq!(read::<Holder<u32>>(&buf).unwrap(), h);
+}

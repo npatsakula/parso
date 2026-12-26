@@ -1,10 +1,10 @@
 lr: 28 states, 19 rules, 12 cols
-0: Exact('[')=s1 Exact('f')=s2 Exact('n')=s3 Exact('t')=s4 Exact('{')=s5 Payload("Num")=s6 Payload("Str")=s7
-1: Exact('[')=s1 Exact(']')=r14 Exact('f')=s2 Exact('n')=s3 Exact('t')=s4 Exact('{')=s5 Payload("Num")=s6 Payload("Str")=s7
-2: Exact(',')=r6 Exact(']')=r6 Exact('}')=r6 Eof=r6
-3: Exact(',')=r7 Exact(']')=r7 Exact('}')=r7 Eof=r7
-4: Exact(',')=r5 Exact(']')=r5 Exact('}')=r5 Eof=r5
-5: Exact('}')=r8 Payload("Str")=s11
+0: Exact('[')=s1 Exact('{')=s2 Exact('\u{e004}')=s3 Exact('\u{e005}')=s4 Exact('\u{e006}')=s5 Payload("Num")=s6 Payload("Str")=s7
+1: Exact('[')=s1 Exact(']')=r14 Exact('{')=s2 Exact('\u{e004}')=s3 Exact('\u{e005}')=s4 Exact('\u{e006}')=s5 Payload("Num")=s6 Payload("Str")=s7
+2: Exact('}')=r8 Payload("Str")=s11
+3: Exact(',')=r5 Exact(']')=r5 Exact('}')=r5 Eof=r5
+4: Exact(',')=r6 Exact(']')=r6 Exact('}')=r6 Eof=r6
+5: Exact(',')=r7 Exact(']')=r7 Exact('}')=r7 Eof=r7
 6: Exact(',')=r4 Exact(']')=r4 Exact('}')=r4 Eof=r4
 7: Exact(',')=r3 Exact(']')=r3 Exact('}')=r3 Eof=r3
 8: Eof=acc
@@ -13,10 +13,10 @@ lr: 28 states, 19 rules, 12 cols
 11: Exact(':')=s17
 12: Exact('}')=s18
 13: Exact(',')=s19 Exact('}')=r10
-14: Exact('[')=s1 Exact('f')=s2 Exact('n')=s3 Exact('t')=s4 Exact('{')=s5 Payload("Num")=s6 Payload("Str")=s7
+14: Exact('[')=s1 Exact('{')=s2 Exact('\u{e004}')=s3 Exact('\u{e005}')=s4 Exact('\u{e006}')=s5 Payload("Num")=s6 Payload("Str")=s7
 15: Exact(']')=r15
 16: Exact(',')=r2 Exact(']')=r2 Exact('}')=r2 Eof=r2
-17: Exact('[')=s1 Exact('f')=s2 Exact('n')=s3 Exact('t')=s4 Exact('{')=s5 Payload("Num")=s6 Payload("Str")=s7
+17: Exact('[')=s1 Exact('{')=s2 Exact('\u{e004}')=s3 Exact('\u{e005}')=s4 Exact('\u{e006}')=s5 Payload("Num")=s6 Payload("Str")=s7
 18: Exact(',')=r1 Exact(']')=r1 Exact('}')=r1 Eof=r1
 19: Payload("Str")=s11
 20: Exact('}')=r9

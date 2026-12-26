@@ -47,7 +47,7 @@ fn lex_failures_carry_the_engine_expected_set() {
 fn the_bridge_writes_what_the_streaming_path_writes() {
     fn both<T: ?Sized + Serialize>(v: &T) -> (String, String) {
         let mut streaming = String::new();
-        v.serialize(ser::Ser { out: &mut streaming }).unwrap();
+        v.serialize(ser::Ser { out: &mut streaming, depth: 0, max_depth: <crate::Json as parso_format::Format>::LIMITS.depth }).unwrap();
         let bridged = crate::write(&Serde(v)).unwrap();
         (streaming, bridged)
     }

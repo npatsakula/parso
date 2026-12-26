@@ -193,8 +193,14 @@ impl Lexer<'_> {
             if raw && (after.starts_with('"') || (after.starts_with('#') && after.trim_start_matches('#').starts_with('"'))) {
                 self.at += prefix.len();
                 let text = self.raw_string()?;
-                self.suffix();
-                return Ok(Kind::Lit(if byte { Lit::ByteStr(text.into_bytes()) } else { Lit::Str(text) }));
+                let suffix = self.suffix();
+                return Ok(Kind::Lit(if byte {
+                    Lit::ByteStr(text.into_bytes())
+                } else if suffix == "i" {
+                    Lit::Folded(text)
+                } else {
+                    Lit::Str(text)
+                }));
             }
             if !raw && after.starts_with('"') {
                 self.at += 1;
@@ -348,7 +354,11 @@ impl Lexer<'_> {
             '0' => 0,
             '\\' | '\'' | '"' => escape as u32,
             'x' => {
-                let hex = self.rest().get(..2).and_then(|hex| u32::from_str_radix(hex, 16).ok());
+                let hex = self
+                    .rest()
+                    .get(..2)
+                    .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok());
                 match hex {
                     Some(value) if byte || value < 0x80 => {
                         self.at += 2;
@@ -361,7 +371,9 @@ impl Lexer<'_> {
                 let rest = self.rest();
                 let inner = rest.strip_prefix('{').and_then(|rest| rest.split_once('}')).map(|(inner, _)| inner);
                 let value = inner
-                    .and_then(|inner| u32::from_str_radix(&inner.replace('_', ""), 16).ok())
+                    .map(|inner| inner.replace('_', ""))
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .and_then(|s| u32::from_str_radix(&s, 16).ok())
                     .filter(|value| char::from_u32(*value).is_some());
                 match (inner, value) {
                     (Some(inner), Some(value)) => {

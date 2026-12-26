@@ -4,6 +4,7 @@ refuse_bytes_ws.rs:5:9-5:11 a byte lexer has no `ws`: its tokens abut and nothin
 refuse_der_default_oid.rs:15:5-16:6 `1.2.3` chooses `B` already
 refuse_der_default_oid.rs:21:5-22:6 a choice by an object identifier is a SEQUENCE of it and what follows; its variants take no tag
 refuse_der_default_oid.rs:27:11-27:14 `1.x.3` is no object identifier: numbers with dots between
+refuse_der_default_oid.rs:31:39-31:62 evaluation panicked: an object identifier's first number is 0, 1 or 2
 refuse_der_default_oid.rs:8:8-8:19 an `Option` is OPTIONAL, absent as `None`; a DEFAULT goes on a field of the value's own type
 refuse_der_implicit_choice.rs:11:10-11:17 `Name` has no tag of its own for `IMPLICIT` to replace
 refuse_der_optional_any.rs:13:9-13:12 evaluation panicked: an ANY is whatever value stands here, and no variant after it would be read: it is the last variant, or under a tag, `#[der(explicit = N)]`
@@ -139,9 +140,11 @@ refuse_proto_numbers.rs:42:5-43:11 two fields under the number 1
 refuse_proto_numbers.rs:51:13-51:18 a `oneof` has no number of its own: its variants have theirs
 refuse_proto_numbers.rs:61:5-61:11 a `oneof`'s variant is a field of the message: say its number, `#[proto(key = 4)]`
 refuse_proto_numbers.rs:68:5-68:16 an enum is numbers, every variant a name, or a `oneof`, every variant holding one value: `Name(Type)`
+refuse_semantics.rs:18:9-18:15 `output` names the methods a session stops after: say `semantics;`
+refuse_semantics.rs:28:16-28:19 `silent` omits rules from `Semantics`: say `semantics;`
+refuse_semantics.rs:9:24-9:27 `@name` is a semantic action: say `semantics;`
 refuse_xml.rs:14:5-14:7 two fields read the attribute `id`
 refuse_xml.rs:33:5-33:6 evaluation panicked: `a` and `b` both read the element `<item>`: a field before this one reads it too, and would take its value
 refuse_xml.rs:40:5-40:6 evaluation panicked: `a` and `b` both read the element `<item>`: a field before this one reads it too, and would take its value
 refuse_xml.rs:47:5-47:9 evaluation panicked: `item` and `kids` both read the element `<item>`: a field before this one reads it too, and would take its value
 refuse_xml.rs:53:5-53:9 evaluation panicked: `kids` and `item` both read the element `<item>`: a field before this one reads it too, and would take its value
-types.rs:675:67-675:100 evaluation panicked: an object identifier's first number is 0, 1 or 2

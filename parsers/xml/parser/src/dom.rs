@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use parso_core::span::Span;
 
 use crate::events::{Attr, Event};
-use crate::grammar::xml_grammar::semantics::{self, Semantics};
+use crate::grammar::xml::semantics::{self, Semantics};
 use crate::{Error, Xml, checks};
 
 struct DomBuilder<'i> {
@@ -240,7 +240,7 @@ impl Xml {
     pub fn dom<'a>(&self, input: &'a str) -> Result<Document<'a>, Error> {
         let bom = crate::events::bom_len(input.as_bytes()).unwrap_or(0);
         let body = &input[bom..];
-        if let Ok((scan, 0)) = crate::grammar::xmllex::structural_open(body) {
+        if let Ok((scan, 0)) = crate::grammar::xml::token::structural_open(body) {
             let mut builder = DomBuilder::new(body, self.max_depth);
             if semantics::parse_tokens(body, &scan.spans, &scan.kinds, &mut builder).is_ok()
                 && let Some(root) = builder.root

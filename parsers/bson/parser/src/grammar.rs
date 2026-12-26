@@ -314,7 +314,13 @@ pub mod put {
     /// Code and its scope, the bytes of a document, under one length
     /// that counts itself.
     pub fn scoped(out: &mut Writer, code: &str, scope: &[u8]) -> Result<(), Error> {
-        let len = i32::try_from(4 + 4 + code.len() + 1 + scope.len())
+        let total = 4usize
+            .checked_add(4)
+            .and_then(|n| n.checked_add(code.len()))
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_add(scope.len()))
+            .ok_or_else(|| Error::custom("code with its scope is longer than its length can say"))?;
+        let len = i32::try_from(total)
             .map_err(|_| Error::custom("code with its scope is longer than its length can say"))?;
         out.element(0x0F, "code with a scope")?;
         out.push(&len.to_le_bytes());

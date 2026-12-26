@@ -48,7 +48,7 @@ pub(super) fn row(input: &DeriveInput) -> syn::Result<Option<Row>> {
 pub(super) fn scan_impl(input: &DeriveInput, row: &Row, rt: &TokenStream2) -> TokenStream2 {
     let (r, csv, set) = (quote! { #rt }, quote! { #rt::csv }, quote! { #rt::ByteSet });
     let life = trait_lifetime(&input.generics);
-    let (_, generics, ty) = header(input, &quote! { #r::Scan<#life> });
+    let (_, generics, ty) = header(input, &quote! { #csv::FromCell<#life> });
     let where_clause = &input.generics.where_clause;
     let (delimiter, made, what) = (row.delimiter, &row.made, &row.what);
     // What a cell becomes, as its field's type.

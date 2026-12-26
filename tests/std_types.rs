@@ -324,7 +324,7 @@ fn a_map_key_given_twice_is_refused_in_every_format() {
     assert_eq!(msgpack::read::<BTreeMap<u8, u8>>(&twice).unwrap_err().to_string(), "key ``0x01`` given twice at byte 3");
     assert_eq!(msgpack::read::<HashMap<u8, u8>>(&twice).unwrap_err().to_string(), "key ``0x01`` given twice at byte 3");
     assert_eq!(cbor::read::<BTreeMap<u8, u8>>(&[0xa2, 1, 2, 1, 3]).unwrap_err().to_string(), "key ``0x01`` given twice at byte 3");
-    assert_eq!(json::read::<BTreeMap<u8, u8>>(r#"{"1":2,"1":3}"#).unwrap_err().to_string(), "at `1`: key `1` given twice (byte 7)");
+    assert_eq!(json::read::<BTreeMap<u8, u8>>(r#"{"1":2,"1":3}"#).unwrap_err().to_string(), "key `1` given twice at byte 7");
     assert_eq!(toml::read::<BTreeMap<u8, u8>>("a = 2\na = 3\n").unwrap_err().to_string(), "key `a` given twice at byte 6");
     // A document of two elements of one name: the one `write` makes of
     // a single pair, its element twice, its length made to count them.

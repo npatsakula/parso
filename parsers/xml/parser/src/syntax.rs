@@ -13,8 +13,7 @@
 //! attributes that don't repeat, references in range, the nesting limit
 //! ([`crate::checks`]).
 
-use crate::grammar::xml_grammar::{self as g, Prod};
-use crate::grammar::xmllex;
+use crate::grammar::xml::{grammar as g, grammar::Prod, token as xmllex};
 use parso_core::source::TK_END;
 
 /// Where in `document` the walk stands between two events.
@@ -174,22 +173,22 @@ pub(crate) fn refused(place: Place, kind: u8, text: &str) -> crate::ErrorKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grammar::xmllex::*;
+    use crate::grammar::xml::token::*;
 
     /// Every kind at every place, written out: the table both walks run on.
     #[test]
     #[allow(non_upper_case_globals)]
     fn every_kind_at_every_place() {
         let all = [
-            K_Open, K_TopComment, K_TopPI, K_DocOpen, K_Name, K_Eq, K_AttrDq, K_AttrSq, K_Enter, K_Empty,
-            K_Text, K_Entity, K_Comment, K_Cdata, K_PI, K_Child, K_Closing, K_EndName, K_End, K_DocText,
-            K_DocDq, K_DocSq, K_Subset, K_DocEnd, K_SubText, K_SubGt, K_SubDq, K_SubSq, K_SubComment,
-            K_SubPI, K_SubEntity, K_SubElement, K_SubAttlist, K_SubNotation, K_SubEnd, 200,
+            K_Open, K_Comment, K_PI, K_DocOpen, K_Name, K_Eq, K_AttrDq, K_AttrSq, K_Enter, K_Empty,
+            K_Text, K_Entity, K_Cdata, K_Child, K_Closing, K_EndName, K_End, K_DocText,
+            K_DocDq, K_DocSq, K_Subset, K_DocEnd, K_SubText, K_SubGt, K_SubDq, K_SubSq,
+            K_SubEntity, K_SubElement, K_SubAttlist, K_SubNotation, K_SubEnd, 200,
         ];
         for k in all {
             let top = |doctype: Option<Next>| match k {
-                K_TopComment => Some(Next::Comment),
-                K_TopPI => Some(Next::Pi),
+                K_Comment => Some(Next::Comment),
+                K_PI => Some(Next::Pi),
                 K_Open => Some(Next::Start),
                 K_DocOpen => doctype,
                 _ => None,
@@ -197,8 +196,8 @@ mod tests {
             assert_eq!(next(Place::Prolog, k), top(Some(Next::Doctype)), "kind {k}");
             assert_eq!(next(Place::Doctyped, k), top(None), "kind {k}");
             let epilog = match k {
-                K_TopComment => Some(Next::Comment),
-                K_TopPI => Some(Next::Pi),
+                K_Comment => Some(Next::Comment),
+                K_PI => Some(Next::Pi),
                 _ => None,
             };
             assert_eq!(next(Place::Epilog, k), epilog, "kind {k}");
@@ -246,7 +245,7 @@ mod tests {
             match (k, g::choose_subitems(k)) {
                 (K_SubEnd, Some(Prod::nil)) => {}
                 (
-                    K_SubText | K_SubGt | K_SubDq | K_SubSq | K_SubComment | K_SubPI | K_SubEntity
+                    K_SubText | K_SubGt | K_SubDq | K_SubSq | K_Comment | K_PI | K_SubEntity
                     | K_SubElement | K_SubAttlist | K_SubNotation,
                     Some(Prod::cons),
                 ) => {}
@@ -258,8 +257,8 @@ mod tests {
                             | K_SubGt
                             | K_SubDq
                             | K_SubSq
-                            | K_SubComment
-                            | K_SubPI
+                            | K_Comment
+                            | K_PI
                             | K_SubEntity
                             | K_SubElement
                             | K_SubAttlist
@@ -272,8 +271,8 @@ mod tests {
                 | (K_SubGt, Some(Prod::gt))
                 | (K_SubDq, Some(Prod::dq))
                 | (K_SubSq, Some(Prod::sq))
-                | (K_SubComment, Some(Prod::comment))
-                | (K_SubPI, Some(Prod::pi))
+                | (K_Comment, Some(Prod::comment))
+                | (K_PI, Some(Prod::pi))
                 | (K_SubEntity, Some(Prod::entity))
                 | (K_SubElement, Some(Prod::element))
                 | (K_SubAttlist, Some(Prod::attlist))
@@ -285,8 +284,8 @@ mod tests {
                             | K_SubGt
                             | K_SubDq
                             | K_SubSq
-                            | K_SubComment
-                            | K_SubPI
+                            | K_Comment
+                            | K_PI
                             | K_SubEntity
                             | K_SubElement
                             | K_SubAttlist

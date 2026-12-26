@@ -277,6 +277,12 @@ fn check(cur: &mut Reader<'_>, input: &[u8]) -> Result<(), Error> {
     let bytes = cur.lexer().bytes(token);
     match prod {
         Prod::f16 | Prod::f32 | Prod::f64 => {
+            if prod == Prod::f32 {
+                let raw = u32::from_be_bytes(cur.lexer().after_tag(token).try_into().expect("four bytes by the lexer"));
+                if (raw & 0x7F80_0000) == 0x7F80_0000 && (raw & 0x007F_FFFF) != 0 && (raw & 0x0040_0000) == 0 {
+                    return Err(Error::syntax(at, "a quiet NaN (RFC 8949 §4.2.1)", "a signaling NaN"));
+                }
+            }
             if put::f64_len(float(cur, &prod, token).expect("a float")) != bytes.len() {
                 return Err(Error::syntax(at, "a float in the narrowest width that holds it (RFC 8949 §4.2.1)", "a wider one"));
             }

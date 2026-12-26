@@ -428,3 +428,111 @@ fn every_parser_reads_past_its_errors_and_keeps_every_byte() {
     assert_eq!((whole.print(), whole.tokens()), (b"1 + 2 ".to_vec(), 3));
     assert_eq!(calc::lossless(text).err().map(|e| e.to_string()), calc::parse(text).err().map(|e| e.to_string()));
 }
+
+#[test]
+fn recovery_insert_and_delete_preserves_exact_input() {
+    for text in ["1 + * 2", "1 ) + 2", "(1 + ) 2", "1 + + 2"] {
+        let r = calc::parse_recovering(text);
+        if let Some(lossless) = r.lossless {
+            assert_eq!(lossless.print(), text.as_bytes(), "{text:?}");
+        }
+    }
+}
+
+// ---- Inline modifiers, labels, ignore, no_ast;, default & unlimited nesting ----
+
+parso::parser! {
+    pub inline_dsl {
+        ws = [' ' '\n'];
+        ignore Comment "a comment" = '#' [^'\n']*;
+        Num "a number" = ['0'..='9']+;
+        start doc;
+        semantics;
+        no_ast;
+        choose skip rule doc "a document" {
+            item doc = "cons",
+            = "nil",
+        }
+        rule item "an item" {
+            Num = "num",
+            lparen doc rparen = "group",
+        }
+        silent rule lparen { "(" = "l", }
+        silent rule rparen { ")" = "r", }
+    }
+}
+
+struct InlineSum;
+impl<'i> inline_dsl::semantics::Semantics<'i> for InlineSum {
+    type Error = &'static str;
+    type Doc = u64;
+    type Item = u64;
+    fn item_num(&mut self, _: parso::Span, n: &'i str) -> Result<u64, &'static str> {
+        Ok(n.parse().unwrap())
+    }
+    fn item_group(&mut self, _: parso::Span, d: u64) -> Result<u64, &'static str> {
+        Ok(d)
+    }
+    fn doc_cons(&mut self, _: parso::Span, head: u64, tail: u64) -> Result<u64, &'static str> {
+        Ok(head + tail)
+    }
+    fn doc_nil(&mut self, _: parso::Span) -> Result<u64, &'static str> {
+        Ok(0)
+    }
+}
+
+#[test]
+fn inline_modifiers_labels_ignore_and_no_ast_work() {
+    let input = "# lead\n1 (2 # inner\n 3) 4";
+    assert_eq!(inline_dsl::semantics::parse(input, &mut InlineSum).unwrap(), 10);
+    // Inline token & rule labels surface in expected errors.
+    let err = inline_dsl::semantics::parse("(", &mut InlineSum).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("a document") || msg.contains("a number"), "{msg}");
+    // Handle works without an `ast` module.
+    let handle = inline_dsl::handle();
+    assert!(handle.parse(input).is_ok());
+    assert!(handle.parse("(").is_err());
+}
+
+parso::parser! {
+    pub default_nested {
+        ws = [' '];
+        start node;
+        rule node {
+            "(" node ")" = "wrap",
+            "x" = "leaf",
+        }
+    }
+}
+
+parso::parser! {
+    pub unlimited_nested {
+        ws = [' '];
+        start node;
+        nesting unlimited;
+        rule node {
+            "(" node ")" = "wrap",
+            "x" = "leaf",
+        }
+    }
+}
+
+#[test]
+fn default_nesting_is_512_and_unlimited_opts_out() {
+    let make = |d: usize| format!("{}x{}", "(".repeat(d), ")".repeat(d));
+    // Note: depth 512 has 512 wrap nodes + 1 leaf; verify boundary around 512.
+    let at_ok = make(511);
+    let at_over = make(513);
+    assert!(default_nested::parse(&at_ok).is_ok());
+    let err = default_nested::parse(&at_over).unwrap_err();
+    assert!(matches!(err.kind(), parso::ErrorKind::Limit { what: "nesting", limit: 512 }), "{err}");
+    let h = default_nested::handle();
+    assert!(h.parse(&at_ok).is_ok());
+    let herr = h.parse(&at_over).unwrap_err();
+    assert!(matches!(herr.kind(), parso::ErrorKind::Limit { what: "nesting", limit: 512 }), "{herr}");
+
+    // `nesting unlimited;` parses 2,000-deep input cleanly on a normal thread.
+    let deep = make(2_000);
+    assert!(unlimited_nested::parse(&deep).is_ok());
+}

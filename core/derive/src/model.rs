@@ -851,6 +851,14 @@ impl Container {
                             _ => under_indirection,
                         };
                     }
+                    if let syn::PathArguments::AngleBracketed(a) = &seg.arguments {
+                        if a.args.iter().any(|arg| match arg {
+                            syn::GenericArgument::Type(t) => ty_may_recurse(t, under_indirection),
+                            _ => false,
+                        }) {
+                            return true;
+                        }
+                    }
                     under_indirection
                 }
                 syn::Type::Reference(r) => ty_may_recurse(&r.elem, under_indirection),
@@ -2237,10 +2245,16 @@ pub fn echoed_params(generics: &syn::Generics, life: &syn::Lifetime) -> Vec<Toke
 pub fn impl_header(c: &Container, life: &syn::Lifetime) -> TokenStream2 {
     let mut named = named_lifetimes(c);
     named.retain(|l| l != life);
-    let head = match named.as_slice() {
+    let mut bounds: Vec<TokenStream2> = named.iter().map(|l| quote! { #l }).collect();
+    if let Some(existing) = c.input.generics.lifetimes().find(|l| l.lifetime == *life) {
+        for b in &existing.bounds {
+            bounds.push(quote! { #b });
+        }
+    }
+    let head = match bounds.as_slice() {
         [] => quote! { #life },
         [only] => quote! { #life: #only },
-        _ => quote! { #life: #(#named)+* },
+        _ => quote! { #life: #(#bounds)+* },
     };
     let echoed = echoed_params(&c.input.generics, life);
     quote! { impl<#head #(, #echoed)*> }
@@ -3102,6 +3116,11 @@ pub fn variant_keys(
                     (true, Some(n)) => format!("\0{n}"),
                     _ => f.name.clone(),
                 });
+                if names == Names::Read {
+                    for alias in &f.aliases {
+                        own.push(alias.clone());
+                    }
+                }
             }
             if let Some(prefix) = f.flatten() {
                 let of = of(&f.ty, &at);
@@ -3141,13 +3160,21 @@ pub fn variant_keys(
         };
         for (v, _, flat) in &variants {
             for (_f, _prefix, of) in flat.iter().filter(|(_, prefix, _)| prefix.is_empty()) {
-                let msg = format!(
-                    "the tag key `{tag}` is {what} by a flattened field of variant `{v}` too: {held}; \
-                     rename the field or the tag"
-                );
-                checks.push(quote::quote_spanned! { v.span()=>
-                    ::core::assert!(!#private::Keys::has_text(&#of::KEYS, #tag), #msg)
-                });
+                let check_tag = |t: &str| {
+                    let msg = format!(
+                        "the tag key `{t}` is {what} by a flattened field of variant `{v}` too: {held}; \
+                         rename the field or the tag"
+                    );
+                    quote::quote_spanned! { v.span()=>
+                        ::core::assert!(!#private::Keys::has_text(&#of::KEYS, #t), #msg)
+                    }
+                };
+                checks.push(check_tag(tag));
+                if names == Names::Read {
+                    for alias in c.tag_aliases() {
+                        checks.push(check_tag(alias));
+                    }
+                }
             }
         }
     }

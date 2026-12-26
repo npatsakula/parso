@@ -54,7 +54,10 @@ impl<'i> Read<'i, Proto> for Vec<Field<'i>> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         use crate::grammar::proto::semantics;
         use parso_core::read::Lookahead as _;
-        let mut builder = MessageBuilder { group_depth: 0 };
+        let mut builder = MessageBuilder {
+            group_depth: 0,
+            max_groups: GROUPS.min(cur.lexer().max_depth().saturating_sub(cur.lexer().depth())),
+        };
         match semantics::parse_cursor(cur.lexer_mut(), &mut builder) {
             Ok(fields) => Ok(fields),
             Err(semantics::Error::Semantic(e)) => Err(e),
@@ -77,18 +80,13 @@ fn bad_len() -> ! {
 
 #[cold]
 #[inline(never)]
-fn group_too_deep(at: usize) -> Error {
-    Error::limit(at, "nesting of groups", GROUPS)
-}
-
-#[cold]
-#[inline(never)]
 fn wrong_group_end(at: usize) -> Error {
     Error::syntax(at, "a group's end under the number of its start", "one under another")
 }
 
 struct MessageBuilder {
     group_depth: usize,
+    max_groups: usize,
 }
 
 impl<'i> crate::grammar::proto::semantics::Semantics<'i> for MessageBuilder {
@@ -131,8 +129,8 @@ impl<'i> crate::grammar::proto::semantics::Semantics<'i> for MessageBuilder {
 
     #[inline(always)]
     fn enter_group(&mut self, span: parso_core::span::Span, start_b: &'i [u8]) -> Result<u32, Error> {
-        if self.group_depth == GROUPS {
-            return Err(group_too_deep(span.start as usize));
+        if self.group_depth >= self.max_groups {
+            return Err(Error::limit(span.start as usize, "nesting of groups", self.max_groups));
         }
         self.group_depth += 1;
         Ok(number(start_b).0)

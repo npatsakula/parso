@@ -422,6 +422,17 @@ pub fn tagged_fields_impl(d: &dyn Dialect, vars: &[Var], tag: &str) -> TokenStre
         let (tys, inits) = (slot_tys(d, fields), slot_inits(d, fields));
         let offer = offer_block(d, fields);
         let replay = d.replay(&names, &own, &offer);
+        let replay = if c.deny_unknown {
+            quote! {
+                let __deny_unknown_replay = true;
+                #replay
+            }
+        } else {
+            quote! {
+                let __deny_unknown_replay = false;
+                #replay
+            }
+        };
         let build = build(d, quote! { #name::#vident }, fields);
         let pats = v.read_names().map(|n| Literal::byte_string(n.as_bytes()));
         quote! {

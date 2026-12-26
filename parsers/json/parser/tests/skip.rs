@@ -7,8 +7,8 @@ use proptest::prelude::*;
 
 /// The skip against the LR tables on the same kinds.
 fn is_the_grammar(doc: &str) {
-    let kinds = parso_json::grammar::jsontoken::structural(doc).unwrap().kinds;
-    let is_value = |k: &[u8]| parso_json::grammar::json_grammar::parse_kinds(k, &mut Vec::new()).is_ok();
+    let kinds = parso_json::grammar::json::token::structural(doc).unwrap().kinds;
+    let is_value = |k: &[u8]| parso_json::grammar::json::grammar::parse_kinds(k, &mut Vec::new()).is_ok();
     let mut cur = Reader::new(doc).unwrap();
     match cur.skip_value() {
         Ok(()) => assert!(is_value(&kinds[..cur.pos()]), "skipped {} tokens of {doc:?}", cur.pos()),
@@ -27,7 +27,7 @@ fn is_the_grammar(doc: &str) {
 }
 
 fn agree(doc: &str) {
-    if parso_json::grammar::jsontoken::structural(doc).is_ok() {
+    if parso_json::grammar::json::token::structural(doc).is_ok() {
         is_the_grammar(doc);
     }
 }

@@ -16,7 +16,7 @@ use parso_core::span::Span;
 use parso_plan_lab::median;
 use parso_xml::Event;
 use parso_xml::grammar::events::{batch_walk, batch_walk_tokens, batch_lr, batch_lr_tokens, batch_tokens};
-use parso_xml::grammar::xml_grammar::semantics::{self, Semantics};
+use parso_xml::grammar::xml::semantics::{self, Semantics};
 use std::borrow::Cow;
 use std::hint::black_box;
 use std::time::Instant;
@@ -140,7 +140,7 @@ fn rows(b: &Bench, name: &str, text: &str) {
     assert!(semantics::parse_tokens(text, &spans, &kinds, &mut Noop).is_ok(), "{name}: the WalkIr batch refuses it with no semantics");
     let n = text.len();
     println!("# {name}: {n} bytes, {} tokens, {} events", kinds.len(), events.len());
-    b.row(name, "scan", n, || { black_box(parso_xml::grammar::xmllex::structural_open(black_box(text)).unwrap().0.spans.len()); });
+    b.row(name, "scan", n, || { black_box(parso_xml::grammar::xml::token::structural_open(black_box(text)).unwrap().0.spans.len()); });
     b.row(name, "walk", n, || { black_box(walked(&xml, black_box(text))); });
     b.row(name, "walk-setup", n, || { black_box(xml.events(black_box(text))); });
     b.row(name, "pull", n, || { black_box(pulled(black_box(text), budget)); });

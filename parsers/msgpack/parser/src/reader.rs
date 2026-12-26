@@ -164,6 +164,17 @@ impl<'i> Reader<'i> {
         }
     }
 
+    /// Consumes a `nil` value if one stands next.
+    #[doc(hidden)]
+    pub fn take_null(&mut self) -> Result<bool, Error> {
+        if self.peek_value() == Some(Prod::nil) {
+            self.next("nil")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// After the values of [`Reader::begin_array_of`]: nothing, the
     /// array having said its count.
     #[inline(always)]

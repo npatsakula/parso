@@ -214,21 +214,21 @@ fn bench_xml(c: &mut Criterion) {
     // `structural` itself.
     group.bench_function("scan-tokens", |b| {
         b.iter(|| {
-            let engine = &parso_xml::grammar::xmllex::IR;
+            let engine = &parso_xml::grammar::xml::token::IR;
             parso_core::read::Batch::lexed_by(black_box(&text), engine).upcoming().count()
         })
     });
     group.bench_function("structural", |b| {
         b.iter(|| {
-            parso_xml::grammar::xmllex::structural(black_box(&text))
+            parso_xml::grammar::xml::token::structural(black_box(&text))
                 .unwrap()
                 .spans
                 .len()
         })
     });
-    let grammar_ref = parso_xml::grammar::xml_grammar::grammar();
+    let grammar_ref = parso_xml::grammar::xml::grammar::grammar();
     let lr_ref =
-        parso_core::lr::Lr::try_compile(&grammar_ref.checked(&parso_xml::grammar::xml_grammar::START).unwrap()).unwrap();
+        parso_core::lr::Lr::try_compile(&grammar_ref.checked(&parso_xml::grammar::xml::grammar::START).unwrap()).unwrap();
     let convert_ref = |t: &parso_xml::grammar::XmlTok<'_>| -> &'static str {
         use parso_xml::grammar::XmlTok as T;
         match t {
@@ -239,10 +239,8 @@ fn bench_xml(c: &mut Criterion) {
             T::AttrDq(_) => "AttrDq",
             T::AttrSq(_) => "AttrSq",
             T::Comment(_) => "Comment",
-            T::TopComment(_) => "TopComment",
             T::Cdata(_) => "Cdata",
             T::PI(_) => "PI",
-            T::TopPI(_) => "TopPI",
             T::Doctype(name, _) => name,
         }
     };

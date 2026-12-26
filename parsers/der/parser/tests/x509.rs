@@ -310,3 +310,19 @@ fn pem_is_held_to_its_form() {
         assert_eq!(pem::decode_one(&ours, "X").unwrap(), bytes);
     }
 }
+
+#[test]
+fn regression_key_usage_max_9_bits_and_generic_der_derive() {
+    // KeyUsage BIT STRING: tag 0x03, len 0x03, unused bits 0x06, 2 bytes = 10 bits -> refused.
+    assert!(parso_der::read::<parso_der::x509::KeyUsage>(&[0x03, 0x03, 0x06, 0x80, 0x40]).is_err());
+    // 9 bits (unused bits = 7) is allowed.
+    assert!(parso_der::read::<parso_der::x509::KeyUsage>(&[0x03, 0x03, 0x07, 0x80, 0x80]).is_ok());
+
+    #[derive(Debug, PartialEq, parso_der::ReadDer, parso_der::WriteDer)]
+    struct Wrap<T> {
+        inner: T,
+    }
+    let w = Wrap { inner: 42u32 };
+    let bytes = parso_der::write(&w).unwrap();
+    assert_eq!(parso_der::read::<Wrap<u32>>(&bytes).unwrap(), w);
+}

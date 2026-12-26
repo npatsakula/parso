@@ -84,3 +84,57 @@ impl<D: for<'i> Read<'i, Proto>> Decoder for ProtoDecoder<D> {
         crate::read(&bytes).map(Some).map_err(|e| Status::internal(format!("a message that does not read: {e}")))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wkt::owned::StringValue;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+    use tokio_stream::Stream;
+    use tonic::codec::{EncodeBody, Streaming};
+
+    struct Once<T>(Option<T>);
+
+    impl<T: Unpin> Stream for Once<T> {
+        type Item = Result<T, Status>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.take().map(Ok))
+        }
+    }
+
+    struct BadProto;
+
+    impl Write<Proto> for BadProto {
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), std::convert::Infallible> {
+            // Truncated length-delimited field 1 (wire type 2 = 0x0a, length 5, only 2 bytes).
+            out.extend_from_slice(&[0x0a, 0x05, b'a', b'b']);
+            Ok(())
+        }
+    }
+
+    fn poll_once<T>(mut stream: Pin<&mut impl Stream<Item = T>>) -> Option<T> {
+        let mut cx = Context::from_waker(Waker::noop());
+        match stream.as_mut().poll_next(&mut cx) {
+            Poll::Ready(item) => item,
+            Poll::Pending => panic!("in-memory tonic stream unexpectedly returned Pending"),
+        }
+    }
+
+    #[test]
+    fn encoder_and_decoder_roundtrip_and_reject_malformed() {
+        let mut codec: ProtoCodec<StringValue, StringValue> = ProtoCodec::default();
+        let msg = StringValue { value: "hello".to_owned() };
+        let body = EncodeBody::new_client(codec.encoder(), Once(Some(msg.clone())), None, None);
+        let mut streaming = Streaming::new_request(codec.decoder(), body, None, None);
+        let got = poll_once(Pin::new(&mut streaming)).expect("one message");
+        assert_eq!(got.expect("decode succeeds"), msg);
+
+        let mut bad_codec: ProtoCodec<BadProto, StringValue> = ProtoCodec::default();
+        let bad_body = EncodeBody::new_client(bad_codec.encoder(), Once(Some(BadProto)), None, None);
+        let mut bad_streaming = Streaming::new_request(bad_codec.decoder(), bad_body, None, None);
+        let err = poll_once(Pin::new(&mut bad_streaming)).expect("one item").expect_err("malformed message fails");
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+}

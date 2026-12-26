@@ -375,7 +375,6 @@ fn untagged_body(
     let arms = vars.iter().map(|v| {
         let (vident, pat) = (&v.ident, emit::bind(v));
         let code = match &v.shape {
-            MShape::Tuple(f) if f.len() == 1 => value_of(krate, &f[0], by_bind(&f[0]), &f[0].ty),
             MShape::Unit => {
                 quote! { #krate::spell!(out, #krate::__private::json_grammar::spelling::Null); }
             }

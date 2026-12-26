@@ -87,7 +87,7 @@ pub(crate) fn ir_static(ir: Option<&parso_core::ir::LexIr>, runtime: &TokenStrea
 /// `LITERALS`, the item a lexer of text has: by kind, the one text a
 /// token's language is, where it is one.
 pub(crate) fn literals_static(lowered: &parso_dsl::lexer::Lowered) -> TokenStream2 {
-    let literals = lowered.modes.iter().flat_map(|mode| &mode.tokens).map(|token| {
+    let literals = lowered.unique_tokens().into_iter().map(|token| {
         match token.expr.re().literal() {
             Some(chars) => {
                 let text: String = chars.into_iter().collect();
@@ -369,16 +369,23 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
         Err(e) => return Err(parsed.spans.error(&e).into()),
     };
     let ws_out = *ws_chars.iter().min().expect("ws_chars is nonempty");
-    let ir = parso_core::ir::LexIr::of_text(&checked).ok();
+    let ir = match parso_core::ir::LexIr::of_text(&checked) {
+        Ok(ir) => Some(ir),
+        Err(parso_core::ir::NoIr::States { .. }) => {
+            return Err(syn::Error::new(
+                parsed.name.span(),
+                "this lexer exceeds the IR state cap and cannot be emitted",
+            )
+            .into());
+        }
+    };
 
     // -----------------------------------------------------------------
     // Emission.
     let vis = &parsed.vis;
     let name = &parsed.name;
     // The module carries the name's span, so an editor goes from `module::…` to the DSL.
-    let raw_name = name.to_string();
-    let lower = raw_name.strip_prefix("r#").unwrap_or(&raw_name).to_lowercase();
-    let module = Ident::new(&lower, name.span());
+    let module = crate::head::module_ident(name, true)?;
     // The top mode's tokens, named by where they stood, and its
     // whitespace: what the emission reads of the lowered lexer.
     let main = &parsed.lowered.modes[0];
@@ -604,7 +611,7 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
             #dsl
             #ir_item
 
-            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+            #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash)]
             #[repr(u8)]
             pub enum #name {
                 #(#variants),*
@@ -641,7 +648,7 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
             /// walks (the batch token tier serves it verbatim, and an
             /// array-of-structs intermediate cost a remap pass that
             /// profiled at a tenth of the events walk).
-            #[derive(Clone, Debug)]
+            #[derive(::core::clone::Clone, ::core::fmt::Debug)]
             pub struct Structural {
                 /// `(start, end)` byte pairs, eight bytes each.
                 pub spans: ::std::vec::Vec<(u32, u32)>,
@@ -864,7 +871,7 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
             }
 
             /// How a call of [`TokenSource::next_chunk`] ended.
-            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy, ::core::cmp::PartialEq, ::core::cmp::Eq)]
             #[must_use]
             pub enum Chunk {
                 /// The chunk's bound was reached, and the input goes on.
@@ -882,7 +889,7 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
             /// call. [`next_chunk`] scans up to [`Self::CHUNK`] tokens by
             /// [`next_token`], the pull form, so gives the tokens and the
             /// errors [`structural`] does, one token's scan at a time.
-            #[derive(Debug)]
+            #[derive(::core::fmt::Debug)]
             pub struct TokenSource<'i> {
                 bytes: &'i [u8],
                 pos: usize,

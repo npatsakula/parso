@@ -715,3 +715,100 @@ fn checked_walk_structured_handles_silent_rules_and_lr_subwalk_root() {
         "silent rules must not appear on tape: {tape:?}"
     );
 }
+
+/// Regression tests for JIT `walk_structured`:
+/// 1. Out-of-range token kinds are refused even in single-action (`alone`) states.
+/// 2. `CollectLoop` with a nullable element rule never skips the first shift.
+/// 3. `CallAcyclic` under `ActiveFollow::Dyn` with a `FollowRef::Union` and
+///    `PushFrame` from `Const` caller follow into a `Dynamic` frame match `Interp`.
+#[test]
+fn regression_alone_oob_collect_nullable_and_dyn_follow() {
+    // 1. Single-rule state (`alone`) must refuse out-of-range kind.
+    let g_alone: G = Grammar::from_prods([
+        ("s", "s", Some("one"), vec![nt("t")]),
+        ("t", "t", Some("leaf"), vec![ex("a")]),
+    ])
+    .unwrap();
+    let checked = g_alone.checked(&"s").unwrap();
+    let plan = checked.plan();
+    let lr = checked.lr().unwrap();
+    let wir = WalkIr::build(&plan, &lr, &vec![NtKind::Rule; plan.nonterminals().len()], None).unwrap();
+    let pir = ParseIr::of(&lr).unwrap();
+    let col_of: Vec<u32> = (0..=plan.eof_col()).collect();
+    let jit = Cranelift::checked().walk_structured(&wir, &pir, &col_of).unwrap();
+    let oob = col_of.len() as u32;
+    let mut tape = Vec::new();
+    assert_eq!(jit.walk(&[oob], &mut tape), Err(0));
+    let mut valid_in = cols_of(&plan, &["a"]);
+    valid_in.push(oob);
+    tape.clear();
+    assert_eq!(jit.walk(&valid_in, &mut tape), Err(1));
+
+    // 2. CollectLoop where the list tail can match empty AND shift.
+    let g_collect: G = Grammar::from_prods([
+        ("s", "s", Some("doc"), vec![nt("items")]),
+        ("items", "items", Some("empty"), vec![]),
+        ("items", "items", Some("cons"), vec![nt("item"), nt("items")]),
+        ("item", "item", Some("opt"), vec![nt("maybe"), ex(";")]),
+        ("maybe", "maybe", Some("none"), vec![]),
+        ("maybe", "maybe", Some("yes"), vec![ex("x")]),
+    ])
+    .unwrap();
+    let checked = g_collect.checked(&"s").unwrap();
+    let plan = checked.plan();
+    let lr = checked.lr().unwrap();
+    let nt_kinds = vec![NtKind::Rule; plan.nonterminals().len()];
+    let wir = WalkIr::build(&plan, &lr, &nt_kinds, None).unwrap();
+    let items_idx = plan.nonterminals().iter().position(|n| *n == "items").unwrap();
+    assert_eq!(wir.nts[items_idx].scc_kind, SccKind::CollectLoop);
+    let pir = ParseIr::of(&lr).unwrap();
+    let col_of: Vec<u32> = (0..=plan.eof_col()).collect();
+    let jit = Cranelift::new().walk_structured(&wir, &pir, &col_of).unwrap();
+    let jit_chk = Cranelift::checked().walk_structured(&wir, &pir, &col_of).unwrap();
+    let interp = Interp.walk(&pir, &col_of).unwrap();
+    for syms in [&[][..], &[";"][..], &["x", ";"][..], &[";", "x", ";", ";"][..], &["x"][..]] {
+        let input = cols_of(&plan, syms);
+        let (mut t0, mut t1, mut t2) = (Vec::new(), Vec::new(), Vec::new());
+        let want = interp.walk(&input, &mut t1);
+        assert_eq!(jit.walk(&input, &mut t0), want, "{syms:?}");
+        assert_eq!(jit_chk.walk(&input, &mut t2), want, "{syms:?}");
+        assert_eq!(t0, t1, "{syms:?}");
+        assert_eq!(t2, t1, "{syms:?}");
+    }
+
+    // 3. Cyclic rule calling an acyclic helper with dynamic follow union.
+    let g_dyn: G = Grammar::from_prods([
+        ("s", "s", Some("root"), vec![nt("wrap")]),
+        ("wrap", "wrap", Some("nest"), vec![ex("("), nt("wrap"), ex(")")]),
+        ("wrap", "wrap", Some("base"), vec![nt("helper")]),
+        ("helper", "helper", Some("some"), vec![ex("a"), nt("opt")]),
+        ("opt", "opt", Some("none"), vec![]),
+        ("opt", "opt", Some("comma"), vec![ex(",")]),
+    ])
+    .unwrap();
+    let checked = g_dyn.checked(&"s").unwrap();
+    let plan = checked.plan();
+    let lr = checked.lr().unwrap();
+    let wir = WalkIr::build(&plan, &lr, &vec![NtKind::Rule; plan.nonterminals().len()], None).unwrap();
+    let pir = ParseIr::of(&lr).unwrap();
+    let col_of: Vec<u32> = (0..=plan.eof_col()).collect();
+    let jit = Cranelift::new().walk_structured(&wir, &pir, &col_of).unwrap();
+    let jit_chk = Cranelift::checked().walk_structured(&wir, &pir, &col_of).unwrap();
+    let interp = Interp.walk(&pir, &col_of).unwrap();
+    for syms in [
+        &["a"][..],
+        &["a", ","][..],
+        &["(", "a", ")"][..],
+        &["(", "a", ",", ")"][..],
+        &["(", "(", "a", ",", ")", ")"][..],
+        &["(", "a", ",", ",", ")"][..],
+    ] {
+        let input = cols_of(&plan, syms);
+        let (mut t0, mut t1, mut t2) = (Vec::new(), Vec::new(), Vec::new());
+        let want = interp.walk(&input, &mut t1);
+        assert_eq!(jit.walk(&input, &mut t0), want, "{syms:?}");
+        assert_eq!(jit_chk.walk(&input, &mut t2), want, "{syms:?}");
+        assert_eq!(t0, t1, "{syms:?}");
+        assert_eq!(t2, t1, "{syms:?}");
+    }
+}

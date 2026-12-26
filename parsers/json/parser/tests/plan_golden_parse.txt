@@ -4,9 +4,9 @@ parse plan: start value, predictive
     '[' -> array
     "Str" -> string
     "Num" -> number
-    't' -> true
-    'f' -> false
-    'n' -> null
+    '\u{e004}' -> true
+    '\u{e005}' -> false
+    '\u{e006}' -> null
   members: predictive
     '}' -> nil
     "Str" -> cons
@@ -19,9 +19,9 @@ parse plan: start value, predictive
     "Str" -> pair
   elements: predictive
     ']' -> nil
-    '[' 'f' 'n' 't' '{' "Num" "Str" -> cons
+    '[' '{' '\u{e004}' '\u{e005}' '\u{e006}' "Num" "Str" -> cons
   elements_rest: predictive
     ']' -> nil
     ',' -> more
   elements1: predictive
-    '[' 'f' 'n' 't' '{' "Num" "Str" -> cons
+    '[' '{' '\u{e004}' '\u{e005}' '\u{e006}' "Num" "Str" -> cons

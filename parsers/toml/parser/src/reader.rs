@@ -261,6 +261,16 @@ impl<'t> Reader<'t> {
         self.nest -= 1;
     }
 
+    /// Rewinds to `mark` for a second pass, charging `Rereads`.
+    #[cold]
+    pub fn reread(&mut self, mark: &Self) -> Result<(), Error> {
+        let mut rereads = self.rereads;
+        rereads.charge(mark.pos().min(self.pos()), mark.pos().max(self.pos()))?;
+        self.clone_from(mark);
+        self.rereads = rereads;
+        Ok(())
+    }
+
     /// After an untagged enum's variant failed with `e`: back to `mark`
     /// for the next to try, but not past a limit, and what the tries
     /// read again charged ([`Rereads`](parso_core::read::Rereads)).
@@ -270,7 +280,7 @@ impl<'t> Reader<'t> {
             return Err(e);
         }
         let mut rereads = self.rereads;
-        rereads.charge(mark.pos(), self.pos())?;
+        rereads.charge(mark.pos().min(self.pos()), mark.pos().max(self.pos()))?;
         self.clone_from(mark);
         self.rereads = rereads;
         Ok(())

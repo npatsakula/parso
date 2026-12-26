@@ -7,7 +7,7 @@ use parso_test_support::Trickle;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::{self, Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::{self, Relaxed}};
 
 /// The allocator, counting the bytes held, the most held at once, and
 /// every byte ever asked for.
@@ -36,12 +36,12 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
-/// Whether this thread's allocations are being measured: the counting
-/// allocator counts only a measuring thread's, so another thread's work
-/// in flight — a test's set-up, the harness's own — can neither add to
-/// a window nor hold a baseline high and free it inside one, which once
-/// gave the trailers' peak as a clean zero and bson's as a third of its
-/// truth (seen under a loaded machine, twice in verify runs).
+// Whether this thread's allocations are being measured: the counting
+// allocator counts only a measuring thread's, so another thread's work
+// in flight — a test's set-up, the harness's own — can neither add to
+// a window nor hold a baseline high and free it inside one, which once
+// gave the trailers' peak as a clean zero and bson's as a third of its
+// truth (seen under a loaded machine, twice in verify runs).
 std::thread_local! {
     static MEASURE: Cell<bool> = const { Cell::new(false) };
 }

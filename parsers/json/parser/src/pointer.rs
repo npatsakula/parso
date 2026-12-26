@@ -25,7 +25,7 @@
 //! Where an object has a key twice, the pointer names the first: [`at`]
 //! stops at it and does not read on to see whether another follows.
 
-use crate::grammar::jsontoken as tk;
+use crate::grammar::json::token as tk;
 use crate::{Error, Json, Read, Reader};
 use std::borrow::Cow;
 

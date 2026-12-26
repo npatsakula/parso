@@ -4,7 +4,7 @@
 //! escape; `Cow` owns exactly the escaped ones, and `&'i str` refuses
 //! them) — a map's key too.
 
-use crate::grammar::json_grammar::{self as g, steps as st, Prod};
+use crate::grammar::json::grammar::{self as g, steps as st, Prod};
 use crate::reader::{accept, Reader};
 use crate::string::unescape;
 use crate::{Error, ErrorKind, Json};
@@ -329,11 +329,14 @@ impl<'i> Read<'i, Json> for () {
             return Err(cur.type_err(v.tok(), "'['"));
         };
         let elements = accept!(cur, open, v).enter();
+        cur.enter()?;
         let e = st::pull(cur);
         let Ok(st::Choice_elements::nil(close)) = elements.choose(e.kind()) else {
             return Err(cur.tok_err(e.tok(), "']'"));
         };
-        Ok(accept!(cur, close, e).give(()))
+        let done = accept!(cur, close, e);
+        cur.exit();
+        Ok(done.give(()))
     }
 }
 
@@ -372,9 +375,6 @@ macro_rules! tuple_json {
                             Ok(st::Choice_elements_rest::nil(_)) => return Err(tuple_short(cur, $i, $n)),
                             Err(refused) => return Err(cur.refused_held((refused, s.tok()))),
                         };
-                        if matches!(g::choose_elements(cur.peek_raw().kind), Some(Prod::nil)) {
-                            return Err(tuple_short(cur, $i, $n));
-                        }
                         let $e = <$T as Read<'_, Json>>::read(cur)?;
                         let rest = before.delegated().enter();
                     )*

@@ -267,7 +267,10 @@ fn xml_is_written_and_read_by_its_root_and_held_to_utf8_before_it_is_read() {
     let mut bad = text.clone();
     bad.insert(10, '\u{FFFD}');
     assert!(parso::xml::read::<Channel>(&bad, "channel").is_err(), "a byte past UTF-8 is read as its document is not");
-    assert!(std::str::from_utf8(&[b'<', 0xC3, 0x28, b'/', b'>']).is_err());
+    let raw = [b'<', 0xC3, 0x28, b'/', b'>'];
+    #[allow(invalid_from_utf8)]
+    let invalid = std::str::from_utf8(&raw).is_err();
+    assert!(invalid);
 }
 
 #[test]

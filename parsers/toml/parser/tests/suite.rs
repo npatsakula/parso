@@ -224,7 +224,7 @@ fn damage_is_read_alike_or_refused_alike() {
 /// nothing else in the workspace is.
 #[test]
 fn the_emitted_scan_is_the_engines() {
-    use parso_toml::grammar::tomllex;
+    use parso_toml::grammar::toml::token as tomllex;
     let stepper = &tomllex::IR;
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
     let mut next = move || {

@@ -1,4 +1,4 @@
-lexer JsonToken
+lexer Token
 lexer ir: text, 11 kinds
 mode 0: kinds 0..11, sep 09, ws 09-0a 0d 20
   38 states: plain 1..=24, passed, final from 29; start 1; tables a49a7e9a9d4f5268

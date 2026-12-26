@@ -35,6 +35,15 @@ fn mutate(r: &mut Rng, corpus: &[Vec<u8>], dict: &[&[u8]]) -> Vec<u8> {
 }
 
 pub fn fuzz(target: &str, secs: u64, seed: u64, f: &dyn Fn(&[u8]), corpus: Vec<Vec<u8>>, dict: &[&[u8]]) -> (String, u64) {
+    struct HookGuard(Option<Box<dyn Fn(&panic::PanicHookInfo<'_>) + Sync + Send + 'static>>);
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                panic::set_hook(prev);
+            }
+        }
+    }
+    let _guard = HookGuard(Some(panic::take_hook()));
     panic::set_hook(Box::new(|_| {}));
     let log = std::env::var("FUZZ_LOG").is_ok();
     let mut r = Rng(seed | 1);

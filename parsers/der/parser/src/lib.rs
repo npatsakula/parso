@@ -126,6 +126,11 @@ pub mod __private {
     pub use crate::read::Context;
     pub use crate::types::{oid_encode, oid_len};
 
+    /// Compile-time assertion that `T` carries its own ASN.1 tag (not a
+    /// `CHOICE` or `ANY`), required for `IMPLICIT` tagging.
+    #[inline(always)]
+    pub fn assert_own_tag<T: crate::OwnTag>() {}
+
     /// A field written with its `DEFAULT` value, which DER leaves out.
     #[cold]
     pub fn written_default(at: usize) -> Error {

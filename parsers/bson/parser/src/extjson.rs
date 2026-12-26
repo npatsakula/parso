@@ -101,7 +101,7 @@ impl Value<'_> {
             }
             // The scope is read here, and what it says moved into its place.
             Value::JavaScriptWithScope(scoped) => {
-                obj([("$code", s(scoped.code())), ("$scope", crate::read::<Value<'_>>(scoped.scope())?.into_extjson(mode, left)?)])
+                obj([("$code", s(scoped.code())), ("$scope", crate::value::read_validated_scope(scoped.scope(), left)?.into_extjson(mode, left)?)])
             }
             leaf => leaf.leaf(mode),
         })
@@ -125,8 +125,8 @@ impl<'i> Value<'i> {
             Value::JavaScriptWithScope(scoped) => {
                 let (code, scope) = scoped.into_parts();
                 let scope = match scope {
-                    Cow::Borrowed(bytes) => crate::read::<Value<'i>>(bytes)?.into_extjson(mode, left)?,
-                    Cow::Owned(bytes) => crate::read::<Value<'_>>(&bytes)?.into_extjson(mode, left)?.into_owned(),
+                    Cow::Borrowed(bytes) => crate::value::read_validated_scope(bytes, left)?.into_extjson(mode, left)?,
+                    Cow::Owned(bytes) => crate::value::read_validated_scope(&bytes, left)?.into_extjson(mode, left)?.into_owned(),
                 };
                 obj([("$code", s(code)), ("$scope", scope)])
             }
@@ -191,7 +191,9 @@ impl Value<'_> {
 
     /// The value Extended JSON text says, either form.
     pub fn parse_extjson(text: &str) -> Result<Value<'static>, Error> {
-        let json: Json<'_> = parso_json::read(text).map_err(|e| Error::custom(e.to_string()))?;
+        let json: Json<'_> =
+            parso_json::read_with(text, Limits::depth(Limits::COUNTED.depth.saturating_mul(3)))
+                .map_err(|e| Error::custom(e.to_string()))?;
         Value::from_extjson(&json)
     }
 
@@ -277,7 +279,13 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)], left: usize) -> Result<Option<V
             "Infinity" => f64::INFINITY,
             "-Infinity" => f64::NEG_INFINITY,
             "NaN" | "-NaN" => f64::NAN,
-            t if t.chars().all(|c| c.is_ascii_digit() || "+-.eE".contains(c)) => t.parse().map_err(|_| bad("a float"))?,
+            t if t.chars().all(|c| c.is_ascii_digit() || "+-.eE".contains(c)) => {
+                let v: f64 = t.parse().map_err(|_| bad("a float"))?;
+                if !v.is_finite() {
+                    return Err(bad("a finite float"));
+                }
+                v
+            }
             _ => return Err(bad("a float")),
         }),
         ["$numberDecimal"] => Value::Decimal128(text(value, "a string of a decimal")?.parse::<Decimal128>()?),
@@ -286,7 +294,7 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)], left: usize) -> Result<Option<V
             let bytes = parso_format::base64::decode(&text(field(value, "base64", first)?, "base64")?).ok_or_else(|| bad("base64"))?;
             let sub = text(field(value, "subType", first)?, "a subtype")?;
             let subtype = match sub.len() {
-                1 | 2 => u8::from_str_radix(&sub, 16).map_err(|_| bad("a subtype of hex digits"))?,
+                1 | 2 if sub.bytes().all(|b| b.is_ascii_hexdigit()) => u8::from_str_radix(&sub, 16).map_err(|_| bad("a subtype of hex digits"))?,
                 _ => return Err(bad("a subtype of one or two hex digits")),
             };
             Value::Binary(Binary { subtype, bytes: Cow::Owned(bytes) })
@@ -307,8 +315,12 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)], left: usize) -> Result<Option<V
         }
         ["$regularExpression"] => {
             exactly(value, &["pattern", "options"])?;
+            let pattern = text(field(value, "pattern", first)?, "a string")?;
             let options = text(field(value, "options", first)?, "a string")?;
-            Value::Regex(Regex { pattern: Cow::Owned(text(field(value, "pattern", first)?, "a string")?), options: Cow::Owned(options) })
+            if pattern.contains('\0') || options.contains('\0') {
+                return Err(bad("strings without NUL bytes"));
+            }
+            Value::Regex(Regex { pattern: Cow::Owned(pattern), options: Cow::Owned(options) })
         }
         ["$dbPointer"] => {
             exactly(value, &["$ref", "$id"])?;

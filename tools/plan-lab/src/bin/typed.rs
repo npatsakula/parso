@@ -306,9 +306,9 @@ fn json_rows<T>(b: &Bench, name: &str, text: &str)
 where
     T: for<'i> parso_json::Read<'i, parso_json::Json> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
 {
-    let tokens = parso_json::grammar::jsontoken::structural(text).unwrap().spans.len();
+    let tokens = parso_json::grammar::json::token::structural(text).unwrap().spans.len();
     let n = text.len();
-    b.row(name, "scan", n, tokens, || { black_box(parso_json::grammar::jsontoken::structural(black_box(text)).unwrap()); });
+    b.row(name, "scan", n, tokens, || { black_box(parso_json::grammar::json::token::structural(black_box(text)).unwrap()); });
     b.row(name, "walk", n, tokens, || { black_box(parso_json::read::<Skipped>(black_box(text)).unwrap()); });
     b.row(name, "typed", n, tokens, || { black_box(parso_json::read::<T>(black_box(text)).unwrap()); });
     b.row(name, "serde-skip", n, tokens, || { black_box(serde_json::from_str::<serde::de::IgnoredAny>(black_box(text)).unwrap()); });
@@ -468,13 +468,13 @@ fn msgpack_held_out_rows(b: &Bench, name: &str, bytes: &[u8]) {
 }
 
 fn held_out_rows(b: &Bench, name: &str, text: &str) {
-    let tokens = parso_json::grammar::jsontoken::structural(text).unwrap().spans.len();
+    let tokens = parso_json::grammar::json::token::structural(text).unwrap().spans.len();
     let n = text.len();
     let ours = parso_json::read::<parso_json::Value>(text).unwrap();
     let written = parso_json::write(&ours).unwrap();
     let again = parso_json::read::<parso_json::Value>(&written).unwrap();
     assert!(ours == again, "{name}: the DOM doesn't write back");
-    b.row(name, "scan", n, tokens, || { black_box(parso_json::grammar::jsontoken::structural(black_box(text)).unwrap()); });
+    b.row(name, "scan", n, tokens, || { black_box(parso_json::grammar::json::token::structural(black_box(text)).unwrap()); });
     b.row(name, "dom", n, tokens, || { black_box(parso_json::read::<parso_json::Value>(black_box(text)).unwrap()); });
     b.row(name, "serde-dom", n, tokens, || { black_box(serde_json::from_str::<serde_json::Value>(black_box(text)).unwrap()); });
 }
@@ -485,9 +485,9 @@ where
 {
     let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
     let xml = parso_xml::Xml::new();
-    let tokens = parso_xml::grammar::xmllex::structural(text).unwrap().spans.len();
+    let tokens = parso_xml::grammar::xml::token::structural(text).unwrap().spans.len();
     let n = text.len();
-    b.row(name, "scan-struct", n, tokens, || { black_box(parso_xml::grammar::xmllex::structural(black_box(text)).unwrap()); });
+    b.row(name, "scan-struct", n, tokens, || { black_box(parso_xml::grammar::xml::token::structural(black_box(text)).unwrap()); });
     b.row(name, "scan-spans", n, tokens, || { black_box(parso_xml::grammar::lex(black_box(text)).unwrap()); });
     b.row(name, "map-tokens", n, tokens, || {
         let spans = parso_xml::grammar::lex(black_box(text)).unwrap();
@@ -496,7 +496,7 @@ where
     b.row(name, "grammar-walk", n, tokens, || {
         let spans = parso_xml::grammar::lex(black_box(text)).unwrap();
         let kinds: Vec<u8> = spans.iter().map(|s| s.kind as u8).collect();
-        black_box(parso_xml::grammar::xml_grammar::__parso_reduce_kinds(&kinds, &mut |_, _| {}).unwrap());
+        black_box(parso_xml::grammar::xml::grammar::__parso_reduce_kinds(&kinds, &mut |_, _| {}).unwrap());
     });
     b.row(name, "events", n, tokens, || {
         let mut ev = xml.events(black_box(text));
@@ -540,10 +540,10 @@ fn event_rows(b: &Bench, name: &str, text: &str, typed_above: bool) {
             }
         }
     }
-    let tokens = parso_xml::grammar::xmllex::structural(text).unwrap().spans.len();
+    let tokens = parso_xml::grammar::xml::token::structural(text).unwrap().spans.len();
     let n = text.len();
     if !typed_above {
-        b.row(name, "scan-struct", n, tokens, || { black_box(parso_xml::grammar::xmllex::structural(black_box(text)).unwrap()); });
+        b.row(name, "scan-struct", n, tokens, || { black_box(parso_xml::grammar::xml::token::structural(black_box(text)).unwrap()); });
         b.row(name, "events", n, tokens, || {
             let mut ev = xml.events(black_box(text));
             let mut c = 0usize;

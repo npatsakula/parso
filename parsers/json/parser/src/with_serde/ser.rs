@@ -2,7 +2,7 @@
 //! tier's emission half (no JSON structure knowledge beyond the
 //! shared escapers and the `.0` rule).
 
-use crate::grammar::json_grammar::spelling as sp;
+use crate::grammar::json::grammar::spelling as sp;
 use serde::Serialize;
 
 use crate::number::{write_f64, write_i64, write_u64};
@@ -12,6 +12,17 @@ use crate::{Error, Result};
 
 pub(crate) struct Ser<'a> {
     pub(crate) out: &'a mut String,
+    pub(crate) depth: usize,
+    pub(crate) max_depth: usize,
+}
+
+impl Ser<'_> {
+    fn deeper(&self) -> Result<usize> {
+        if self.depth >= self.max_depth {
+            return Err(Error::limit(self.out.len(), "nesting", self.max_depth));
+        }
+        Ok(self.depth + 1)
+    }
 }
 
 impl<'a> serde::Serializer for Ser<'a> {
@@ -88,7 +99,8 @@ impl<'a> serde::Serializer for Ser<'a> {
     }
 
     fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<()> {
-        value.serialize(Ser { out: self.out })
+        let depth = self.deeper()?;
+        value.serialize(Ser { out: self.out, depth, max_depth: self.max_depth })
     }
 
     fn serialize_unit(self) -> Result<()> {
@@ -113,7 +125,8 @@ impl<'a> serde::Serializer for Ser<'a> {
         _name: &'static str,
         value: &T,
     ) -> Result<()> {
-        value.serialize(Ser { out: self.out })
+        let depth = self.deeper()?;
+        value.serialize(Ser { out: self.out, depth, max_depth: self.max_depth })
     }
 
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
@@ -123,12 +136,13 @@ impl<'a> serde::Serializer for Ser<'a> {
         variant: &'static str,
         value: &T,
     ) -> Result<()> {
+        let depth = self.deeper()?;
         crate::spell!(self.out, sp::LBrace);
         self.out.push('"');
         escape_into(variant, self.out);
         self.out.push('"');
         crate::spell!(self.out, sp::Colon);
-        value.serialize(Ser { out: &mut *self.out })?;
+        value.serialize(Ser { out: &mut *self.out, depth, max_depth: self.max_depth })?;
         crate::spell!(self.out, sp::RBrace);
         Ok(())
     }
@@ -138,11 +152,12 @@ impl<'a> serde::Serializer for Ser<'a> {
         // count avoids the doubling copies of growing a megabyte-scale
         // document (measured ~9% of typed to_string in growth plus
         // memcpy).
+        let depth = self.deeper()?;
         if let Some(n) = len {
             self.out.reserve(room_unknown(n));
         }
         crate::spell!(self.out, sp::LBracket);
-        Ok(Compound { out: self.out, first: true })
+        Ok(Compound { out: self.out, first: true, depth, max_depth: self.max_depth })
     }
 
     fn serialize_tuple(self, len: usize) -> Result<Compound<'a>> {
@@ -160,18 +175,23 @@ impl<'a> serde::Serializer for Ser<'a> {
         variant: &'static str,
         _len: usize,
     ) -> Result<VariantTuple<'a>> {
+        let depth = self.deeper()?;
+        if depth >= self.max_depth {
+            return Err(Error::limit(self.out.len(), "nesting", self.max_depth));
+        }
         crate::spell!(self.out, sp::LBrace);
         self.out.push('"');
         escape_into(variant, self.out);
         self.out.push('"');
         crate::spell!(self.out, sp::Colon);
         crate::spell!(self.out, sp::LBracket);
-        Ok(VariantTuple { out: self.out, first: true })
+        Ok(VariantTuple { out: self.out, first: true, depth: depth + 1, max_depth: self.max_depth })
     }
 
     fn serialize_map(self, _len: Option<usize>) -> Result<MapCompound<'a>> {
+        let depth = self.deeper()?;
         crate::spell!(self.out, sp::LBrace);
-        Ok(MapCompound { out: self.out, first: true })
+        Ok(MapCompound { out: self.out, first: true, depth, max_depth: self.max_depth })
     }
 
     fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<MapCompound<'a>> {
@@ -185,13 +205,17 @@ impl<'a> serde::Serializer for Ser<'a> {
         variant: &'static str,
         _len: usize,
     ) -> Result<VariantStruct<'a>> {
+        let depth = self.deeper()?;
+        if depth >= self.max_depth {
+            return Err(Error::limit(self.out.len(), "nesting", self.max_depth));
+        }
         crate::spell!(self.out, sp::LBrace);
         self.out.push('"');
         escape_into(variant, self.out);
         self.out.push('"');
         crate::spell!(self.out, sp::Colon);
         crate::spell!(self.out, sp::LBrace);
-        Ok(VariantStruct { out: self.out, first: true })
+        Ok(VariantStruct { out: self.out, first: true, depth: depth + 1, max_depth: self.max_depth })
     }
 }
 
@@ -199,6 +223,8 @@ impl<'a> serde::Serializer for Ser<'a> {
 pub(crate) struct Compound<'a> {
     pub(crate) out: &'a mut String,
     pub(crate) first: bool,
+    pub(crate) depth: usize,
+    pub(crate) max_depth: usize,
 }
 
 impl Compound<'_> {
@@ -207,7 +233,7 @@ impl Compound<'_> {
             crate::spell!(self.out, sp::Comma);
         }
         self.first = false;
-        value.serialize(Ser { out: &mut *self.out })
+        value.serialize(Ser { out: &mut *self.out, depth: self.depth, max_depth: self.max_depth })
     }
 }
 
@@ -257,6 +283,8 @@ impl serde::ser::SerializeTupleStruct for Compound<'_> {
 pub(crate) struct VariantTuple<'a> {
     pub(crate) out: &'a mut String,
     pub(crate) first: bool,
+    pub(crate) depth: usize,
+    pub(crate) max_depth: usize,
 }
 
 impl serde::ser::SerializeTupleVariant for VariantTuple<'_> {
@@ -268,7 +296,7 @@ impl serde::ser::SerializeTupleVariant for VariantTuple<'_> {
             crate::spell!(self.out, sp::Comma);
         }
         self.first = false;
-        value.serialize(Ser { out: &mut *self.out })
+        value.serialize(Ser { out: &mut *self.out, depth: self.depth, max_depth: self.max_depth })
     }
 
     fn end(self) -> Result<()> {
@@ -281,6 +309,8 @@ impl serde::ser::SerializeTupleVariant for VariantTuple<'_> {
 pub(crate) struct MapCompound<'a> {
     pub(crate) out: &'a mut String,
     pub(crate) first: bool,
+    pub(crate) depth: usize,
+    pub(crate) max_depth: usize,
 }
 
 impl serde::ser::SerializeMap for MapCompound<'_> {
@@ -298,7 +328,7 @@ impl serde::ser::SerializeMap for MapCompound<'_> {
     }
 
     fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
-        value.serialize(Ser { out: &mut *self.out })
+        value.serialize(Ser { out: &mut *self.out, depth: self.depth, max_depth: self.max_depth })
     }
 
     fn end(self) -> Result<()> {
@@ -324,7 +354,7 @@ impl serde::ser::SerializeStruct for MapCompound<'_> {
         escape_into(key, self.out);
         self.out.push('"');
         crate::spell!(self.out, sp::Colon);
-        value.serialize(Ser { out: &mut *self.out })
+        value.serialize(Ser { out: &mut *self.out, depth: self.depth, max_depth: self.max_depth })
     }
 
     fn end(self) -> Result<()> {
@@ -337,6 +367,8 @@ impl serde::ser::SerializeStruct for MapCompound<'_> {
 pub(crate) struct VariantStruct<'a> {
     pub(crate) out: &'a mut String,
     pub(crate) first: bool,
+    pub(crate) depth: usize,
+    pub(crate) max_depth: usize,
 }
 
 impl serde::ser::SerializeStructVariant for VariantStruct<'_> {
@@ -356,7 +388,7 @@ impl serde::ser::SerializeStructVariant for VariantStruct<'_> {
         escape_into(key, self.out);
         self.out.push('"');
         crate::spell!(self.out, sp::Colon);
-        value.serialize(Ser { out: &mut *self.out })
+        value.serialize(Ser { out: &mut *self.out, depth: self.depth, max_depth: self.max_depth })
     }
 
     fn end(self) -> Result<()> {

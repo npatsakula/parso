@@ -12,7 +12,7 @@ publish = false
 # alone that it names — what a read refuses bytes with and the reference
 # lexer an emitted scanner is held to.
 [dependencies]
-parso-core = { path = "../../core/core" }
+parso-core = { path = "../../core/core", optional = true }
 parso-cbor = { path = "../../parsers/cbor/parser", optional = true }
 parso-msgpack = { path = "../../parsers/msgpack/parser", optional = true }
 parso-bson = { path = "../../parsers/bson/parser", optional = true }
@@ -20,8 +20,8 @@ parso-protobuf = { path = "../../parsers/protobuf/parser", optional = true }
 parso-der = { path = "../../parsers/der/parser", optional = true }
 
 [features]
-cbor = ["dep:parso-cbor"]
+cbor = ["dep:parso-core", "dep:parso-cbor"]
 msgpack = ["dep:parso-msgpack"]
-bson = ["dep:parso-bson"]
-protobuf = ["dep:parso-protobuf"]
-der = ["dep:parso-der"]
+bson = ["dep:parso-core", "dep:parso-bson"]
+protobuf = ["dep:parso-core", "dep:parso-protobuf"]
+der = ["dep:parso-core", "dep:parso-der"]

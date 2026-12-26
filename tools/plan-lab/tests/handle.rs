@@ -22,7 +22,6 @@ use parso_core::lossless::{Lossless, Role};
 use parso_core::syntax::{unexpected, Lexing};
 use parso_core::tape::{Reduction, RuleShape};
 use parso_dsl::handle::Handle;
-use parso_dsl::parser::Tokens;
 use parso_dsl::text;
 
 /// The back end that compiles the walk, checking itself.
@@ -109,19 +108,58 @@ fn text_of(input: &[u8]) -> Option<&str> {
     std::str::from_utf8(input).ok()
 }
 
-/// A lossless tree as the two sides are compared: its S-expression, and
-/// whether it prints its input back; refused, both.
+/// A lossless tree as the two sides are compared: its S-expression (or a
+/// linear-time structural digest for very large trees so deep right-recursive
+/// corpora do not blow up quadratic indentation), and whether it prints its
+/// input back; refused, both.
 type Kept = Result<(String, bool), ()>;
+
+fn kept_tree<Nd: std::fmt::Display + 'static, Pr: std::fmt::Display + 'static, S: parso_core::lossless::Shapes<Nd, Pr>>(
+    tree: &Lossless<'_, Nd, Pr, S>,
+    doc: &[u8],
+) -> (String, bool) {
+    let printed = tree.print() == doc;
+    if tree.nodes() <= 5_000 {
+        return (tree.sexp(), printed);
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut push = |bytes: &[u8]| {
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+    };
+    tree.walk(|el| match el {
+        parso_core::tape::Child::Node(n) => {
+            let kind = tree.kind(n).to_string();
+            let prod = tree.prod(n).to_string();
+            push(&[0]);
+            push(&(kind.len() as u64).to_le_bytes());
+            push(kind.as_bytes());
+            push(&(prod.len() as u64).to_le_bytes());
+            push(prod.as_bytes());
+            push(&(tree.children(n).len() as u64).to_le_bytes());
+        }
+        parso_core::tape::Child::Token(t) => {
+            let text = tree.token_text(t);
+            push(&[1]);
+            push(&tree.token_kind(t).to_le_bytes());
+            push(&(text.len() as u64).to_le_bytes());
+            push(text);
+        }
+    });
+    (format!("digest:{h:016x}:{}:{}", tree.nodes(), tree.tokens()), printed)
+}
 
 /// Each document that is text: the handle's lossless tree and the
 /// emitted parser's are one tree — the same nodes, the lowered grammar's
-/// names, the same tokens, as their S-expressions say — and each prints
-/// the document back; where one is refused the other is. How many trees.
+/// names, the same tokens, as their S-expressions (or structural digests)
+/// say — and each prints the document back; where one is refused the
+/// other is. How many trees.
 fn trees(handle: &Handle, emitted: &dyn Fn(&str) -> Kept, docs: &[Vec<u8>]) -> usize {
     let mut kept = 0;
     for doc in docs {
         let Some(text) = text_of(doc) else { continue };
-        let ours = handle.lossless(doc).map(|tree| (tree.sexp(), tree.print() == doc.as_slice())).map_err(|_| ());
+        let ours = handle.lossless(doc).map(|tree| kept_tree(&tree, doc)).map_err(|_| ());
         let theirs = (emitted)(text);
         assert_eq!(ours, theirs, "{}", String::from_utf8_lossy(&doc[..doc.len().min(200)]));
         kept += usize::from(ours.is_ok());
@@ -142,7 +180,7 @@ fn kept_of<Nd: std::fmt::Display + 'static, Pr: std::fmt::Display + 'static>(
     let mut tape = Vec::new();
     kinds(&scan_kinds, &mut tape).map_err(|_| ())?;
     let tree = Lossless::build(text.as_bytes(), &scan_kinds, &spans, |_, _| Role::Token, &tape, shape).map_err(|_| ())?;
-    Ok((tree.sexp(), tree.print() == text.as_bytes()))
+    Ok(kept_tree(&tree, text.as_bytes()))
 }
 
 /// Where tokens are refused and what could have stood there, the names
@@ -251,9 +289,8 @@ fn parsed(handle: &Handle, emitted: &Emitted<'_>, docs: &[Vec<u8>], damage: usiz
 
 #[test]
 fn json_is_read_as_emitted() {
-    use parso_json::grammar::{json_grammar, jsontoken};
-    let lexer = Tokens::Text(text::lexer(jsontoken::DSL).unwrap());
-    let handle = Handle::from_parts(&lexer, &text::grammar(json_grammar::DSL).unwrap()).unwrap();
+    use parso_json::grammar::json::{self, grammar as json_grammar, token as jsontoken};
+    let handle = Handle::build(&text::parser(json::DSL).unwrap()).unwrap();
     let mut docs: Vec<Vec<u8>> = [
         r#"{"a": [1, 2.5e-3, -0, true, false, null], "b\né": {"c": "d\"e"}}"#,
         "[]",
@@ -292,7 +329,7 @@ fn json_is_read_as_emitted() {
         names_rules: false,
     };
     let (cases, taken) = parsed(&handle, &emitted, &docs, 60);
-    again(Handle::from_parts(&lexer, &text::grammar(json_grammar::DSL).unwrap()).unwrap().with_backend(compiled()), &emitted, &docs, 60, (cases, taken));
+    again(Handle::build(&text::parser(json::DSL).unwrap()).unwrap().with_backend(compiled()), &emitted, &docs, 60, (cases, taken));
     println!("{taken} parsed of {cases}");
     assert!(cases > 400 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
 
@@ -315,9 +352,8 @@ fn json_is_read_as_emitted() {
 /// only the lexing is held.
 #[test]
 fn xml_is_lexed_as_emitted() {
-    use parso_xml::grammar::{xml_grammar, xmllex};
-    let lexer = Tokens::Text(text::lexer(xmllex::DSL).unwrap());
-    let handle = Handle::from_parts(&lexer, &text::grammar(xml_grammar::DSL).unwrap()).unwrap();
+    use parso_xml::grammar::xml::{self, token as xmllex};
+    let handle = Handle::build(&text::parser(xml::DSL).unwrap()).unwrap();
     let mut docs: Vec<Vec<u8>> = [
         "<?xml version=\"1.0\"?><!-- c --><a b=\"c\" d='é'>t &amp; <![CDATA[x]]><e/></a>",
         "<a>\n  <b>ż</b>\n</a>\n",
@@ -344,9 +380,8 @@ fn xml_is_lexed_as_emitted() {
 
 #[test]
 fn toml_is_read_as_emitted() {
-    use parso_toml::grammar::{toml_grammar, tomllex};
-    let lexer = Tokens::Text(text::lexer(tomllex::DSL).unwrap());
-    let handle = Handle::from_parts(&lexer, &text::grammar(toml_grammar::DSL).unwrap()).unwrap();
+    use parso_toml::grammar::toml::{self, grammar as toml_grammar, token as tomllex};
+    let handle = Handle::build(&text::parser(toml::DSL).unwrap()).unwrap();
     // The repository's own manifests and its lock.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
     let mut docs: Vec<Vec<u8>> = vec![
@@ -389,7 +424,7 @@ fn toml_is_read_as_emitted() {
         names_rules: false,
     };
     let (cases, taken) = parsed(&handle, &emitted, &docs, 40);
-    again(Handle::from_parts(&lexer, &text::grammar(toml_grammar::DSL).unwrap()).unwrap().with_backend(compiled()), &emitted, &docs, 40, (cases, taken));
+    again(Handle::build(&text::parser(toml::DSL).unwrap()).unwrap().with_backend(compiled()), &emitted, &docs, 40, (cases, taken));
     println!("{taken} parsed of {cases}");
     assert!(cases > 800 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
 
@@ -465,7 +500,7 @@ fn nix_is_read_as_emitted() {
 
     // The lossless trees are one tree, the comments trivia in it, past
     // the nesting of a typed tree too, and print the documents back.
-    let emitted = |text: &str| parso_nix::lossless(text).map(|tree| (tree.sexp(), tree.print() == text.as_bytes())).map_err(|_| ());
+    let emitted = |text: &str| parso_nix::lossless(text).map(|tree| kept_tree(&tree, text.as_bytes())).map_err(|_| ());
     let kept = trees(&handle, &emitted, &docs);
     assert_eq!(trees(&handle.with_backend(compiled()), &emitted, &docs), kept);
     println!("{kept} lossless trees of {}", docs.len());

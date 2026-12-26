@@ -139,7 +139,7 @@ impl Parser {
         if let Some(start) = &more.grammar.start {
             return Err(Error::new(start.pos, "an extension says no `start`: it is the parser's"));
         }
-        if more.grammar.nesting.is_some() {
+        if more.grammar.nesting != crate::grammar::Nesting::Default {
             return Err(Error::new(more.pos, "an extension says no `nesting`: it is the parser's"));
         }
         grammar.labels.extend(more.grammar.labels.iter().cloned());
@@ -265,6 +265,8 @@ impl Included<'_> {
             ExprKind::Star(inner) => ExprKind::Star(one(inner)),
             ExprKind::Plus(inner) => ExprKind::Plus(one(inner)),
             ExprKind::Opt(inner) => ExprKind::Opt(one(inner)),
+            ExprKind::Times(inner, n) => ExprKind::Times(one(inner), *n),
+            ExprKind::Range(inner, lo, hi) => ExprKind::Range(one(inner), *lo, *hi),
             leaf => leaf.clone(),
         };
         Expr { pos: self.place(expr.pos), kind }
@@ -379,7 +381,19 @@ impl Parser {
                 format!("`{prefix}` skips other whitespace than this parser: enter it by a mode, `use … as {prefix} in mode;`"),
             ));
         }
-        let camel: String = prefix.split('_').filter(|p| !p.is_empty()).map(|p| p[..1].to_ascii_uppercase() + &p[1..]).collect();
+        let camel: String = prefix
+            .split('_')
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let mut cs = p.chars();
+                let mut out = String::new();
+                if let Some(c) = cs.next() {
+                    out.extend(c.to_uppercase());
+                    out.push_str(cs.as_str());
+                }
+                out
+            })
+            .collect();
         // The source of the parser included: one past this parser's
         // own `use`s, its own sources the ones after it.
         let source = (self.uses.len() + 1) as u32;
@@ -437,11 +451,24 @@ impl Parser {
                 _ => None,
             }).collect();
             let mut made: HashSet<&str> = HashSet::new();
+            let mut used_names: HashSet<String> = tokens.iter().map(|t| t.name.clone()).collect();
+            used_names.extend(own.tokens.iter().map(|t| t.name.clone()));
             for text in texts {
                 if !declared.contains(text) && made.insert(text) {
-                    let name: String = text.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase().to_string() } else { punct_name(c) }).collect();
+                    let raw: String = text.chars().map(punct_name).collect();
+                    let raw = match raw.chars().next() {
+                        None => "Lit".to_string(),
+                        Some(digit) if digit.is_ascii_digit() && camel.is_empty() => format!("N{raw}"),
+                        Some(_) => raw,
+                    };
+                    let base = format!("{camel}{raw}");
+                    let name = (0..)
+                        .map(|i| if i == 0 { base.clone() } else { format!("{base}{i}") })
+                        .find(|n| !used_names.contains(n))
+                        .expect("some number is free");
+                    used_names.insert(name.clone());
                     let pos = cx.place(lexer.pos);
-                    tokens.push(Token { name: format!("{camel}{name}"), pos, expr: Expr { pos, kind: ExprKind::Str(text.to_string()) }, then: Then::Stay });
+                    tokens.push(Token { name, pos, expr: Expr { pos, kind: ExprKind::Str(text.to_string()) }, then: Then::Stay });
                 }
             }
         }
@@ -470,7 +497,8 @@ impl Parser {
             token_labels: Vec::new(),
             terminals: Vec::new(),
             ignores: inner.grammar.ignores.iter().map(|token| cx.named(token)).collect(),
-            nesting: None,
+            nesting: crate::grammar::Nesting::Default,
+            no_ast: None,
             rules: Vec::new(),
             skips: Vec::new(),
             chooses: Vec::new(),
@@ -771,7 +799,14 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
     let (declared, mut taken, moded): (Vec<(String, String, At)>, Vec<String>, bool) = match &parser.tokens {
         Tokens::Text(lexer) => {
             let modes = lexer.modes.iter().flat_map(|mode| &mode.tokens);
-            let declared = lexer.tokens.iter().chain(modes.clone()).filter_map(literal).collect();
+            let mut seen_decl = HashSet::new();
+            let declared = lexer
+                .tokens
+                .iter()
+                .chain(modes)
+                .filter_map(literal)
+                .filter(|(name, _, _)| seen_decl.insert(name.clone()))
+                .collect();
             let made = Comment::tokens(&lexer.comments).into_iter().map(|(name, _)| name);
             let taken = lexer.tokens.iter().map(|token| token.name.clone()).chain(made).collect();
             // A lexer with modes has no cursor that pulls: its tokens
@@ -882,11 +917,20 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
     if moded && let Some(at) = source.reader {
         return Err(Error::new(at, "`reader;` is not supported on a parser with modes"));
     }
+    let emit_ast = source.no_ast.is_none();
+    let nesting = match source.nesting {
+        crate::grammar::Nesting::Default if matches!(parser.tokens, Tokens::Text(_)) => {
+            crate::grammar::Nesting::Limit(crate::grammar::DEFAULT_NESTING)
+        }
+        other => other,
+    };
     let grammar = Grammar {
         name: GRAMMAR.to_string(),
         tokens: Some(Named { name: "token".to_string(), pos: source.pos }),
-        ast: Some(source.pos),
-        ast_spans: true,
+        ast: emit_ast.then_some(source.pos),
+        ast_spans: emit_ast,
+        no_ast: source.no_ast,
+        nesting,
         // A reader goes by the lexer's kinds, which a grammar is tied
         // to by its tokens: it has one where none of them is a literal.
         reader: (!moded).then_some(source.pos),
@@ -895,7 +939,7 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
         token_labels: source.token_labels.iter().filter(|(token, _)| !is_lit(token)).cloned().collect(),
         rules,
         ignores,
-        ..source.clone()
+        ..(*source).clone()
     };
     let spelling = lits.iter().map(|l| (l.ch, shown(&l.text))).collect();
     Ok(Split { tokens, grammar, spelling })

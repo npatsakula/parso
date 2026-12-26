@@ -84,6 +84,7 @@ pub(super) fn surface_syms(plan: &MacroPlan<'_>, lowered: &Lowered, r: u32) -> V
 
 /// `members_rest` → `MembersRest`, `true` → `True`, `alt0` → `Alt0`.
 fn camel(name: &str) -> String {
+    let name = name.strip_prefix("r#").unwrap_or(name);
     let mut out = String::new();
     for part in name.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()) {
         let mut cs = part.chars();
@@ -607,7 +608,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
         names[a] = type_name;
     }
 
-    for reserved in ["Root", "Text", "Leaf", "Build", "SpanRepr"] {
+    for reserved in ["Root", "Text", "Leaf", "Build", "SpanRepr", "Self"] {
         if let Some(other) = taken.get(reserved) {
             return Err(format!(
                 "`ast`: rule `{other}` would be the type `{reserved}`, which is reserved by `ast`"
@@ -806,7 +807,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
                     #[doc = #doc]
                     ///
                     /// Two are equal when their fields are, wherever they stood.
-                    #[derive(Clone, Debug)]
+                    #[derive(::core::clone::Clone, ::core::fmt::Debug)]
                     pub struct #id #decl {
                         /// Where it stood: its first token's first byte to its
                         /// last token's end; `()` in a tree of no places.
@@ -832,7 +833,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
             } else {
                 quote! {
                     #[doc = #doc]
-                    #[derive(Clone, Debug, PartialEq)]
+                    #[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::PartialEq)]
                     pub struct #ty {
                         #(pub #names: #tys,)*
                     }
@@ -845,6 +846,12 @@ impl<'a, 'g> AstModel<'a, 'g> {
         for &r in &cx.rules_of[a as usize] {
             let label = plan.rule_prod(r).expect("no nonterminal owns rule 0");
             let v = camel(label);
+            if v == "Self" {
+                return Err(format!(
+                    "`ast`: production `{label}` of `{}` would be the variant `Self`, which is reserved by Rust",
+                    nts[a as usize]
+                ));
+            }
             if !seen.insert(v.clone()) {
                 return Err(format!(
                     "`ast`: two productions of `{}` would both be the variant `{v}`",
@@ -884,7 +891,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
                 #[doc = #doc]
                 ///
                 /// Two are equal when their `kind`s are, wherever they stood.
-                #[derive(Clone, Debug)]
+                #[derive(::core::clone::Clone, ::core::fmt::Debug)]
                 pub struct #id #decl {
                     /// Where it stood: its first token's first byte to its
                     /// last token's end; `()` in a tree of no places.
@@ -915,7 +922,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
                 }
 
                 #[doc = #kind_doc]
-                #[derive(Clone, Debug, PartialEq)]
+                #[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::PartialEq)]
                 pub enum #kind_id #kind_decl {
                     #(#variants),*
                 }
@@ -923,7 +930,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
         } else {
             types.push(quote! {
                 #[doc = #doc]
-                #[derive(Clone, Debug, PartialEq)]
+                #[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::PartialEq)]
                 pub enum #ty {
                     #(#variants),*
                 }
@@ -1789,7 +1796,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
 
             /// One terminal of a tree: an exact one as the grammar writes
             /// it, a payload one by its token's name with its text.
-            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq)]
             pub enum Leaf<'i> {
                 Exact(char),
                 Payload(&'static str, &'i Text),

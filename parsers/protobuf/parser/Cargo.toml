@@ -25,3 +25,5 @@ proptest = "1"
 parso-test-support = { path = "../../../tools/test-support", features = ["protobuf"] }
 # The oracle: what the readers and writers are held to.
 prost = "0.14"
+# Already in Cargo.lock (transitive dep of tonic); used only by tonic.rs unit test.
+tokio-stream = { version = "0.1", default-features = false }

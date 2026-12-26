@@ -52,7 +52,7 @@ fn a_parser_is_read_from_text() {
     assert!(at(parser.grammar.pos).starts_with("calc {"));
 
     let rule = &parser.grammar.rules[0];
-    assert_eq!(parser.grammar.nesting, Some(64));
+    assert_eq!(parser.grammar.nesting, parso_dsl::grammar::Nesting::Limit(64));
     assert_eq!(rule.tiers.iter().map(|tier| tier.assoc).collect::<Vec<_>>(), [Assoc::Right, Assoc::Left, Assoc::Left, Assoc::Right]);
     assert_eq!(rule.tiers[3].name.as_ref().map(|name| name.name.as_str()), Some("pow"));
     assert!(matches!(&rule.tiers[0].alts[0].items[0], Item::Text(text, pos) if text == "let" && at(*pos).starts_with("r#\"let\"#")));
@@ -228,4 +228,72 @@ fn silent_rules_are_read_printed_and_refused() {
 fn exclusive_char_range_is_refused() {
     let err = text::lexer(r#"L { ws = [' ']; A = ['a'..'z']+; }"#).unwrap_err();
     assert_eq!(err.message, "character ranges are inclusive: write `'a'..='z'`");
+}
+
+#[test]
+fn inline_modifiers_labels_and_ignore_roundtrip_and_refuse() {
+    let src = r#"p {
+        ws = [' '];
+        ignore Comment "a comment" = '#' [^'\n']*;
+        Id "an identifier" = ['a'..='z']+;
+        Open = '{' => push inner;
+        mode inner {
+            ws = [' '];
+            ignore Note = "//" [^'\n']*;
+            Val "a value" = ['0'..='9']+;
+            Close = '}' => pop;
+        }
+        start doc;
+        semantics;
+        no_ast;
+        nesting unlimited;
+        silent choose skip rule doc "a document" {
+            item* = "items",
+        }
+        rule item {
+            Id = "id",
+            Open Val Close = "box",
+        }
+    }"#;
+    let parsed = text::parser(src).unwrap();
+    assert_eq!(parsed.grammar.nesting, parso_dsl::grammar::Nesting::Unlimited);
+    assert!(parsed.grammar.no_ast.is_some());
+    assert!(parsed.grammar.ignores.iter().any(|n| n.name == "Comment"));
+    assert!(parsed.grammar.ignores.iter().any(|n| n.name == "Note"));
+    assert!(parsed.grammar.token_labels.contains(&("Id".to_string(), "an identifier".to_string())));
+    assert!(parsed.grammar.token_labels.contains(&("Val".to_string(), "a value".to_string())));
+    assert!(parsed.grammar.token_labels.contains(&("doc".to_string(), "a document".to_string())));
+    assert!(parsed.grammar.silents.iter().any(|n| n.name == "doc"));
+    assert!(parsed.grammar.chooses.iter().any(|n| n.name == "doc"));
+    assert!(parsed.grammar.skips.iter().any(|n| n.name == "doc"));
+
+    let printed = print::parser(&parsed);
+    assert_eq!(text::parser(&printed).unwrap(), parsed, "round-trip:\n{printed}");
+    assert_eq!(print::parser(&text::parser(&printed).unwrap()), printed);
+
+    // Byte parser: inline ignore & label round-trip, default nesting stays Nesting::Default.
+    let bsrc = r#"bytes bp {
+        ignore Pad "padding" = 0x00;
+        Val "a byte value" = 0x01;
+        start s;
+        rule s { Val+ = "vals", }
+    }"#;
+    let bparsed = text::parser(bsrc).unwrap();
+    assert_eq!(split(&bparsed).unwrap().grammar.nesting, parso_dsl::grammar::Nesting::Default);
+    let bprinted = print::parser(&bparsed);
+    assert_eq!(text::parser(&bprinted).unwrap(), bparsed, "byte round-trip:\n{bprinted}");
+
+    // Refusals.
+    assert!(text::lexer(r#"L { ws = [' ']; ignore C = '#'; A = 'a'; }"#).is_err());
+    assert!(text::lexer(r#"L { ws = [' ']; A "an a" = 'a'; }"#).is_err());
+    assert!(text::parser(r#"p { ws = [' ']; ignore ws = [' ']; A = 'a'; start s; rule s { A = "a", } }"#).is_err());
+    assert!(text::parser(r#"p { ws = [' ']; A = 'a'; start s; silent silent rule s { A = "a", } }"#).is_err());
+    assert!(text::parser(r#"p { ws = [' ']; A "x" = 'a'; start s; label A = "y"; rule s { A = "a", } }"#).is_err());
+    assert!(text::parser(r#"p { ws = [' ']; A = 'a'; start s; ast; no_ast; rule s { A = "a", } }"#).is_err());
+    assert!(text::grammar(r#"g { start s; no_ast; rule s { A = "a", } }"#).is_err());
+    assert!(text::extension(r#"m { no_ast; rule s { A = "a", } }"#).is_err());
+    assert!(text::parser(r#"p { ws = [' ']; A = 'a'; start s; semantics; rule s { sep(A, @bad ",") = "x", } }"#)
+        .and_then(|p| split(&p))
+        .and_then(|s| s.grammar.lower())
+        .is_err());
 }

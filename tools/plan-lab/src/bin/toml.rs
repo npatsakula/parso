@@ -29,7 +29,7 @@ where
     assert!(toml::from_str::<T>(&written).unwrap() == ours, "{name}: what is written is not read by `toml`");
     let n = text.len();
     row(name, "scan", n, passes, || {
-        black_box(parso_toml::grammar::tomllex::structural(black_box(text)).unwrap());
+        black_box(parso_toml::grammar::toml::token::structural(black_box(text)).unwrap());
     });
     row(name, "parse", n, passes, || {
         black_box(parso_toml::Document::parse(black_box(text)).unwrap());

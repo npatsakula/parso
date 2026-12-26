@@ -442,3 +442,47 @@ fn pinned_chunk_lines_httparse_reads() {
         assert!(Chunked::new().read(&[line, b"\r\n"].concat()).is_err(), "{rule}");
     }
 }
+
+#[test]
+fn transfer_encoding_quoted_params_and_chunked_trailer_offset() {
+    use parso_http::{BodyKind, Piece, Prefix};
+
+    // Quoted parameter containing comma and escaped quote on a non-chunked coding.
+    let head = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: ext; p=\"a, \\\"b\\\"\", chunked\r\n\r\n";
+    let Prefix::Value(req, _) = parso_http::request(head).unwrap() else {
+        panic!("expected complete request head");
+    };
+    assert_eq!(req.body_kind().unwrap(), BodyKind::Chunked);
+
+    // Unclosed quote in transfer-encoding must be rejected.
+    let bad_quote = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: ext; p=\"oops, chunked\r\n\r\n";
+    let Prefix::Value(req, _) = parso_http::request(bad_quote).unwrap() else {
+        panic!("expected complete request head");
+    };
+    assert!(req.body_kind().is_err());
+
+    // Parameters on `chunked` are refused.
+    let bad_param = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked; q=1\r\n\r\n";
+    let Prefix::Value(req, _) = parso_http::request(bad_param).unwrap() else {
+        panic!("expected complete request head");
+    };
+    assert!(req.body_kind().is_err());
+
+    // Bounded chunked decoder reads chunk, data, and trailer end.
+    let mut chunked = Chunked::new();
+    let msg = b"3\r\nabc\r\n0\r\nX-End: 1\r\n\r\n";
+    let Prefix::Value(Piece::Chunk { size: 3, .. }, used1) = chunked.read(msg).unwrap() else {
+        panic!("expected chunk header");
+    };
+    let rest = &msg[used1..];
+    let Prefix::Value(Piece::Data(b"abc"), used2) = chunked.read(rest).unwrap() else {
+        panic!("expected chunk data");
+    };
+    let rest = &rest[used2..];
+    let Prefix::Value(Piece::End { trailers, .. }, used3) = chunked.read(rest).unwrap() else {
+        panic!("expected trailer end");
+    };
+    assert_eq!(trailers.len(), 1);
+    assert_eq!(used1 + used2 + used3, msg.len());
+    assert!(chunked.is_done());
+}

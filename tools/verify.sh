@@ -84,6 +84,8 @@ for c in default all nodefault; do [ "$(cat "$S/combo-$c.log.code" 2>/dev/null)"
 lap "combos (parallel)"
 
 export CARGO_TARGET_DIR="$TA"
+RUSTFLAGS="-D warnings" cargo check --workspace --all-targets >/dev/null 2>&1; c=$?
+echo "check warnings exit=$c"; [ $c -ne 0 ] && failed=1; lap check
 LIBRARY_PATH=${LIBRARY_PATH:-} cargo bench --no-run --workspace --all-features >/dev/null 2>&1; r=$?
 echo "bench exit=$r"; [ $r -ne 0 ] && failed=1; lap bench
 # rustdoc over every feature: an intra-doc link to a module a rename moved
@@ -114,6 +116,14 @@ export CARGO_TARGET_DIR="$TD"
 cargo test --release -p parso-macros --lib nix_expands -- --ignored > "$S/nix.out" 2>&1; r=$?
 line=$(grep "^test result" "$S/nix.out" | awk '{print "nix digest: "$4" passed "$6" failed"}'); echo "${line:-nix digest: no result line}"
 { [ $r -eq 0 ] && [ "$line" = "nix digest: 1 passed 0 failed" ]; } || failed=1
+cargo test --release -p parso-keyed-derive -- --ignored > "$S/keyed-digest.out" 2>&1; r=$?
+echo "keyed-derive digest exit=$r"; [ $r -ne 0 ] && { tail -15 "$S/keyed-digest.out"; failed=1; }
+cargo test --release -p parso-json-derive -- --ignored > "$S/json-digest.out" 2>&1; r=$?
+echo "json-derive digest exit=$r"; [ $r -ne 0 ] && { tail -15 "$S/json-digest.out"; failed=1; }
+cargo test --manifest-path tools/refusals/outer/Cargo.toml > "$S/outer.out" 2>&1; r=$?
+echo "outer test exit=$r"; [ $r -ne 0 ] && { tail -15 "$S/outer.out"; failed=1; }
+cargo run --manifest-path tools/refusals/outer/Cargo.toml --example dstamp > "$S/outer-ex.out" 2>&1; r=$?
+echo "outer example exit=$r"; [ $r -ne 0 ] && { tail -15 "$S/outer-ex.out"; failed=1; }
 lap agree+digest
 python3 tools/plan-lab/pins.py spans || failed=1
 python3 tools/plan-lab/pins.py builds || failed=1

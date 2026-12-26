@@ -55,7 +55,7 @@ impl Probe {
             return Probe::Plain(Accel::new(automaton(&ir, 0), &ascii(plain.ws_chars), opts));
         }
         let Built::Moded(moded) = built else { unreachable!() };
-        let then = moded.transitions;
+        let then: Vec<_> = moded.mode_transitions.into_iter().flatten().collect();
         let ir = LexIr::of_modes(&moded.checked).expect("has an IR");
         let mut modes = Vec::new();
         for (at, mode) in lowered.modes.iter().enumerate() {
@@ -351,7 +351,7 @@ fn refused(name: &str, handle: &Handle, mark: &str, docs: &[(String, Vec<&str>)]
 /// every document cut short, then beside it by instructions and by
 /// cycles a byte.
 fn derived(docs: &[(String, String)], passes: usize) {
-    use parso_json::grammar::jsontoken;
+    use parso_json::grammar::json::token as jsontoken;
     use parso_plan_lab::derived;
     let agree = |doc: &str| match (derived::structural(doc), jsontoken::structural(doc)) {
         (Ok((spans, kinds)), Ok(scan)) => assert!(spans == scan.spans && kinds == scan.kinds, "the tokens differ"),
@@ -399,8 +399,8 @@ fn main() {
     // `accel PASSES jit`: the back ends' tables alone, no probe.
     let probes = std::env::args().nth(2).as_deref() != Some("jit");
     if std::env::args().nth(2).as_deref() == Some("refused") {
-        use parso_json::grammar::{json_grammar, jsontoken};
-        let handle = Handle::from_parts(&Tokens::Text(text::lexer(jsontoken::DSL).unwrap()), &text::grammar(json_grammar::DSL).unwrap()).unwrap();
+        use parso_json::grammar::json;
+        let handle = Handle::build(&text::parser(json::DSL).unwrap()).unwrap();
         refused("json", &handle, ",", &each(&files("json", &[".json"])), passes, mode);
         let handle = Handle::build(&text::parser(parso_nix::grammar::nix::DSL).unwrap()).unwrap();
         let docs = files("nix", &[".nix"]);
@@ -408,9 +408,10 @@ fn main() {
         return refused("nix", &handle, ";", &all, passes, mode);
     }
     {
-        use parso_json::grammar::{json_grammar, jsontoken};
-        let lexer = text::lexer(jsontoken::DSL).unwrap();
-        let handle = Handle::from_parts(&Tokens::Text(lexer.clone()), &text::grammar(json_grammar::DSL).unwrap()).unwrap();
+        use parso_json::grammar::json::{self, grammar as json_grammar, token as jsontoken};
+        let parser = text::parser(json::DSL).unwrap();
+        let parso_dsl::parser::Tokens::Text(lexer) = parser.tokens.clone() else { unreachable!() };
+        let handle = Handle::build(&parser).unwrap();
         let docs = files("json", &[".json"]);
         if probes { rows("json", &lexer, &handle, &|doc| jsontoken::structural(doc).map_or(0, |scan| scan.kinds.len()), &each(&docs), passes, mode); }
         let whole = |doc: &str| {
@@ -421,18 +422,20 @@ fn main() {
         parts("json", &handle, [&|doc| jsontoken::structural(doc).map_or(0, |scan| scan.kinds.len()), &whole], &each(&docs), passes, mode);
     }
     {
-        use parso_toml::grammar::{toml_grammar, tomllex};
-        let lexer = text::lexer(tomllex::DSL).unwrap();
-        let handle = Handle::from_parts(&Tokens::Text(lexer.clone()), &text::grammar(toml_grammar::DSL).unwrap()).unwrap();
+        use parso_toml::grammar::toml::{self, token as tomllex};
+        let parser = text::parser(toml::DSL).unwrap();
+        let parso_dsl::parser::Tokens::Text(lexer) = parser.tokens.clone() else { unreachable!() };
+        let handle = Handle::build(&parser).unwrap();
         let lock = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock")).unwrap();
         let docs = [("Cargo.lock".to_string(), lock)];
         if probes { rows("toml", &lexer, &handle, &|doc| tomllex::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &each(&docs), passes, mode); }
         scans("toml", &handle, &|doc| tomllex::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &each(&docs), passes, mode);
     }
     {
-        use parso_xml::grammar::{xml_grammar, xmllex};
-        let lexer = text::lexer(xmllex::DSL).unwrap();
-        let handle = Handle::from_parts(&Tokens::Text(lexer.clone()), &text::grammar(xml_grammar::DSL).unwrap()).unwrap();
+        use parso_xml::grammar::xml::{self, grammar as xml_grammar, token as xmllex};
+        let parser = text::parser(xml::DSL).unwrap();
+        let parso_dsl::parser::Tokens::Text(lexer) = parser.tokens.clone() else { unreachable!() };
+        let handle = Handle::build(&parser).unwrap();
         let docs = files("xml", &[".xml", ".svg", ".plist", ".fodt"]);
         if probes { rows("xml", &lexer, &handle, &|doc| xmllex::structural(doc).map_or(0, |scan| scan.kinds.len()), &each(&docs), passes, mode); }
         parts("xml", &handle, [&|doc| xmllex::structural(doc).map_or(0, |scan| scan.kinds.len()), &|doc| {

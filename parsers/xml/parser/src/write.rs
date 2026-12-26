@@ -93,14 +93,21 @@ impl Writer {
         }
         name(tag)?;
         self.content();
+        let saved_out = self.out.len();
+        let saved_names = self.names.len();
         self.out.push('<');
         let from = self.out.len() as u32;
         self.out.push_str(tag);
         self.names.push((from, self.out.len() as u32));
         self.open = true;
         self.pending_default = None;
-        if let Some(uri) = self.next_ns.take() {
-            self.namespace(uri)?;
+        if let Some(uri) = self.next_ns.take()
+            && let Err(e) = self.namespace(uri)
+        {
+            self.out.truncate(saved_out);
+            self.names.truncate(saved_names);
+            self.open = false;
+            return Err(e);
         }
         Ok(())
     }
@@ -111,6 +118,12 @@ impl Writer {
     /// variant's, whose own type may say another.
     pub fn next_in(&mut self, uri: &'static str) {
         self.next_ns = Some(uri);
+    }
+
+    /// Clears a pending namespace if the element wrote nothing (e.g. an empty `Option` or `Vec`).
+    #[doc(hidden)]
+    pub fn clear_next_in(&mut self) {
+        self.next_ns = None;
     }
 
     /// The element just started is in the namespace `uri`: unprefixed, as
@@ -173,7 +186,14 @@ impl Writer {
                 }
                 Ok(())
             }
-            false => escape(&mut self.out, text, false),
+            false => {
+                let saved_out = self.out.len();
+                if let Err(e) = escape(&mut self.out, text, false) {
+                    self.out.truncate(saved_out);
+                    return Err(e);
+                }
+                Ok(())
+            }
         }
     }
 

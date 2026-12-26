@@ -1150,3 +1150,64 @@ fn a_use_in_a_mode_parses_the_included_language_between_the_braces() {
     assert!(interp::parse("${ 1 + }").unwrap_err().offset().is_some());
     assert!(interp::parse("1 + 2").is_err(), "the mode's tokens are not the top level's");
 }
+
+// ---- Shared tokens across modes with distinct transitions ----
+
+parso::parser! {
+    pub shared_modes {
+        ws = [' '];
+        ignore Note = "/*" [^'*']* "*/";
+        Word = ['a'..='z']+;
+        Brace = '{' => push inner;
+        mode inner {
+            ws = [' '];
+            ignore Note = "/*" [^'*']* "*/";
+            Word = ['a'..='z']+;
+            Num = ['0'..='9']+;
+            Brace = '{' => push inner;
+            End = '}' => pop;
+        }
+        start doc;
+        rule doc { parts:item+ }
+        rule item {
+            Word = "word",
+            Brace inner:entry* End = "block",
+        }
+        rule entry {
+            Word = "word",
+            Num = "num",
+            Brace inner:entry* End = "nested",
+        }
+    }
+}
+
+#[test]
+fn shared_tokens_across_modes_work_in_aot_handle_and_print() {
+    let input = "alpha /* c1 */ { beta 1 /* c2 */ { gamma 2 } } delta";
+    let tree = shared_modes::parse(input).expect("shared tokens parse");
+    assert_eq!(tree.parts.len(), 3);
+
+    // Handle (interpreter) agrees and preserves exact lossless print.
+    let handle = shared_modes::handle();
+    assert!(handle.parse(input).is_ok());
+    let lossless = handle.lossless(input.as_bytes()).expect("lossless");
+    assert_eq!(lossless.print(), input.as_bytes());
+
+    // Lexer print round-trips a scan containing shared tokens in both modes.
+    let lex_in = "alpha { beta 1 { gamma 2 } } delta";
+    let scan = shared_modes::token::structural(lex_in).expect("scan");
+    let tokens: Vec<(u32, &[u8])> = scan
+        .kinds
+        .iter()
+        .zip(&scan.spans)
+        .map(|(&k, &(a, b))| (u32::from(k), &lex_in.as_bytes()[a as usize..b as usize]))
+        .collect();
+    let printed = handle.print(&tokens).expect("handle::print round-trip");
+    assert_eq!(String::from_utf8(printed).unwrap(), lex_in);
+
+    // Shared `Word` and `Note` share one flat kind (not duplicated per mode).
+    let kinds = handle.kinds();
+    assert_eq!(kinds.iter().filter(|k| k.as_str() == "Word").count(), 1, "{kinds:?}");
+    assert_eq!(kinds.iter().filter(|k| k.as_str() == "Note").count(), 1, "{kinds:?}");
+    assert_eq!(kinds.iter().filter(|k| k.as_str() == "Brace").count(), 1, "{kinds:?}");
+}

@@ -789,7 +789,7 @@ pub(super) fn direct_lr(
     let session = quote! {
         /// What a [`Parser`] is given for the token at its position.
         #[doc(hidden)]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq)]
         pub enum Input {
             /// The kind of the token at the parser's position, as the lexer
             /// numbers kinds and [`parse_kinds`] reads them: it is taken
@@ -806,7 +806,7 @@ pub(super) fn direct_lr(
 
         /// What a reduction's callback says back: whether the walk goes on.
         #[doc(hidden)]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq)]
         pub enum Control {
             /// Go on: the walk makes the reduction's effect and goes on.
             Continue,
@@ -818,7 +818,7 @@ pub(super) fn direct_lr(
 
         /// What one [`Parser::advance`] did.
         #[doc(hidden)]
-        #[derive(Clone, Debug, PartialEq, Eq)]
+        #[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq)]
         pub enum Progress {
             /// The token given was shifted, so [`Parser::position`] moved
             /// on, or there was none to give and none kept: the token at
@@ -845,7 +845,7 @@ pub(super) fn direct_lr(
         const __PARSO_EOF: u16 = 0x100;
 
         /// The walk's status between steps: going, or done for good.
-        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::cmp::PartialEq, ::core::cmp::Eq)]
         enum Status {
             Going,
             Finished,
@@ -1066,7 +1066,7 @@ pub(super) fn direct_lr(
 
         /// How a run of the walk ended: waiting for the token after one it
         /// shifted, paused by the callback, done, or refused.
-        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::cmp::PartialEq, ::core::cmp::Eq)]
         enum Outcome {
             NeedInput,
             Output,

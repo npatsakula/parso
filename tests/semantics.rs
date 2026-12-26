@@ -4281,3 +4281,98 @@ fn session_nesting_updates_position_and_pending_resume_after_eof_works() {
     let want2 = cyclic_sep_demo::semantics::parse(input2, &mut SepState).unwrap();
     assert_eq!(sess2.take_root(), want2);
 }
+
+// ---- `@action` inside EBNF (`?`, `*`, `+`, `sep`, `sep1_trailing`) ----
+
+parso::parser! {
+    pub ebnf_action_demo {
+        ws = [' '];
+        Id = ['a'..='z']+;
+        start doc;
+        semantics;
+        rule doc {
+            "(" (@opt_hit Id)? ")" "{" (@star_hit Id)* "}" "[" (@plus_hit Id)+ "]" "<" sep(@sep_hit Id, ",") ">" "!" sep1_trailing(@tr_hit Id, ";") = "all",
+        }
+    }
+}
+
+struct EbnfActionState {
+    log: Vec<(&'static str, String, (u32, u32))>,
+}
+
+impl<'i> ebnf_action_demo::semantics::Semantics<'i> for EbnfActionState {
+    type Error = &'static str;
+    type Doc = usize;
+    type OptHit = &'i str;
+    type StarHit = &'i str;
+    type PlusHit = &'i str;
+    type SepHit = &'i str;
+    type TrHit = &'i str;
+
+    fn opt_hit(&mut self, span: Span) -> Result<&'i str, &'static str> {
+        self.log.push(("opt", String::new(), (span.start, span.end)));
+        Ok("opt")
+    }
+    fn star_hit(&mut self, span: Span) -> Result<&'i str, &'static str> {
+        self.log.push(("star", String::new(), (span.start, span.end)));
+        Ok("star")
+    }
+    fn plus_hit(&mut self, span: Span) -> Result<&'i str, &'static str> {
+        self.log.push(("plus", String::new(), (span.start, span.end)));
+        Ok("plus")
+    }
+    fn sep_hit(&mut self, span: Span) -> Result<&'i str, &'static str> {
+        self.log.push(("sep", String::new(), (span.start, span.end)));
+        Ok("sep")
+    }
+    fn tr_hit(&mut self, span: Span) -> Result<&'i str, &'static str> {
+        self.log.push(("tr", String::new(), (span.start, span.end)));
+        Ok("tr")
+    }
+    fn doc_all(
+        &mut self,
+        _: Span,
+        opt: Option<(&'i str, &'i str)>,
+        star: Vec<(&'i str, &'i str)>,
+        plus: Vec<(&'i str, &'i str)>,
+        sep: Vec<(&'i str, &'i str)>,
+        tr: Vec<(&'i str, &'i str)>,
+    ) -> Result<usize, &'static str> {
+        Ok(usize::from(opt.is_some()) + star.len() + plus.len() + sep.len() + tr.len())
+    }
+}
+
+#[test]
+fn actions_inside_ebnf_match_lr_and_session_and_keep_ast_transparent() {
+    for input in [
+        "() {} [p] <> ! t",
+        "(o) {a b} [p q] <x, y> ! ta; tb;",
+    ] {
+        let scan = ebnf_action_demo::token::structural(input).unwrap();
+        let mut s_walk = EbnfActionState { log: Vec::new() };
+        let mut s_lr = EbnfActionState { log: Vec::new() };
+        let mut s_sess = EbnfActionState { log: Vec::new() };
+
+        let r_walk = ebnf_action_demo::semantics::parse_tokens(input, &scan.spans, &scan.kinds, &mut s_walk).unwrap();
+        let r_lr = ebnf_action_demo::semantics::__parso_parse_tokens_lr(input, &scan.spans, &scan.kinds, &mut s_lr).unwrap();
+        let mut sess = ebnf_action_demo::semantics::Parser::new(input, &scan.spans);
+        let mut p = sess.advance_kinds(&scan.kinds, true, u32::MAX, &mut s_sess);
+        while matches!(p, ebnf_action_demo::semantics::Progress::Output) {
+            p = if sess.position() == scan.kinds.len() {
+                sess.advance(ebnf_action_demo::semantics::Input::Pending, &mut s_sess)
+            } else {
+                sess.advance_kinds(&scan.kinds[sess.position()..], true, u32::MAX, &mut s_sess)
+            };
+        }
+        assert!(matches!(p, ebnf_action_demo::semantics::Progress::Finished), "{p:?}");
+        let r_sess = sess.take_root();
+
+        assert_eq!(r_walk, r_lr, "{input}");
+        assert_eq!(r_walk, r_sess, "{input}");
+        assert_eq!(s_walk.log, s_lr.log, "{input}");
+        assert_eq!(s_walk.log, s_sess.log, "{input}");
+
+        // AST parses the same input transparently.
+        assert!(ebnf_action_demo::parse(input).is_ok(), "{input}");
+    }
+}

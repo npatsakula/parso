@@ -148,8 +148,8 @@ the interpreter, and `Handle::declined` says why, of the walk and of the scan.
 
 | | lexer | walk | where |
 |---|---|---|---|
-| emitted Rust | `core/macros/src/ir_arms.rs` | `lr_arms.rs` | at compile time, every macro |
-| interpreter | `LexIr::lex_str`, `scan_step` | `ParseIr::walk`, `Interp` | everywhere, safe |
+| emitted Rust | `core/macros/src/ir_arms.rs` | `lr_arms.rs`, `semantics/walk.rs` | at compile time, every macro |
+| interpreter | `LexIr::lex_str`, `scan_step`, `next_moded_span` | `ParseIr::walk`, `Interp`, `WalkIr::run` | everywhere, safe |
 | Cranelift | `core/jit-cranelift/src/scan.rs` | `lib.rs`, `walk_ir.rs` | aarch64 macOS, the one crate with `unsafe` |
 
 **Emitted.** A mode's automaton printed as Rust, a state a block: a

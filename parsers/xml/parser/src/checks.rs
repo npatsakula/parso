@@ -38,7 +38,7 @@ use std::convert::Infallible;
 
 use crate::Error;
 use crate::events::{check_attr_value, expand_entity};
-use crate::grammar::xml_grammar::semantics::{self, Span};
+use crate::grammar::xml::semantics::{self, Span};
 use crate::{ErrorKind, Expected, Found};
 
 /// A processing instruction's target and data, from what stands between

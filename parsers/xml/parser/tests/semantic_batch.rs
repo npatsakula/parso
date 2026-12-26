@@ -101,7 +101,7 @@ fn assert_agree(doc: &str) {
     let (spans, kinds) = batch_tokens(doc);
     assert_eq!(spans.len(), kinds.len(), "one span per kind");
     let bom = if doc.starts_with('\u{feff}') { "\u{feff}".len() } else { 0 };
-    assert_eq!(kinds.len(), parso_xml::grammar::xmllex::structural_open(&doc[bom..]).unwrap().0.spans.len(), "the walk's tokens");
+    assert_eq!(kinds.len(), parso_xml::grammar::xml::token::structural_open(&doc[bom..]).unwrap().0.spans.len(), "the walk's tokens");
     assert_eq!(batch_walk_tokens(doc, &spans, &kinds, depth).events, events, "the WalkIr batch over lexed tokens on {doc:?}");
     assert_eq!(batch_lr_tokens(doc, &spans, &kinds, depth).events, events, "the LR batch over lexed tokens on {doc:?}");
 }

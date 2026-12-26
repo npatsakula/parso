@@ -242,9 +242,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
     let (tokens, end) = tokens(&parsed);
     let top = lowered.top.as_ref();
 
-    let raw_name = name.to_string();
-    let lower = raw_name.strip_prefix("r#").unwrap_or(&raw_name).to_lowercase();
-    let module = Ident::new(&lower, name.span());
+    let module = crate::head::module_ident(name, true)?;
     let counted = quote! { #runtime::counted };
     // A form's header and what follows it, baked: the value each is, as
     // the Rust of it (`Re::bake`, `Then::bake`) — a class one literal
@@ -439,7 +437,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
 
                 /// What finds a token's header: tables written out when
                 /// the macro expanded, nothing built at run time.
-                #[derive(Clone, Copy)]
+                #[derive(::core::clone::Clone, ::core::marker::Copy)]
                 pub struct Scanner(());
 
                 impl #counted::Headers for Scanner {
@@ -518,7 +516,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
         #vis mod #module {
             #dsl
 
-            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+            #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash)]
             #[repr(u8)]
             pub enum #name {
                 #(#variants),*
@@ -554,7 +552,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
             /// A whole input's tokens: byte spans with each token's
             /// kind beside it. An end token is an empty span where its
             /// container's last item stops.
-            #[derive(Clone, Debug, Default)]
+            #[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::default::Default)]
             pub struct Structural {
                 /// `(start, end)` byte pairs.
                 pub spans: ::std::vec::Vec<(u32, u32)>,
@@ -598,7 +596,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
             }
 
             /// How a call of [`TokenSource::next_chunk`] ended.
-            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy, ::core::cmp::PartialEq, ::core::cmp::Eq)]
             #[must_use]
             pub enum Chunk {
                 /// The chunk's bound was reached, and the input goes on.

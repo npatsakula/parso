@@ -69,6 +69,11 @@ pub enum ModedCtorError {
     /// A construction check failed in this mode. Only
     /// [`LexCtorError::AdjacentTokensConflict`] looks across modes.
     Check { mode: usize, error: LexCtorError },
+    /// The supplied per-mode kind mapping is invalid (wrong length,
+    /// out-of-range kind, duplicate kind within a mode, or uncovered kind).
+    BadKindMap,
+    /// A kind shared across modes was given non-equivalent languages.
+    SharedMismatch { mode: usize, kind: usize },
     /// The checks would do more than [`WORK_LIMIT`](crate::re::WORK_LIMIT):
     /// the languages' automata are too large.
     TooLarge,
@@ -83,6 +88,10 @@ impl fmt::Display for ModedCtorError {
                 write!(f, "token {kind} pushes mode {mode}, which does not exist")
             }
             ModedCtorError::Check { mode, error } => write!(f, "in mode {mode}: {error}"),
+            ModedCtorError::BadKindMap => write!(f, "invalid per-mode token kind mapping"),
+            ModedCtorError::SharedMismatch { mode, kind } => {
+                write!(f, "in mode {mode}: shared token kind {kind} does not match its earlier language")
+            }
             ModedCtorError::TooLarge => write!(f, "the tokens' automata are past the checks' limit of work"),
         }
     }
@@ -257,8 +266,12 @@ struct CheckedMode<T> {
     ws: Re<T>,
     /// The mode's token languages, in order.
     regexes: Vec<Re<T>>,
-    /// The flat kind of `regexes[0]`.
-    first_kind: usize,
+    /// The flat kind of each local token in this mode.
+    kinds: Vec<usize>,
+    /// Each local token's transition.
+    then: Vec<Transition>,
+    /// Declaration slot base across all modes (for error indices).
+    slot_base: usize,
 }
 
 /// A checked moded lexer on the derivative engine, the reference for
@@ -268,62 +281,104 @@ pub struct ModedLexer<T> {
     modes: Vec<CheckedMode<T>>,
     /// All token languages by flat kind.
     rules: Vec<Re<T>>,
-    /// The mode owning each flat kind.
-    mode_of: Vec<usize>,
-    /// Each flat kind's transition.
-    then: Vec<Transition>,
     has_raw: bool,
 }
 
 impl<T: Probe> ModedLexer<T> {
-    /// Runs the construction checks: nullable, disjoint, and for modes
-    /// with whitespace token-vs-ws, separator-in-ws and ws-too-long, each
-    /// per mode; then adjacency across transitions.
-    pub fn new(mut modes: Vec<Mode<T>>) -> Result<Self, ModedCtorError> {
+    /// Runs the construction checks with contiguous flat kinds across modes:
+    /// nullable, disjoint, and for modes with whitespace token-vs-ws,
+    /// separator-in-ws and ws-too-long, each per mode; then adjacency across
+    /// transitions.
+    pub fn new(modes: Vec<Mode<T>>) -> Result<Self, ModedCtorError> {
+        let mut next = 0usize;
+        let kinds = modes
+            .iter()
+            .map(|mode| {
+                let start = next;
+                next += mode.tokens.len();
+                (start..next).collect()
+            })
+            .collect();
+        Self::with_kinds(modes, kinds, next)
+    }
+
+    /// Runs the construction checks with explicit per-mode flat kind IDs so
+    /// distinct modes may share a token kind (each with its own transition)
+    /// while matching the same language.
+    pub fn with_kinds(
+        mut modes: Vec<Mode<T>>,
+        mode_kinds: Vec<Vec<usize>>,
+        num_kinds: usize,
+    ) -> Result<Self, ModedCtorError> {
         crate::re::share_classes(modes.iter_mut().flat_map(|mode| mode.ws.iter_mut().map(|(_, ws)| ws).chain(mode.tokens.iter_mut().map(|t| &mut t.re))));
         if modes.is_empty() {
             return Err(ModedCtorError::NoModes);
         }
-        let mut then = Vec::new();
-        let mut mode_of = Vec::new();
-        let mut rules = Vec::new();
-        for (m, mode) in modes.iter().enumerate() {
+        if mode_kinds.len() != modes.len() {
+            return Err(ModedCtorError::BadKindMap);
+        }
+        let mut rules: Vec<Option<Re<T>>> = vec![None; num_kinds];
+        let mut slot = 0usize;
+        let mut checked = Vec::with_capacity(modes.len());
+        let mut mismatches: Vec<(usize, usize)> = Vec::new();
+        for (m, (mode, kinds)) in modes.iter().zip(mode_kinds).enumerate() {
             if mode.tokens.is_empty() {
                 return Err(ModedCtorError::EmptyMode { mode: m });
             }
-            for token in &mode.tokens {
+            if kinds.len() != mode.tokens.len() {
+                return Err(ModedCtorError::BadKindMap);
+            }
+            let mut seen_in_mode = BTreeSet::new();
+            let mut then = Vec::with_capacity(mode.tokens.len());
+            let mut regexes = Vec::with_capacity(mode.tokens.len());
+            for (local, (token, &kind)) in mode.tokens.iter().zip(&kinds).enumerate() {
+                if kind >= num_kinds || !seen_in_mode.insert(kind) {
+                    return Err(ModedCtorError::BadKindMap);
+                }
                 if let Transition::Push(target) | Transition::Goto(target) = token.then
                     && target >= modes.len()
                 {
                     return Err(ModedCtorError::UnknownMode {
-                        kind: then.len(),
+                        kind: slot + local,
                         mode: target,
                     });
                 }
+                if rules[kind].is_none() {
+                    rules[kind] = Some(token.re.clone());
+                } else {
+                    mismatches.push((m, local));
+                }
                 then.push(token.then);
-                mode_of.push(m);
-                rules.push(token.re.clone());
+                regexes.push(token.re.clone());
             }
-        }
-        let mut checked = Vec::with_capacity(modes.len());
-        let mut first_kind = 0;
-        for mode in &modes {
-            let regexes: Vec<Re<T>> = mode.tokens.iter().map(|t| t.re.clone()).collect();
             let (sep, ws) = match &mode.ws {
                 Some((sep, ws)) => (Some(sep.clone()), ws.clone()),
                 None => (None, Re::Empty),
             };
-            checked.push(CheckedMode { sep, ws, regexes, first_kind });
-            first_kind += mode.tokens.len();
+            checked.push(CheckedMode { sep, ws, regexes, kinds, then, slot_base: slot });
+            slot += mode.tokens.len();
         }
+        if rules.iter().any(Option::is_none) {
+            return Err(ModedCtorError::BadKindMap);
+        }
+        let rules: Vec<Re<T>> = rules.into_iter().map(Option::unwrap).collect();
         let lexer = ModedLexer {
             has_raw: checked.iter().any(|m| m.sep.is_none()),
             modes: checked,
             rules,
-            mode_of,
-            then,
         };
         crate::re::bounded(|| {
+            for (m, local) in mismatches {
+                let kind = lexer.modes[m].kinds[local];
+                let a = &lexer.modes[m].regexes[local];
+                let b = &lexer.rules[kind];
+                let equiv = a == b
+                    || (lang_empty(&a.clone().inter(b.clone().complement()))
+                        && lang_empty(&b.clone().inter(a.clone().complement())));
+                if !equiv {
+                    return Err(ModedCtorError::SharedMismatch { mode: m, kind });
+                }
+            }
             // Each mode's tokens as automata, made once for its pairs.
             let langs: Vec<Vec<Option<Lang<T>>>> = lexer.modes.iter().map(|mode| langs(&mode.regexes)).collect();
             for m in 0..lexer.modes.len() {
@@ -338,10 +393,10 @@ impl<T: Probe> ModedLexer<T> {
         Ok(lexer)
     }
 
-    /// Checks 1, 2, 3, 4 and 6 of [`Lexer::new`], with flat kinds.
+    /// Checks 1, 2, 3, 4 and 6 of [`Lexer::new`], with declaration-slot indices.
     fn check_mode(&self, m: usize, langs: &[Option<Lang<T>>]) -> Result<(), LexCtorError> {
         let mode = &self.modes[m];
-        let at = mode.first_kind;
+        let at = mode.slot_base;
         if mode.regexes.iter().any(Re::nullable) {
             return Err(LexCtorError::Nullable);
         }
@@ -383,10 +438,9 @@ impl<T: Probe> ModedLexer<T> {
     fn check_adjacent(&self, m: usize, langs: &[Option<Lang<T>>]) -> Result<(), LexCtorError> {
         let mode = &self.modes[m];
         for (i, short) in mode.regexes.iter().enumerate() {
-            let short_kind = mode.first_kind + i;
             let mut direct: BTreeSet<usize> = BTreeSet::new();
             let mut raw: BTreeSet<usize> = BTreeSet::new();
-            for next in self.after(short_kind) {
+            for next in self.after(m, i) {
                 if self.modes[next].sep.is_some() {
                     direct.insert(next);
                 } else {
@@ -396,16 +450,16 @@ impl<T: Probe> ModedLexer<T> {
             let exits = self.raw_exits(raw);
             for (j, long) in mode.regexes.iter().enumerate() {
                 let conflict = LexCtorError::AdjacentTokensConflict(
-                    short_kind,
-                    mode.first_kind + j,
+                    mode.slot_base + i,
+                    mode.slot_base + j,
                 );
                 for &next in &direct {
                     if crosses(short, self.modes[next].sep.as_ref().expect("direct means ws"), long, (&langs[i], &langs[j])) {
                         return Err(conflict);
                     }
                 }
-                for (e, sep) in &exits {
-                    if crosses_through(short, &self.rules[*e], sep, long) {
+                for (em, el, sep) in &exits {
+                    if crosses_through(short, &self.modes[*em].regexes[*el], sep, long) {
                         return Err(conflict);
                     }
                 }
@@ -414,47 +468,48 @@ impl<T: Probe> ModedLexer<T> {
         Ok(())
     }
 
-    /// The modes a token can leave the lexer in. A pop returns to any
-    /// mode that pushes this one, or that pushes a mode gotos lead here from.
-    fn after(&self, kind: usize) -> BTreeSet<usize> {
-        let own = self.mode_of[kind];
-        match self.then[kind] {
+    /// The modes a token `(own, local)` can leave the lexer in. A pop returns
+    /// to any mode that pushes this one, or that pushes a mode gotos lead
+    /// here from.
+    fn after(&self, own: usize, local: usize) -> BTreeSet<usize> {
+        match self.modes[own].then[local] {
             Transition::Stay => BTreeSet::from([own]),
             Transition::Push(target) | Transition::Goto(target) => BTreeSet::from([target]),
             Transition::Pop => {
                 let mut entered_as = BTreeSet::from([own]);
                 let mut work = vec![own];
                 while let Some(m) = work.pop() {
-                    for k in 0..self.then.len() {
-                        if self.then[k] == Transition::Goto(m) && entered_as.insert(self.mode_of[k]) {
-                            work.push(self.mode_of[k]);
+                    for (src, mode) in self.modes.iter().enumerate() {
+                        if mode.then.contains(&Transition::Goto(m)) && entered_as.insert(src) {
+                            work.push(src);
                         }
                     }
                 }
-                (0..self.then.len())
-                    .filter(|&k| {
-                        matches!(self.then[k], Transition::Push(t) if entered_as.contains(&t))
-                    })
-                    .map(|k| self.mode_of[k])
-                    .collect()
+                let mut out = BTreeSet::new();
+                for (src, mode) in self.modes.iter().enumerate() {
+                    if mode.then.iter().any(|t| matches!(t, Transition::Push(dst) if entered_as.contains(dst))) {
+                        out.insert(src);
+                    }
+                }
+                out
             }
         }
     }
 
-    /// Starting in these raw modes, every token reachable through raw
-    /// modes whose successor has whitespace, with that separator.
-    fn raw_exits(&self, start: BTreeSet<usize>) -> Vec<(usize, T)> {
+    /// Starting in these raw modes, every `(mode, local)` token reachable
+    /// through raw modes whose successor has whitespace, with that separator.
+    fn raw_exits(&self, start: BTreeSet<usize>) -> Vec<(usize, usize, T)> {
         let mut seen = start.clone();
         let mut work: Vec<usize> = start.into_iter().collect();
-        let mut out: Vec<(usize, T)> = Vec::new();
+        let mut out: Vec<(usize, usize, T)> = Vec::new();
         while let Some(m) = work.pop() {
             let mode = &self.modes[m];
-            for kind in mode.first_kind..mode.first_kind + mode.regexes.len() {
-                for next in self.after(kind) {
+            for local in 0..mode.regexes.len() {
+                for next in self.after(m, local) {
                     match &self.modes[next].sep {
                         Some(sep) => {
-                            if !out.iter().any(|(k, s)| *k == kind && s == sep) {
-                                out.push((kind, sep.clone()));
+                            if !out.iter().any(|(em, el, s)| *em == m && *el == local && s == sep) {
+                                out.push((m, local, sep.clone()));
                             }
                         }
                         None => {
@@ -516,9 +571,9 @@ impl<T: Probe> ModedLexer<T> {
                 Advance::Stuck { offset } => {
                     return Err(ModedLexError::Stuck(LexError::at(offset)));
                 }
-                Advance::Token { kind, len } => {
-                    let kind = mode.first_kind + kind;
-                    stack.apply(self.then[kind]).map_err(|_| ModedLexError::PopAtBase {
+                Advance::Token { kind: local, len } => {
+                    let kind = mode.kinds[local];
+                    stack.apply(mode.then[local]).map_err(|_| ModedLexError::PopAtBase {
                         offset: scanner.offset,
                     })?;
                     token(kind, len, &mut scanner);
@@ -544,17 +599,18 @@ impl<T: Probe> ModedLexer<T> {
         let mut stack = ModeStack::new();
         let mut out = Vec::new();
         for (index, (kind, text)) in tokens.iter().enumerate() {
-            let re = self.rules.get(*kind)?;
-            if !re.matches(text.iter().cloned()) || self.mode_of[*kind] != stack.current() {
+            let mode = &self.modes[stack.current()];
+            let local = mode.kinds.iter().position(|&k| k == *kind)?;
+            if !mode.regexes[local].matches(text.iter().cloned()) {
                 return None;
             }
             if index > 0
-                && let Some(sep) = &self.modes[stack.current()].sep
+                && let Some(sep) = &mode.sep
             {
                 out.push(sep.clone());
             }
             out.extend(text.iter().cloned());
-            stack.apply(self.then[*kind]).ok()?;
+            stack.apply(mode.then[local]).ok()?;
         }
         if stack.depth() != 0 {
             return None;
@@ -578,24 +634,24 @@ impl ModedLexer<char> {
                 }
                 None => compile_without_ws(&mode.regexes),
             }?;
-            modes.push((bytes, mode.first_kind));
+            modes.push((bytes, mode.kinds.clone(), mode.then.clone()));
         }
-        Some(ModedByteLexer { modes, then: self.then.clone() })
+        Some(ModedByteLexer { modes, total_kinds: self.rules.len() })
     }
 }
 
 /// The byte automata of a [`ModedLexer<char>`], one [`ByteLexer`] per mode,
 /// which [`LexIr::of_modes`](crate::ir::LexIr::of_modes) is made of.
 pub(crate) struct ModedByteLexer {
-    modes: Vec<(ByteLexer, usize)>,
-    then: Vec<Transition>,
+    modes: Vec<(ByteLexer, Vec<usize>, Vec<Transition>)>,
+    total_kinds: usize,
 }
 
 impl ModedByteLexer {
-    /// Each mode's engine with the flat kind of its first token, and
-    /// the transitions by flat kind: what the IR is made of.
-    pub(crate) fn parts(&self) -> (&[(ByteLexer, usize)], &[Transition]) {
-        (&self.modes, &self.then)
+    /// Each mode's engine with its per-local flat kind map and transitions,
+    /// and the total count of unique flat kinds.
+    pub(crate) fn parts(&self) -> (&[(ByteLexer, Vec<usize>, Vec<Transition>)], usize) {
+        (&self.modes, self.total_kinds)
     }
 }
 

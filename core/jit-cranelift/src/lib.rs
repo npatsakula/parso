@@ -111,6 +111,7 @@ struct Frame {
 }
 
 // Each field is a word, read and written by the code at its offset.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 const _: () = assert!(std::mem::size_of::<usize>() == 8 && std::mem::size_of::<Frame>() == 10 * 8);
 const KINDS: i32 = offset_of!(Frame, kinds) as i32;
 const COUNT: i32 = offset_of!(Frame, count) as i32;
@@ -417,6 +418,9 @@ impl CompiledWalk for Compiled {
     }
 
     fn stack(&self, kinds: &[u32]) -> Option<Vec<u32>> {
+        if kinds.len() > u32::MAX as usize {
+            return None;
+        }
         let (code, _, stack) = self.run(kinds, &mut Vec::new(), false);
         let stack = (code == MORE).then_some(stack);
         if let Some(reference) = &self.reference {
@@ -456,6 +460,9 @@ fn write(b: &mut FunctionBuilder, cx: &Cx, rule: u16) {
 /// stack is.
 fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory, Code), String> {
     let (states, nts, eof_col) = (ir.states(), ir.nonterminals(), ir.cols() - 1);
+    if states.saturating_mul(col_of.len().saturating_add(1)) > (1 << 20) {
+        return Err("the jump tables are larger than are compiled".to_string());
+    }
     // A kind as the code is shown it, and one more: the end of input,
     // shown as `end_kind`, past every kind a `u32` is, so that no kind
     // read is taken as the end; its low word is `eof`, its place in a
@@ -465,12 +472,6 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
     let cell = |s: usize, kind: usize| match if kind == eof { eof_col } else { col_of[kind] as usize } {
         col if col > eof_col || (col == eof_col && kind != eof) => Cell::Refuse,
         col => ir.cell(s, Col(col as u32)),
-    };
-    // The rule a state is left by whatever it is shown.
-    let alone = |s: usize| {
-        let mut cells = (0..=eof_col).map(|col| ir.cell(s, Col(col as u32))).filter(|cell| *cell != Cell::Refuse);
-        let first = cells.next()?;
-        (matches!(first, Cell::Reduce { .. }) && cells.all(|cell| cell == first)).then_some(first)
     };
     // The most rules a goto by a nonterminal writes.
     let most: Vec<usize> = (0..nts).map(|nt| (0..states).filter_map(|under| ir.goto(under, Nt(nt as u32))).map(|to| to.rules.len()).max().unwrap_or(0)).collect();
@@ -610,7 +611,7 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
             let calls: Vec<_> = (0..states)
                 .map(|under| match landings.get(&(under, nt)) {
                     Some(block) => b.func.dfg.block_call(*block, &[BlockArg::Value(shown)]),
-                    None => b.func.dfg.block_call(refused, &[]),
+                    None => b.func.dfg.block_call(push[0], &[BlockArg::Value(shown)]),
                 })
                 .collect();
             let default = b.func.dfg.block_call(refused, &[]);
@@ -668,46 +669,37 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
                     block
                 }),
             };
-            match alone(s) {
-                // Left by one rule, whatever is shown.
-                Some(cell) => {
-                    let block = of(&mut b, cell);
-                    b.ins().jump(block, &[]);
+            let taken: Vec<(usize, Cell)> = (0..=eof).map(|kind| (kind, cell(s, kind))).filter(|(_, cell)| *cell != Cell::Refuse).collect();
+            if taken.len() <= CHAIN {
+                for (kind, cell) in taken {
+                    let (block, rest) = (of(&mut b, cell), b.create_block());
+                    let is = b.ins().icmp_imm_u(IntCC::Equal, shown, if kind == eof { end_kind } else { kind as i64 });
+                    b.ins().brif(is, block, &[], rest, &[]);
+                    b.switch_to_block(rest);
                 }
-                None => {
-                    let taken: Vec<(usize, Cell)> = (0..=eof).map(|kind| (kind, cell(s, kind))).filter(|(_, cell)| *cell != Cell::Refuse).collect();
-                    if taken.len() <= CHAIN {
-                        for (kind, cell) in taken {
-                            let (block, rest) = (of(&mut b, cell), b.create_block());
-                            let is = b.ins().icmp_imm_u(IntCC::Equal, shown, if kind == eof { end_kind } else { kind as i64 });
-                            b.ins().brif(is, block, &[], rest, &[]);
-                            b.switch_to_block(rest);
+                b.ins().jump(refused, &[]);
+            } else {
+                // A kind past the table is refused, a jump by a
+                // table going to its default past its end; at
+                // `eof`, the end is told from the kind `eof`.
+                let calls: Vec<_> = (0..=eof)
+                    .map(|kind| {
+                        let mut block = of(&mut b, cell(s, kind));
+                        if kind == eof && block != refused {
+                            let (ended, here) = (block, b.current_block().expect("in a state"));
+                            block = b.create_block();
+                            b.switch_to_block(block);
+                            let is = b.ins().icmp_imm_u(IntCC::Equal, shown, end_kind);
+                            b.ins().brif(is, ended, &[], refused, &[]);
+                            b.switch_to_block(here);
                         }
-                        b.ins().jump(refused, &[]);
-                    } else {
-                        // A kind past the table is refused, a jump by a
-                        // table going to its default past its end; at
-                        // `eof`, the end is told from the kind `eof`.
-                        let calls: Vec<_> = (0..=eof)
-                            .map(|kind| {
-                                let mut block = of(&mut b, cell(s, kind));
-                                if kind == eof && block != refused {
-                                    let (ended, here) = (block, b.current_block().expect("in a state"));
-                                    block = b.create_block();
-                                    b.switch_to_block(block);
-                                    let is = b.ins().icmp_imm_u(IntCC::Equal, shown, end_kind);
-                                    b.ins().brif(is, ended, &[], refused, &[]);
-                                    b.switch_to_block(here);
-                                }
-                                b.func.dfg.block_call(block, &[])
-                            })
-                            .collect();
-                        let default = b.func.dfg.block_call(refused, &[]);
-                        let table = b.create_jump_table(JumpTableData::new(default, &calls));
-                        let index = b.ins().ireduce(types::I32, shown);
-                        b.ins().br_table(index, table);
-                    }
-                }
+                        b.func.dfg.block_call(block, &[])
+                    })
+                    .collect();
+                let default = b.func.dfg.block_call(refused, &[]);
+                let table = b.create_jump_table(JumpTableData::new(default, &calls));
+                let index = b.ins().ireduce(types::I32, shown);
+                b.ins().br_table(index, table);
             }
             for (cell, block) in steps {
                 b.switch_to_block(block);
@@ -733,7 +725,11 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
                                     write(&mut b, &cx, rule.0);
                                     b.ins().jump(*landing, &[BlockArg::Value(shown)])
                                 }
-                                None => b.ins().jump(refused, &[]),
+                                None => {
+                                    step(&mut b, true, 1);
+                                    write(&mut b, &cx, rule.0);
+                                    b.ins().jump(push[0], &[BlockArg::Value(shown)])
+                                }
                             };
                         } else {
                             step(&mut b, false, 1 + most[nt]);

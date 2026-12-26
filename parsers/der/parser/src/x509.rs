@@ -552,7 +552,10 @@ impl<'i> Read<'i, Der> for KeyUsage {
         let bits = BitString::read(cur)?;
         // DER drops a named bit list's trailing zero bits, and says how many
         // of the last byte's are no bits: as many as it ends in zeros.
-        if bits.bytes.len() > 2 || bits.bytes.last().is_some_and(|last| u32::from(bits.unused) != last.trailing_zeros()) {
+        if bits.bytes.len() > 2
+            || bits.bytes.len() * 8 - usize::from(bits.unused) > 9
+            || bits.bytes.last().is_some_and(|last| u32::from(bits.unused) != last.trailing_zeros())
+        {
             return Err(Error::syntax(at, "a KeyUsage of nine bits at most, its last bit set (X.690 §11.2.2)", "another"));
         }
         let mut n = 0u16;
@@ -637,7 +640,6 @@ impl fmt::Display for GeneralName<'_> {
     }
 }
 
-impl OwnTag for Time {}
 impl OwnTag for KeyUsage {}
 
 // ---------------------------------------------------------------------

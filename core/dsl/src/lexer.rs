@@ -37,6 +37,12 @@ pub enum ExprKind {
     /// What a `let` named, by its name. Only a model has these: lowering
     /// puts what was named in their place.
     Named(String),
+    /// Any single character (`any`).
+    Any,
+    /// Exact repetition (`e{n}`).
+    Times(Box<Expr>, u32),
+    /// Bounded inclusive repetition (`e{lo..=hi}`).
+    Range(Box<Expr>, u32, u32),
 }
 
 impl Expr {
@@ -44,8 +50,17 @@ impl Expr {
     /// difference, a choice.
     fn level(&self) -> u8 {
         match self.kind {
-            ExprKind::Sym(_) | ExprKind::Str(_) | ExprKind::Fold(_) | ExprKind::Class(..) | ExprKind::Named(_) => 0,
-            ExprKind::Star(_) | ExprKind::Plus(_) | ExprKind::Opt(_) => 1,
+            ExprKind::Sym(_)
+            | ExprKind::Str(_)
+            | ExprKind::Fold(_)
+            | ExprKind::Class(..)
+            | ExprKind::Named(_)
+            | ExprKind::Any => 0,
+            ExprKind::Star(_)
+            | ExprKind::Plus(_)
+            | ExprKind::Opt(_)
+            | ExprKind::Times(..)
+            | ExprKind::Range(..) => 1,
             ExprKind::Concat(_) => 2,
             ExprKind::Diff(_) => 3,
             ExprKind::Alt(_) => 4,
@@ -81,6 +96,16 @@ impl Expr {
                     ExprKind::Plus(_) => '+',
                     _ => '?',
                 });
+            }
+            ExprKind::Times(inner, n) => {
+                use std::fmt::Write as _;
+                inner.print(2, out, atom);
+                write!(out, "{{{n}}}").unwrap();
+            }
+            ExprKind::Range(inner, lo, hi) => {
+                use std::fmt::Write as _;
+                inner.print(2, out, atom);
+                write!(out, "{{{lo}..={hi}}}").unwrap();
             }
             leaf => atom(leaf, out),
         }
@@ -318,6 +343,8 @@ impl Expr {
                 parts.iter().map(|part| part.measure(lets, sizes)).fold(Size::ONE, Size::beside)
             }
             ExprKind::Star(inner) | ExprKind::Plus(inner) | ExprKind::Opt(inner) => inner.measure(lets, sizes).under(1),
+            ExprKind::Times(inner, n) => inner.measure(lets, sizes).under(*n as usize),
+            ExprKind::Range(inner, _, hi) => inner.measure(lets, sizes).under(*hi as usize),
             ExprKind::Named(name) => lets.iter().position(|named| named.name == *name).map_or(Size::ONE, |i| sizes[i]),
             ExprKind::Str(text) | ExprKind::Fold(text) => Size { depth: 0, parts: text.len() as u64, count: 0 },
             // Built, a class is a set of every character it names.
@@ -325,7 +352,7 @@ impl Expr {
                 let chars: u64 = ranges.iter().map(|&(lo, hi)| u64::from(hi as u32).saturating_sub(u64::from(lo as u32)) + 1).sum();
                 Size { depth: 0, parts: 1 + chars / 8, count: 0 }
             }
-            ExprKind::Sym(_) => Size::ONE,
+            ExprKind::Sym(_) | ExprKind::Any => Size::ONE,
         }
     }
 
@@ -343,7 +370,9 @@ impl Expr {
             ExprKind::Star(inner) => ExprKind::Star(one(inner)?),
             ExprKind::Plus(inner) => ExprKind::Plus(one(inner)?),
             ExprKind::Opt(inner) => ExprKind::Opt(one(inner)?),
-            leaf @ (ExprKind::Sym(_) | ExprKind::Str(_) | ExprKind::Fold(_) | ExprKind::Class(..)) => leaf.clone(),
+            ExprKind::Times(inner, n) => ExprKind::Times(one(inner)?, *n),
+            ExprKind::Range(inner, lo, hi) => ExprKind::Range(one(inner)?, *lo, *hi),
+            leaf @ (ExprKind::Sym(_) | ExprKind::Str(_) | ExprKind::Fold(_) | ExprKind::Class(..) | ExprKind::Any) => leaf.clone(),
         };
         Ok(Expr { pos: self.pos, kind })
     }
@@ -368,6 +397,8 @@ impl Expr {
             ExprKind::Sym(c) => Some(c.to_string()),
             ExprKind::Str(s) => Some(s.clone()),
             ExprKind::Concat(parts) => parts.iter().map(Expr::literal).collect(),
+            ExprKind::Times(inner, n) => inner.literal().map(|s| s.repeat(*n as usize)),
+            ExprKind::Range(inner, lo, hi) if lo == hi => inner.literal().map(|s| s.repeat(*lo as usize)),
             _ => None,
         }
     }
@@ -393,6 +424,26 @@ impl Expr {
             ExprKind::Star(inner) => inner.re().star(),
             ExprKind::Plus(inner) => inner.re().plus(),
             ExprKind::Opt(inner) => inner.re().opt(),
+            ExprKind::Any => Re::any(),
+            ExprKind::Times(inner, n) => {
+                if *n == 0 {
+                    Re::Eps
+                } else {
+                    let r = inner.re();
+                    Re::concat_all(std::iter::repeat_n(r, *n as usize))
+                }
+            }
+            ExprKind::Range(inner, lo, hi) => {
+                if *hi == 0 {
+                    Re::Eps
+                } else {
+                    let r = inner.re();
+                    Re::concat_all(
+                        std::iter::repeat_n(r.clone(), *lo as usize)
+                            .chain(std::iter::repeat_n(r.opt(), (*hi - *lo) as usize)),
+                    )
+                }
+            }
             ExprKind::Named(name) => unreachable!("`{name}` in a lowered expression"),
         }
     }
@@ -452,21 +503,39 @@ fn without_keywords(tokens: &mut [Token]) {
 /// `word`, which it matches. A word in any case, `"select"i`, is taken
 /// out where the token matches it in one case or another.
 fn taken_out(tokens: &[Token], word: &dyn Fn(&Token) -> bool) -> Vec<Vec<Expr>> {
-    let spellings = |expr: &Expr| -> Option<Vec<String>> {
-        match &expr.kind {
-            ExprKind::Fold(s) => Some(vec![s.clone(), s.to_ascii_lowercase(), s.to_ascii_uppercase()]),
-            _ => expr.text().map(|text| vec![text]),
+    enum Word {
+        Exact(String),
+        Fold(Re<char>),
+    }
+    let as_word = |expr: &Expr| -> Option<Word> {
+        if let Some(text) = expr.text() {
+            Some(Word::Exact(text))
+        } else if matches!(&expr.kind, ExprKind::Fold(_)) {
+            Some(Word::Fold(expr.re()))
+        } else {
+            None
         }
     };
-    let words: Vec<(Vec<String>, Expr)> =
-        tokens.iter().filter(|t| word(t)).filter_map(|t| Some((spellings(&t.expr)?, t.expr.clone()))).collect();
+    let words: Vec<(Word, Expr)> = tokens
+        .iter()
+        .filter(|t| word(t))
+        .filter_map(|t| Some((as_word(&t.expr)?, t.expr.clone())))
+        .collect();
     tokens
         .iter()
-        .map(|token| match spellings(&token.expr) {
-            Some(_) => Vec::new(),
-            None => {
+        .map(|token| {
+            if token.expr.text().is_some() || matches!(&token.expr.kind, ExprKind::Fold(_)) {
+                Vec::new()
+            } else {
                 let re = token.expr.re();
-                words.iter().filter(|(word, _)| word.iter().any(|word| re.matches(word.chars()))).map(|(_, e)| e.clone()).collect()
+                words
+                    .iter()
+                    .filter(|(w, _)| match w {
+                        Word::Exact(s) => re.matches(s.chars()),
+                        Word::Fold(word_re) => re.clone().inter(word_re.clone()).shortest().is_some(),
+                    })
+                    .map(|(_, e)| e.clone())
+                    .collect()
             }
         })
         .collect()
@@ -535,8 +604,14 @@ pub struct Plain {
 pub struct Moded {
     /// The separator of each mode that skips whitespace.
     pub seps: Vec<Option<char>>,
-    /// What each token does, the tokens counted across the modes.
-    pub transitions: Vec<Transition>,
+    /// Per-mode, per-local token transitions.
+    pub mode_transitions: Vec<Vec<Transition>>,
+    /// Per-mode, per-local flat kind assignments.
+    pub mode_kinds: Vec<Vec<usize>>,
+    /// True when at least one token name is shared across multiple modes.
+    pub shared: bool,
+    /// Total count of unique flat kinds.
+    pub num_kinds: usize,
     pub checked: ModedLexer<char>,
 }
 
@@ -625,11 +700,28 @@ impl Lowered {
         })
     }
 
+    /// Unique tokens across all modes in first-appearance (flat-kind) order.
+    pub fn unique_tokens(&self) -> Vec<&Token> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for mode in &self.modes {
+            for token in &mode.tokens {
+                if seen.insert(token.name.as_str()) {
+                    out.push(token);
+                }
+            }
+        }
+        out
+    }
+
     /// The tokens that are one piece of text, each by name and text:
     /// what a `terminal '<char>' = <Token>;` says of a character the
     /// lexer spells as one of them.
     pub fn spelled(&self) -> Vec<(String, String)> {
-        self.modes.iter().flat_map(|mode| &mode.tokens).filter_map(|token| token.expr.literal().map(|text| (token.name.clone(), text))).collect()
+        self.unique_tokens()
+            .into_iter()
+            .filter_map(|token| token.expr.literal().map(|text| (token.name.clone(), text)))
+            .collect()
     }
 
     /// Whether the lexer's kinds fit the byte an emitted lexer holds a
@@ -637,7 +729,7 @@ impl Lowered {
     /// `lexer!` and `parser!` ask it; a lexer built while a program runs
     /// does not, its kinds being `u32`.
     pub fn fits_a_byte(&self) -> Result<(), Error> {
-        let count: usize = self.modes.iter().map(|m| m.tokens.len()).sum();
+        let count = self.unique_tokens().len();
         if count > MAX_TOKENS {
             let across = if self.modes.len() > 1 { " across its modes" } else { "" };
             return Err(Error::new(
@@ -756,19 +848,42 @@ impl Lowered {
                 ));
             }
         }
-        let all: Vec<&Token> = self.modes.iter().flat_map(|m| &m.tokens).collect();
-        for (i, token) in all.iter().enumerate() {
-            if all[..i].iter().any(|before| before.name == token.name) {
-                return Err(Error::new(token.pos, "duplicate token name: a token belongs to exactly one mode"));
+        // Reject duplicate token names within the same mode; allow sharing a
+        // token name across distinct modes (verified language-equivalent below).
+        let mut kind_by_name: std::collections::BTreeMap<&str, (usize, &Token, &str)> = std::collections::BTreeMap::new();
+        let mut mode_kinds: Vec<Vec<usize>> = Vec::with_capacity(self.modes.len());
+        let mut shared = false;
+        let mut num_kinds = 0usize;
+        for mode in &self.modes {
+            let mut seen_here: BTreeSet<&str> = BTreeSet::new();
+            let mut kinds = Vec::with_capacity(mode.tokens.len());
+            for token in &mode.tokens {
+                if !seen_here.insert(token.name.as_str()) {
+                    return Err(Error::new(
+                        token.pos,
+                        format!("token `{}` is declared twice in mode `{}`", token.name, mode.name),
+                    ));
+                }
+                if let Some(&(k, _, _)) = kind_by_name.get(token.name.as_str()) {
+                    shared = true;
+                    kinds.push(k);
+                } else {
+                    let k = num_kinds;
+                    num_kinds += 1;
+                    kind_by_name.insert(token.name.as_str(), (k, token, mode.name.as_str()));
+                    kinds.push(k);
+                }
             }
+            mode_kinds.push(kinds);
         }
-        let (mut seps, mut transitions, mut modes) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut seps, mut mode_transitions, mut modes) = (Vec::new(), Vec::new(), Vec::new());
         for mode in &self.modes {
             let ws = match &mode.ws {
                 None => None,
                 Some(expr) => Some((expr.ws_chars()?.into_iter().min().expect("ws_chars is nonempty"), expr)),
             };
             let mut tokens = Vec::with_capacity(mode.tokens.len());
+            let mut thens = Vec::with_capacity(mode.tokens.len());
             for token in &mode.tokens {
                 let index = |target: &str, at: At| {
                     self.modes
@@ -782,14 +897,41 @@ impl Lowered {
                     Then::Push(target, at) => Transition::Push(index(target, *at)?),
                     Then::Goto(target, at) => Transition::Goto(index(target, *at)?),
                 };
-                transitions.push(then);
+                thens.push(then);
                 tokens.push(ModeToken { re: token.expr.re(), then });
             }
+            mode_transitions.push(thens);
             seps.push(ws.map(|(sep, _)| sep));
             modes.push(CheckedMode { ws: ws.map(|(sep, expr)| (sep, expr.re())), tokens });
         }
-        match ModedLexer::new(modes) {
-            Ok(checked) => Ok(Moded { seps, transitions, checked }),
+        let built = if shared {
+            ModedLexer::with_kinds(modes, mode_kinds.clone(), num_kinds)
+        } else {
+            ModedLexer::new(modes)
+        };
+        match built {
+            Ok(checked) => Ok(Moded { seps, mode_transitions, mode_kinds, shared, num_kinds, checked }),
+            Err(ModedCtorError::SharedMismatch { mode, kind }) => {
+                let (first_tok, first_mode) = kind_by_name
+                    .values()
+                    .find(|(k, _, _)| *k == kind)
+                    .map(|(_, tok, m)| (*tok, *m))
+                    .expect("shared kind exists");
+                let bad_tok = self.modes[mode]
+                    .tokens
+                    .iter()
+                    .find(|t| t.name == first_tok.name)
+                    .expect("mismatched token in mode");
+                let mut err = Error::new(
+                    bad_tok.pos,
+                    format!(
+                        "token `{}` in mode `{}` does not match `{}` in mode `{first_mode}`: tokens shared across modes must match the same language",
+                        bad_tok.name, self.modes[mode].name, first_tok.name
+                    ),
+                );
+                err.labels.push((first_tok.pos.into(), format!("first declared in mode `{first_mode}`")));
+                Err(err)
+            }
             Err(ModedCtorError::Check { mode, error }) => Err(self.ctor_error(&error, Some(mode))),
             Err(ModedCtorError::EmptyMode { mode }) => {
                 Err(Error::new(self.modes[mode].pos, format!("the lexer fails construction: mode `{}` has no tokens", self.modes[mode].name)))

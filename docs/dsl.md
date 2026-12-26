@@ -83,6 +83,8 @@ Expressions, from loosest to tightest:
 | `a - b` | what `a` matches and `b` does not |
 | `a b` | `a` then `b` |
 | `a*`, `a+`, `a?` | repetition, one or more, optional |
+| `a{n}`, `a{m..=n}`, `a{m..n}` | exact or bounded repetition (up to 256) |
+| `any` | any single character (reserved in text lexers) |
 | `"let"` | that text; `"select"i` matches it in any ASCII case |
 | `'x'` | one character |
 | `['a'..='z' '_']` | a class of characters and ranges; `[^'"' '\\']` its complement |
@@ -186,7 +188,11 @@ assert_eq!(kinds, [Tpl::Tick, Tpl::Chars, Tpl::Interp, Tpl::Ident, Tpl::RBrace, 
 - A mode with its own `ws` skips that whitespace. A mode without `ws` is
   *raw*: nothing is skipped, and its tokens touch, as in a string body.
 - An input that pops at the top level, or ends inside a mode, is refused.
-- Kinds are numbered across all modes in declaration order.
+- Kinds are numbered across all modes in first-appearance order.
+- A token name may be declared in more than one mode if every declaration
+  matches the same language. Shared tokens share one flat kind while keeping
+  mode-specific transitions (for example, `=> pop` in one mode and staying
+  in another). Duplicate token names within the same mode are refused.
 
 The checks above hold per mode, and check 5 also follows the tokens that
 can come next through raw modes. That keeps the lexer reversible: printing
@@ -211,11 +217,12 @@ protobuf are written this way; `docs/counted.md` describes the syntax.
 
 ```text
 start rule;                      the rule the input is
-rule name { productions }        a rule
+rule name { productions }        a rule (optional prefix: `silent`, `choose`, `skip`, and inline `"label"`)
 label Token = "a number";        how an error names a token, or a rule
-ignore Comment, Space;           tokens no rule sees
+ignore Comment, Space;           tokens no rule sees (or inline `ignore Name = …;` in `parser!`)
 silent rule_a, rule_b;           rules whose values are not carried in `semantics;`
-nesting 512;                     how deep a tree may nest
+nesting 512;                     how deep a tree may nest (text `parser!` defaults to 512; `nesting unlimited;` opts out; `bytes` parsers use runtime `Limits::depth`, default 512)
+no_ast;                          omit the typed `ast` module in `parser!`
 tables;                          LR tables as data rather than code
 lang;                            the language it reads, as `LANG`
 ```
@@ -303,7 +310,11 @@ fn main() {}
 
 ## The tree
 
-`parser!` always emits a tree; `grammar!` emits one with `ast;`. Each rule
+`parser!` emits a tree by default unless `no_ast;` is written; `grammar!`
+emits one with `ast;`. In `parser!`, tokens may also carry inline `ignore`
+and `"label"` modifiers (`ignore Comment "a comment" = …;`), and rules may
+carry inline `silent`, `choose`, `skip`, and `"label"` modifiers
+(`silent choose rule attrs "'>' or an attribute" { … }`). Each rule
 is a struct with its `span` and its `kind`, an enum with a variant per
 production (`Expr` and `ExprKind` for `expr`). A rule of one production with
 no label is a struct of its named fields.
@@ -356,8 +367,9 @@ assert_eq!(error.to_string(), "syntax error at byte 4: expected `item`, found `]
 A node's span covers its first token to its last; trees compare by shape,
 not by position. `parse_as::<()>` builds the same tree without spans.
 The tree is built without recursion, but dropping, comparing or printing a
-very deep tree recurses; `nesting N;` refuses an input nested deeper than
-`N` with an `ErrorKind::Limit` error.
+very deep tree recurses; `parser!` defaults to `nesting 512;` (refusing
+deeper inputs with an `ErrorKind::Limit` error), which can be overridden
+with `nesting N;` or disabled with `nesting unlimited;`.
 
 ## Recovery and the lossless tree
 
@@ -626,7 +638,10 @@ document and none per attribute makes the element's methods its `output`.
 Where one token decides every production, the session is written in regions
 between the stops: the productions that hold no stop run in one straight
 walk with what they collect in locals, and only a production still open at a
-stop is kept on the stack.
+stop is kept on the stack. Note that `parser!` defaults to `nesting 512;`
+(override with `nesting N;` or opt out with `nesting unlimited;`), while
+standalone `grammar!` has no default nesting limit unless `nesting N;` is
+declared.
 
 ```rust,ignore
 parso::parser! {
@@ -644,9 +659,11 @@ parso::parser! {
 ### Actions inside a production
 
 Write `@name` between symbols to run a typed action at that position. An action
-may have an empty prefix and may stand at the end of its production or of an
-inline group alternative. Actions are not permitted inside optional, repeated,
-or separated lists. Each marker adds an associated type, `@head` becoming
+may have an empty prefix and may stand at the end of its production, inside an
+inline group alternative, or inside optional (`x?`, `[…]`), repeated (`x*`,
+`x+`), or separated-list item (`sep(item, s)`) bodies. Actions are not
+permitted inside a `sep` separator, which carries no value. Each marker adds an
+associated type, `@head` becoming
 `Head`, and a fallible method, `@head` becoming `head`. Action names share the
 trait's type and method namespaces; a collision with another action, rule,
 group, production, or `Error` is a compile error. Keyword-shaped names written

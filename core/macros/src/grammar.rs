@@ -220,7 +220,7 @@ pub(crate) fn expand_grammar(
     // node of the tree carries where it stood; `steps;`: the
     // productions as positions a reader moves through.
     let (nesting, walked, ast_spans, steps) = (
-        parsed.model.nesting,
+        parsed.model.nesting.limit(None),
         parsed.model.tables,
         parsed.model.ast_spans,
         parsed.model.steps.map(|at| parsed.spans.span(at)),
@@ -383,9 +383,7 @@ pub(crate) fn expand_grammar(
     };
 
     // Emission.
-    let raw_name = parsed.name.to_string();
-    let lower = raw_name.strip_prefix("r#").unwrap_or(&raw_name).to_lowercase();
-    let module = Ident::new(&lower, parsed.name.span());
+    let module = crate::head::module_ident(&parsed.name, true)?;
     // A row's node is its nonterminal, by construction (see the vocabulary
     // note); the row said in its parts, the quote's repetition taking them
     // in lockstep with the row's symbols one level in.
@@ -735,7 +733,7 @@ pub(crate) fn expand_grammar(
         })
         .collect();
     let name_spans = ast::NameSpans { rules: &rule_spans, labels: &label_spans, actions: &action_spans, lowered: &lowered };
-    let ignored: Vec<Ident> = ignores.iter().map(|id| Ident::new(&format!("K_{id}"), id.span())).collect();
+    let ignored: Vec<Ident> = ignores.iter().map(|id| Ident::new(&format!("K_{}", crate::head::strip_raw(id)), id.span())).collect();
     let ast_tier = match parsed.ast {
         None => TokenStream2::new(),
         Some(span) if direct_tier.is_none() => {
@@ -865,7 +863,7 @@ pub(crate) fn expand_grammar(
             /// renders the original. Match THIS, never a string: a
             /// renamed rule is a compile error here, not a silent
             /// fall-through.
-            #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+            #[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::cmp::PartialOrd, ::core::cmp::Ord, ::core::hash::Hash)]
             #[allow(non_camel_case_types)]
             pub enum Node {
                 #(#node_variants),*
@@ -874,7 +872,7 @@ pub(crate) fn expand_grammar(
             /// The grammar's production vocabulary, shared across
             /// rules (`nil`/`cons` serve every list shape). The DSL's
             /// spelling; Display renders the original.
-            #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+            #[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::cmp::PartialOrd, ::core::cmp::Ord, ::core::hash::Hash)]
             #[allow(non_camel_case_types)]
             pub enum Prod {
                 #(#prod_variants),*
@@ -928,7 +926,7 @@ pub(crate) fn expand_grammar(
                     #(#token_label_arms)*
                     #runtime::lr::ExpectedTerm::Term(#runtime::lr::Term::Exact(c)) => ::std::format!("'{c}'"),
                     #runtime::lr::ExpectedTerm::Term(#runtime::lr::Term::Payload(p)) => ::std::format!("{p}"),
-                    #runtime::lr::ExpectedTerm::Eof => "end of input".to_string(),
+                    #runtime::lr::ExpectedTerm::Eof => ::std::string::String::from("end of input"),
                 }
             }
 

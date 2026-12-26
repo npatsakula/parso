@@ -360,9 +360,9 @@ fn bench_lr_tiers(c: &mut Criterion) {
     let by_grammar = parso_json::grammar::JsonGrammar::new().unwrap();
     use parso_core::lr::Lr;
     use parso_core::tape::Tree;
-    use parso_json::grammar::json_grammar as jg;
+    use parso_json::grammar::json::grammar as jg;
 
-    let grammar = parso_json::grammar::json_grammar::grammar();
+    let grammar = parso_json::grammar::json::grammar::grammar();
     let lr = Lr::try_compile(&grammar.checked(&jg::START).unwrap()).unwrap();
     let shapes = jg::rule_shapes();
     let periodic = big_doc(10_000);
@@ -370,7 +370,7 @@ fn bench_lr_tiers(c: &mut Criterion) {
     for (name, doc) in [("periodic", &periodic), ("random", &random)] {
         let spans = parso_json::grammar::scan(doc).unwrap();
         let toks = by_grammar.map_tokens(doc, &spans).unwrap();
-        let kinds = parso_json::grammar::jsontoken::structural(doc).unwrap().kinds;
+        let kinds = parso_json::grammar::json::token::structural(doc).unwrap().kinds;
         let mut g = c.benchmark_group(format!("json/lr/{name}"));
         g.throughput(Throughput::Elements(toks.len() as u64))
             .warm_up_time(Duration::from_millis(300))
@@ -409,7 +409,7 @@ fn bench_lr_tiers(c: &mut Criterion) {
         g.throughput(Throughput::Bytes(doc.len() as u64));
         g.bench_function("scan-to-tree", |b| {
             b.iter(|| {
-                let kinds = parso_json::grammar::jsontoken::structural(black_box(doc)).unwrap().kinds;
+                let kinds = parso_json::grammar::json::token::structural(black_box(doc)).unwrap().kinds;
                 let mut tape = Vec::with_capacity(kinds.len() * 2);
                 jg::parse_kinds(&kinds, &mut tape).unwrap();
                 let mut tree = Tree::new();
@@ -445,7 +445,7 @@ fn bench_json_random(c: &mut Criterion) {
         .measurement_time(Duration::from_secs(2))
         .sample_size(20);
     g.bench_function("structural", |b| {
-        b.iter(|| parso_json::grammar::jsontoken::structural(black_box(&records)).unwrap())
+        b.iter(|| parso_json::grammar::json::token::structural(black_box(&records)).unwrap())
     });
     g.bench_function("parso-native", |b| {
         b.iter(|| {
@@ -464,7 +464,7 @@ fn bench_json_random(c: &mut Criterion) {
         .measurement_time(Duration::from_secs(2))
         .sample_size(20);
     g.bench_function("structural", |b| {
-        b.iter(|| parso_json::grammar::jsontoken::structural(black_box(&doc)).unwrap())
+        b.iter(|| parso_json::grammar::json::token::structural(black_box(&doc)).unwrap())
     });
     g.bench_function("parse_ast", |b| {
         b.iter(|| by_grammar.parse_ast(black_box(&doc)).unwrap())
@@ -610,9 +610,9 @@ fn bench_json(c: &mut Criterion) {
     g.finish();
 
     // Stage breakdown, prebuilt handles.
-    let byte_lexer = parso_core::ir::LexIr::of_text(&parso_json::grammar::jsontoken::lexer()).unwrap();
-    let json_grammar = parso_json::grammar::json_grammar::grammar();
-    let parser = json_grammar.checked(&parso_json::grammar::json_grammar::START).unwrap().lr().unwrap();
+    let byte_lexer = parso_core::ir::LexIr::of_text(&parso_json::grammar::json::token::lexer()).unwrap();
+    let json_grammar = parso_json::grammar::json::grammar::grammar();
+    let parser = json_grammar.checked(&parso_json::grammar::json::grammar::START).unwrap().lr().unwrap();
     let mut g = c.benchmark_group("json/stages");
     g.throughput(Throughput::Bytes(big.len() as u64))
         .warm_up_time(Duration::from_millis(300))
@@ -633,17 +633,17 @@ fn bench_json(c: &mut Criterion) {
     // scanner). Sanity: one position per token, escapes included.
     let probe = r#"[{"a":"x\"y","b":-1.5e3,"c":true,"d":null,"e":false}]"#;
     assert_eq!(
-        parso_json::grammar::jsontoken::structural(probe).unwrap().spans.len(),
+        parso_json::grammar::json::token::structural(probe).unwrap().spans.len(),
         parso_json::grammar::scan(probe).unwrap().len(),
         "the structural pass must produce one position per token"
     );
     assert_eq!(
-        parso_json::grammar::jsontoken::structural(&big).unwrap().spans.len(),
+        parso_json::grammar::json::token::structural(&big).unwrap().spans.len(),
         parso_json::grammar::scan(&big).unwrap().len(),
         "the structural pass must produce one position per token"
     );
     g.bench_function("structural", |b| {
-        b.iter(|| parso_json::grammar::jsontoken::structural(black_box(&big)).unwrap())
+        b.iter(|| parso_json::grammar::json::token::structural(black_box(&big)).unwrap())
     });
     // Mask-compact prototype: branch-free classify, then parity walk.
     assert_eq!(

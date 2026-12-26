@@ -137,7 +137,7 @@ let port_from = config.source("server.port")?; // Some(Source::Env { var: "APP_S
 // Values off a socket: `read_prefix` says how many bytes a value still
 // needs (exact where a header says its length), `Buffered` waits for them
 // and refuses a message past `max_message`.
-let mut stream = parso::msgpack::Buffered::new(socket).with_max_message(1 << 20);
+let mut stream = parso::msgpack::buffered(socket).with_max_message(1 << 20);
 while let Some(event) = stream.next(|b| parso::msgpack::read_prefix::<Event>(b))? { /* ... */ }
 ```
 
@@ -149,6 +149,10 @@ the body is (RFC 9112 §6.3) and `Chunked` reads a chunked one a piece at a
 time. With the `tokio` feature (off by default, tokio pinned),
 `Buffered::next_async` is the same loop over a tokio `AsyncRead`.
 `docs/streaming.md` says how.
+
+Custom grammars defined with `parso::parser!` have no default nesting cap
+unless the grammar specifies `nesting N;` (which bounds recursion depth
+with a `Limit` error on deeply nested inputs).
 
 `parso-plan-lab` runs the agreement checks against other crates
 (`serde_json`, `quick-xml`, `rmp`, `ciborium`, `bson`, `toml`, `prost`,
@@ -166,7 +170,9 @@ time. With the `tokio` feature (off by default, tokio pinned),
 5. [`docs/errors.md`](docs/errors.md): the error type and its diagnostics.
 6. [`docs/streaming.md`](docs/streaming.md): reading values from a socket
    or a long input in pieces.
-7. [`BENCHMARKS.md`](BENCHMARKS.md): how speed is measured and the current
+7. [`docs/verification.md`](docs/verification.md): the formal proofs (Kani,
+   Verus), expansion digests, and refusal pins.
+8. [`BENCHMARKS.md`](BENCHMARKS.md): how speed is measured and the current
    figures.
 
 How it works inside: [`docs/readers.md`](docs/readers.md) (what a grammar

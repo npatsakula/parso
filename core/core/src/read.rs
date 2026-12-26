@@ -107,8 +107,8 @@ impl Rereads {
     #[cold]
     pub fn charge(&mut self, from: usize, to: usize) -> Result<(), Error> {
         self.furthest = self.furthest.max(to);
-        self.bytes += to.saturating_sub(from) + 1;
-        let most = Self::TIMES * self.furthest.max(Self::FLOOR);
+        self.bytes = self.bytes.saturating_add(to.saturating_sub(from).saturating_add(1));
+        let most = Self::TIMES.saturating_mul(self.furthest.max(Self::FLOOR));
         match self.bytes > most {
             true => Err(Error::limit(to, "bytes read again by an enum's variant tries or tag search", most)),
             false => Ok(()),
@@ -285,6 +285,16 @@ impl<'i, A: Lookahead<'i> + Clone> Reader<'i, A> {
     /// must not read past, nor past a limit: `e` is then the read's.
     /// What the tries have read again is charged, [`Rereads`].
     #[cold]
+    /// Rewinds to `mark` for a second pass (e.g., after scanning a tagged
+    /// enum's tag), charging [`Rereads`] against the bytes rescanned.
+    pub fn reread(&mut self, mark: &Self) -> Result<(), Error> {
+        let mut rereads = self.rereads;
+        rereads.charge(mark.pos().min(self.pos()), mark.pos().max(self.pos()))?;
+        self.clone_from(mark);
+        self.rereads = rereads;
+        Ok(())
+    }
+
     pub fn retry(&mut self, mark: &Self, e: Error) -> Result<(), Error> {
         if self.ran_out() || matches!(e.kind(), crate::error::ErrorKind::Limit { .. }) {
             return Err(e);
@@ -460,7 +470,7 @@ impl<'i> Batch<'i> {
         let failure = loop {
             match engine.scan_step(modes.current(), input.as_bytes(), 0, &mut pos, true) {
                 Step::Token { kind, start, end } => {
-                    if modes.apply(engine.then(kind)).is_err() {
+                    if modes.apply(engine.then_in(modes.current(), kind)).is_err() {
                         break Some(ModedLexError::PopAtBase { offset: start as usize });
                     }
                     spans.push((start as u32, end as u32));
@@ -484,7 +494,8 @@ impl<'i> Batch<'i> {
     #[inline]
     pub fn after(&self, n: usize) -> Option<Tok> {
         // The last entry is the end's, which is no token.
-        (self.at + n + 1 < self.kinds.len()).then(|| self.tok(self.at + n))
+        let at = self.at.checked_add(n)?;
+        (at.checked_add(1)? < self.kinds.len()).then(|| self.tok(at))
     }
 
     /// The input the tokens are of.

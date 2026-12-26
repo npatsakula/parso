@@ -415,14 +415,14 @@ pub(super) fn steps_mod(
         pub mod steps {
             /// What stood where a step wanted something else: the terminals
             /// it would have taken, and the same in words for a message.
-            #[derive(Debug, PartialEq)]
+            #[derive(::core::fmt::Debug, ::core::cmp::PartialEq)]
             pub struct Refused {
                 pub expected: &'static [#runtime::lr::ExpectedTerm<char, &'static str>],
                 pub words: &'static str,
             }
 
             /// What a reader that began at the top is owed: nothing more.
-            #[derive(Debug)]
+            #[derive(::core::fmt::Debug)]
             pub struct Root(());
 
             /// A token pulled from the cursor that no step has read yet.

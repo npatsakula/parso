@@ -179,6 +179,14 @@ fn shape<'a>(data: &'a syn::DataEnum, vars: &[model::Var]) -> syn::Result<Shape<
             out.push((&variant.ident, next));
             next = next.wrapping_add(1);
         }
+        for (variant, var) in data.variants.iter().zip(vars).filter(|(v, _)| unit(&v)) {
+            if var.said.has("key") {
+                return Err(syn::Error::new_spanned(
+                    variant,
+                    "a number enum variant uses a Rust discriminant (`Ok = 5`), not `#[proto(key = 5)]`",
+                ));
+            }
+        }
         return Ok(Shape::Numbers(out, open.first().map(|variant| &variant.ident)));
     }
     let mut out: Vec<(&syn::Ident, &syn::Type, u32)> = Vec::new();
@@ -203,6 +211,34 @@ fn shape<'a>(data: &'a syn::DataEnum, vars: &[model::Var]) -> syn::Result<Shape<
     Ok(Shape::Oneof(out))
 }
 
+fn tokens_mention(ts: &TokenStream2, params: &[&syn::Ident]) -> bool {
+    ts.clone().into_iter().any(|tt| match tt {
+        proc_macro2::TokenTree::Ident(id) => params.iter().any(|p| *p == &id),
+        proc_macro2::TokenTree::Group(g) => tokens_mention(&g.stream(), params),
+        _ => false,
+    })
+}
+
+fn push_unique(preds: &mut Vec<TokenStream2>, seen: &mut Vec<String>, pred: TokenStream2) {
+    let key = pred.to_string();
+    if !seen.contains(&key) {
+        seen.push(key);
+        preds.push(pred);
+    }
+}
+
+fn build_where(where_clause: Option<&syn::WhereClause>, extra: Vec<TokenStream2>) -> TokenStream2 {
+    let mut preds: Vec<TokenStream2> = where_clause
+        .map(|w| w.predicates.iter().map(|p| quote! { #p }).collect())
+        .unwrap_or_default();
+    preds.extend(extra);
+    if preds.is_empty() {
+        quote! {}
+    } else {
+        quote! { where #(#preds),* }
+    }
+}
+
 fn expand_read(input: TokenStream2) -> TokenStream2 {
     let c = match parse(input, Direction::Read) {
         Ok(c) => c,
@@ -213,8 +249,9 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     let life = trait_lifetime(&input.generics);
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
     let header = model::impl_header(&c, &life);
-    let this = quote! { #name #ty_generics #where_clause };
+    let this = quote! { #name #ty_generics };
     let impl_generics = input.generics.split_for_impl().0;
+    let type_params: Vec<&syn::Ident> = input.generics.type_params().map(|t| &t.ident).collect();
     // The crate the emitted code names: the type's own
     // `#[proto(crate = path)]` where it says one, `parso-protobuf` or
     // the facade's `protobuf` otherwise (`Container::krate`, one
@@ -229,6 +266,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
             };
             let (mut arms, mut oneofs, mut members) = (Vec::new(), Vec::new(), Vec::new());
             let (mut own, mut held) = (Vec::new(), Vec::new());
+            let (mut extra_bounds, mut seen_bounds) = (Vec::new(), Vec::new());
             for (at, (field, place)) in data.fields.iter().zip(&places).enumerate() {
                 let member = match &field.ident {
                     Some(ident) => syn::Member::Named(ident.clone()),
@@ -244,10 +282,16 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     }
                     None => quote! { e.in_index(#at) },
                 };
+                let fty = &field.ty;
+                let fty_ts = quote! { #fty };
+                let mentions = !type_params.is_empty() && tokens_mention(&fty_ts, &type_params);
                 match place {
                     Place::Number { number, .. } => {
                         arms.push(quote! { #number => #krate::ReadField::merge(&mut self.#member, cur).map_err(|e| #step)?, });
                         own.push(*number);
+                        if mentions {
+                            push_unique(&mut extra_bounds, &mut seen_bounds, quote! { #fty: #krate::ReadField<#life> + ::core::default::Default });
+                        }
                     }
                     Place::Oneof => {
                         oneofs.push(quote! { if #krate::__private::read_oneof(&mut self.#member, number, cur).map_err(|e| #step)? {} else });
@@ -256,15 +300,21 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                             None => at.to_string(),
                         };
                         held.push((field, shown));
+                        if mentions {
+                            let inner = model::inside(fty, "Option").unwrap_or(fty);
+                            push_unique(&mut extra_bounds, &mut seen_bounds, quote! { #fty: ::core::default::Default });
+                            push_unique(&mut extra_bounds, &mut seen_bounds, quote! { #inner: #krate::ReadOneof<#life> });
+                        }
                     }
                 }
                 members.push(member);
             }
+            let where_read = build_where(where_clause, extra_bounds);
             let (distinct, held) = oneof_numbers(krate, input, &own, &held, &life);
             quote! {
                 #distinct
 
-                #header #krate::Read<#life, #krate::Proto> for #this {
+                #header #krate::Read<#life, #krate::Proto> for #this #where_read {
                     fn read(cur: &mut #krate::Reader<#life>) -> #result<Self, #krate::Error> {
                         let mut message = #name { #(#members: ::core::default::Default::default()),* };
                         #krate::Merge::merge(&mut message, cur)?;
@@ -272,7 +322,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     }
                 }
 
-                #header #krate::Merge<#life> for #this {
+                #header #krate::Merge<#life> for #this #where_read {
                     fn merge(&mut self, cur: &mut #krate::Reader<#life>) -> #result<(), #krate::Error> {
                         #held
                         while let ::core::option::Option::Some(number) = cur.field() {
@@ -285,7 +335,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     }
                 }
 
-                #header #krate::ReadValue<#life> for #this {
+                #header #krate::ReadValue<#life> for #this #where_read {
                     #[inline]
                     fn read(cur: &mut #krate::Reader<#life>) -> #result<Self, #krate::Error> {
                         #krate::__private::read_message(cur)
@@ -321,13 +371,13 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     ),
                 };
                 quote! {
-                    impl #impl_generics ::core::default::Default for #this {
+                    impl #impl_generics ::core::default::Default for #this #where_clause {
                         fn default() -> Self {
                             #default
                         }
                     }
 
-                    #header #krate::ReadValue<#life> for #this {
+                    #header #krate::ReadValue<#life> for #this #where_clause {
                         const PACKED: bool = true;
 
                         #[inline]
@@ -350,7 +400,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                         }
                     }
 
-                    #header #krate::ReadField<#life> for #this {
+                    #header #krate::ReadField<#life> for #this #where_clause {
                         #[inline]
                         fn merge(&mut self, cur: &mut #krate::Reader<#life>) -> #result<(), #krate::Error> {
                             *self = <Self as #krate::ReadValue>::read(cur)?;
@@ -360,12 +410,17 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 }
             }
             Ok(Shape::Oneof(variants)) => {
+                let (mut extra_bounds, mut seen_bounds) = (Vec::new(), Vec::new());
                 let arms = variants.iter().map(|(ident, ty, number)| {
+                    if !type_params.is_empty() && tokens_mention(&quote! { #ty }, &type_params) {
+                        push_unique(&mut extra_bounds, &mut seen_bounds, quote! { #ty: #krate::ReadValue<#life> });
+                    }
                     quote! { #number => #name::#ident(<#ty as #krate::ReadValue>::read(cur)?), }
-                });
+                }).collect::<Vec<_>>();
+                let where_read = build_where(where_clause, extra_bounds);
                 let numbers = variants.iter().map(|(_, _, number)| number);
                 quote! {
-                    #header #krate::ReadOneof<#life> for #this {
+                    #header #krate::ReadOneof<#life> for #this #where_read {
                         const NUMBERS: &'static [u32] = &[#(#numbers),*];
 
                         fn read(number: u32, cur: &mut #krate::Reader<#life>) -> #result<::core::option::Option<Self>, #krate::Error> {
@@ -445,6 +500,15 @@ fn oneof_numbers(
     if generic {
         return (TokenStream2::new(), quote! { const { #(#checks)* }; });
     }
+    if input.generics.lifetimes().count() > 1 {
+        let mut s = quote! { #(#checks)* }.to_string();
+        if let Some(first_life) = input.generics.lifetimes().next() {
+            let fl = first_life.lifetime.to_string();
+            s = s.replace(&format!("ReadOneof < {fl}"), "ReadOneof < 'static");
+        }
+        let check_ts: TokenStream2 = s.parse().unwrap_or_else(|_| quote! { #(#checks)* });
+        return (quote! { const _: () = { #check_ts }; }, TokenStream2::new());
+    }
     let outside = quote! {
         impl #impl_generics #name #ty_generics #where_clause {
             #[doc(hidden)]
@@ -463,7 +527,8 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
     let input = &c.input;
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    let this = quote! { #name #ty_generics #where_clause };
+    let this = quote! { #name #ty_generics };
+    let type_params: Vec<&syn::Ident> = input.generics.type_params().map(|t| &t.ident).collect();
     // As `expand_read`'s: the type's own `#[proto(crate = path)]`
     // where it says one, the format's crate otherwise.
     let krate = &c.krate("parso-protobuf", "protobuf");
@@ -474,7 +539,8 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                 Ok(places) => places,
                 Err(e) => return e.to_compile_error(),
             };
-            let writes = data.fields.iter().zip(&places).enumerate().map(|(at, (field, place))| {
+            let (mut extra_bounds, mut seen_bounds) = (Vec::new(), Vec::new());
+            let writes: Vec<_> = data.fields.iter().zip(&places).enumerate().map(|(at, (field, place))| {
                 let value = match &field.ident {
                     Some(ident) => quote! { &self.#ident },
                     None => {
@@ -482,21 +548,47 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                         quote! { &self.#index }
                     }
                 };
+                let fty = &field.ty;
+                let mentions = !type_params.is_empty() && tokens_mention(&quote! { #fty }, &type_params);
                 match place {
-                    Place::Number { number, unpacked: false } => quote! { #krate::WriteField::write(#value, #number, out); },
-                    Place::Number { number, unpacked: true } => quote! { #krate::__private::unpacked(#value, #number, out); },
-                    Place::Oneof => quote! { #krate::__private::write_oneof(#value, out); },
+                    Place::Number { number, unpacked: false } => {
+                        if mentions {
+                            push_unique(&mut extra_bounds, &mut seen_bounds, quote! { #fty: #krate::WriteField });
+                        }
+                        quote! { #krate::WriteField::write(#value, #number, out); }
+                    }
+                    Place::Number { number, unpacked: true } => {
+                        if mentions {
+                            if let Some(elem) = model::inside(fty, "Vec") {
+                                push_unique(&mut extra_bounds, &mut seen_bounds, quote! { #elem: #krate::WriteValue });
+                            } else if let syn::Type::Slice(s) = fty {
+                                let elem = &s.elem;
+                                push_unique(&mut extra_bounds, &mut seen_bounds, quote! { #elem: #krate::WriteValue });
+                            } else {
+                                push_unique(&mut extra_bounds, &mut seen_bounds, quote! { #fty: #krate::WriteField });
+                            }
+                        }
+                        quote! { #krate::__private::unpacked(#value, #number, out); }
+                    }
+                    Place::Oneof => {
+                        if mentions {
+                            let inner = model::inside(fty, "Option").unwrap_or(fty);
+                            push_unique(&mut extra_bounds, &mut seen_bounds, quote! { #inner: #krate::WriteOneof });
+                        }
+                        quote! { #krate::__private::write_oneof(#value, out); }
+                    }
                 }
-            });
+            }).collect();
+            let where_write = build_where(where_clause, extra_bounds);
             quote! {
-                impl #impl_generics #krate::Write<#krate::Proto> for #this {
+                impl #impl_generics #krate::Write<#krate::Proto> for #this #where_write {
                     fn write(&self, #out) -> ::core::result::Result<(), ::core::convert::Infallible> {
                         #(#writes)*
                         ::core::result::Result::Ok(())
                     }
                 }
 
-                impl #impl_generics #krate::WriteValue for #this {
+                impl #impl_generics #krate::WriteValue for #this #where_write {
                     const KIND: u8 = #krate::grammar::wire::LEN;
 
                     #[inline]
@@ -517,7 +609,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                 let (idents, numbers): (Vec<_>, Vec<_>) = variants.into_iter().unzip();
                 let other = open.map(|open| quote! { #name::#open(said) => *said, });
                 quote! {
-                    impl #impl_generics #krate::WriteValue for #this {
+                    impl #impl_generics #krate::WriteValue for #this #where_clause {
                         const KIND: u8 = #krate::grammar::wire::VARINT;
 
                         #[inline]
@@ -539,7 +631,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                         }
                     }
 
-                    impl #impl_generics #krate::WriteField for #this {
+                    impl #impl_generics #krate::WriteField for #this #where_clause {
                         #[inline]
                         fn write(&self, number: u32, #out) {
                             if !#krate::WriteValue::is_default(self) {
@@ -550,11 +642,16 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                 }
             }
             Ok(Shape::Oneof(variants)) => {
-                let arms = variants.iter().map(|(ident, _, number)| {
+                let (mut extra_bounds, mut seen_bounds) = (Vec::new(), Vec::new());
+                let arms: Vec<_> = variants.iter().map(|(ident, ty, number)| {
+                    if !type_params.is_empty() && tokens_mention(&quote! { #ty }, &type_params) {
+                        push_unique(&mut extra_bounds, &mut seen_bounds, quote! { #ty: #krate::WriteValue });
+                    }
                     quote! { #name::#ident(held) => #krate::__private::always(held, #number, out), }
-                });
+                }).collect();
+                let where_write = build_where(where_clause, extra_bounds);
                 quote! {
-                    impl #impl_generics #krate::WriteOneof for #this {
+                    impl #impl_generics #krate::WriteOneof for #this #where_write {
                         fn write(&self, #out) {
                             match self {
                                 #(#arms)*

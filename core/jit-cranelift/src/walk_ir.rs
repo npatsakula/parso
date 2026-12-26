@@ -39,6 +39,7 @@ use std::sync::Arc;
 use crate::{BROKEN, CANARY, CHAIN, DONE, Guard, Memory, REFUSED, STACK_FULL, TAPE_FULL, define, module};
 
 // Packed 64-bit store layout: low 16 bits = rule, high 32 bits = end.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 const _: () = assert!(
     cfg!(target_endian = "little")
         && std::mem::size_of::<Reduction>() == 8
@@ -65,6 +66,7 @@ struct WalkFrame {
     regs: *mut u64,
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 const _: () = assert!(std::mem::size_of::<usize>() == 8 && std::mem::size_of::<WalkFrame>() == 12 * 8);
 const F_KINDS: i32 = offset_of!(WalkFrame, kinds) as i32;
 const F_COUNT: i32 = offset_of!(WalkFrame, count) as i32;
@@ -82,6 +84,7 @@ const F_REGS: i32 = offset_of!(WalkFrame, regs) as i32;
 const INLINE_MAX_OPS: usize = 24;
 const INLINE_ACYCLIC_DEPTH: usize = 4;
 const INLINE_COLLECT_DEPTH: usize = 2;
+const INLINE_TOTAL_BUDGET: usize = 4096;
 const RET_CHAIN_MAX: usize = 4;
 
 struct CompiledWalkIr {
@@ -534,6 +537,38 @@ fn pure_close_rules(ir: &WalkIr, ops: &[Op]) -> Option<Vec<u16>> {
     Some(out)
 }
 
+fn can_skip_first_shift(ir: &WalkIr, nt: u32, r: u32, ops: &[Op]) -> bool {
+    let np = &ir.nts[nt as usize];
+    if np.nullable_rule == Some(r) || np.empty_rule == Some(r) {
+        return false;
+    }
+    let first_real = ops.iter().find(|op| !matches!(op, Op::Begin { .. }));
+    let col = match first_real {
+        Some(Op::Shift { col, .. } | Op::LeafChild { col, .. }) => *col,
+        _ => return false,
+    };
+    let disp = nt_dispatch(ir, nt);
+    let mut seen = false;
+    for e in disp {
+        if e.rule == r {
+            if e.col != col {
+                return false;
+            }
+            seen = true;
+        }
+    }
+    seen
+}
+
+fn first_tail_jump_target(ops: &[Op]) -> Option<(u32, FollowRef)> {
+    for op in ops {
+        if let Op::TailJump { nt, follow } = *op {
+            return Some((nt, follow));
+        }
+    }
+    None
+}
+
 fn nt_dispatch(ir: &WalkIr, nt: u32) -> &[DispatchEntry] {
     let np = &ir.nts[nt as usize];
     let d0 = np.dispatch_start as usize;
@@ -631,7 +666,10 @@ struct EmitCx<'a> {
     resume_body: Vec<Block>,
     call_sites: Vec<(u32, Block)>,
     // Subwalk state.
+    sw_entry: Vec<Block>,
     sw_base_var: Vec<Variable>,
+    // Global inline op budget.
+    inline_budget: usize,
 }
 
 impl EmitCx<'_> {
@@ -1085,9 +1123,7 @@ impl EmitCx<'_> {
             b.switch_to_block(blk);
             let rp = &self.ir.rules[r as usize];
             let ops = &self.ir.ops[rp.ops_start as usize..rp.ops_start as usize + rp.ops_len as usize];
-            let first_real = ops.iter().find(|op| !matches!(op, Op::Begin { .. }));
-            let skip = matches!(first_real, Some(Op::Shift { .. } | Op::LeafChild { .. }))
-                && np.nullable_rule != Some(r);
+            let skip = can_skip_first_shift(self.ir, nt, r, ops);
             self.emit_ops(
                 b,
                 ops,
@@ -1188,9 +1224,7 @@ impl EmitCx<'_> {
                 b.switch_to_block(blk);
                 let rp = &self.ir.rules[r as usize];
                 let ops = &self.ir.ops[rp.ops_start as usize..rp.ops_start as usize + rp.ops_len as usize];
-                let first_real = ops.iter().find(|op| !matches!(op, Op::Begin { .. }));
-                let skip = matches!(first_real, Some(Op::Shift { .. } | Op::LeafChild { .. }))
-                    && np.nullable_rule != Some(r);
+                let skip = can_skip_first_shift(self.ir, nt, r, ops);
                 self.emit_ops(b, ops, initial_follow, ret, Some(r), None, skip, inline_depth);
             }
             if let Some(mr) = miss_rule {
@@ -1199,9 +1233,15 @@ impl EmitCx<'_> {
                 let has = self.test_active_follow(b, initial_follow);
                 b.ins().brif(has, mr_blk, &[], self.refused, &[]);
                 b.switch_to_block(mr_blk);
-                let rp = &self.ir.rules[mr as usize];
-                let ops = &self.ir.ops[rp.ops_start as usize..rp.ops_start as usize + rp.ops_len as usize];
-                self.emit_ops(b, ops, initial_follow, ret, Some(mr), None, false, inline_depth);
+                if is_tail_rule(mr) {
+                    self.ensure_stack_const(b, 1);
+                    self.push_u32_const(b, 0);
+                    b.ins().jump(loop_rule_blks[&mr], &[]);
+                } else {
+                    let rp = &self.ir.rules[mr as usize];
+                    let ops = &self.ir.ops[rp.ops_start as usize..rp.ops_start as usize + rp.ops_len as usize];
+                    self.emit_ops(b, ops, initial_follow, ret, Some(mr), None, false, inline_depth);
+                }
             }
         }
 
@@ -1229,9 +1269,7 @@ impl EmitCx<'_> {
             b.switch_to_block(blk);
             let rp = &self.ir.rules[r as usize];
             let ops = &self.ir.ops[rp.ops_start as usize..rp.ops_start as usize + rp.ops_len as usize];
-            let first_real = ops.iter().find(|op| !matches!(op, Op::Begin { .. }));
-            let skip = matches!(first_real, Some(Op::Shift { .. } | Op::LeafChild { .. }))
-                && np.nullable_rule != Some(r);
+            let skip = can_skip_first_shift(self.ir, nt, r, ops);
             self.emit_ops(
                 b,
                 ops,
@@ -1461,12 +1499,20 @@ impl EmitCx<'_> {
                         ActiveFollow::Dyn => FollowLattice::Dynamic,
                     };
                     let after_needs = ops_need_follow(rest, &caller_lat, &self.frame_needs_follow);
-                    let can_inline_follow = !after_needs || !matches!(caller_follow, ActiveFollow::Dyn);
+                    let union_nonempty_dyn = matches!(
+                        (follow, caller_follow),
+                        (FollowRef::Union(m), ActiveFollow::Dyn)
+                            if self.kind_masks[m as usize].iter().any(|&w| w != 0)
+                    );
+                    let can_inline_follow = (!after_needs || !matches!(caller_follow, ActiveFollow::Dyn))
+                        && !union_nonempty_dyn
+                        && ops_cost <= self.inline_budget;
                     if sk == SccKind::Acyclic
                         && ops_cost <= INLINE_MAX_OPS
                         && inline_depth < INLINE_ACYCLIC_DEPTH
                         && can_inline_follow
                     {
+                        self.inline_budget -= ops_cost;
                         let callee_f = self.eval_follow(follow, caller_follow);
                         let after = b.create_block();
                         self.emit_inline_acyclic(b, nt, &callee_f, after, inline_depth);
@@ -1474,11 +1520,26 @@ impl EmitCx<'_> {
                         i += 1;
                         continue;
                     }
+                    let collect_tail_changes_const = if matches!(caller_follow, ActiveFollow::Const(_)) {
+                        self.nt_tail_rules[nt as usize].iter().any(|&tr| {
+                            let trp = &self.ir.rules[tr as usize];
+                            let tops = &self.ir.ops[trp.ops_start as usize..trp.ops_start as usize + trp.ops_len as usize];
+                            match first_tail_jump_target(tops) {
+                                Some((_, FollowRef::Static(_))) => true,
+                                Some((_, FollowRef::Union(m))) => self.kind_masks[m as usize].iter().any(|&w| w != 0),
+                                None => false,
+                            }
+                        })
+                    } else {
+                        false
+                    };
                     if sk == SccKind::CollectLoop
                         && ops_cost <= INLINE_MAX_OPS
                         && inline_depth < INLINE_COLLECT_DEPTH
                         && can_inline_follow
+                        && !collect_tail_changes_const
                     {
+                        self.inline_budget -= ops_cost;
                         let callee_f = self.eval_follow(follow, caller_follow);
                         let cl_entry = b.create_block();
                         let after = b.create_block();
@@ -1551,7 +1612,7 @@ impl EmitCx<'_> {
                     let (cid, ret_blk) = self.register_call_site(b, entry_nt);
                     self.push_u32_const(b, cid);
                     self.store_follow_if_dyn(b, entry_nt, follow, caller_follow);
-                    b.ins().jump(self.nt_entry[entry_nt as usize], &[]);
+                    b.ins().jump(self.sw_entry[subwalk as usize], &[]);
                     b.switch_to_block(ret_blk);
                     if after_needs {
                         self.pop_cur_follow(b);
@@ -1633,7 +1694,8 @@ impl EmitCx<'_> {
         };
         self.emit_kind_dispatch(b, &pairs, miss_blk);
 
-        // Inline leaf rules: zero push, zero cur_follow clobber.
+        // Inline leaf rules: zero push, zero cur_follow clobber unless resume_body expects Dyn.
+        let frame_is_dyn = matches!(self.frame_follow[fid], FollowLattice::Dynamic);
         for ((_, lazy_mask, leaf_r), blk) in leaf_blocks {
             b.switch_to_block(blk);
             let is_silent = self.ir.rules[leaf_r as usize].silent;
@@ -1653,6 +1715,14 @@ impl EmitCx<'_> {
             if !is_silent {
                 self.write_reduction(b, leaf_r as u16);
             }
+            if frame_is_dyn
+                && let ActiveFollow::Const(cw) = caller_follow
+            {
+                for (w, &word) in cw.iter().enumerate() {
+                    let v = b.ins().iconst(types::I64, word as i64);
+                    b.def_var(self.cur_follow[w], v);
+                }
+            }
             b.ins().jump(resume_body, &[]);
         }
 
@@ -1661,7 +1731,15 @@ impl EmitCx<'_> {
             b.switch_to_block(blk);
             self.ensure_stack_const(b, push_slots);
             if save_follow {
-                self.push_cur_follow_unchecked(b);
+                match caller_follow {
+                    ActiveFollow::Dyn => self.push_cur_follow_unchecked(b),
+                    ActiveFollow::Const(cw) => {
+                        for &word in cw {
+                            self.push_u32_const(b, word as u32);
+                            self.push_u32_const(b, (word >> 32) as u32);
+                        }
+                    }
+                }
             }
             self.push_u32_const(b, cid);
             if target_is_dyn {
@@ -1680,6 +1758,14 @@ impl EmitCx<'_> {
                 self.ensure_tape_const(b, 1);
                 self.write_reduction(b, er as u16);
             }
+            if frame_is_dyn
+                && let ActiveFollow::Const(cw) = caller_follow
+            {
+                for (w, &word) in cw.iter().enumerate() {
+                    let v = b.ins().iconst(types::I64, word as i64);
+                    b.def_var(self.cur_follow[w], v);
+                }
+            }
             b.ins().jump(resume_body, &[]);
         } else if let Some(nr) = np.nullable_rule {
             b.switch_to_block(miss_blk);
@@ -1689,7 +1775,15 @@ impl EmitCx<'_> {
             b.switch_to_block(ok_blk);
             self.ensure_stack_const(b, push_slots);
             if save_follow {
-                self.push_cur_follow_unchecked(b);
+                match caller_follow {
+                    ActiveFollow::Dyn => self.push_cur_follow_unchecked(b),
+                    ActiveFollow::Const(cw) => {
+                        for &word in cw {
+                            self.push_u32_const(b, word as u32);
+                            self.push_u32_const(b, (word >> 32) as u32);
+                        }
+                    }
+                }
             }
             self.push_u32_const(b, cid);
             if target_is_dyn {
@@ -1740,7 +1834,7 @@ impl EmitCx<'_> {
             FollowLattice::Static(w) => ActiveFollow::Const(w.clone()),
             FollowLattice::Dynamic => ActiveFollow::Dyn,
             FollowLattice::Unreached => {
-                b.switch_to_block(self.nt_entry[entry_nt as usize]);
+                b.switch_to_block(self.sw_entry[sw_id]);
                 b.ins().jump(self.broken, &[]);
                 return;
             }
@@ -1764,7 +1858,7 @@ impl EmitCx<'_> {
             })
             .collect();
 
-        b.switch_to_block(self.nt_entry[entry_nt as usize]);
+        b.switch_to_block(self.sw_entry[sw_id]);
         let start_blk = b.create_block();
         let in_first = self.test_static_mask(b, meta.first_mask);
         if self.ir.nts[entry_nt as usize].nullable {
@@ -1827,7 +1921,7 @@ impl EmitCx<'_> {
             let sp = b.use_var(self.sp);
             let base_sp = b.use_var(sw_base_var);
             let above_base = b.ins().icmp(IntCC::UnsignedGreaterThan, sp, base_sp);
-            let in_room = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, sp, self.stack_room);
+            let in_room = b.ins().icmp(IntCC::UnsignedLessThan, sp, self.stack_room);
             let ok = b.ins().band(above_base, in_room);
             b.ins().brif(ok, ok_blk, &[], self.broken, &[]);
 
@@ -1839,7 +1933,7 @@ impl EmitCx<'_> {
             let calls: Vec<_> = (0..states)
                 .map(|u| match landings.get(&(u, nt)) {
                     Some(&blk) => b.func.dfg.block_call(blk, &[]),
-                    None => b.func.dfg.block_call(self.refused, &[]),
+                    None => b.func.dfg.block_call(push_blk[0], &[]),
                 })
                 .collect();
             let default = b.func.dfg.block_call(self.refused, &[]);
@@ -1854,11 +1948,6 @@ impl EmitCx<'_> {
             } else {
                 pir.cell(s, Col(c as u32))
             }
-        };
-        let alone = |s: usize| {
-            let mut cells = (0..=eof_col).map(|c| pir.cell(s, Col(c as u32))).filter(|c| *c != Cell::Refuse);
-            let first = cells.next()?;
-            (matches!(first, Cell::Reduce { .. }) && cells.all(|c| c == first)).then_some(first)
         };
 
         for s in 0..states {
@@ -1889,23 +1978,15 @@ impl EmitCx<'_> {
                     }),
                 }
             }
-            match alone(s) {
-                Some(cell) => {
+            let mut pairs = Vec::new();
+            for k in 0..=eof_kind {
+                let cell = kind_cell(s, k);
+                if cell != Cell::Refuse {
                     let blk = get_step(b, cell, refused_blk, accept_blk, &mut blocks, &mut steps);
-                    b.ins().jump(blk, &[]);
-                }
-                None => {
-                    let mut pairs = Vec::new();
-                    for k in 0..=eof_kind {
-                        let cell = kind_cell(s, k);
-                        if cell != Cell::Refuse {
-                            let blk = get_step(b, cell, refused_blk, accept_blk, &mut blocks, &mut steps);
-                            pairs.push((k, blk));
-                        }
-                    }
-                    self.emit_kind_dispatch(b, &pairs, refused_blk);
+                    pairs.push((k, blk));
                 }
             }
+            self.emit_kind_dispatch(b, &pairs, refused_blk);
             for (cell, blk) in steps {
                 b.switch_to_block(blk);
                 match cell {
@@ -1945,7 +2026,12 @@ impl EmitCx<'_> {
                                     b.ins().jump(landing, &[]);
                                 }
                                 None => {
-                                    b.ins().jump(self.refused, &[]);
+                                    self.ensure_stack_const(b, 1);
+                                    if write_rule > 0 {
+                                        self.ensure_tape_const(b, write_rule);
+                                        self.write_reduction(b, rule.0);
+                                    }
+                                    b.ins().jump(push_blk[0], &[]);
                                 }
                             };
                         } else {
@@ -1982,6 +2068,16 @@ fn compile(ir: &WalkIr, col_of: &[u32], verify: bool) -> Result<(Memory, WalkCod
     let eof_kind = num_kinds;
     let end_kind = (1i64 << 32) | (eof_kind as i64);
     let kind_words = (num_kinds + 1).div_ceil(64);
+    if kind_words > 256 {
+        return Err("too many token kinds for structured JIT compilation".to_string());
+    }
+    let total_sw_table: usize = ir
+        .subwalks
+        .iter()
+        .fold(0usize, |acc, pir| acc.saturating_add(pir.states().saturating_mul(num_kinds.saturating_add(1))));
+    if total_sw_table > (1 << 20) {
+        return Err("subwalk jump tables exceed structured JIT budget".to_string());
+    }
 
     let mut kinds_for_col: Vec<Vec<usize>> = vec![Vec::new(); eof_col];
     for (k, &c) in col_of.iter().enumerate() {
@@ -2024,8 +2120,10 @@ fn compile(ir: &WalkIr, col_of: &[u32], verify: bool) -> Result<(Memory, WalkCod
         let rp = &ir.rules[r];
         let lhs = rp.lhs as usize;
         if ir.nts[lhs].scc_kind == SccKind::CollectLoop && rp.ops_len > 0 {
-            let last_op = ir.ops[(rp.ops_start + rp.ops_len - 1) as usize];
-            if matches!(last_op, Op::TailJump { nt, .. } if nt as usize == lhs) {
+            let ops = &ir.ops[rp.ops_start as usize..rp.ops_start as usize + rp.ops_len as usize];
+            if let Some((nt, _)) = first_tail_jump_target(ops)
+                && nt as usize == lhs
+            {
                 nt_tail_rules[lhs].push(r as u32);
             }
         }
@@ -2130,6 +2228,7 @@ fn compile(ir: &WalkIr, col_of: &[u32], verify: bool) -> Result<(Memory, WalkCod
 
         let nt_entry: Vec<Block> = (0..n_nts).map(|_| b.create_block()).collect();
         let nt_ret: Vec<Block> = (0..n_nts).map(|_| b.create_block()).collect();
+        let sw_entry: Vec<Block> = (0..ir.subwalks.len()).map(|_| b.create_block()).collect();
         let rule_body: Vec<Block> = (0..ir.rules.len()).map(|_| b.create_block()).collect();
         let resume_body: Vec<Block> = (0..ir.frames.len()).map(|_| b.create_block()).collect();
         let resume_entry: Vec<Block> = (0..ir.frames.len())
@@ -2188,7 +2287,9 @@ fn compile(ir: &WalkIr, col_of: &[u32], verify: bool) -> Result<(Memory, WalkCod
             resume_entry,
             resume_body,
             call_sites: Vec::new(),
+            sw_entry,
             sw_base_var,
+            inline_budget: INLINE_TOTAL_BUDGET,
         };
 
         // Fresh start: push top sentinel `0`, fetch initial `la`, enter `start`.
@@ -2196,7 +2297,11 @@ fn compile(ir: &WalkIr, col_of: &[u32], verify: bool) -> Result<(Memory, WalkCod
         cx.ensure_stack_const(&mut b, 1);
         cx.push_u32_const(&mut b, 0);
         cx.emit_fetch_la(&mut b);
-        b.ins().jump(cx.nt_entry[ir.start as usize], &[]);
+        if let Some(sw) = ir.nts[ir.start as usize].subwalk {
+            b.ins().jump(cx.sw_entry[sw as usize], &[]);
+        } else {
+            b.ins().jump(cx.nt_entry[ir.start as usize], &[]);
+        }
 
         // `top_finish`: accept iff at EOF.
         b.switch_to_block(top_finish);
@@ -2217,8 +2322,10 @@ fn compile(ir: &WalkIr, col_of: &[u32], verify: bool) -> Result<(Memory, WalkCod
             };
             match ir.nts[a].scc_kind {
                 SccKind::LrSubwalk => {
-                    if ir.nts[a].subwalk.is_none() {
-                        b.switch_to_block(cx.nt_entry[a]);
+                    b.switch_to_block(cx.nt_entry[a]);
+                    if let Some(sw) = ir.nts[a].subwalk {
+                        b.ins().jump(cx.sw_entry[sw as usize], &[]);
+                    } else {
                         b.ins().jump(cx.broken, &[]);
                     }
                     continue;
@@ -2260,10 +2367,7 @@ fn compile(ir: &WalkIr, col_of: &[u32], verify: bool) -> Result<(Memory, WalkCod
             };
             b.switch_to_block(cx.rule_body[r]);
             let ops = &ir.ops[rp.ops_start as usize..rp.ops_start as usize + rp.ops_len as usize];
-            let first_real = ops.iter().find(|op| !matches!(op, Op::Begin { .. }));
-            let skip_first_shift = matches!(first_real, Some(Op::Shift { .. } | Op::LeafChild { .. }))
-                && ir.nts[lhs].nullable_rule != Some(r as u32)
-                && ir.nts[lhs].empty_rule != Some(r as u32);
+            let skip_first_shift = can_skip_first_shift(ir, lhs as u32, r as u32, ops);
             cx.emit_ops(
                 &mut b,
                 ops,

@@ -117,11 +117,19 @@ impl Dialect for Json<'_> {
         let krate = self.krate;
         quote! {
             for (__k, __mark) in &__pending {
-                cur.rewind(*__mark);
+                cur.reread(*__mark)?;
                 let __key = #krate::__private::Key::Text(__k);
                 let __key_at = 0usize;
                 let ( #(#names,)* ) = ( #(&mut #own,)* );
-                let _ = #offer;
+                if !(#offer) && __deny_unknown_replay {
+                    let __name = ::std::string::String::from_utf8_lossy(__k).into_owned();
+                    return ::core::result::Result::Err(cur.error_of(#krate::ErrorKind::Unknown {
+                        what: "field",
+                        name: __name,
+                        nearest: ::core::option::Option::None,
+                        of: ::core::option::Option::None,
+                    }));
+                }
             }
             cur.rewind(__end);
         }

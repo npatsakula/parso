@@ -390,7 +390,7 @@ fn main() {
     let tokens = row("payload", "scan", bytes, passes, || {
         let mut sum = 0u64;
         for payload in black_box(&payloads) {
-            parso_json::grammar::jsontoken::structural_into(payload, &mut spans, &mut kinds).unwrap();
+            parso_json::grammar::json::token::structural_into(payload, &mut spans, &mut kinds).unwrap();
             sum += kinds.len() as u64;
         }
         sum

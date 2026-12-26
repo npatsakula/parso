@@ -452,7 +452,13 @@ macro_rules! signed {
                 let from = *at;
                 let negative = input.get(from) == Some(&b'-');
                 let mut i = from + usize::from(negative);
-                let magnitude = <$u as Scan>::scan(input, &mut i).map_err(|e| e.with_span(from..from))?;
+                let magnitude = <$u as Scan>::scan(input, &mut i).map_err(|e| {
+                    if matches!(e.kind(), crate::ErrorKind::Range { .. }) {
+                        too_large(input, from, stringify!($t))
+                    } else {
+                        e.with_span(from..from)
+                    }
+                })?;
                 let value = match negative {
                     false => <$t>::try_from(magnitude).ok(),
                     true => <$t>::checked_sub_unsigned(0, magnitude),
@@ -540,7 +546,7 @@ macro_rules! floats_scan {
                     }
                 }
                 // Digits, a sign, a dot and an `e`: text, and a number as `FromStr` reads one.
-                match std::str::from_utf8(&input[from..end]).ok().and_then(|text| text.parse().ok()) {
+                match std::str::from_utf8(&input[from..end]).ok().and_then(|text| text.parse::<$t>().ok()).filter(|v| v.is_finite()) {
                     Some(value) => {
                         *at = end;
                         Ok(value)

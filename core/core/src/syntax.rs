@@ -147,10 +147,10 @@ impl Lexing for CountedError {
         match self {
             CountedError::Stuck(e) => e.into_syntax(end),
             CountedError::TruncatedBytes { missing, .. } => {
-                Error::eof(at, Expected::More { count: missing as usize, unit: "byte", of: "this token's length" })
+                Error::eof(at, Expected::More { count: usize::try_from(missing).unwrap_or(usize::MAX), unit: "byte", of: "this token's length" })
             }
             CountedError::TruncatedItems { missing, .. } => {
-                Error::eof(at, Expected::More { count: missing as usize, unit: "item", of: "this container's count" })
+                Error::eof(at, Expected::More { count: usize::try_from(missing).unwrap_or(usize::MAX), unit: "item", of: "this container's count" })
             }
             CountedError::Unclosed { .. } => Error::unclosed(end, "this container", Some(at..at)),
             CountedError::StrayClose { .. } => Error::syntax(at, "a value", "a close of nothing open"),

@@ -2189,7 +2189,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         {
             return false;
         }
-        let s_scc = self.ir.nts[s].scc;
         let s_kind = self.ir.nts[s].scc_kind;
         let eof_col = self.ir.eof_col as usize;
         let mask_has_col = |bits: &[u64], c: usize| ((bits[c / 64] >> (c % 64)) & 1) != 0;
@@ -2218,9 +2217,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                             return false;
                         }
                     } else {
-                        let in_start_cyclic =
-                            s_kind == SccKind::Cyclic && self.ir.nts[a].scc == s_scc;
-                        if !in_start_cyclic && !mask_has_all(bits) {
+                        if !mask_has_all(bits) {
                             return false;
                         }
                     }
@@ -3141,7 +3138,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         BatchMode::Cyclic { scc, .. }
                             if is_cursor
                                 && *scc == self.ir.nts[self.start as usize].scc
-                                && owner.is_some() =>
+                                && active.len() == 1
+                                && owner == Some(self.start) =>
                         {
                             quote! { !(ONE && conts.is_empty()) && !(#check) }
                         }
@@ -3275,12 +3273,10 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                         let dv = sink.deep_var.as_ref().expect("sink deep_var");
                                         quote! { #dv = #dv.max(cur_tail_deep.max(#deep_expr)); cur_tail_deep = 0; }
                                     });
-                                    let tail_upd = sink.tail_f_upd.as_ref();
                                     if sink.in_list_loop {
                                         code.extend(quote! {
                                             #acc.push(__out);
                                             #deep_upd
-                                            #tail_upd
                                             continue 'list;
                                         });
                                     } else {
@@ -3290,7 +3286,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                         code.extend(quote! {
                                             #acc.push(__out);
                                             #deep_upd
-                                            #tail_upd
                                             todo = Todo::#ltvar(#acc #lf_arg #ld_arg);
                                             continue 'scc;
                                         });
@@ -4531,7 +4526,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 FollowExpr::Static(bits) => self.bits_literal(bits),
                 FollowExpr::Dyn(e) => e.clone(),
             });
-            let tail_f_upd: Option<TokenStream2> = None;
             let list_item_body = if let Some(item_r) = inlined_item_r {
                 let raw_ops = self.rule_ops(item_r);
                 let mut code = TokenStream2::new();
@@ -4560,7 +4554,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     acc_var: format_ident!("__acc"),
                     follow_var: a_takes.then(|| format_ident!("__list_follow")),
                     deep_var: self.nesting.map(|_| format_ident!("__list_deep")),
-                    tail_f_upd: tail_f_upd.clone(),
                     in_list_loop: true,
                 };
                 code.extend(self.emit_batch_ops_inner(
@@ -4594,7 +4587,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         };
                         quote! {
                             #push
-                            #tail_f_upd
                             continue 'list;
                         }
                     },
@@ -4615,7 +4607,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                             };
                             return Ok(quote! {
                                 #push
-                                #tail_f_upd
                                 continue 'list;
                             });
                         }
@@ -5157,15 +5148,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             }
         };
 
-        let make_init_rule_frame_with_follow = |r: u32, follow_init: Option<TokenStream2>| -> TokenStream2 {
-            if let Some(fi) = follow_init {
-                let inner = make_init_rule_frame(r, None);
-                quote! { { let __nf = #fi; #inner } }
-            } else {
-                make_init_rule_frame(r, None)
-            }
-        };
-
         let make_push_nt = |nt: u32, follow_init: Option<TokenStream2>, on_pause: &TokenStream2, before_push: &TokenStream2| -> syn::Result<TokenStream2> {
             let active_f = if self.takes_follow[nt as usize] {
                 FollowExpr::Dyn(quote! { __nf })
@@ -5270,7 +5252,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         Ok(quote! {
                             if __la == __NEED { *pos = __pos; #on_pause return Outcome::NeedInput; }
                             #bind_nf
-                            if eof && told.is_none() {
+                            if allow_fast_scc && eof && told.is_none() {
                                 #before_push
                                 frames.push(SessFrame::#scc_var {
                                     entry_nt: #nt_lit,
@@ -5842,14 +5824,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             });
         }
 
-        // Wait: Cyclic `R{r}` frames also got chained fields inside `emit_sess_ops_inner`!
-        // Emit `SessFrame::__mk_r_{r}`? We already pushed `make_init_rule_frame` in `make_push_nt`
-        // AND `emit_sess_ops_inner` — let's check: we haven't added `used_fields` of `R{r}` to
-        // `frame_variants` with `make_init_rule_frame` knowing about extra fields!
-        // We MUST emit `__mk_r_{r}` for every Cyclic rule and call it from `make_push_nt` and `emit_sess_ops_inner`.
-        // Wait: `frame_variants` already has `R{r}` in order, so we can just scan `frame_variants`? Better:
-        // collect `cyc_r_all_fields` directly in step 1 — let's add that cleanly in a follow-up edit right after this one.
-
         // 3. Emit `TL{a}` for every `TailLoop` NT.
         for a in 0..self.model.n as u32 {
             if self.ir.nts[a as usize].scc_kind != SccKind::TailLoop {
@@ -6185,8 +6159,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 TokenStream2::new(),
             )
         };
-        let _ = make_init_rule_frame_with_follow;
-
         let nesting_err = self.nesting_err_fn();
         let text_at = quote! {
             #[inline]
@@ -6228,7 +6200,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             #text_at
 
             /// How a step of the walk ended.
-            #[derive(Clone, Copy, PartialEq, Eq)]
+            #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::cmp::PartialEq, ::core::cmp::Eq)]
             enum Outcome {
                 NeedInput,
                 Output,
@@ -6394,13 +6366,13 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     let Self { input, spans, frames, pending_ret, #scc_cont_destr_ts #td_destr #sw_destr pos, kinds, eof, root, first, pending, told, committed } = self;
                     let slice: &[u8] = kinds;
                     let eof_v = *eof;
-                    Self::run_inner(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, 0, eof_v, root, first, pending, told, 1u32, committed, state)
+                    Self::run_inner(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, 0, eof_v, eof_v, root, first, pending, told, 1u32, committed, state)
                 }
 
                 #[inline]
-                fn run_slice(&mut self, slice: &[u8], base: usize, eof: bool, budget: u32, state: &mut S) -> Outcome {
+                fn run_slice(&mut self, slice: &[u8], base: usize, eof: bool, allow_fast_scc: bool, budget: u32, state: &mut S) -> Outcome {
                     let Self { input, spans, frames, pending_ret, #scc_cont_destr_ts #td_destr #sw_destr pos, root, first, pending, told, committed, .. } = self;
-                    Self::run_inner(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, base, eof, root, first, pending, told, budget, committed, state)
+                    Self::run_inner(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, base, eof, allow_fast_scc, root, first, pending, told, budget, committed, state)
                 }
 
                 #(#scc_pull_fns)*
@@ -6418,6 +6390,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     slice: &[u8],
                     base: usize,
                     eof: bool,
+                    allow_fast_scc: bool,
                     root: &mut ::core::option::Option<#start_ty>,
                     first: &mut ::core::option::Option<Error<S::Error>>,
                     pending: &mut bool,
@@ -6570,7 +6543,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         let slice = &kinds[..end];
                         'ao_fast: {
                             #scc_ao_dispatch
-                            Walk::run_inner(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, 0, eof, root, first, pending, told, __b, committed, state)
+                            Walk::run_inner(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, 0, eof, eof, root, first, pending, told, __b, committed, state)
                         }
                     };
                     match said {
@@ -6604,7 +6577,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     ::core::assert!(self.walk.pos == self.walk.kinds.len() && (!self.walk.eof || kinds.is_empty()), "the slice is given from where the walk stands, nothing kept");
                     self.walk.pending = false;
                     let base = self.walk.pos;
-                    let said = self.walk.run_slice(kinds, base, eof, budget.max(1), state);
+                    let allow_fast_scc = self.walk.eof;
+                    let said = self.walk.run_slice(kinds, base, eof, allow_fast_scc, budget.max(1), state);
                     let take = (self.walk.pos - base + usize::from(::core::matches!(said, Outcome::Refused))).min(kinds.len());
                     self.walk.kinds.extend_from_slice(&kinds[..take]);
                     if eof && take == kinds.len() {
@@ -6644,7 +6618,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         if scan.taken < scan.chunk.kinds.len() {
                             let slice = &scan.chunk.kinds[scan.taken..];
                             let base = walk.pos;
-                            let said = walk.run_slice(slice, base, false, 1u32, state);
+                            let said = walk.run_slice(slice, base, false, false, 1u32, state);
                             let consumed = walk.pos - base;
                             let take = (consumed + usize::from(::core::matches!(said, Outcome::Refused))).min(slice.len());
                             walk.kinds.extend_from_slice(&slice[..take]);
@@ -6661,7 +6635,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                     walk.first = ::core::option::Option::Some(e);
                                     return Progress::Error;
                                 }
-                                ::core::option::Option::None => break walk.run_slice(&[], walk.pos, true, 1u32, state),
+                                ::core::option::Option::None => break walk.run_slice(&[], walk.pos, true, true, 1u32, state),
                             }
                         }
                         let __parso_scan = &mut *scan;
@@ -8390,9 +8364,10 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                 let rep = replace_self(quote! { __nf });
                                 Ok(quote! {
                                     let __nf = #cont0;
+                                    let __child = #child_init;
                                     #rep
                                     #reset_td
-                                    frames.push(#child_init);
+                                    frames.push(__child);
                                     continue 'walk;
                                 })
                             }
@@ -11325,7 +11300,6 @@ struct ListSink {
     acc_var: Ident,
     follow_var: Option<Ident>,
     deep_var: Option<Ident>,
-    tail_f_upd: Option<TokenStream2>,
     in_list_loop: bool,
 }
 

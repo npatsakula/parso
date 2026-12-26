@@ -1,44 +1,44 @@
-struct true 28392 bytes bb42d53102b4d14f
+struct true 28742 bytes cadb90fcf27eecdc
 struct false 6280 bytes e1d807c99cbc10ea
 newtype true 1219 bytes ea9104646d666428
 newtype false 391 bytes 1e2ad9e43059fe18
 text key newtype true 1804 bytes b5daae06ba38e86f
 text key newtype false 391 bytes 1e2ad9e43059fe18
-text key enum true 7253 bytes 1c6ee54f9e6e50ea
+text key enum true 7427 bytes dcb402d66be78760
 text key enum false 513 bytes 345c7593f8891756
 unit true 759 bytes f55e54fb1ccad8d1
 unit false 415 bytes 4096a2b4df4aa8a9
-tuple true 4982 bytes d391d3ea4184de15
+tuple true 4520 bytes 22e95198d031909b
 tuple false 761 bytes 7c892289d65b3875
-array true 19098 bytes cf90c55dbfb25ed9
+array true 18785 bytes 1dbb32270b99fc07
 array false 768 bytes 19ac15d3f0fd3620
-default true 14804 bytes 03e9a349804ddc2b
+default true 14953 bytes 9e80b9aed715074a
 default false 3102 bytes 4146cbbc4d09ec7b
-flatten true 12660 bytes 6868ed261ac8cfba
+flatten true 12747 bytes 57ed6a33ef3fb999
 flatten false 3553 bytes f7ae96ae92c4e865
-rest true 19139 bytes 4aa2aad8c7ebbfef
+rest true 19427 bytes 092bbed35bcfe90a
 rest false 5193 bytes 0124f22e9752bd47
-external true 31077 bytes 1702f3316832a2bc
+external true 30641 bytes f2488ce530ad3ece
 external false 2885 bytes 92a3a6590eed15aa
-tag true 39200 bytes d0f5e17f727a2f4e
+tag true 42453 bytes 8bf0ab9025a661ee
 tag false 9230 bytes 872bc919aae4e6fa
-adjacent true 10279 bytes 9d81b58517f5b25a
+adjacent true 10448 bytes 470bff95fdab5098
 adjacent false 2983 bytes 9062aa4821f5de21
-adjacent index true 3819 bytes 2f5c2b3d2d5ab361
+adjacent index true 3870 bytes 74f55aa2dadaf671
 adjacent index false 1471 bytes fd3942859f984cc6
-untagged true 18560 bytes e946d1cdab2b0fb7
+untagged true 20150 bytes 36969852198b8cb8
 untagged false 1882 bytes 76b4342ca02aa7d8
-other true 7471 bytes d10413ca7f45752c
+other true 5701 bytes 08c05a62ec5811ce
 other false 1167 bytes 273df8837e72c634
-index true 19209 bytes d89232d9802c5481
+index true 20351 bytes 0d278dd81a21b141
 index false 3879 bytes 404ae426b72d615f
 repr true 1027 bytes a0d3a3725ce3e51f
 repr false 653 bytes ca1a2d657b9a948e
 from true 569 bytes 6ade929537e6bc07
 from false 494 bytes 63b7d5862ed04dd1
-conversions true 19126 bytes 0d2ffdea561060ff
+conversions true 19275 bytes 439d08c3001b3f18
 conversions false 5366 bytes 22af4a2f390963c8
-validate true 9813 bytes eb50a565e0463aab
+validate true 9962 bytes e7cd0a6f7251892a
 validate false 2102 bytes a5a0cfea9bbac4a9
-generic true 20274 bytes 94ae5b94932d1615
+generic true 20423 bytes cdb03e6b997c2ec0
 generic false 5562 bytes ca3325ec786f6892

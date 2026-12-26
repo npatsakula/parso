@@ -1492,6 +1492,9 @@ impl<H: Headers> Walk<H> {
 impl<H: Headers + Sync> crate::stream::Ends for Walk<H> {
     fn walk(&mut self, bytes: &[u8]) -> Result<crate::stream::Prefix<()>, Error> {
         use crate::stream::Prefix;
+        if bytes.is_empty() && self.place.is_none() {
+            return Ok(Prefix::Needed(1));
+        }
         let mut cursor = match self.place.take() {
             Some(place) => Cursor::resume(self.headers, bytes, place, self.max_depth),
             None => Cursor::new(self.headers, bytes, self.max_depth),
@@ -1596,7 +1599,7 @@ impl<'i, H: Headers> Ahead<'i, H> {
     pub fn new(headers: &'i H, input: &'i [u8]) -> Self {
         let cursor = Cursor::new(headers, input, CountedLexer::DEFAULT_MAX_DEPTH);
         let mut ahead = Ahead { input, cursor, ahead: Token::none(0), failed: None };
-        if input.len() > u32::MAX as usize {
+        if input.len() > PLACE.min(u32::MAX as usize) {
             ahead.failed = Some(CountedError::TooLong);
         } else {
             ahead.bump_any();
@@ -1969,6 +1972,20 @@ mod tests {
             CountedCtorError::Nullable(1),
         );
         assert_eq!(CountedLexer::new(255, vec![]).unwrap_err(), CountedCtorError::TooManyKinds);
+    }
+
+    #[test]
+    fn walk_on_empty_input_requests_one_byte() {
+        use crate::stream::Ends;
+        let lexer: &'static CountedLexer = Box::leak(Box::new(
+            CountedLexer::new(
+                1,
+                vec![Form { kind: 0, header: Re::sym(b'a'), then: Then::Plain }],
+            )
+            .unwrap(),
+        ));
+        let mut walk = Walk::new(lexer);
+        assert_eq!(walk.walk(b""), Ok(crate::stream::Prefix::Needed(1)));
     }
 }
 

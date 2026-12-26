@@ -219,8 +219,8 @@ impl Gen<'_> {
             match (f.optional(), self.f.spec.null) {
                 // What the `Option` holds is read so; a null is `None`.
                 (true, true) => quote! {
-                    if cur.value_kind() == #krate::__private::kind::NULL {
-                        cur.value::<()>().map(|()| ::core::option::Option::None)
+                    if cur.take_null()? {
+                        ::core::result::Result::Ok(::core::option::Option::None)
                     } else {
                         #read.map(::core::option::Option::Some)
                     }
@@ -795,7 +795,7 @@ impl Gen<'_> {
                 #(#known)|* => {}
                 #unknown
             }
-            *cur = __mark;
+            cur.reread(&__mark)?;
             let mut __held = ::core::option::Option::None;
             if let (#krate::Record::Map, mut __items) = cur.begin_record()? {
                 while cur.more(&mut __items)? {
@@ -868,7 +868,7 @@ impl Gen<'_> {
     fn read_external(&self, vars: &[Var]) -> TokenStream2 {
         let krate = self.krate();
         let name = &self.c.ident;
-        let arms = vars.iter().map(|v| {
+        let arms = vars.iter().filter(|v| !v.other).map(|v| {
             let vident = &v.ident;
             let shown = format!("{name}::{vident}");
             let holds = !matches!(v.shape, Shape::Unit);
@@ -915,10 +915,14 @@ impl Gen<'_> {
             }
             None => quote! { return ::core::result::Result::Err(#krate::Error::missing(__at, #tag)) },
         };
-        let arms = vars.iter().map(|v| {
+        let skip_tags: Vec<String> = ::core::iter::once(tag)
+            .chain(self.c.tag_aliases().iter().map(String::as_str))
+            .map(str::to_owned)
+            .collect();
+        let arms = vars.iter().filter(|v| !v.other).map(|v| {
             let vident = &v.ident;
             let shown = format!("{name}::{vident}");
-            let value = self.record_inline(quote! { #name::#vident }, v.shape.fields(), &shown, &[tag.to_owned()], matches!(v.shape, Shape::Tuple(_)));
+            let value = self.record_inline(quote! { #name::#vident }, v.shape.fields(), &shown, &skip_tags, matches!(v.shape, Shape::Tuple(_)));
             let pats = v.read_names().map(|n| Literal::byte_string(n.as_bytes()));
             quote! { #(#pats)|* => #value, }
         });
@@ -958,7 +962,7 @@ impl Gen<'_> {
                 ::core::option::Option::Some(__found) => __found,
                 ::core::option::Option::None => #missing,
             };
-            *cur = __mark;
+            cur.reread(&__mark)?;
             match __name.as_bytes() {
                 #(#arms)*
                 #unknown
@@ -991,11 +995,15 @@ impl Gen<'_> {
                 }
             }
         };
+        let skip_tags: Vec<String> = ::core::iter::once(tag)
+            .chain(self.c.tag_aliases().iter().map(String::as_str))
+            .map(str::to_owned)
+            .collect();
         let arms = vars.iter().enumerate().map(|(k, v)| {
             let vident = &v.ident;
             let value = match v.other {
                 true => quote! {{ cur.skip_value()?; #name::#vident }},
-                false => self.record_inline(quote! { #name::#vident }, v.shape.fields(), &format!("{name}::{vident}"), &[tag.to_owned()], matches!(v.shape, Shape::Tuple(_))),
+                false => self.record_inline(quote! { #name::#vident }, v.shape.fields(), &format!("{name}::{vident}"), &skip_tags, matches!(v.shape, Shape::Tuple(_))),
             };
             quote! { #k => #value, }
         });
@@ -1008,7 +1016,7 @@ impl Gen<'_> {
                 ::core::option::Option::Some((__found, _)) => __found,
                 ::core::option::Option::None => #missing,
             };
-            *cur = __mark;
+            cur.reread(&__mark)?;
             match __which {
                 #(#arms)*
                 _ => ::core::unreachable!("a variant was chosen"),
@@ -1140,7 +1148,7 @@ impl Gen<'_> {
                 count.push(quote! { 1usize });
                 stmts.push((Some(bytes), quote! { #key #value }));
             } else {
-                count.push(quote! { usize::from(#(#cond)&&*) });
+                count.push(quote! { if #(#cond)&&* { 1usize } else { 0usize } });
                 stmts.push((Some(bytes), quote! { if #(#cond)&&* { #key #value } }));
             }
         }
@@ -1461,7 +1469,7 @@ impl Dialect for Gen<'_> {
     }
 
     fn replay(&self, names: &[Ident], own: &[Ident], offer: &TokenStream2) -> TokenStream2 {
-        let key = self.key();
+        let (krate, key) = (self.krate(), self.key());
         quote! {
             for (__k, __key_at, mut __c) in __pending {
                 let cur = &mut __c;
@@ -1470,7 +1478,13 @@ impl Dialect for Gen<'_> {
                     ::core::result::Result::Err(__n) => #key::Int(*__n),
                 };
                 let ( #(#names,)* ) = ( #(&mut #own,)* );
-                let _ = #offer;
+                if !(#offer) && __deny_unknown_replay {
+                    let __name = match &__k {
+                        ::core::result::Result::Ok(__t) => ::std::string::String::from_utf8_lossy(__t).into_owned(),
+                        ::core::result::Result::Err(__n) => ::std::string::ToString::to_string(__n),
+                    };
+                    return ::core::result::Result::Err(#krate::Error::unknown(__key_at, "field", &__name));
+                }
             }
         }
     }
@@ -1536,14 +1550,36 @@ fn head(major: u8, n: u64) -> Vec<u8> {
 
 /// The `Read` derive of `format` for `input`, or the error it is refused with.
 pub fn expand_read(input: TokenStream2, format: &Format, before: Before) -> TokenStream2 {
-    parse(input, format, Direction::Read)
-        .map_or_else(|e| e.to_compile_error(), |c| before(&c, format).map_or_else(|e| e.to_compile_error(), |made| made.unwrap_or_else(|| read_of(&c, format))))
+    parse(input, format, Direction::Read).map_or_else(
+        |e| e.to_compile_error(),
+        |c| {
+            let own = Format {
+                krate: c.krate(format.package, format.module),
+                package: format.package,
+                module: format.module,
+                name: format.name,
+                spec: format.spec,
+            };
+            before(&c, &own).map_or_else(|e| e.to_compile_error(), |made| made.unwrap_or_else(|| read_of(&c, &own)))
+        },
+    )
 }
 
 /// The `Write` derive of `format` for `input`.
 pub fn expand_write(input: TokenStream2, format: &Format, before: Before) -> TokenStream2 {
-    parse(input, format, Direction::Write)
-        .map_or_else(|e| e.to_compile_error(), |c| before(&c, format).map_or_else(|e| e.to_compile_error(), |made| made.unwrap_or_else(|| write_of(&c, format))))
+    parse(input, format, Direction::Write).map_or_else(
+        |e| e.to_compile_error(),
+        |c| {
+            let own = Format {
+                krate: c.krate(format.package, format.module),
+                package: format.package,
+                module: format.module,
+                name: format.name,
+                spec: format.spec,
+            };
+            before(&c, &own).map_or_else(|e| e.to_compile_error(), |made| made.unwrap_or_else(|| write_of(&c, &own)))
+        },
+    )
 }
 
 /// The `Read` derive of a container already read off its type: what

@@ -533,7 +533,7 @@ impl serde::Serializer for ToContent {
     }
 
     fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<Content<'static>> {
-        value.serialize(ToContent { limit: self.limit })
+        crate::nest::deeper(self.limit, || value.serialize(ToContent { limit: self.limit }))
     }
 
     fn serialize_unit(self) -> Result<Content<'static>> {
@@ -558,7 +558,7 @@ impl serde::Serializer for ToContent {
         _name: &'static str,
         value: &T,
     ) -> Result<Content<'static>> {
-        value.serialize(ToContent { limit: self.limit })
+        crate::nest::deeper(self.limit, || value.serialize(ToContent { limit: self.limit }))
     }
 
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
@@ -687,7 +687,9 @@ impl SerializeTupleVariant for TupleVariantTo {
     type Error = Error;
 
     fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
-        let item = crate::nest::deeper(self.limit, || value.serialize(ToContent { limit: self.limit }))?;
+        let item = crate::nest::deeper(self.limit, || {
+            crate::nest::deeper(self.limit, || value.serialize(ToContent { limit: self.limit }))
+        })?;
         self.items.push(item);
         Ok(())
     }
@@ -763,7 +765,9 @@ impl SerializeStructVariant for StructVariantTo {
         key: &'static str,
         value: &T,
     ) -> Result<()> {
-        let val = crate::nest::deeper(self.limit, || value.serialize(ToContent { limit: self.limit }))?;
+        let val = crate::nest::deeper(self.limit, || {
+            crate::nest::deeper(self.limit, || value.serialize(ToContent { limit: self.limit }))
+        })?;
         self.fields.push((Content::Text(Cow::Borrowed(key)), val));
         Ok(())
     }

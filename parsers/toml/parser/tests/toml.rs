@@ -321,11 +321,11 @@ fn what_is_wrong_is_said_at_its_byte() {
         ("host = yes", "syntax error at byte 7: expected a value, found `yes`"),
         ("host = 'a' port = 1", "syntax error at byte 11: expected a comment, a newline or end of input, found `port`"),
         ("host 'a'", "syntax error at byte 5: expected '.' or '=', found `'a'`"),
-        ("= 1", "syntax error at byte 0: expected a comment, a key, '[', a newline, '[[' or end of input, found `=`"),
+        ("= 1", "syntax error at byte 0: expected a comment, '[', '[[', a key, a newline or end of input, found `=`"),
         ("[limits", "expected '.' or ']', found end of input at byte 7"),
-        ("tags = [1, 2", "expected ']', ',', a value, a newline or a comment, found end of input at byte 12"),
+        ("tags = [1, 2", "expected ',', a value, ']', a newline or a comment, found end of input at byte 12"),
         ("tags = [1 2]", "syntax error at byte 10: expected ',' between an array's items, found `2`"),
-        ("tags = [1,,2]", "syntax error at byte 10: expected ']', a value, a newline or a comment, found `,`"),
+        ("tags = [1,,2]", "syntax error at byte 10: expected a value, ']', a newline or a comment, found `,`"),
         ("limits = { rate = 1 burst = 2 }", "syntax error at byte 20: expected ',' between an inline table's keys, found `burst`"),
         ("host = \"a\\qb\"", "syntax error at byte 7: expected '\"', 'U', '\\', 'b', 'e'..='f', 'n', ..., found `q`"),
         ("host = \"a", "the input ends inside this string at byte 9"),
@@ -518,5 +518,13 @@ fn document_get_duplicate_parsed_keys_and_escaped_shown() {
         matches!(e.kind(), parso_toml::ErrorKind::Duplicate { name, .. } if name.contains(r#"a\"b"#)),
         "{e}"
     );
+}
+
+#[test]
+fn regression_dotted_table_cannot_be_reopened() {
+    let bad = "a.b = 1\n[a.b]\nc = 2\n";
+    assert!(Document::parse(bad).is_err(), "reopening dotted-key table [a.b] must fail");
+    let bad2 = "a.b.c = 1\n[a.b]\nd = 2\n";
+    assert!(Document::parse(bad2).is_err(), "reopening dotted-key parent [a.b] must fail");
 }
 

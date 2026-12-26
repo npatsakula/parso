@@ -28,7 +28,12 @@ parso-test-support = { path = "../test-support" }
 # The serde bridge (`Serde`): the facade's own `serde` feature, off for
 # this crate's other tests and on for tests/serde.rs alone.
 serde = ["parso/serde"]
+extra = ["parso/ariadne", "parso/miette", "parso/bson-extjson", "parso/tokio", "parso/jit"]
 
 [[test]]
 name = "serde"
 required-features = ["serde"]
+
+[[test]]
+name = "features"
+required-features = ["extra"]

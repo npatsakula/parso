@@ -989,15 +989,19 @@ impl<'p, S: EventSource> Typed<'p, S> {
         // The returned text borrows the source (lending); the error
         // arms need only the disjoint path field.
         let Typed { src, path, .. } = self;
-        src.skip_blank()?;
-        let at = src.offset();
-        match src.next_event() {
-            Ok(Some(Event::Text(t))) => Ok(t),
-            Ok(Some(other)) => Err(err_at(path, at,
-                wanted(format!("text"), Found::Named(format!("{other:?}").into())))),
-            Ok(None) => Err(err_at(path, at,
-                wanted(format!("text"), Found::End))),
-            Err(e) => Err(e),
+        loop {
+            src.skip_blank()?;
+            let at = src.offset();
+            match src.next_event() {
+                Ok(Some(Event::Comment(_) | Event::PI { .. })) => continue,
+                Ok(Some(Event::Text(t))) => return Ok(Cow::Owned(t.into_owned())),
+                Ok(Some(Event::Cdata(t))) => return Ok(Cow::Owned(t.to_owned())),
+                Ok(Some(other)) => {
+                    return Err(err_at(path, at, wanted(format!("text"), Found::Named(format!("{other:?}").into()))));
+                }
+                Ok(None) => return Err(err_at(path, at, wanted(format!("text"), Found::End))),
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -1057,6 +1061,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
                     self.path.pop();
                     out.push(v?);
                 }
+                Event::Comment(_) | Event::PI { .. } => continue,
                 Event::EndTag { .. } => {
                     *end_consumed = true;
                     return Ok(out);
@@ -1628,7 +1633,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
                     text: t.to_string(),
                     at,
                 })),
-                Some((other, _)) => Err(Error::syntax(0, "mixed content", Found::Named(format!("{other:?}").into()))),
+                Some((Event::PI { .. }, _)) => Ok(None),
                 None => Err(Error::syntax(0, "the end tag", Found::End)),
             };
             match outcome {

@@ -185,24 +185,37 @@ struct Field {
     column: Option<LitStr>,
 }
 
+fn is_std_path(path: &syn::Path, name: &str) -> bool {
+    let segs: Vec<_> = path.segments.iter().collect();
+    match segs.as_slice() {
+        [only] => only.ident == name,
+        [a, b, c] if (a.ident == "core" || a.ident == "std") && (b.ident == "option" && name == "Option") => c.ident == name,
+        [a, b, c] if (a.ident == "alloc" || a.ident == "std") && (b.ident == "string" && name == "String") => c.ident == name,
+        _ => false,
+    }
+}
+
 fn option_inner(ty: &Type) -> Option<&Type> {
     let Type::Path(path) = ty else { return None };
+    if path.qself.is_some() || !is_std_path(&path.path, "Option") {
+        return None;
+    }
     let last = path.path.segments.last()?;
     let syn::PathArguments::AngleBracketed(args) = &last.arguments else { return None };
-    match (last.ident == "Option", args.args.first()) {
-        (true, Some(syn::GenericArgument::Type(inner))) if args.args.len() == 1 => Some(inner),
+    match args.args.first() {
+        Some(syn::GenericArgument::Type(inner)) if args.args.len() == 1 => Some(inner),
         _ => None,
     }
 }
 
 fn kind_of(ty: &Type) -> Kind {
     match ty {
-        Type::Reference(r) => match &*r.elem {
-            Type::Path(p) if p.path.is_ident("str") => Kind::Str,
-            Type::Slice(s) if matches!(&*s.elem, Type::Path(p) if p.path.is_ident("u8")) => Kind::Bytes,
+        Type::Reference(r) if r.mutability.is_none() => match &*r.elem {
+            Type::Path(p) if p.qself.is_none() && p.path.is_ident("str") => Kind::Str,
+            Type::Slice(s) if matches!(&*s.elem, Type::Path(p) if p.qself.is_none() && p.path.is_ident("u8")) => Kind::Bytes,
             _ => Kind::Scan,
         },
-        Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "String" && s.arguments.is_none()) => Kind::Owned,
+        Type::Path(p) if p.qself.is_none() && is_std_path(&p.path, "String") && p.path.segments.last().is_some_and(|s| s.arguments.is_none()) => Kind::Owned,
         _ => Kind::Scan,
     }
 }
@@ -774,8 +787,24 @@ fn told_apart(a: &Record, b: &Record, rt: &TokenStream2, inside: bool) -> Told {
 /// bound by `bound`, and the type as it is named.
 fn header(input: &DeriveInput, bound: &TokenStream2) -> (syn::Lifetime, TokenStream2, TokenStream2) {
     let life = trait_lifetime(&input.generics);
+    let mut head_bounds: Vec<TokenStream2> = Vec::new();
+    if let Some(existing) = input.generics.lifetimes().find(|l| l.lifetime == life) {
+        for b in &existing.bounds {
+            head_bounds.push(quote! { #b });
+        }
+    }
+    let head = if head_bounds.is_empty() {
+        quote! { #life }
+    } else {
+        quote! { #life: #(#head_bounds)+* }
+    };
     let params = input.generics.params.iter().filter_map(|param| match param {
-        syn::GenericParam::Lifetime(_) => None,
+        syn::GenericParam::Lifetime(l) if l.lifetime == life => None,
+        syn::GenericParam::Lifetime(l) => {
+            let (id, bounds) = (&l.lifetime, &mut l.bounds.clone());
+            bounds.push(life.clone());
+            Some(quote! { #id: #bounds })
+        }
         syn::GenericParam::Type(t) => {
             let (id, bounds) = (&t.ident, t.bounds.iter());
             Some(quote! { #id: #(#bounds +)* #bound })
@@ -786,13 +815,13 @@ fn header(input: &DeriveInput, bound: &TokenStream2) -> (syn::Lifetime, TokenStr
         }
     });
     let (name, (_, ty_generics, _)) = (&input.ident, input.generics.split_for_impl());
-    (life.clone(), quote! { <#life #(, #params)*> }, quote! { #name #ty_generics })
+    (life.clone(), quote! { <#head #(, #params)*> }, quote! { #name #ty_generics })
 }
 
-/// Whether the type has a parameter that is a type: its assertions
+/// Whether the type has a parameter that is a type or const: its assertions
 /// are then inside `scan`.
 fn of_a_type(input: &DeriveInput) -> bool {
-    input.generics.type_params().next().is_some()
+    input.generics.type_params().next().is_some() || input.generics.const_params().next().is_some()
 }
 
 /// A struct's one record, or an enum's, a variant each, in the order

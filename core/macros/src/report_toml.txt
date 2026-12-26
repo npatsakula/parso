@@ -1,4 +1,4 @@
-lexer TomlLex
+lexer Token
   mode main: 13 tokens; one automaton of 105 states
     emitted: the automaton as code, a state a block
     Newline    alone a byte a step, 13 states
@@ -33,29 +33,29 @@ lexer TomlLex
     emitted: the automaton as code, a state a block
     Line       alone a byte a step, 13 states
     Note       alone a byte a step, 17 states
-    AStr       alone a byte a step, 49 states
-    AMlStr     alone a byte a step, 81 states
-    ALitStr    alone a byte a step, 13 states
-    AMlLitStr  alone a byte a step, 41 states
-    AInt       alone a byte a step, 49 states
-    AFloat     alone a byte a step, 61 states
-    ABool      alone a byte a step, 33 states
+    Str        alone a byte a step, 49 states
+    MlStr      alone a byte a step, 81 states
+    LitStr     alone a byte a step, 13 states
+    MlLitStr   alone a byte a step, 41 states
+    Int        alone a byte a step, 49 states
+    Float      alone a byte a step, 61 states
+    Bool       alone a byte a step, 33 states
     ADateTime  alone a byte a step, 113 states
-    ADate      alone a byte a step, 45 states
-    ATime      alone a byte a step, 45 states
+    Date       alone a byte a step, 45 states
+    Time       alone a byte a step, 45 states
     AZoned     alone a byte a step, 69 states
-    Nested     alone a byte a step, 9 states
-    Table      alone a byte a step, 9 states
-    Sep        alone a byte a step, 9 states
+    Array      alone a byte a step, 9 states
+    Inline     alone a byte a step, 9 states
+    Comma      alone a byte a step, 9 states
     End        alone a byte a step, 9 states
   mode comment: 2 tokens; one automaton of 17 states
     emitted: the automaton as code, a state a block
     Text     alone a byte a step, 9 states
     EndNote  alone a byte a step, 13 states
   at run time, by the IR: 339 states, 32 passed by a way of their own, 34 final
-grammar toml_grammar
+grammar grammar
   28 nonterminals, 74 productions
-  LR(1): 143 states canonical, 101 merged, 101 walked; 46 columns, 7474 cells
+  LR(1): 143 states canonical, 101 merged, 101 walked; 34 columns, 6262 cells
   at run time, by the IR: 311 shifts and gotos, 178 on through a rule with nothing read
   one token decides from the top: the tree is built as the tokens are read
   unambiguous, being LR(1); parsed in one pass

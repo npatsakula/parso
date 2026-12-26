@@ -9,7 +9,8 @@
 //! all in [`JsonGrammar::new`], which is why that costs a millisecond and
 //! a reader costs none.
 
-use super::{json_grammar, jsontoken, scan};
+use super::json::{grammar as json_grammar, token as jsontoken};
+use super::scan;
 use crate::Error;
 use parso_core::cfg::{Ast, Grammar, Tok};
 use parso_core::lex::Spanned;
@@ -141,7 +142,7 @@ impl JsonGrammar {
         input: &'a str,
         spans: &[Spanned],
     ) -> Result<Vec<Tok<char, JsonTok<'a>>>, Error> {
-        use jsontoken::JsonToken as K;
+        use jsontoken::Token as K;
         use parso_core::compat::Term;
         let mut out = Vec::with_capacity(spans.len());
         // Nested as deep as the readers allow, so that the tree, which

@@ -1455,6 +1455,7 @@ dependencies = [
  "parso-test-support",
  "proptest",
  "prost",
+ "tokio-stream",
  "tonic",
 ]
 

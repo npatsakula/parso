@@ -1543,7 +1543,7 @@ impl<'a, 'g> Model<'a, 'g> {
                 /// syntax error are not rolled back; [`parse_tokens_by_tape`]
                 /// recognizes first. A [`Parser`] says a method's error at
                 /// once, and stops there.
-                #[derive(Debug, PartialEq, Eq)]
+                #[derive(::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq)]
                 pub enum Error<E> {
                     Syntax(#runtime::error::Error),
                     Semantic(E),
@@ -1628,7 +1628,7 @@ impl<'a, 'g> Model<'a, 'g> {
                 }
 
                 /// What one [`Parser::advance`] said.
-                #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+                #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq)]
                 pub enum Progress {
                     /// The token given was shifted, so [`Parser::position`]
                     /// moved on, or there was none to give and none kept:
@@ -1660,7 +1660,7 @@ impl<'a, 'g> Model<'a, 'g> {
 
                 /// The parse's status between steps: going, accepted, or
                 /// refused for good.
-                #[derive(Clone, Copy, PartialEq, Eq)]
+                #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::cmp::PartialEq, ::core::cmp::Eq)]
                 enum Status {
                     Going,
                     Finished,
@@ -2343,8 +2343,8 @@ mod tests {
                 "`@name` is a semantic action: say `semantics;`",
             ),
             (
-                parser(quote! { p { ws = [' ']; Id = ['a'..='z']+; start s; semantics; rule s { [@head Id] = "x", } } }),
-                "an action stands directly in a production or group alternative, not inside a list, option or repetition",
+                parser(quote! { p { ws = [' ']; Id = ['a'..='z']+; start s; semantics; rule s { sep(Id, @x ",") = "x", } } }),
+                "an action cannot stand in a `sep` separator, which carries no value; place it in the item instead",
             ),
             (
                 parser(quote! { p { ws = [' ']; Id = ['a'..='z']+; start s; semantics; rule s { name:@head Id = "x", } } }),

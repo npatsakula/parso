@@ -7,7 +7,7 @@
 //! as `None` as `null` does; `Option<T>` at *value* positions, where
 //! nothing can be absent, writes `null`.
 
-use crate::grammar::json_grammar::spelling as sp;
+use crate::grammar::json::grammar::spelling as sp;
 use crate::number::{write_f64, write_i64, write_u64};
 use crate::string::write_json_string;
 use crate::{Error, Json};

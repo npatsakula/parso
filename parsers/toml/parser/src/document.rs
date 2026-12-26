@@ -5,8 +5,7 @@
 //! table to an array only headers made.
 
 use crate::datetime::Datetime;
-use crate::grammar::toml_grammar::semantics::{self, Semantics};
-use crate::grammar::{toml_grammar, tomllex};
+use crate::grammar::toml::{grammar as toml_grammar, semantics::{self, Semantics}, token as tomllex};
 use crate::{text, Error, ErrorKind, Expected, Found};
 use parso_core::lr::ParseError;
 use parso_core::modes::ModedLexError;
@@ -563,12 +562,12 @@ impl<'i> Semantics<'i> for Builder<'i> {
     }
 
     #[inline]
-    fn header(&mut self, span: Span, _raw: &'i str) -> Result<(), Error> {
+    fn header(&mut self, span: Span) -> Result<(), Error> {
         self.header_impl(span.start as usize, false)
     }
 
     #[inline]
-    fn tables(&mut self, span: Span, _raw: &'i str) -> Result<(), Error> {
+    fn tables(&mut self, span: Span) -> Result<(), Error> {
         self.header_impl(span.start as usize, true)
     }
 
@@ -622,7 +621,12 @@ impl<'i> Semantics<'i> for Builder<'i> {
                 EntrySlot::Occupied(slot, _) => slot,
             };
             within = match &mut within.pairs[slot].1 {
-                Node { how: How::Dotted | How::Passed, what: What::Table(table), .. } => {
+                Node { how: How::Dotted, what: What::Table(table), .. } => {
+                    self.dotted_stack.push(slot);
+                    table
+                }
+                Node { how: how @ How::Passed, what: What::Table(table), .. } => {
+                    *how = How::Dotted;
                     self.dotted_stack.push(slot);
                     table
                 }
@@ -721,7 +725,7 @@ impl<'i> Semantics<'i> for Builder<'i> {
     }
 
     #[inline]
-    fn begin_array(&mut self, span: Span, _raw: &'i str) -> Result<(), Error> {
+    fn begin_array(&mut self, span: Span) -> Result<(), Error> {
         self.begin_value_array(span.start as usize)
     }
 
@@ -731,7 +735,7 @@ impl<'i> Semantics<'i> for Builder<'i> {
     }
 
     #[inline]
-    fn begin_inline(&mut self, span: Span, _raw: &'i str) -> Result<(), Error> {
+    fn begin_inline(&mut self, span: Span) -> Result<(), Error> {
         self.begin_value_inline(span.start as usize)
     }
 
@@ -886,7 +890,7 @@ impl<'i> Semantics<'i> for Builder<'i> {
     }
 
     #[inline]
-    fn begin_nested_array(&mut self, span: Span, _raw: &'i str) -> Result<(), Error> {
+    fn begin_nested_array(&mut self, span: Span) -> Result<(), Error> {
         self.begin_item_container(span.start as usize, false)
     }
 
@@ -898,7 +902,7 @@ impl<'i> Semantics<'i> for Builder<'i> {
     }
 
     #[inline]
-    fn begin_nested_inline(&mut self, span: Span, _raw: &'i str) -> Result<(), Error> {
+    fn begin_nested_inline(&mut self, span: Span) -> Result<(), Error> {
         self.begin_item_container(span.start as usize, true)
     }
 

@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use parso_core::read::Batch;
 
-use crate::grammar::xmllex;
+use crate::grammar::xml::token as xmllex;
 use crate::{Error, Found, Limits, Result};
 
 /// The event walk over one document with the default nesting limit:

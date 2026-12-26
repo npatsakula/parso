@@ -58,10 +58,12 @@ impl<'i> JavaScriptWithScope<'i> {
     /// document, whole and alone: any other would write bytes no reader
     /// takes back.
     pub fn new(code: Cow<'i, str>, scope: Cow<'i, [u8]>) -> Result<Self, Error> {
-        let mut within = Reader::new(&scope);
-        if within.skip_value().and_then(|()| within.is_done()) != Ok(true) {
-            return Err(Error::custom("the scope of code with a scope is no document"));
-        }
+        validate_scope(&scope, parso_format::Limits::COUNTED.depth)?;
+        Ok(JavaScriptWithScope { code, scope })
+    }
+
+    pub(crate) fn new_with_depth(code: Cow<'i, str>, scope: Cow<'i, [u8]>, max_depth: usize) -> Result<Self, Error> {
+        validate_scope(&scope, max_depth)?;
         Ok(JavaScriptWithScope { code, scope })
     }
 
@@ -89,6 +91,51 @@ impl<'i> JavaScriptWithScope<'i> {
             scope: Cow::Owned(self.scope.into_owned()),
         }
     }
+}
+
+/// Validates a BSON scope document iteratively under `max_depth`, ensuring
+/// nested `JavaScriptWithScope` payloads and string elements are well-formed.
+fn validate_scope(scope: &[u8], max_depth: usize) -> Result<(), Error> {
+    let mut pending: Vec<(&[u8], usize)> = vec![(scope, max_depth)];
+    while let Some((bytes, limit)) = pending.pop() {
+        if limit == 0 {
+            return Err(Error::limit(0, "nesting", 0));
+        }
+        let mut cur = Reader::new(bytes);
+        cur.lexer_mut().set_max_depth(limit);
+        let mut containers = vec![cur.begin_document()?];
+        while let Some(items) = containers.last_mut() {
+            if !cur.more(items)? {
+                containers.pop();
+                continue;
+            }
+            let _name = cur.key()?;
+            match cur.peek_element() {
+                Some(Prod::sub) => containers.push(cur.begin_document()?),
+                Some(Prod::array) => containers.push(cur.begin_array()?),
+                Some(Prod::scoped) => {
+                    let (_, token) = cur.next_element("code with a scope")?;
+                    let (code, nested_scope) = grammar::scoped(cur.lexer().body(token))
+                        .ok_or_else(|| bad_scoped(token.start(), "the code with a scope as its lengths say"))?;
+                    let _ = utf8(code, token)?;
+                    let left = cur.lexer().max_depth().saturating_sub(cur.lexer().depth());
+                    if left == 0 {
+                        return Err(Error::limit(token.start(), "nesting", cur.lexer().max_depth()));
+                    }
+                    pending.push((nested_scope, left));
+                }
+                Some(Prod::string | Prod::code | Prod::symbol) => {
+                    let (_, token) = cur.next_element("a string")?;
+                    let _ = text(&cur, token)?;
+                }
+                _ => cur.skip_element()?,
+            }
+        }
+        if !cur.is_done()? {
+            return Err(Error::custom("the scope of code with a scope is no document"));
+        }
+    }
+    Ok(())
 }
 
 /// A document: its elements in the order they stand in, a name twice
@@ -200,7 +247,13 @@ impl<'i> Read<'i, Bson> for Value<'i> {
         if cur.at_top_document_unfiltered() {
             use crate::grammar::bson::semantics;
             use parso_core::read::Lookahead as _;
-            return match semantics::parse_one(cur.lexer_mut(), &mut DocBuilder { in_array: false }) {
+            let mut builder = DocBuilder {
+                in_array: false,
+                depth: cur.lexer().depth() + 1,
+                max_depth: cur.lexer().max_depth(),
+                validate_scopes: true,
+            };
+            return match semantics::parse_one(cur.lexer_mut(), &mut builder) {
                 Ok(doc) => Ok(Value::Document(doc)),
                 Err(semantics::Error::Semantic(e)) => Err(e),
                 Err(semantics::Error::Syntax(e)) => {
@@ -221,8 +274,41 @@ impl<'i> Read<'i, Bson> for Value<'i> {
     }
 }
 
+/// Reads a scope document whose nested `JavaScriptWithScope` payloads were
+/// already recursively validated by `JavaScriptWithScope::new`. Still enforces
+/// `max_depth` and trailing-byte refusal.
+#[cfg(feature = "extjson")]
+pub(crate) fn read_validated_scope<'i>(bytes: &'i [u8], max_depth: usize) -> Result<Value<'i>, Error> {
+    use crate::grammar::bson::semantics;
+    use parso_core::read::Lookahead as _;
+    let mut cur = Reader::new(bytes).with_limits(parso_format::Limits::depth(max_depth));
+    let mut builder = DocBuilder {
+        in_array: false,
+        depth: cur.lexer().depth() + 1,
+        max_depth: cur.lexer().max_depth(),
+        validate_scopes: false,
+    };
+    let doc = match semantics::parse_one(cur.lexer_mut(), &mut builder) {
+        Ok(doc) => doc,
+        Err(semantics::Error::Semantic(e)) => return Err(e),
+        Err(semantics::Error::Syntax(e)) => {
+            if cur.lexer().kind() == parso_core::source::TK_END && cur.lexer().starved() {
+                return Err(cur.refused("a document"));
+            }
+            return Err(e);
+        }
+    };
+    if !cur.is_done()? {
+        return Err(Error::custom("the scope of code with a scope is no document"));
+    }
+    Ok(Value::Document(doc))
+}
+
 struct DocBuilder {
     in_array: bool,
+    depth: usize,
+    max_depth: usize,
+    validate_scopes: bool,
 }
 
 impl DocBuilder {
@@ -298,6 +384,7 @@ impl<'i> crate::grammar::bson::semantics::Semantics<'i> for DocBuilder {
         let key = self.key(grammar::name(hdr), span.start as usize + 1)?;
         let prev = self.in_array;
         self.in_array = false;
+        self.depth += 1;
         Ok((key, prev))
     }
 
@@ -306,6 +393,7 @@ impl<'i> crate::grammar::bson::semantics::Semantics<'i> for DocBuilder {
         let key = self.key(grammar::name(hdr), span.start as usize + 1)?;
         let prev = self.in_array;
         self.in_array = true;
+        self.depth += 1;
         Ok((key, prev))
     }
 
@@ -323,12 +411,14 @@ impl<'i> crate::grammar::bson::semantics::Semantics<'i> for DocBuilder {
     #[inline(always)]
     fn element_sub(&mut self, _: parso_core::span::Span, (key, prev): (Cow<'i, str>, bool), elems: Vec<(Cow<'i, str>, Value<'i>)>) -> Result<(Cow<'i, str>, Value<'i>), Error> {
         self.in_array = prev;
+        self.depth -= 1;
         Ok((key, Value::Document(elems)))
     }
 
     #[inline(always)]
     fn element_array(&mut self, _: parso_core::span::Span, (key, prev): (Cow<'i, str>, bool), elems: Vec<(Cow<'i, str>, Value<'i>)>) -> Result<(Cow<'i, str>, Value<'i>), Error> {
         self.in_array = prev;
+        self.depth -= 1;
         let vals = elems.into_iter().map(|(_, v)| v).collect();
         Ok((key, Value::Array(vals)))
     }
@@ -405,8 +495,16 @@ impl<'i> crate::grammar::bson::semantics::Semantics<'i> for DocBuilder {
         let (name, rest) = bson_name_and_body(b);
         let at = span.start as usize;
         let (code, scope) = grammar::scoped(&rest[4..]).ok_or_else(|| bad_scoped(at, "the code with a scope as its lengths say"))?;
-        let js = JavaScriptWithScope::new(Cow::Borrowed(bson_utf8(code, at)?), Cow::Borrowed(scope))
-            .map_err(|_| bad_scoped(at, "the scope of the code as its lengths say"))?;
+        let left = self.max_depth.saturating_sub(self.depth);
+        if left == 0 {
+            return Err(Error::limit(at, "nesting", self.max_depth));
+        }
+        let js = if self.validate_scopes {
+            JavaScriptWithScope::new_with_depth(Cow::Borrowed(bson_utf8(code, at)?), Cow::Borrowed(scope), left)
+                .map_err(|e| if matches!(e.kind(), crate::ErrorKind::Limit { .. }) { e.with_span(at..at) } else { bad_scoped(at, "the scope of the code as its lengths say") })?
+        } else {
+            JavaScriptWithScope { code: Cow::Borrowed(bson_utf8(code, at)?), scope: Cow::Borrowed(scope) }
+        };
         Ok((self.key(name, at + 1)?, Value::JavaScriptWithScope(js)))
     }
 
@@ -477,10 +575,13 @@ fn scalar<'i>(cur: &mut Reader<'i>) -> Result<Value<'i>, Error> {
             Prod::scoped => {
                 let (code, scope) =
                     grammar::scoped(cur.lexer().body(token)).ok_or_else(|| malformed(token, "the code with a scope"))?;
-                // One document by the grammar, its values not read.
+                let left = cur.lexer().max_depth().saturating_sub(cur.lexer().depth());
+                if left == 0 {
+                    return Err(Error::limit(token.start(), "nesting", cur.lexer().max_depth()));
+                }
                 Value::JavaScriptWithScope(
-                    JavaScriptWithScope::new(Cow::Borrowed(utf8(code, token)?), Cow::Borrowed(scope))
-                        .map_err(|_| malformed(token, "the scope of the code"))?,
+                    JavaScriptWithScope::new_with_depth(Cow::Borrowed(utf8(code, token)?), Cow::Borrowed(scope), left)
+                        .map_err(|e| if matches!(e.kind(), crate::ErrorKind::Limit { .. }) { e.with_span(token.start()..token.start()) } else { malformed(token, "the scope of the code") })?,
                 )
             }
             Prod::stamp => {

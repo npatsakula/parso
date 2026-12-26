@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use parso_core::lex::LexError;
 use parso_core::modes::ModedLexError;
 use parso_xml::grammar::print_tokens;
-use parso_xml::grammar::xmllex;
+use parso_xml::grammar::xml::token as xmllex;
 use parso_xml::Error;
 use parso_xml::ErrorKind;
 use parso_xml::Event;
@@ -73,8 +73,8 @@ const DOCS: &[&str] = &[
     "<root><a/><b/><c/></root>",
     "<a><?xml-ish not-a-declaration?></a>",
     "<a>&lt;tag&gt;</a>",
-    "<!-- - - ---><a/>",
-    "<!-- ---><a/>",
+    "<!-- - - --><a/>",
+    "<!-- - --><a/>",
     "<a ><?a??></a >",
     "<a>say \"hi\"</a>",
     "<a>it's</a>",
@@ -122,6 +122,8 @@ const TRAPS: &[&str] = &[
     "<a b='c",
     // Unterminated delimited tokens: `<` opens a tag, and `!` or `?` can't start a name.
     "<!-- unterminated",
+    "<!-- - - ---><a/>",
+    "<!-- ---><a/>",
     "<![CDATA[ unterminated",
     "<? unterminated",
     "<!",
@@ -188,7 +190,7 @@ fn walk_all(xml: &Xml, input: &str) -> Result<(), parso_xml::Error> {
 /// rides the promoted engine, not the span forest.
 #[test]
 fn the_grammar_is_lr() {
-    assert!(parso_xml::grammar::xml_grammar::grammar().checked(&parso_xml::grammar::xml_grammar::START).unwrap().lr().is_some());
+    assert!(parso_xml::grammar::xml::grammar::grammar().checked(&parso_xml::grammar::xml::grammar::START).unwrap().lr().is_some());
 }
 
 // ---------------------------------------------------------------------
@@ -208,7 +210,7 @@ fn emitted(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, ModedLex
 }
 
 fn runtime(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, ModedLexError> {
-    let lexer = parso_xml::grammar::xmllex::lexer();
+    let lexer = parso_xml::grammar::xml::token::lexer();
     let ir = parso_core::ir::LexIr::of_modes(&lexer).unwrap();
     ir.spans(input).map(|spans| {
         spans
@@ -240,7 +242,7 @@ fn emitted_scanner_agrees_with_runtime_tables() {
 /// compared on the ASCII corpus and kinds everywhere.
 #[test]
 fn char_and_byte_engines_agree_on_offsets() {
-    let lexer = parso_xml::grammar::xmllex::lexer();
+    let lexer = parso_xml::grammar::xml::token::lexer();
     let ir = parso_core::ir::LexIr::of_modes(&lexer).unwrap();
     for input in DOCS.iter().chain(TRAPS.iter()) {
         let char_spans = lexer.lex_spans(input.chars());
@@ -389,23 +391,24 @@ fn text_is_exact_and_a_doctype_is_skipped() {
 
 /// `--` placement in comments, `]]` in CDATA, `?` in PIs: decided by
 /// the token definitions, including the trailing runs before the close
-/// (content `a-`, `]`, `arr[1]`, `??` are all legal).
+/// (content `]`, `arr[1]`, `??` are all legal; XML 1.0 §2.5 forbids
+/// `--` anywhere inside a comment, including trailing `--->`).
 #[test]
 fn comment_cdata_pi_boundaries() {
-    // Legal: dashes that never sit adjacent, or one trailing dash.
+    // Legal: dashes that never sit adjacent or end in `--->`.
     for doc in [
         "<!-- x --><a/>",
         "<!-- - --><a/>",
-        "<!--a---><a/>",
-        "<!-- - - - ---><a/>",
-        "<a><!--a---></a>",
+        "<!--a- --><a/>",
+        "<!-- - - - --><a/>",
+        "<a><!--a- --></a>",
         "<!--\ttab\tbody\t--><a/>",
     ] {
         assert!(emitted(doc).is_ok(), "{doc:?} must lex");
         assert_eq!(walk_all(&xml(), doc), Ok(()), "{doc:?} must walk");
     }
-    // Illegal: `--` inside a comment body.
-    for doc in ["<!-- -- -->", "<a><!-- x -- y --></a>"] {
+    // Illegal: `--` inside a comment body, including trailing `--->`.
+    for doc in ["<!-- -- -->", "<a><!-- x -- y --></a>", "<!--a---><a/>", "<!-- - - - ---><a/>", "<a><!--a---></a>"] {
         assert!(
             walk_all(&xml(), doc).is_err(),
             "{doc:?} contains `--` and must be rejected"
@@ -1207,8 +1210,8 @@ fn token_batches_agree_with_the_scanner() {
 #[test]
 fn parse_ast_matches_the_reference_tier() {
     let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
-    let grammar = parso_xml::grammar::xml_grammar::grammar();
-    let lr = parso_core::lr::Lr::try_compile(&grammar.checked(&parso_xml::grammar::xml_grammar::START).unwrap()).unwrap();
+    let grammar = parso_xml::grammar::xml::grammar::grammar();
+    let lr = parso_core::lr::Lr::try_compile(&grammar.checked(&parso_xml::grammar::xml::grammar::START).unwrap()).unwrap();
     let convert = |t: &parso_xml::grammar::XmlTok<'_>| -> &'static str {
         use parso_xml::grammar::XmlTok as T;
         match t {
@@ -1219,10 +1222,8 @@ fn parse_ast_matches_the_reference_tier() {
             T::AttrDq(_) => "AttrDq",
             T::AttrSq(_) => "AttrSq",
             T::Comment(_) => "Comment",
-            T::TopComment(_) => "TopComment",
             T::Cdata(_) => "Cdata",
             T::PI(_) => "PI",
-            T::TopPI(_) => "TopPI",
             T::Doctype(name, _) => name,
         }
     };
@@ -1267,8 +1268,8 @@ fn parse_ast_matches_the_reference_tier() {
 /// --test xml`; it moves only with a recorded reason.
 #[test]
 fn golden_parse_plan() {
-    let grammar = parso_xml::grammar::xml_grammar::grammar();
-    let dump = grammar.checked(&parso_xml::grammar::xml_grammar::START).unwrap().plan().dump();
+    let grammar = parso_xml::grammar::xml::grammar::grammar();
+    let dump = grammar.checked(&parso_xml::grammar::xml::grammar::START).unwrap().plan().dump();
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         std::fs::write("tests/plan_golden_parse.txt", &dump).unwrap();
         return;

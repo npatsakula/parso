@@ -50,7 +50,7 @@ fn extended_json_counts_the_depth_through_scopes() {
             .stack_size(1 << 20)
             .spawn(move || {
                 let doc = scoped(n);
-                let v: parso_bson::Value = parso_bson::read(&doc).unwrap();
+                let v: parso_bson::Value = parso_bson::read(&doc)?;
                 v.to_extjson_string(parso_bson::extjson::Mode::Relaxed)
             })
             .unwrap()

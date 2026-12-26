@@ -428,4 +428,25 @@ fn from_extjson_guards_depth_and_handles_numbers() {
         Value::Double(f) => assert!(f == 0.0 && f.is_sign_negative()),
         other => panic!("expected Double(-0.0), got {other:?}"),
     }
+
+    // Invalid hex subType, non-finite $numberDouble, and NUL in $regularExpression.
+    assert!(Value::parse_extjson(r#"{"$binary":{"base64":"","subType":"zz"}}"#).is_err());
+    assert!(Value::parse_extjson(r#"{"$numberDouble":"1e1000"}"#).is_err());
+    assert!(Value::parse_extjson(r#"{"$regularExpression":{"pattern":"a\u0000b","options":""}}"#).is_err());
+}
+
+#[test]
+fn scoped_js_validates_nested_depth() {
+    let mut scope = one("x", Value::Null);
+    for _ in 0..=parso_bson::Limits::COUNTED.depth {
+        let js = JavaScriptWithScope::new("".into(), Cow::Owned(scope));
+        match js {
+            Ok(j) => scope = one("s", Value::JavaScriptWithScope(j)),
+            Err(e) => {
+                assert!(matches!(e.kind(), parso_bson::ErrorKind::Limit { what: "nesting", .. }), "{e}");
+                return;
+            }
+        }
+    }
+    panic!("expected nesting limit error on deeply nested JavaScriptWithScope");
 }

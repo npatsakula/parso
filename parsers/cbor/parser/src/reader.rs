@@ -69,6 +69,17 @@ impl<'i> Reader<'i> {
         matches!(self.peek_value(), Some(Prod::null | Prod::undefined))
     }
 
+    /// Consumes a `null` or `undefined` (untagging first) if one stands next.
+    #[doc(hidden)]
+    pub fn take_null(&mut self) -> Result<bool, Error> {
+        if self.null_next() {
+            self.next("null")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Reads one value of `T`.
     #[inline]
     pub fn value<T: crate::Read<'i, crate::Cbor>>(&mut self) -> Result<T, Error> {

@@ -219,7 +219,7 @@ impl<'i> crate::grammar::msgpack::semantics::Semantics<'i> for ValueBuilder {
             0xDB => 5,
             _ => 1,
         };
-        let text = std::str::from_utf8(&b[hdr..]).map_err(|_| bad_utf8(span.start as usize + hdr))?;
+        let text = std::str::from_utf8(&b[hdr..]).map_err(|e| bad_utf8(span.start as usize + hdr + e.valid_up_to()))?;
         Ok(Value::Str(text))
     }
 

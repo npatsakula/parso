@@ -42,7 +42,11 @@ impl Json {
     /// bridge is one line — `crate::write(&Serde(value))`.
     pub fn to_string<T: ?Sized + Serialize>(&self, value: &T) -> Result<String, Error> {
         let mut out = String::new();
-        value.serialize(ser::Ser { out: &mut out })?;
+        value.serialize(ser::Ser {
+            out: &mut out,
+            depth: 0,
+            max_depth: <Json as parso_format::Format>::LIMITS.depth,
+        })?;
         Ok(out)
     }
 }

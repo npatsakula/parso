@@ -22,8 +22,7 @@ use parso_core::ir::LexIr;
 use parso_core::modes::{ModeStack, Transition};
 use std::borrow::Cow;
 
-use crate::grammar::xml_grammar::{self as g, Prod};
-use crate::grammar::xmllex;
+use crate::grammar::xml::{grammar as g, grammar::Prod, token as xmllex};
 use crate::syntax::{self, Next, Place};
 use crate::checks;
 
@@ -112,7 +111,7 @@ impl Xml {
     /// the degenerate one-window case.
     pub fn events_stream(&self) -> StreamEvents {
         StreamEvents {
-            engine: &crate::grammar::xmllex::IR,
+            engine: &crate::grammar::xml::token::IR,
             pos: 0,
             modes: ModeStack::new(),
             event_modes: (0, 0),
@@ -333,7 +332,7 @@ impl StreamEvents {
     ) -> PResult<Tok> {
         let t = self.peek(window, base, last)?;
         self.pending = None;
-        self.modes.apply(self.engine.then(t.kind)).map_err(|_| {
+        self.modes.apply(self.engine.then_in(self.modes.current(), t.kind)).map_err(|_| {
             Halt::Err(Error::syntax(t.start as usize, "a token", "a close of nothing open"))
         })?;
         Ok(t)

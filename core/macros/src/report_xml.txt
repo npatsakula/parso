@@ -1,10 +1,10 @@
-lexer XmlLex
-  mode main: 4 tokens; one automaton of 77 states
+lexer Token
+  mode main: 4 tokens; one automaton of 73 states
     emitted: the automaton as code, a state a block
-    Open        alone a byte a step, 9 states
-    TopComment  alone a run passed over by words, 37 states
-    TopPI       alone a run passed over by words, 21 states
-    DocOpen     alone a byte a step, 41 states
+    Open     alone a byte a step, 9 states
+    Comment  alone a run passed over by words, 33 states
+    PI       alone a run passed over by words, 21 states
+    DocOpen  alone a byte a step, 41 states
   mode tag: 6 tokens; one automaton of 145 states
     emitted: the automaton as code, a state a block
     Name    alone a byte a step, 9 states
@@ -13,11 +13,11 @@ lexer XmlLex
     AttrSq  alone a run passed over by words, 65 states
     Enter   alone a byte a step, 9 states
     Empty   alone a byte a step, 13 states
-  mode content: 7 tokens; one automaton of 153 states
+  mode content: 7 tokens; one automaton of 149 states
     emitted: the automaton as code, a state a block
     Text     alone a run passed over by words, 9 states
     Entity   alone a byte a step, 61 states
-    Comment  alone a run passed over by words, 37 states
+    Comment  alone a run passed over by words, 33 states
     Cdata    alone a run passed over by words, 53 states
     PI       alone a run passed over by words, 21 states
     Child    alone a byte a step, 9 states
@@ -33,23 +33,23 @@ lexer XmlLex
     DocSq    alone a run passed over by words, 13 states
     Subset   alone a byte a step, 9 states
     DocEnd   alone a byte a step, 9 states
-  mode subset: 11 tokens; one automaton of 185 states
+  mode subset: 11 tokens; one automaton of 181 states
     emitted: the automaton as code, a state a block
     SubText      alone a byte a step, 9 states
     SubGt        alone a byte a step, 9 states
     SubDq        alone a run passed over by words, 13 states
     SubSq        alone a run passed over by words, 13 states
-    SubComment   alone a run passed over by words, 37 states
-    SubPI        alone a run passed over by words, 21 states
+    Comment      alone a run passed over by words, 33 states
+    PI           alone a run passed over by words, 21 states
     SubEntity    alone a byte a step, 37 states
     SubElement   alone a byte a step, 41 states
     SubAttlist   alone a byte a step, 41 states
     SubNotation  alone a byte a step, 45 states
     SubEnd       alone a byte a step, 9 states
-  at run time, by the IR: 243 states, 28 passed by a way of their own, 28 final
-grammar xml_grammar
+  at run time, by the IR: 240 states, 28 passed by a way of their own, 28 final
+grammar grammar
   29 nonterminals, 58 productions
-  LR(1): 100 states canonical, 82 merged, 82 walked; 36 columns, 5330 cells
+  LR(1): 100 states canonical, 82 merged, 82 walked; 32 columns, 5002 cells
   at run time, by the IR: 154 shifts and gotos, 70 on through a rule with nothing read
   one token decides from the top: the tree is built as the tokens are read
   unambiguous, being LR(1); parsed in one pass

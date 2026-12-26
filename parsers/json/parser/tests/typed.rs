@@ -72,7 +72,7 @@ fn traps_are_rejected_with_reasons() {
             cur: &mut parso_json::Reader<'i>,
         ) -> Result<Node, parso_json::Error> {
             // A hand reader asks the grammar which production it is looking at.
-            use parso_json::grammar::json_grammar::{Prod, choose_value};
+            use parso_json::grammar::json::grammar::{Prod, choose_value};
             match choose_value(cur.peek_kind()?.0 as u8) {
                 Some(Prod::null) => {
                     cur.consume_peeked();
@@ -2294,4 +2294,35 @@ fn a_namesake_of_a_std_type_goes_by_its_own_impls() {
     assert_eq!(read::<Held>(r#"{"a":null}"#).unwrap(), Held { a: None });
     assert_eq!(parso_json::write(&Held { a: None }).unwrap(), r#"{}"#);
     assert_eq!(parso_json::write(&Held { a: Some(7) }).unwrap(), r#"{"a":7}"#);
+}
+
+#[test]
+fn regression_tagged_other_with_tag_alias_and_unit_depth() {
+    #[derive(Debug, PartialEq, ReadJson)]
+    #[parso(tag = "t", tag_alias = "kind")]
+    enum Ev {
+        A { x: u32 },
+        #[parso(other)]
+        Other(String),
+    }
+    assert_eq!(read::<Ev>(r#"{"kind":"A","x":5}"#).unwrap(), Ev::A { x: 5 });
+    assert_eq!(read::<Ev>(r#"{"kind":"Mystery","x":5}"#).unwrap(), Ev::Other("Mystery".to_string()));
+
+    // Unit value still checks nesting limit.
+    let mut cur = parso_json::Reader::new("[]").unwrap().with_limits(parso_json::Limits { depth: 0, ..parso_json::Limits::DEFAULT });
+    let err = <() as parso_json::Read<'_, parso_json::Json>>::read(&mut cur).unwrap_err();
+    assert!(matches!(err.kind(), parso_json::ErrorKind::Limit { .. }), "{err}");
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn regression_serde_to_string_enforces_depth_limit() {
+    let max = <parso_json::Json as parso_format::Format>::LIMITS.depth;
+    let mut arr = serde_json::Value::Null;
+    for _ in 0..=max {
+        arr = serde_json::Value::Array(vec![arr]);
+    }
+    let err = parso_json::Json.to_string(&arr).unwrap_err();
+    assert!(matches!(err.kind(), parso_json::ErrorKind::Limit { what: "nesting", .. }), "{err}");
+    std::mem::forget(arr);
 }

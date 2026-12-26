@@ -24,6 +24,7 @@ fn expr_top(expr: &Expr, out: &mut String) {
         ExprKind::Str(s) => write!(out, "{s:?}").unwrap(),
         ExprKind::Fold(s) => write!(out, "{s:?}i").unwrap(),
         ExprKind::Named(name) => out.push_str(name),
+        ExprKind::Any => out.push_str("any"),
         ExprKind::Class(ranges, negated) => {
             out.push('[');
             if *negated {
@@ -394,8 +395,10 @@ fn grammar_statements(grammar: &Grammar, whole: bool, out: &mut String) {
         }
     }
     names("ignore", &grammar.ignores, out);
-    if let Some(limit) = grammar.nesting {
-        writeln!(out, "{INDENT}nesting {limit};").unwrap();
+    match grammar.nesting {
+        crate::grammar::Nesting::Default => {}
+        crate::grammar::Nesting::Limit(limit) => writeln!(out, "{INDENT}nesting {limit};").unwrap(),
+        crate::grammar::Nesting::Unlimited => writeln!(out, "{INDENT}nesting unlimited;").unwrap(),
     }
     for skip in &grammar.skips {
         writeln!(out, "{INDENT}skip {};", skip.name).unwrap();
@@ -406,6 +409,7 @@ fn grammar_statements(grammar: &Grammar, whole: bool, out: &mut String) {
         ("tables", grammar.tables, true),
         ("steps", grammar.steps.is_some(), true),
         (ast, grammar.ast.is_some(), whole),
+        ("no_ast", grammar.no_ast.is_some(), !whole),
         ("semantics", grammar.semantics.is_some(), true),
         ("reader", grammar.reader.is_some(), whole),
         ("lang", grammar.lang.is_some(), true),

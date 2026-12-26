@@ -255,6 +255,7 @@ pub(crate) open spec fn op_ok(
     caller_scc: u32,
     caller_scc_kind: SccKind,
     caller_topo_rank: int,
+    caller_lhs: Option<u32>,
     nts: Seq<NtPlan>,
     rules: Seq<RulePlan>,
     rule_rhs: Seq<WalkSym>,
@@ -303,11 +304,19 @@ pub(crate) open spec fn op_ok(
                 && (parent_slot as int) < max_slots
         }
         Op::TailJump { nt, follow } => {
-            (caller_scc_kind is TailLoop
-                || caller_scc_kind is CollectLoop
-                || caller_scc_kind is Cyclic)
-                && (nt as int) < n_nts
+            (nt as int) < n_nts
                 && nts[nt as int].scc == caller_scc
+                && (match (caller_scc_kind, nts[nt as int].scc_kind) {
+                    (SccKind::TailLoop, SccKind::TailLoop)
+                    | (SccKind::CollectLoop, SccKind::CollectLoop) => {
+                        match caller_lhs {
+                            Some(lhs) => lhs == nt,
+                            None => false,
+                        }
+                    }
+                    (SccKind::Cyclic, SccKind::Cyclic) => true,
+                    _ => false,
+                })
                 && (nts[nt as int].topo_rank as int) == caller_topo_rank
                 && (follow_mask_id(follow) as int) < mask_count
         }
@@ -359,17 +368,20 @@ pub(crate) open spec fn wf_walk_ir(
     let n_subwalks = subwalks.len() as int;
     cols > 0
         && 0 <= eof_col < cols
+        && eof_col < (u32::MAX as int)
         && mask_words > 0
         && mask_words == (cols - 1) / 64 + 1
         && masks.len() as int == mask_count * mask_words
         && n_nts > 0
         && 0 < n_rules && n_rules <= 0x10000
         && 0 <= start < n_nts
+        && n_subwalks <= (u32::MAX as int)
         && frame_slots_start.len() as int == n_frames
         && (forall|sw: int| 0 <= sw < n_subwalks ==> {
             let meta = #[trigger] subwalks[sw];
             (meta.entry_nt as int) < n_nts
                 && nts[meta.entry_nt as int].scc_kind is LrSubwalk
+                && nts[meta.entry_nt as int].subwalk == Some(sw as u32)
                 && (meta.first_mask as int) < mask_count
                 && (meta.accept_mask as int) < mask_count
         })
@@ -440,6 +452,7 @@ pub(crate) open spec fn wf_walk_ir(
                     nts[rule.lhs as int].scc,
                     nts[rule.lhs as int].scc_kind,
                     nts[rule.lhs as int].topo_rank as int,
+                    Some(rule.lhs),
                     nts,
                     rules,
                     rule_rhs,
@@ -464,6 +477,7 @@ pub(crate) open spec fn wf_walk_ir(
                     let fs = #[trigger] frame_slots[fs0 + s];
                     1 <= (fs.rule as int) && (fs.rule as int) < n_rules
                         && (fs.slot as int) < (fr.slots_saved as int)
+                        && (s == 0 ==> nts[rules[fs.rule as int].lhs as int].scc == nts[fr.target_nt as int].scc)
                 })
                 && 0 <= r0 && r0 + rlen <= resume_ops.len() as int
                 && (forall|i: int| 0 <= i < rlen ==> op_ok(
@@ -478,6 +492,7 @@ pub(crate) open spec fn wf_walk_ir(
                     nts[fr.target_nt as int].scc,
                     SccKind::Cyclic,
                     fr.owner_topo_rank as int,
+                    None,
                     nts,
                     rules,
                     rule_rhs,
@@ -546,6 +561,7 @@ fn check_op(
     caller_scc: u32,
     caller_scc_kind: SccKind,
     caller_topo_rank: u32,
+    caller_lhs: Option<u32>,
     nts: &[NtPlan],
     rules: &[RulePlan],
     rule_rhs: &[WalkSym],
@@ -570,6 +586,7 @@ fn check_op(
             caller_scc,
             caller_scc_kind,
             caller_topo_rank as int,
+            caller_lhs,
             nts@,
             rules@,
             rule_rhs@,
@@ -628,9 +645,19 @@ fn check_op(
                 && (parent_slot as usize) < max_slots
         }
         Op::TailJump { nt, follow } => {
-            matches!(caller_scc_kind, SccKind::TailLoop | SccKind::CollectLoop | SccKind::Cyclic)
-                && (nt as usize) < n_nts
+            (nt as usize) < n_nts
                 && nts[nt as usize].scc == caller_scc
+                && (match (caller_scc_kind, nts[nt as usize].scc_kind) {
+                    (SccKind::TailLoop, SccKind::TailLoop)
+                    | (SccKind::CollectLoop, SccKind::CollectLoop) => {
+                        match caller_lhs {
+                            Some(lhs) => lhs == nt,
+                            None => false,
+                        }
+                    }
+                    (SccKind::Cyclic, SccKind::Cyclic) => true,
+                    _ => false,
+                })
                 && nts[nt as usize].topo_rank == caller_topo_rank
                 && follow_mask_idx(follow) < mask_count
         }
@@ -701,7 +728,7 @@ pub(crate) fn verify_walk_ir(
         ),
     no_unwind
 {
-    if cols == 0 || eof_col >= cols || mask_words == 0 {
+    if cols == 0 || eof_col >= cols || eof_col >= (u32::MAX as usize) || mask_words == 0 {
         return Err(WalkVerifyError::BadBounds);
     }
     let expected_words = (cols - 1) / 64 + 1;
@@ -716,7 +743,7 @@ pub(crate) fn verify_walk_ir(
     let n_rules = rules.len();
     let n_frames = frames.len();
     let n_subwalks = subwalks.len();
-    if n_nts == 0 || n_rules == 0 || n_rules > 0x10000 || start >= n_nts {
+    if n_nts == 0 || n_rules == 0 || n_rules > 0x10000 || start >= n_nts || n_subwalks > (u32::MAX as usize) {
         return Err(WalkVerifyError::BadBounds);
     }
     if frame_slots_start.len() != n_frames {
@@ -727,11 +754,13 @@ pub(crate) fn verify_walk_ir(
     while sw < n_subwalks
         invariant
             0 <= sw <= n_subwalks == subwalks@.len(),
+            n_subwalks <= (u32::MAX as int),
             n_nts == nts@.len(),
             forall|k: int| 0 <= k < sw ==> {
                 let meta = #[trigger] subwalks@[k];
                 (meta.entry_nt as int) < n_nts as int
                     && nts@[meta.entry_nt as int].scc_kind is LrSubwalk
+                    && nts@[meta.entry_nt as int].subwalk == Some(k as u32)
                     && (meta.first_mask as int) < mask_count as int
                     && (meta.accept_mask as int) < mask_count as int
             },
@@ -740,6 +769,7 @@ pub(crate) fn verify_walk_ir(
         let meta = subwalks[sw];
         if (meta.entry_nt as usize) >= n_nts
             || !matches!(nts[meta.entry_nt as usize].scc_kind, SccKind::LrSubwalk)
+            || nts[meta.entry_nt as usize].subwalk != Some(sw as u32)
             || (meta.first_mask as usize) >= mask_count
             || (meta.accept_mask as usize) >= mask_count
         {
@@ -907,6 +937,7 @@ pub(crate) fn verify_walk_ir(
                         nts@[rule.lhs as int].scc,
                         nts@[rule.lhs as int].scc_kind,
                         nts@[rule.lhs as int].topo_rank as int,
+                        Some(rule.lhs),
                         nts@,
                         rules@,
                         rule_rhs@,
@@ -994,6 +1025,7 @@ pub(crate) fn verify_walk_ir(
                     nts@[rule.lhs as int].scc,
                     nts@[rule.lhs as int].scc_kind,
                     nts@[rule.lhs as int].topo_rank as int,
+                    Some(rule.lhs),
                     nts@,
                     rules@,
                     rule_rhs@,
@@ -1014,6 +1046,7 @@ pub(crate) fn verify_walk_ir(
                 caller_scc,
                 caller_scc_kind,
                 caller_rank,
+                Some(rule.lhs),
                 nts,
                 rules,
                 rule_rhs,
@@ -1035,6 +1068,7 @@ pub(crate) fn verify_walk_ir(
             n_nts == nts@.len(),
             n_rules == rules@.len(),
             n_subwalks == subwalks@.len(),
+            forall|k: int| 1 <= k < n_rules as int ==> (rules@[k].lhs as int) < n_nts as int,
             forall|k: int| 0 <= k < f ==> {
                 let fr = #[trigger] frames@[k];
                 let fs0 = frame_slots_start@[k] as int;
@@ -1052,6 +1086,7 @@ pub(crate) fn verify_walk_ir(
                         let fs = #[trigger] frame_slots@[fs0 + s];
                         1 <= (fs.rule as int) && (fs.rule as int) < n_rules as int
                             && (fs.slot as int) < (fr.slots_saved as int)
+                            && (s == 0 ==> nts@[rules@[fs.rule as int].lhs as int].scc == nts@[fr.target_nt as int].scc)
                     })
                     && 0 <= r0 && r0 + rlen <= resume_ops@.len() as int
                     && (forall|i: int| 0 <= i < rlen ==> op_ok(
@@ -1066,6 +1101,7 @@ pub(crate) fn verify_walk_ir(
                         nts@[fr.target_nt as int].scc,
                         SccKind::Cyclic,
                         fr.owner_topo_rank as int,
+                        None,
                         nts@,
                         rules@,
                         rule_rhs@,
@@ -1092,6 +1128,7 @@ pub(crate) fn verify_walk_ir(
             Some(end) if end <= frame_slots.len() => end,
             _ => return Err(WalkVerifyError::BadFrame { frame: f }),
         };
+        let frame_scc = nts[fr.target_nt as usize].scc;
         let mut s: usize = 0;
         while s < fslen
             invariant
@@ -1101,10 +1138,16 @@ pub(crate) fn verify_walk_ir(
                 fslen == fr.chain_len as usize,
                 fsend == fs0 + fslen,
                 fsend <= frame_slots@.len(),
+                n_nts == nts@.len(),
+                n_rules == rules@.len(),
+                (fr.target_nt as int) < n_nts as int,
+                frame_scc == nts@[fr.target_nt as int].scc,
+                forall|k: int| 1 <= k < n_rules as int ==> (rules@[k].lhs as int) < n_nts as int,
                 forall|j: int| 0 <= j < s ==> {
                     let fs = #[trigger] frame_slots@[fs0 + j];
                     1 <= (fs.rule as int) && (fs.rule as int) < n_rules as int
                         && (fs.slot as int) < (fr.slots_saved as int)
+                        && (j == 0 ==> nts@[rules@[fs.rule as int].lhs as int].scc == frame_scc)
                 },
             decreases fslen - s,
         {
@@ -1112,9 +1155,11 @@ pub(crate) fn verify_walk_ir(
             if fs.rule == 0 || (fs.rule as usize) >= n_rules || fs.slot >= fr.slots_saved {
                 return Err(WalkVerifyError::BadFrame { frame: f });
             }
+            if s == 0 && nts[rules[fs.rule as usize].lhs as usize].scc != frame_scc {
+                return Err(WalkVerifyError::BadFrame { frame: f });
+            }
             s += 1;
         }
-        let frame_scc = nts[fr.target_nt as usize].scc;
         let r0 = fr.resume_ops_start as usize;
         let rlen = fr.resume_ops_len as usize;
         let rend = match r0.checked_add(rlen) {
@@ -1146,6 +1191,7 @@ pub(crate) fn verify_walk_ir(
                     nts@[fr.target_nt as int].scc,
                     SccKind::Cyclic,
                     fr.owner_topo_rank as int,
+                    None,
                     nts@,
                     rules@,
                     rule_rhs@,
@@ -1166,6 +1212,7 @@ pub(crate) fn verify_walk_ir(
                 frame_scc,
                 SccKind::Cyclic,
                 fr.owner_topo_rank,
+                None,
                 nts,
                 rules,
                 rule_rhs,
@@ -1776,6 +1823,37 @@ impl WalkIr {
             }
             if pir.rules() != self.rules.len() {
                 return Err(format!("walk IR: subwalk {idx} rule count mismatch"));
+            }
+            for s in 0..pir.states() {
+                for c in 0..=pir.eof() {
+                    match pir.cell(s, crate::lr::Col(c as u32)) {
+                        crate::ir_walk::Cell::Reduce { rule, len, .. } => {
+                            let r = rule.0 as usize;
+                            if r == 0 || r >= self.rules.len() || len != self.rules[r].rhs_len as usize {
+                                return Err(format!("walk IR: subwalk {idx} state {s} col {c} reduce len mismatch"));
+                            }
+                        }
+                        crate::ir_walk::Cell::Shift(landing) => {
+                            for &lr_r in landing.rules {
+                                let r = lr_r as usize;
+                                if r == 0 || r >= self.rules.len() || self.rules[r].rhs_len != 1 {
+                                    return Err(format!("walk IR: subwalk {idx} state {s} col {c} shift landing rule len mismatch"));
+                                }
+                            }
+                        }
+                        crate::ir_walk::Cell::Accept | crate::ir_walk::Cell::Refuse => {}
+                    }
+                }
+                for nt in 0..pir.nonterminals() {
+                    if let Some(landing) = pir.goto(s, crate::lr::Nt(nt as u32)) {
+                        for &lr_r in landing.rules {
+                            let r = lr_r as usize;
+                            if r == 0 || r >= self.rules.len() || self.rules[r].rhs_len != 1 {
+                                return Err(format!("walk IR: subwalk {idx} state {s} nt {nt} goto landing rule len mismatch"));
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -2605,7 +2683,7 @@ struct InterpState<'a> {
 impl InterpState<'_> {
     fn next_la(&self) -> u32 {
         match self.kinds.get(self.pos) {
-            Some(&k) => self.col_of.get(k as usize).copied().unwrap_or(self.ir.eof_col + 1),
+            Some(&k) => self.col_of.get(k as usize).copied().unwrap_or(self.ir.eof_col.saturating_add(1)),
             None => self.ir.eof_col,
         }
     }
@@ -2664,7 +2742,7 @@ impl InterpState<'_> {
 
     /// Evaluates `f` over `caller`, reusing `dst_dyn` in-place when overwriting
     /// a tail-loop/tail-jump caller's dynamic follow mask (keeping O(1) memory).
-    fn eval_follow_overwrite(&mut self, f: FollowRef, caller: ActiveFollow) -> ActiveFollow {
+    fn eval_follow_overwrite(&mut self, f: FollowRef, caller: ActiveFollow, follow_base: usize) -> ActiveFollow {
         match f {
             FollowRef::Static(m) => ActiveFollow::Static(m),
             FollowRef::Union(m) => {
@@ -2674,11 +2752,19 @@ impl InterpState<'_> {
                     return caller;
                 }
                 match caller {
-                    ActiveFollow::Dyn(coff) => {
+                    ActiveFollow::Dyn(coff) if coff >= follow_base => {
                         for w in 0..self.ir.mask_words {
                             self.follow_buf[coff + w] |= self.ir.masks[base + w];
                         }
                         ActiveFollow::Dyn(coff)
+                    }
+                    ActiveFollow::Dyn(coff) => {
+                        let off = self.follow_buf.len();
+                        for w in 0..self.ir.mask_words {
+                            let v = self.ir.masks[base + w] | self.follow_buf[coff + w];
+                            self.follow_buf.push(v);
+                        }
+                        ActiveFollow::Dyn(off)
                     }
                     ActiveFollow::Static(cm) => {
                         let off = self.follow_buf.len();
@@ -2760,7 +2846,7 @@ impl InterpState<'_> {
         let (rule, _) = self.choose(nt, follow)?;
         let rp = &self.ir.rules[rule as usize];
         let mut slots = vec![(0u32, 0u32); rp.max_slots.max(1) as usize];
-        let res = self.exec_ops(rp.ops_start as usize, rp.ops_len as usize, &mut slots, follow, false);
+        let res = self.exec_ops(rp.ops_start as usize, rp.ops_len as usize, &mut slots, follow, false, saved_follow);
         self.follow_buf.truncate(saved_follow);
         self.leave_call();
         match res? {
@@ -2783,7 +2869,7 @@ impl InterpState<'_> {
             let max_slots = rp.max_slots.max(1) as usize;
             slots.clear();
             slots.resize(max_slots, (0, 0));
-            let step = self.exec_ops(rp.ops_start as usize, rp.ops_len as usize, &mut slots, follow, false);
+            let step = self.exec_ops(rp.ops_start as usize, rp.ops_len as usize, &mut slots, follow, false, saved_follow);
             match step {
                 Ok(MachineResult::Returned(d)) => {
                     break Ok(total_deep.max(d));
@@ -2816,7 +2902,7 @@ impl InterpState<'_> {
             let max_slots = rp.max_slots.max(1) as usize;
             slots.clear();
             slots.resize(max_slots, (0, 0));
-            let step = self.exec_ops(rp.ops_start as usize, rp.ops_len as usize, &mut slots, follow, false);
+            let step = self.exec_ops(rp.ops_start as usize, rp.ops_len as usize, &mut slots, follow, false, saved_follow);
             match step {
                 Ok(MachineResult::Returned(d)) => break Ok(d),
                 Ok(MachineResult::TailJump { nt: next_nt, follow: next_f, carry_deep }) => {
@@ -2888,7 +2974,7 @@ impl InterpState<'_> {
             let mut began = end;
             let mut deep0 = 0u32;
             for _ in 0..rslen {
-                let (began_x, deep_x) = sym_stack.pop().expect("child before parent");
+                let (began_x, deep_x) = sym_stack.pop().ok_or(WalkError::InvalidIr)?;
                 began = began_x;
                 deep0 = deep0.max(deep_x);
             }
@@ -2938,9 +3024,7 @@ impl InterpState<'_> {
                     if !self.follow_has(follow, self.la) {
                         break Err(WalkError::Syntax(self.pos));
                     }
-                    let (_, deep) = sym_stack
-                        .pop()
-                        .expect("subwalk entry reduced before finish");
+                    let (_, deep) = sym_stack.pop().ok_or(WalkError::InvalidIr)?;
                     break Ok(deep);
                 }
                 Step::Refused => break Err(WalkError::Syntax(self.pos)),
@@ -2977,7 +3061,8 @@ impl InterpState<'_> {
                     let max_slots = rp.max_slots.max(1) as usize;
                     slots.clear();
                     slots.resize(max_slots, (0, 0));
-                    match self.exec_ops(rp.ops_start as usize, rp.ops_len as usize, &mut slots, follow, false) {
+                    let fb = self.conts.last().map_or(saved_follow_top, |c| c.follow_base);
+                    match self.exec_ops(rp.ops_start as usize, rp.ops_len as usize, &mut slots, follow, false, fb) {
                         Ok(MachineResult::Returned(d)) => {
                             let merged = self.cur_tail_deep.max(d);
                             self.cur_tail_deep = 0;
@@ -3030,6 +3115,7 @@ impl InterpState<'_> {
                         &mut slots,
                         frame.caller_follow,
                         true,
+                        frame.follow_base,
                     );
                     match step {
                         Ok(MachineResult::Returned(d)) => {
@@ -3111,6 +3197,7 @@ impl InterpState<'_> {
         slots: &mut Vec<(u32, u32)>,
         caller_follow: ActiveFollow,
         mut is_resume: bool,
+        follow_base: usize,
     ) -> Result<MachineResult, WalkError> {
         'exec: loop {
             let mut last_deep = 0u32;
@@ -3172,7 +3259,7 @@ impl InterpState<'_> {
                     slots[parent_slot as usize].1 = slots[parent_slot as usize].1.max(d);
                 }
                 Op::TailJump { nt, follow } => {
-                    let f = self.eval_follow_overwrite(follow, caller_follow);
+                    let f = self.eval_follow_overwrite(follow, caller_follow, follow_base);
                     let carry_deep = slots[0].1;
                     return Ok(MachineResult::TailJump {
                         nt,

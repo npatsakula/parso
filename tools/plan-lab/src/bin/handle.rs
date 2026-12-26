@@ -110,20 +110,22 @@ fn main() {
     let unit = if std::env::var_os("LAB_INS").is_some() { "M ins" } else { "ms" };
     println!("building, {unit:<5} read  checks automata  grammar  prove     tables    handle");
     {
-        use parso_json::grammar::{json_grammar, jsontoken};
-        let read = || (text::lexer(jsontoken::DSL).unwrap(), text::grammar(json_grammar::DSL).unwrap());
-        stages("json", passes, &read, &|| {
-            let (lexer, grammar) = read();
-            Handle::from_parts(&Tokens::Text(lexer), &grammar).unwrap()
-        });
+        use parso_json::grammar::json;
+        let read = || {
+            let halves = split(&text::parser(json::DSL).unwrap()).unwrap();
+            let Tokens::Text(lexer) = halves.tokens else { unreachable!("JSON is text") };
+            (lexer, halves.grammar)
+        };
+        stages("json", passes, &read, &|| Handle::build(&text::parser(json::DSL).unwrap()).unwrap());
     }
     {
-        use parso_toml::grammar::{toml_grammar, tomllex};
-        let read = || (text::lexer(tomllex::DSL).unwrap(), text::grammar(toml_grammar::DSL).unwrap());
-        stages("toml", passes, &read, &|| {
-            let (lexer, grammar) = read();
-            Handle::from_parts(&Tokens::Text(lexer), &grammar).unwrap()
-        });
+        use parso_toml::grammar::toml;
+        let read = || {
+            let halves = split(&text::parser(toml::DSL).unwrap()).unwrap();
+            let Tokens::Text(lexer) = halves.tokens else { unreachable!("TOML is text") };
+            (lexer, halves.grammar)
+        };
+        stages("toml", passes, &read, &|| Handle::build(&text::parser(toml::DSL).unwrap()).unwrap());
     }
     {
         use parso_nix::grammar::nix;
@@ -150,8 +152,8 @@ fn main() {
     println!("\nMB/s                    lex  emitted    parse  emitted");
     let text_of = |docs: Vec<(String, Vec<u8>)>| docs.into_iter().filter_map(|(name, doc)| Some((name, String::from_utf8(doc).ok()?))).collect::<Vec<_>>();
     {
-        use parso_json::grammar::{json_grammar, jsontoken};
-        let handle = Handle::from_parts(&Tokens::Text(text::lexer(jsontoken::DSL).unwrap()), &text::grammar(json_grammar::DSL).unwrap()).unwrap();
+        use parso_json::grammar::json::{self, grammar as json_grammar, token as jsontoken};
+        let handle = Handle::build(&text::parser(json::DSL).unwrap()).unwrap();
         for (name, doc) in text_of(files("json", ".json")) {
             let docs = [doc];
             let ours = rate(passes, &docs, &|doc| handle.lex(doc).map_or(0, |scan| scan.kinds.len()));

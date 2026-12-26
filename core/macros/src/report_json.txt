@@ -1,4 +1,4 @@
-lexer JsonToken
+lexer Token
   mode main: 11 tokens; one automaton of 141 states
     emitted: the automaton as code, a state a block
     Str       alone a run passed over by words, 33 states
@@ -13,7 +13,7 @@ lexer JsonToken
     False     alone a byte a step, 25 states
     Null      alone a byte a step, 21 states
   at run time, by the IR: 38 states, 4 passed by a way of their own, 10 final
-grammar json_grammar
+grammar grammar
   8 nonterminals, 18 productions
   LR(1): 50 states canonical, 28 merged, 28 walked; 12 columns, 560 cells
   at run time, by the IR: 51 shifts and gotos, 20 on through a rule with nothing read

@@ -305,10 +305,11 @@ impl<'a> Walk<'a> {
             Item::Text(text, _) => Re::string(text.chars()),
             Item::Action(..) => Re::Empty,
             Item::Opt(inner) => self.items(inner).opt(),
-            Item::Rep { items: inner, plus } => match *plus {
-                true => self.items(inner).plus(),
-                false => self.items(inner).star(),
-            },
+            Item::Rep { items: inner, plus } => {
+                let body = self.items(inner);
+                let rep = body.clone().concat(self.gap.clone().concat(body).star());
+                if *plus { rep } else { rep.opt() }
+            }
             Item::Group(choices) => {
                 let mut language = Vec::with_capacity(choices.len());
                 for choice in choices {
@@ -437,5 +438,70 @@ mod tests {
         assert!(re.matches("".chars()));
         assert!(re.matches("c abab".chars()));
         assert!(!re.matches("d".chars()));
+    }
+
+    #[test]
+    fn repetition_inserts_gap_between_items() {
+        let (re, exact) = language(
+            "rep { \
+                 ws = [' ']; \
+                 A = 'a'; \
+                 lang; \
+                 start s; \
+                 rule s { A+ = \"as\" } \
+             }",
+        );
+        assert!(exact);
+        assert!(re.matches("a a a".chars()));
+        assert!(re.matches("aaa".chars()));
+        assert!(!re.matches("a!a".chars()));
+    }
+
+    #[test]
+    fn fold_keyword_taken_out_is_case_insensitive() {
+        let p = text::parser(
+            "fold_kw { \
+                 keywords; \
+                 ws = [' ']; \
+                 Select = \"SeLeCt\"i; \
+                 Word = ['a'..='z']+; \
+                 start s; \
+                 rule s { Select Word = \"sel\" } \
+             }",
+        )
+        .expect("parser builds");
+        let crate::parser::Tokens::Text(lexer) = &p.tokens else {
+            panic!("expected text lexer");
+        };
+        let lowered = lexer.lower().expect("lexer lowers");
+        let names: Vec<&str> = lowered.modes[0].tokens.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"Select"), "{names:?}");
+        assert!(names.contains(&"Word"), "{names:?}");
+        let built = lowered.build();
+        assert!(built.is_ok(), "folded keyword lexer must build cleanly: {:?}", built.err());
+    }
+
+    #[test]
+    fn non_ascii_use_alias_capitalizes_safely() {
+        let base = text::parser(
+            "base { \
+                 ws = [' ']; \
+                 A = 'a'; \
+                 start a; \
+                 rule a { A = \"one\" } \
+             }",
+        )
+        .expect("base builds");
+        let outer = text::parser_with(
+            "outer { \
+                 use base as α; \
+                 ws = [' ']; \
+                 start s; \
+                 rule s { α_a = \"wrap\" } \
+             }",
+            &|path| if path == "base" { Some(base.clone()) } else { None },
+        )
+        .expect("non-ascii alias parses without panic");
+        assert!(outer.grammar.rules.iter().any(|r| r.name == "α_a"));
     }
 }

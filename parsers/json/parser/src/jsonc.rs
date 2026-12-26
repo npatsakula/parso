@@ -36,7 +36,7 @@
 //! `{,}` are not, as VS Code's `jsonc-parser` has it. Comments do not
 //! nest, and one left open is refused where it starts.
 
-use crate::grammar::jsontoken as json;
+use crate::grammar::json::token as json;
 use crate::{Error, Json, Read, Reader};
 use parso_macros::lexer;
 

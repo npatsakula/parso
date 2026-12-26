@@ -213,3 +213,19 @@ fn reader_key_validates_utf8_and_untags() {
     assert_eq!(tagged.value::<u8>().unwrap(), 7);
     let _ = parso_cbor::Cbor::LIMITS;
 }
+
+#[test]
+fn regression_canonical_rejects_f32_snan_and_text_at_untags() {
+    // f32 signaling NaN (0xfa 0x7f 0x80 0x00 0x01) is not canonical (RFC 8949 §4.2.1).
+    let snan = [0xfa, 0x7f, 0x80, 0x00, 0x01];
+    assert!(parso_cbor::read_canonical::<f32>(&snan).is_err());
+
+    // Tagged text decoded as TextAt records the untagged string position.
+    let tagged_text = b"\xc1\x62hi";
+    let t = read::<parso_cbor::TextAt<'_>>(tagged_text).unwrap();
+    assert_eq!(t.text, "hi");
+    assert_eq!(t.span.start, 1);
+
+    // Adapted Option<T> reads CBOR null as None.
+    assert_eq!(read::<Option<u32>>(b"\xf6").unwrap(), None);
+}

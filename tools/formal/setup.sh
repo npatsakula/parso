@@ -17,12 +17,13 @@ done
 
 mkdir -p "$F/cargo-home" "$F/kani-home" "$F/kani-target" "$F/rustup-home"
 export KANI_HOME="$F/kani-home"
-export RUSTUP_HOME="$F/rustup-home"
 export PATH="$F/kani-installer/bin:$PATH"
 
+host=$(rustc -vV | awk '/^host:/ { print $2 }')
 if [ ! -x "$F/kani-installer/bin/cargo-kani" ]; then
     CARGO_HOME="$F/cargo-home" CARGO_TARGET_DIR="$F/kani-target" cargo install --locked kani-verifier --version "$KANI_VERSION" --root "$F/kani-installer"
 fi
+export RUSTUP_HOME="$F/rustup-home"
 cargo kani setup
 
 case "$(uname -m)-$(uname -s)" in
@@ -40,7 +41,7 @@ if [ ! -x "$home/verus" ]; then
     unzip -q "$F/$archive" -d "$F"
 fi
 
-host=$(rustc -vV | awk '/^host:/ { print $2 }')
 rustup toolchain install "$VERUS_RUST-$host" --profile minimal
+rustup default "$VERUS_RUST-$host"
 "$home/verus" --version
 cargo kani --version

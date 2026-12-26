@@ -138,8 +138,13 @@ def main():
         if not per[0] or not per[1]:
             continue
         ma, mb = statistics.median(per[0]), statistics.median(per[1])
-        print(f"{doc:28}{stage:14}{ma:9.0f}{mb:9.0f}{(mb / ma - 1) * 100:+7.1f}%"
-              f"{(max(per[1]) / max(per[0]) - 1) * 100:+7.1f}%{(max(per[0]) / min(per[0]) - 1) * 100:7.1f}%")
+        if os.environ.get("LAB_INS"):
+            best = (min(per[1]) / min(per[0]) - 1) * 100
+            print(f"{doc:28}{stage:14}{ma:9.2f}{mb:9.2f}{(mb / ma - 1) * 100:+7.1f}%"
+                  f"{best:+7.1f}%{(max(per[0]) / min(per[0]) - 1) * 100:7.1f}%")
+        else:
+            print(f"{doc:28}{stage:14}{ma:9.0f}{mb:9.0f}{(mb / ma - 1) * 100:+7.1f}%"
+                  f"{(max(per[1]) / max(per[0]) - 1) * 100:+7.1f}%{(max(per[0]) / min(per[0]) - 1) * 100:7.1f}%")
 
 
 if __name__ == "__main__":

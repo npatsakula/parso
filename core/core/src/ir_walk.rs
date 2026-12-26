@@ -1432,7 +1432,7 @@ impl ParseIr {
     pub fn cell(&self, state: usize, col: Col) -> Cell<'_> {
         // A column past the end of input, or a state or a column the
         // cells have not, is refused and not read past its row.
-        let Some(cell) = (col.0 as usize <= self.eof)
+        let Some(cell) = (state < self.states() && col.0 as usize <= self.eof)
             .then(|| self.cells.get(state << self.col_bits | col.0 as usize))
             .flatten()
             .copied()
@@ -1450,6 +1450,9 @@ impl ParseIr {
     /// Where `state` goes on to by a nonterminal, if it does: `None`
     /// for one the gotos have not, as for a state they have not.
     pub fn goto(&self, state: usize, nt: Nt) -> Option<Landing<'_>> {
+        if state >= self.states() {
+            return None;
+        }
         let cell = *self
             .gotos
             .get(state << self.nt_bits | nt.0 as usize)

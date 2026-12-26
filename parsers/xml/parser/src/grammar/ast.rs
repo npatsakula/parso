@@ -15,8 +15,7 @@
 //! bridge proved in [`XmlGrammar::new`], which is why that costs
 //! milliseconds and [`Xml::new`](crate::Xml::new) costs nothing.
 
-use super::xml_grammar::{self, semantics};
-use super::xmllex;
+use super::xml::{grammar as xml_grammar, semantics, token as xmllex};
 use crate::{Error, checks};
 use parso_core::cfg::{Ast, Grammar, Tok};
 use parso_core::compat::{Bridge, Term};
@@ -34,10 +33,8 @@ pub enum XmlTok<'a> {
     AttrDq(&'a str),
     AttrSq(&'a str),
     Comment(&'a str),
-    TopComment(&'a str),
     Cdata(&'a str),
     PI(&'a str),
-    TopPI(&'a str),
     Doctype(&'static str, &'a str),
 }
 
@@ -235,7 +232,7 @@ impl XmlGrammar {
     /// the bridge is proved from.)
     #[inline]
     pub(crate) fn map_token<'a>(&self, kind: usize, text: &'a str) -> Result<Tok<char, XmlTok<'a>>, Error> {
-        use xmllex::XmlLex as K;
+        use xmllex::Token as K;
         // the kind is inside the proved mapping (the bridge's
         // own totality — kinds beyond it cannot come from the
         // scanner this handle lexed with)
@@ -252,18 +249,14 @@ impl XmlGrammar {
             K::AttrDq => Tok::Payload(XmlTok::AttrDq(text)),
             K::AttrSq => Tok::Payload(XmlTok::AttrSq(text)),
             K::Comment => Tok::Payload(XmlTok::Comment(text)),
-            K::TopComment => Tok::Payload(XmlTok::TopComment(text)),
             K::Cdata => Tok::Payload(XmlTok::Cdata(text)),
             K::PI => Tok::Payload(XmlTok::PI(text)),
-            K::TopPI => Tok::Payload(XmlTok::TopPI(text)),
             K::DocText => Tok::Payload(XmlTok::Doctype("DocText", text)),
             K::DocDq => Tok::Payload(XmlTok::Doctype("DocDq", text)),
             K::DocSq => Tok::Payload(XmlTok::Doctype("DocSq", text)),
             K::SubText => Tok::Payload(XmlTok::Doctype("SubText", text)),
             K::SubDq => Tok::Payload(XmlTok::Doctype("SubDq", text)),
             K::SubSq => Tok::Payload(XmlTok::Doctype("SubSq", text)),
-            K::SubComment => Tok::Payload(XmlTok::Doctype("SubComment", text)),
-            K::SubPI => Tok::Payload(XmlTok::Doctype("SubPI", text)),
             K::Open | K::Child | K::Closing | K::Empty | K::Enter | K::End
             | K::Eq | K::DocOpen | K::DocEnd | K::Subset | K::SubEnd | K::SubGt
             | K::SubEntity | K::SubElement | K::SubAttlist | K::SubNotation => match term {

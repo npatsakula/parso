@@ -26,20 +26,20 @@ pub fn surfaces(grammar: &str) -> Vec<Surface> {
         "json" => vec![
             Surface {
                 name: "structural",
-                count: |t| parso_json::grammar::jsontoken::structural(t).ok().map(|s| s.spans.len()),
-                tokens: |t| parso_json::grammar::jsontoken::structural(t).ok().map(|s| (s.spans, s.kinds)),
+                count: |t| parso_json::grammar::json::token::structural(t).ok().map(|s| s.spans.len()),
+                tokens: |t| parso_json::grammar::json::token::structural(t).ok().map(|s| (s.spans, s.kinds)),
             },
             Surface {
                 name: "lex",
                 count: |t| parso_json::grammar::scan(t).ok().map(|s| s.len()),
-                tokens: |t| parso_json::grammar::jsontoken::structural(t).ok().map(|s| (s.spans, s.kinds)),
+                tokens: |t| parso_json::grammar::json::token::structural(t).ok().map(|s| (s.spans, s.kinds)),
             },
         ],
         "xml" => vec![
             Surface {
                 name: "structural",
-                count: |t| parso_xml::grammar::xmllex::structural(t).ok().map(|s| s.spans.len()),
-                tokens: |t| parso_xml::grammar::xmllex::structural(t).ok().map(|s| (s.spans, s.kinds)),
+                count: |t| parso_xml::grammar::xml::token::structural(t).ok().map(|s| s.spans.len()),
+                tokens: |t| parso_xml::grammar::xml::token::structural(t).ok().map(|s| (s.spans, s.kinds)),
             },
         ],
         other => panic!("no surfaces for grammar {other}"),

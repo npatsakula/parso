@@ -178,10 +178,21 @@ pub fn runtime(package: &str, module: &str) -> TokenStream {
 /// over the format's `Reader`.
 pub fn read_stand_in(input: &syn::DeriveInput, krate: &dyn quote::ToTokens, marker: &str) -> TokenStream {
     let marker = proc_macro2::Ident::new(marker, proc_macro2::Span::call_site());
-    let (name, params) = (&input.ident, &input.generics.params);
+    let name = &input.ident;
+    let params = input.generics.params.iter().map(|p| match p {
+        syn::GenericParam::Type(t) => {
+            let (id, bounds) = (&t.ident, &t.bounds);
+            if bounds.is_empty() { quote::quote! { #id } } else { quote::quote! { #id: #bounds } }
+        }
+        syn::GenericParam::Const(c) => {
+            let (id, ty) = (&c.ident, &c.ty);
+            quote::quote! { const #id: #ty }
+        }
+        syn::GenericParam::Lifetime(l) => quote::quote! { #l },
+    });
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
     quote::quote! {
-        impl<'__parso_i, #params> #krate::Read<'__parso_i, #krate::#marker> for #name #ty_generics #where_clause {
+        impl<'__parso_i #(, #params)*> #krate::Read<'__parso_i, #krate::#marker> for #name #ty_generics #where_clause {
             fn read(_: &mut #krate::Reader<'__parso_i>) -> ::core::result::Result<Self, #krate::Error> {
                 ::core::unimplemented!()
             }

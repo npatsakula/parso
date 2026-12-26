@@ -199,7 +199,7 @@ fn what_is_printed_reads_back_the_same() {
             }
         }
     }
-    assert_eq!(seen, 145, "the 149 expansions less the four templates");
+    assert_eq!(seen, 147, "the 151 expansions less the four templates");
 }
 
 /// What a parser's text is: the tokens, then the rules, a part in
@@ -399,7 +399,7 @@ fn ebnf_is_what_it_was() {
         }
     };
     for (golden, file, which) in [
-        ("ebnf_json.txt", "parsers/json/parser/src/grammar.rs", "grammar"),
+        ("ebnf_json.txt", "parsers/json/parser/src/grammar.rs", "parser"),
         ("ebnf_nix.txt", "parsers/nix/parser/src/grammar.rs", "parser"),
         ("ebnf_msgpack.txt", "parsers/msgpack/parser/src/grammar.rs", "parser"),
     ] {

@@ -51,8 +51,11 @@ def lines(run, which):
             continue
         for span in message.get("spans", []):
             if span.get("is_primary"):
-                while "/library/" in span["file_name"] and span.get("expansion"):
-                    span = span["expansion"]["span"]
+                while span.get("expansion") and ("/library/" in span["file_name"] or "/examples/" not in span["file_name"]):
+                    nxt = span["expansion"]["span"]
+                    if nxt["file_name"] == span["file_name"] and nxt["line_start"] == span["line_start"]:
+                        break
+                    span = nxt
                 name = os.path.basename(span["file_name"])
                 text = " ".join(message["message"].split())
                 seen.add(f'{name}:{span["line_start"]}:{span["column_start"]}-{span["line_end"]}:{span["column_end"]} {text}')

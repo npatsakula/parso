@@ -24,7 +24,7 @@
 //! depth as a layer, path+offset errors with the path reconstructed
 //! on the error path only (the hot path carries no path state).
 
-use crate::grammar::json_grammar::steps as st;
+use crate::grammar::json::grammar::steps as st;
 use crate::{Error, ErrorKind, Json, Read};
 use parso_core::syntax::Lexing;
 use parso_core::lex::Spanned;
@@ -74,7 +74,7 @@ impl PathAt {
     fn replay(&mut self, spans: &[(u32, u32)], kinds: &[u8], to: usize, input: &str, keep: usize) -> Option<PathAt> {
         // Which tokens open, close and separate, by the scanner's names: this
         // is no reader, it replays a prefix the reader already took.
-        use crate::grammar::jsontoken as tk;
+        use crate::grammar::json::token as tk;
         let mut kept = None;
         let to = to.min(spans.len());
         while self.at < to {
@@ -111,6 +111,9 @@ impl PathAt {
                             last.1 = Some(last.1.map_or(0, |i| i + 1));
                         }
                     } else {
+                        if let Some(last) = self.segs.last_mut() {
+                            last.0.clear();
+                        }
                         self.expect_key = true;
                     }
                 }
@@ -177,7 +180,7 @@ impl<'i> Reader<'i> {
     pub fn new(input: &'i str) -> Result<Self, Error> {
         // The buffers of the reader this thread dropped last, if it kept them.
         let (mut spans, mut kinds) = SPARE.take();
-        crate::grammar::jsontoken::structural_into(input, &mut spans, &mut kinds).map_err(|e| e.into_syntax(input.len()))?;
+        crate::grammar::json::token::structural_into(input, &mut spans, &mut kinds).map_err(|e| e.into_syntax(input.len()))?;
         Ok(Reader {
             src: Batch::new(input, spans, kinds),
             depth: 0,
@@ -414,7 +417,7 @@ impl<'i> Reader<'i> {
     /// what an untagged enum tries its variants by. Any where none is.
     #[doc(hidden)]
     pub fn value_kind(&self) -> u16 {
-        use crate::grammar::json_grammar::{choose_value, Prod};
+        use crate::grammar::json::grammar::{choose_value, Prod};
         use parso_format::kind;
         match choose_value(self.src.token().kind) {
             Some(Prod::null) => kind::NULL,
@@ -542,7 +545,7 @@ impl<'i> Reader<'i> {
     /// because it is no value.
     #[cold]
     pub fn type_err(&mut self, t: Tok, what: &str) -> Error {
-        use crate::grammar::json_grammar as g;
+        use crate::grammar::json::grammar as g;
         match g::choose_value(t.kind as u8) {
             Some(_) if !t.is_end() => {
                 let found = format!("`{}`", shown(self.text_i(t)));
@@ -568,7 +571,7 @@ impl<'i> Reader<'i> {
     /// The error for a step of `json_grammar::steps` that refused the
     /// token standing next: the lexer's own if the scan stuck there, and
     /// otherwise what the grammar wanted, in its words, and what it found.
-    pub fn refused(&mut self, r: &crate::grammar::json_grammar::steps::Refused) -> Error {
+    pub fn refused(&mut self, r: &crate::grammar::json::grammar::steps::Refused) -> Error {
         let t = self.peek_raw();
         self.expected_err(t, r.words)
     }
@@ -578,7 +581,7 @@ impl<'i> Reader<'i> {
     /// pulled and refused it.
     #[cold]
     #[inline(never)]
-    pub fn refused_held(&mut self, (r, t): (&crate::grammar::json_grammar::steps::Refused, Tok)) -> Error {
+    pub fn refused_held(&mut self, (r, t): (&crate::grammar::json::grammar::steps::Refused, Tok)) -> Error {
         self.expected_err(t, r.words)
     }
 
@@ -632,7 +635,7 @@ impl<'i> Reader<'i> {
     /// [`ErrorKind::Type`].
     #[cold]
     fn not_value(&mut self, t: Tok, what: &str) -> Error {
-        match crate::grammar::json_grammar::choose_value(t.kind as u8) {
+        match crate::grammar::json::grammar::choose_value(t.kind as u8) {
             Some(_) if !t.is_end() => self.type_err(t, what),
             _ => self.not(t, what),
         }
@@ -841,7 +844,7 @@ impl<'i> Reader<'i> {
     /// by `grammar!` from the parse plan, so a value nobody reads is held
     /// to the same syntax as one somebody does. It reads the kinds alone.
     pub fn skip_value(&mut self) -> Result<(), Error> {
-        use crate::grammar::json_grammar::{skip_value, skip_value_expected};
+        use crate::grammar::json::grammar::{skip_value, skip_value_expected};
         let mut s = parso_core::source::KindSlice { kinds: self.src.kinds(), at: self.src.index() };
         let failed = skip_value(&mut s, &mut self.skip_stack);
         let at = s.at;

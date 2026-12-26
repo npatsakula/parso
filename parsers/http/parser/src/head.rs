@@ -88,7 +88,7 @@ impl crate::Ends for HeadEnds {
                 _ if line.len() > self.limits.line => return Ok(Prefix::Value((), end)),
                 _ => self.lines += usize::from(self.lines == 0 || !matches!(line[0], b' ' | b'\t')),
             }
-            if self.lines > self.limits.headers + 1 {
+            if self.lines > self.limits.headers.saturating_add(1) {
                 return Ok(Prefix::Value((), end));
             }
         }
@@ -271,6 +271,9 @@ macro_rules! profile {
                                 // another is the first header.
                                 None if text.trim_ascii().is_empty() => return Ok((headers, end)),
                                 None => {
+                                    if headers.len() == limits.headers {
+                                        return Err(Error::limit(token.start(), "headers", limits.headers));
+                                    }
                                     let (header, from) = lenient_header(text, token.start(), request)?;
                                     (value_from, last_at) = (token.start() + from, token.start());
                                     headers.push(header);

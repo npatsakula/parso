@@ -509,6 +509,9 @@ where
                 continue;
             }
             while let Some(((None, &k), &s)) = kept.peek().map(|((f, k), s)| ((**f, *k), *s)) {
+                if recovered.deleted.contains(&j) && span.0 < s.0 {
+                    break;
+                }
                 all.push((k, s, Role::Token));
                 kept.next();
             }

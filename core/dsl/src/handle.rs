@@ -519,7 +519,7 @@ fn lexer_within(tokens: &Tokens, ir: Option<&LexIr>) -> Result<Lexed, Error> {
     match tokens {
         Tokens::Text(lexer) => {
             let lowered = lexer.lower()?;
-            let names = lowered.modes.iter().flat_map(|mode| &mode.tokens).map(|token| token.name.clone()).collect();
+            let names = lowered.unique_tokens().into_iter().map(|token| token.name.clone()).collect();
             let spelled = lowered.spelled();
             let ir = match ir {
                 Some(ir) => ir.clone(),
@@ -804,7 +804,7 @@ impl Handle {
             fold_syms,
             fold_general,
             shapes,
-            nesting: grammar.nesting,
+            nesting: grammar.nesting.limit(None),
             nt_kinds,
             walk_ir: std::sync::OnceLock::new(),
         });

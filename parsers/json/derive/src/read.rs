@@ -330,7 +330,7 @@ fn plain_fallback(
                 what: "field",
                 name: ::std::string::String::from(raw),
                 nearest: #krate::__private::nearest(raw, &[#( #field_names ),*]).map(::std::borrow::Cow::Borrowed),
-                of: None,
+                of: ::core::option::Option::None,
             }));
         } else {
             cur.skip_value()?;
@@ -343,7 +343,7 @@ fn plain_fallback(
     quote! {
         let raw = cur.borrow_range(ks, ke);
         if raw.as_bytes().contains(&b'\\') {
-            let key = #krate::__private::unescape(raw)?.into_owned();
+            let key = #krate::__private::unescape(raw).map_err(|e| e.with_span((t.start + 1) as usize..(t.start + 1) as usize))?.into_owned();
             match key.as_str() {
                 #( #decoded_arms )*
                 #( #skip_decoded )*
@@ -353,7 +353,7 @@ fn plain_fallback(
                             what: "field",
                             nearest: #krate::__private::nearest(&key, &[#( #field_names ),*]).map(::std::borrow::Cow::Borrowed),
                             name: key,
-                            of: None,
+                            of: ::core::option::Option::None,
                         }));
                     }
                     cur.skip_value()?;
@@ -422,7 +422,7 @@ fn rich_fallback(
             let raw = cur.borrow_range(ks, ke);
             let __esc: ::std::string::String;
             let __kb: &[u8] = if raw.as_bytes().contains(&b'\\') {
-                __esc = #krate::__private::unescape(raw)?.into_owned();
+                __esc = #krate::__private::unescape(raw).map_err(|e| e.with_span((t.start + 1) as usize..(t.start + 1) as usize))?.into_owned();
                 match __esc.as_str() {
                     #( #decoded )*
                     #( #skip_decoded )*
@@ -482,9 +482,6 @@ fn fixed_array(
                     }
                 };
                 // `[1,]`: what a comma promised isn't there.
-                if ::core::matches!(#krate::__private::json_grammar::choose_elements(cur.peek_raw().kind), ::core::option::Option::Some(#krate::__private::json_grammar::Prod::nil)) {
-                    #short
-                }
             }
         });
         parts.push(quote! {
@@ -887,19 +884,34 @@ fn untagged_body(
         // reads it so.
         let kinds = emit::shape_kinds(krate, c, &read_trait, &quote! { #kind::NULL }, true, &v.shape);
         let value = match &v.shape {
-            MShape::Tuple(f) if f.len() == 1 => {
-                let ty = &f[0].ty;
-                quote! { <#ty as #read_trait>::read(cur).map(#path) }
+            MShape::Tuple(f) => {
+                let active: Vec<usize> = f.iter().enumerate().filter(|(_, fl)| !fl.skip() || fl.placed()).map(|(i, _)| i).collect();
+                if active.len() == 1 {
+                    let keep = active[0];
+                    let expr = field_read(krate, life, &f[keep]);
+                    let args: Vec<_> = f.iter().enumerate().map(|(i, fl)| {
+                        if i == keep {
+                            quote! { __v }
+                        } else if fl.placed() {
+                            quote! { cur.pos() }
+                        } else {
+                            quote! { #krate::__private::Default::default() }
+                        }
+                    }).collect();
+                    quote! { (|| -> ::core::result::Result<_, #krate::Error> {
+                        let __v = #expr;
+                        ::core::result::Result::Ok(#path(#(#args),*))
+                    })() }
+                } else {
+                    let value = tuple_read(krate, life, path, f, &format!("variant `{}`", v.name));
+                    quote! { (|| -> ::core::result::Result<_, #krate::Error> { ::core::result::Result::Ok(#value) })() }
+                }
             }
             // Only `null` is of this kind: it is read whole by the kind.
             MShape::Unit => quote! {{
                 cur.pull_raw();
                 ::core::result::Result::<_, #krate::Error>::Ok(#path)
             }},
-            MShape::Tuple(f) => {
-                let value = tuple_read(krate, life, path, f, &format!("variant `{}`", v.name));
-                quote! { (|| -> ::core::result::Result<_, #krate::Error> { ::core::result::Result::Ok(#value) })() }
-            }
             MShape::Named(f) => {
                 let walk = object_walk(krate, life, path, f, deny, &[], None);
                 quote! { (|| -> ::core::result::Result<_, #krate::Error> { #walk })() }
@@ -949,6 +961,7 @@ fn enum_body(
     // ---- shape 1: the bare string names a UNIT variant ----------
     let string_entries: Vec<_> = vars
         .iter()
+        .filter(|v| !v.other)
         .map(|v| {
             let vident = &v.ident;
             let path = quote! { #name::#vident };
@@ -989,7 +1002,7 @@ fn enum_body(
             _ => {
                 let raw = cur.borrow_range(ks, ke);
                 let name = if raw.as_bytes().contains(&b'\\') {
-                    #krate::__private::unescape(raw)?.into_owned()
+                    #krate::__private::unescape(raw).map_err(|e| e.with_span((t.start + 1) as usize..(t.start + 1) as usize))?.into_owned()
                 } else {
                     raw.to_owned()
                 };
@@ -1009,6 +1022,7 @@ fn enum_body(
     // ---- shape 2: the one-entry object --------------------------
     let object_entries: Vec<_> = vars
         .iter()
+        .filter(|v| !v.other)
         .map(|v| {
             let vident = &v.ident;
             let path = quote! { #name::#vident };
@@ -1024,14 +1038,27 @@ fn enum_body(
                         }),
                     );
                 }},
-                MShape::Tuple(fields) if fields.len() == 1 => {
-                    let expr = field_read(krate, life, &fields[0]);
-                    quote! {{
-                        #path(#expr)
-                    }}
-                }
                 MShape::Tuple(fields) => {
-                    tuple_read(krate, life, path, fields, &format!("variant `{vname}`"))
+                    let active: Vec<usize> = fields.iter().enumerate().filter(|(_, fl)| !fl.skip() || fl.placed()).map(|(i, _)| i).collect();
+                    if active.len() == 1 {
+                        let keep = active[0];
+                        let expr = field_read(krate, life, &fields[keep]);
+                        let args: Vec<_> = fields.iter().enumerate().map(|(i, fl)| {
+                            if i == keep {
+                                quote! { __v }
+                            } else if fl.placed() {
+                                quote! { cur.pos() }
+                            } else {
+                                quote! { #krate::__private::Default::default() }
+                            }
+                        }).collect();
+                        quote! {{
+                            let __v = #expr;
+                            #path(#(#args),*)
+                        }}
+                    } else {
+                        tuple_read(krate, life, path, fields, &format!("variant `{vname}`"))
+                    }
                 }
                 MShape::Named(fields) => {
                     // object_walk ends in Ok(ctor); the variant arm
@@ -1076,7 +1103,7 @@ fn enum_body(
             _ => {
                 let raw = cur.borrow_range(ks, ke);
                 let name = if raw.as_bytes().contains(&b'\\') {
-                    #krate::__private::unescape(raw)?.into_owned()
+                    #krate::__private::unescape(raw).map_err(|e| e.with_span((k.start + 1) as usize..(k.start + 1) as usize))?.into_owned()
                 } else {
                     raw.to_owned()
                 };
@@ -1149,7 +1176,7 @@ pub(crate) fn index_tag(krate: &TokenStream2, vars: &[Var]) -> Option<TokenStrea
                 what: "variant",
                 nearest: ::core::option::Option::None,
                 name: ::std::format!("{__n} (of {})", [#( #names ),*].join(", ")),
-                of: None,
+                of: ::core::option::Option::None,
             })),
         },
     )
@@ -1191,12 +1218,27 @@ fn adjacent_body(
             let vident = &v.ident;
             let path = quote! { #name::#vident };
             let value = match &v.shape {
-                MShape::Tuple(fields) if fields.len() == 1 => {
-                    let expr = field_read(krate, life, &fields[0]);
-                    quote! { #path(#expr) }
-                }
                 MShape::Tuple(fields) => {
-                    tuple_read(krate, life, path, fields, &format!("variant `{}`", v.name))
+                    let active: Vec<usize> = fields.iter().enumerate().filter(|(_, fl)| !fl.skip() || fl.placed()).map(|(i, _)| i).collect();
+                    if active.len() == 1 {
+                        let keep = active[0];
+                        let expr = field_read(krate, life, &fields[keep]);
+                        let args: Vec<_> = fields.iter().enumerate().map(|(i, fl)| {
+                            if i == keep {
+                                quote! { __v }
+                            } else if fl.placed() {
+                                quote! { cur.pos() }
+                            } else {
+                                quote! { #krate::__private::Default::default() }
+                            }
+                        }).collect();
+                        quote! {{
+                            let __v = #expr;
+                            #path(#(#args),*)
+                        }}
+                    } else {
+                        tuple_read(krate, life, path, fields, &format!("variant `{}`", v.name))
+                    }
                 }
                 _ => {
                     let walk = object_walk(krate, life, path, v.shape.fields(), deny, &[], None);
@@ -1243,7 +1285,7 @@ fn adjacent_body(
                 what: "field",
                 nearest: ::core::option::Option::None,
                 name: __key.into_owned(),
-                of: None,
+                of: ::core::option::Option::None,
             }))
         },
         false => quote! { cur.skip_value()? },
@@ -1334,7 +1376,7 @@ fn tagged_body(
     let tag_hit = quote! {
         #(#by_bytes)||* || {
             let raw = cur.borrow_range(ks, ke);
-            raw.as_bytes().contains(&b'\\') && ::core::matches!(&*#krate::__private::unescape(raw)?, #(#tags)|*)
+            raw.as_bytes().contains(&b'\\') && ::core::matches!(&*#krate::__private::unescape(raw).map_err(|e| e.with_span(ks as usize..ks as usize))?, #(#tags)|*)
         }
     };
 
@@ -1342,6 +1384,7 @@ fn tagged_body(
     // sig machinery over the tag VALUE's content bounds)
     let validate_entries: Vec<_> = vars
         .iter()
+        .filter(|v| !v.other)
         .flat_map(|v| {
             let vname = &v.name;
             v.read_names()
@@ -1382,7 +1425,11 @@ fn tagged_body(
         },
     };
 
-    // pass 2: the variant's own walk, the tag key skipped
+    let skip_tags: Vec<String> = ::core::iter::once(tag)
+        .chain(tag_aliases.iter().map(String::as_str))
+        .map(str::to_owned)
+        .collect();
+    // pass 2: the variant's own walk, the tag key (and aliases) skipped
     let walk_arms: Vec<_> = vars
         .iter()
         .map(|v| {
@@ -1396,7 +1443,7 @@ fn tagged_body(
                     ::core::result::Result::Ok(#path(::core::convert::From::from(__other_name.unwrap_or_default())))
                 } };
             }
-            let walk = object_walk(krate, life, path, v.shape.fields(), deny, &[tag.to_owned()], None);
+            let walk = object_walk(krate, life, path, v.shape.fields(), deny, &skip_tags, None);
             quote! { #vname => { #walk } }
         })
         .collect();
@@ -1424,7 +1471,7 @@ fn tagged_body(
                     let ke = v.start + v.len - 1;
                     let raw = cur.borrow_range(ks, ke);
                     let __vname = if raw.as_bytes().contains(&b'\\') {
-                        #krate::__private::unescape(raw)?.into_owned()
+                        #krate::__private::unescape(raw).map_err(|e| e.with_span((v.start + 1) as usize..(v.start + 1) as usize))?.into_owned()
                     } else {
                         raw.to_owned()
                     };
@@ -1519,7 +1566,7 @@ fn tagged_body(
                         what: "variant",
                         nearest: ::core::option::Option::None,
                         name: __name,
-                        of: None,
+                        of: ::core::option::Option::None,
                     }),
                 );
             }
@@ -1606,8 +1653,8 @@ pub(crate) fn std_spelling(ty: &syn::Type) -> (String, Option<&syn::Type>) {
 
 fn val_expr(krate: &TokenStream2, life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
     if let syn::Type::Reference(r) = ty
-        && matches!(&*r.elem, syn::Type::Path(pp)
-            if pp.path.segments.last().is_some_and(|s| s.ident == "str"))
+        && r.mutability.is_none()
+        && matches!(&*r.elem, syn::Type::Path(pp) if pp.qself.is_none() && pp.path.is_ident("str"))
     {
         return quote! {{
             let v = cur.pull_raw();
@@ -1710,7 +1757,7 @@ fn val_expr(krate: &TokenStream2, life: &syn::Lifetime, ty: &syn::Type) -> Token
             match #krate::__private::unescape(body) {
                 ::core::result::Result::Ok(d) => d.into_owned(),
                 ::core::result::Result::Err(e) => {
-                    return ::core::result::Result::Err(e)
+                    return ::core::result::Result::Err(e.with_span((v.start + 1) as usize..(v.start + 1) as usize))
                 }
             }
         }},
@@ -1731,7 +1778,7 @@ fn val_expr(krate: &TokenStream2, life: &syn::Lifetime, ty: &syn::Type) -> Token
                 match #krate::__private::unescape(body) {
                     ::core::result::Result::Ok(d) => d,
                     ::core::result::Result::Err(e) => {
-                        return ::core::result::Result::Err(e)
+                        return ::core::result::Result::Err(e.with_span((v.start + 1) as usize..(v.start + 1) as usize))
                     }
                 }
             }

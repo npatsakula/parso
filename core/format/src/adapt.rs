@@ -170,7 +170,7 @@ impl<'i> TextAt<'i> {
         let (len, at) = (self.text.len(), self.span.start);
         let one = |n: usize| {
             let n = n.min(len);
-            let inside = (self.text.as_ptr() as usize).checked_sub(self.raw.as_ptr() as usize).filter(|body| len > 0 && body + len <= self.raw.len());
+            let inside = (self.text.as_ptr() as usize).checked_sub(self.raw.as_ptr() as usize).filter(|body| len > 0 && body.checked_add(len).is_some_and(|end| end <= self.raw.len()));
             match inside {
                 Some(body) => at + body + n..at + body + n + usize::from(n < len),
                 None => {

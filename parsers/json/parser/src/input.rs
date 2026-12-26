@@ -111,7 +111,7 @@ impl<'i, T: Read<'i, Json>> Iterator for Lines<'i, T> {
             let len = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
             self.at += (len + 1).min(rest.len());
             let line = &rest[..len];
-            if line.iter().all(u8::is_ascii_whitespace) {
+            if line.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
                 continue;
             }
             return Some(text(line).and_then(crate::read).map_err(|e| e.shifted(start)));

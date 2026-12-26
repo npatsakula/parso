@@ -202,6 +202,7 @@ fn ext_read(c: &Container, krate: &TokenStream2, kind: i8) -> TokenStream2 {
     preds.push(quote! { #ty: #krate::__private::FromBytes<#life> });
     quote! {
         #header #krate::Read<#life, #krate::Msgpack> for #name #ty_generics where #(#preds),* {
+            const KINDS: u16 = #krate::__private::kind::OTHER;
             fn read(cur: &mut #krate::Reader<#life>) -> ::core::result::Result<Self, #krate::Error> {
                 #krate::__private::read_ext::<#ty>(cur, #kind).map(#name)
             }

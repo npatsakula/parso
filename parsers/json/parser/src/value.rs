@@ -16,7 +16,7 @@
 //!   Value)>)`): duplicate keys and their order survive, and the
 //!   canonical form is stable under `write ∘ read`.
 
-use crate::grammar::json_grammar::spelling as sp;
+use crate::grammar::json::grammar::spelling as sp;
 use std::borrow::Cow;
 
 use crate::number::{parse_f64, write_f64};
@@ -48,7 +48,7 @@ impl<'i> NumText<'i> {
         use parso_core::scanner::Scanner;
         // the grammar's baked scanner (the same compiled one-token
         // core the fused cursor rides)
-        type Tok = crate::grammar::jsontoken::JsonToken;
+        type Tok = crate::grammar::json::token::Token;
         match Tok::scan_one(s.as_bytes(), 0, &mut Default::default()) {
             Ok((1, len)) if len == s.len() => {
                 Some(NumText(Cow::Owned(s.to_owned())))
@@ -299,7 +299,7 @@ impl<'i> Read<'i, Json> for Value<'i> {
     fn read(
         cur: &mut Reader<'i>,
     ) -> Result<Value<'i>, Error> {
-        use crate::grammar::json_grammar::steps::*;
+        use crate::grammar::json::grammar::steps::*;
         let t = pull(cur);
         // What is returned is handed back for the `Root` that only the
         // whole value yields, so no arm can stop before its production does.
@@ -316,7 +316,8 @@ impl<'i> Read<'i, Json> for Value<'i> {
                 let body = cur.borrow_range(t.start + 1, t.start + t.len - 1);
                 let s = match crate::string::backslash(body.as_bytes(), 0) {
                     None => Cow::Borrowed(body),
-                    Some(first) => crate::string::unescape_from(body, first)?,
+                    Some(first) => crate::string::unescape_from(body, first)
+                        .map_err(|e| e.with_span((t.start + 1) as usize..(t.start + 1) as usize))?,
                 };
                 done.give(Value::String(s))
             }
@@ -361,7 +362,8 @@ impl<'i> Read<'i, Json> for Value<'i> {
                             let raw = cur.borrow_range(t_key.start + 1, t_key.start + t_key.len - 1);
                             let key = match crate::string::backslash(raw.as_bytes(), 0) {
                                 None => Cow::Borrowed(raw),
-                                Some(first) => crate::string::unescape_from(raw, first)?,
+                                Some(first) => crate::string::unescape_from(raw, first)
+                                    .map_err(|e| e.with_span((t_key.start + 1) as usize..(t_key.start + 1) as usize))?,
                             };
                             let at = step!(cur, at, pull(cur));
                             let v = Value::read(cur)?;

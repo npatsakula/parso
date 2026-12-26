@@ -1,13 +1,13 @@
-//! XML as parso sees it: the tokens in `lexer!`, in modes, the rules in
-//! `grammar!`, and the grammar run as a parser ([`XmlGrammar`]).
+//! XML as parso sees it, one `parser!`: the tokens in modes and the
+//! rules, and the grammar run as a parser ([`XmlGrammar`]).
 //!
 //! Nothing here is needed to read XML. The event walks, the DOM and the
-//! typed reader are built on what the two macros emit when this crate
+//! typed reader are built on what the macro emits when this crate
 //! compiles. The module is public as the worked example of a format with
 //! modes, and for the tests and benches that hold the walks to the grammar.
 
 use parso_core::lex::Spanned;
-use parso_macros::{grammar, lexer};
+use parso_macros::parser;
 
 mod ast;
 /// The batch prototype over the grammar's semantics, held to the walks by
@@ -16,38 +16,43 @@ mod ast;
 pub mod events;
 pub use ast::{XmlGrammar, XmlTok};
 
-lexer! {
-    pub XmlLex {
-        ws         = [' ' '\t' '\n' '\r'];
-        Open       = '<' => push tag;
-        TopComment = '<' '!' '-' '-' ( [^'-'] | '-' [^'-'] )* '-'? '-' '-' '>';
-        TopPI      = '<' '?' ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* '?' '>';
-        DocOpen    = "<!DOCTYPE" => push doc;
+parser! {
+    pub xml {
+        let name    = [^'<' '>' '/' '&' '=' '"' '\'' ' ' '\t' '\n' '\r' '!' '?']+;
+        let entity  = '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';';
+        let comment = "<!--" ( [^'-'] | '-' [^'-'] )* "-->";
+        let pi      = "<?" ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* "?>";
+
+        ws = [' ' '\t' '\n' '\r'];
+        Open "<"                         = '<' => push tag;
+        Comment "a comment"              = comment;
+        PI "a processing instruction"    = pi;
+        DocOpen "<!DOCTYPE"              = "<!DOCTYPE" => push doc;
 
         mode tag {
-            ws     = [' ' '\t' '\n' '\r'];
-            Name   = [^'<' '>' '/' '&' '=' '"' '\'' ' ' '\t' '\n' '\r' '!' '?']+;
-            Eq     = '=';
-            AttrDq = '"' ( [^'"' '<' '&'] | '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';' )* '"';
-            AttrSq = '\'' ( [^'\'' '<' '&'] | '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';' )* '\'';
-            Enter  = '>' => goto content;
-            Empty  = "/>" => pop;
+            ws = [' ' '\t' '\n' '\r'];
+            Name "a name"                      = name;
+            Eq "'=' after an attribute name"   = '=';
+            AttrDq "a double-quoted value"     = '"' ( [^'"' '<' '&'] | entity )* '"';
+            AttrSq "a single-quoted value"     = '\'' ( [^'\'' '<' '&'] | entity )* '\'';
+            Enter                              = '>' => goto content;
+            Empty "/>"                         = "/>" => pop;
         }
 
         mode content {
-            Text    = [^'<' '&']+;
-            Entity  = '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';';
-            Comment = '<' '!' '-' '-' ( [^'-'] | '-' [^'-'] )* '-'? '-' '-' '>';
-            Cdata   = '<' '!' '[' "CDATA" '[' ( [^']'] | ']' [^']'] | ']' ']' ']'* [^'>' ']'] )* ']'? ']'* ']' ']' '>';
-            PI      = '<' '?' ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* '?' '>';
-            Child   = '<' => push tag;
-            Closing = "</" => goto close;
+            Text "text"                   = [^'<' '&']+;
+            Entity "an entity"            = entity;
+            Comment "a comment"           = comment;
+            Cdata "a CDATA section"       = "<![CDATA[" ( [^']'] | ']' [^']'] | ']' ']' ']'* [^'>' ']'] )* ']'? ']'* "]]>";
+            PI "a processing instruction" = pi;
+            Child "<"                     = '<' => push tag;
+            Closing "</"                  = "</" => goto close;
         }
 
         mode close {
-            ws      = [' ' '\t' '\n' '\r'];
-            EndName = [^'<' '>' '/' '&' '=' '"' '\'' ' ' '\t' '\n' '\r' '!' '?']+;
-            End     = '>' => pop;
+            ws = [' ' '\t' '\n' '\r'];
+            EndName "a name" = name;
+            End ">"          = '>' => pop;
         }
 
         mode doc {
@@ -59,68 +64,22 @@ lexer! {
         }
 
         mode subset {
-            SubText     = [^']' '"' '\'' '<' '>']+;
-            SubGt       = '>';
-            SubDq       = '"' [^'"']* '"';
-            SubSq       = '\'' [^'\'']* '\'';
-            SubComment  = '<' '!' '-' '-' ( [^'-'] | '-' [^'-'] )* '-'? '-' '-' '>';
-            SubPI       = '<' '?' ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* '?' '>';
-            SubEntity   = "<!ENTITY";
-            SubElement  = "<!ELEMENT";
-            SubAttlist  = "<!ATTLIST";
-            SubNotation = "<!NOTATION";
-            SubEnd      = ']' => pop;
+            SubText                       = [^']' '"' '\'' '<' '>']+;
+            SubGt                         = '>';
+            SubDq                         = '"' [^'"']* '"';
+            SubSq                         = '\'' [^'\'']* '\'';
+            Comment "a comment"           = comment;
+            PI "a processing instruction" = pi;
+            SubEntity                     = "<!ENTITY";
+            SubElement                    = "<!ELEMENT";
+            SubAttlist                    = "<!ATTLIST";
+            SubNotation                   = "<!NOTATION";
+            SubEnd                        = ']' => pop;
         }
-    }
-}
 
-// The element-structure grammar over the modes' tokens. The modes already know a name
-// from text and a top-level `<` from a child's, so the grammar gets them apart. The end
-// tag's name is a token like any other: a CFG can't compare it to the start tag's, so
-// the semantic check does that afterwards.
-grammar! {
-    xml_grammar {
-        tokens xmllex;
         start document;
-        label '<' = "<";
-        label '(' = "<";
-        label '\\' = "</";
-        label '?' = "/>";
-        label ')' = ">";
-        label 'D' = "<!DOCTYPE";
-        label Name = "a name";
-        label EndName = "a name";
-        label Text = "text";
-        label Entity = "an entity";
-        label AttrDq = "a double-quoted value";
-        label AttrSq = "a single-quoted value";
-        label Comment = "a comment";
-        label TopComment = "a comment";
-        label Cdata = "a CDATA section";
-        label PI = "a processing instruction";
-        label TopPI = "a processing instruction";
-        // The scanner↔parser bridge: every exact terminal linked to the token that
-        // produces it, in a free vocabulary.
-        terminal '<' = Open;
-        terminal '(' = Child;
-        terminal '\\' = Closing;
-        terminal '?' = Empty;
-        terminal '>' = Enter;
-        terminal ')' = End;
-        terminal '=' = Eq;
-        terminal 'D' = DocOpen;
-        terminal '!' = DocEnd;
-        terminal '[' = Subset;
-        terminal ']' = SubEnd;
-        terminal 'g' = SubGt;
-        terminal 'e' = SubEntity;
-        terminal 'l' = SubElement;
-        terminal 't' = SubAttlist;
-        terminal 'n' = SubNotation;
-        choose misc, mitem, prolog, element, attrs, close, value, content, after, more, markup, docitems, docitem, subitems, subitem;
-        // The same rules as the semantics `validate` folds: a method per
-        // production, run by the direct LR walk as the production reduces,
-        // over the scanner's raw spans and kinds.
+        no_ast;
+        nesting unlimited;
         semantics;
         // The methods the event walk stops after, each an event as it is
         // made: a start, an empty tag, an end tag, a run of text or of a
@@ -128,114 +87,94 @@ grammar! {
         // instruction at either level. `@opened` and `@dup` are the walk's
         // own: they find, they emit nothing, and run inside the walk.
         output start, empty, end, run_text, run_entity, mitem_comment, mitem_pi, markup_comment, markup_cdata, markup_pi;
-        silent prolog, misc, doctype, docitems, docitem, subitems, subitem, element, child, tag, close, attrs, content, after, more;
-        label '=' = "'=' after an attribute name";
-        label attrs = "'>' or an attribute";
-        label value = "a quoted value";
 
-        // One token decides every production: a DOCTYPE is an optional part of the
-        // prolog and not a second shape of the document, and a tag is its name and
-        // attributes before it is known to be empty or not.
-        //
-        // The positioned actions are where an event is made, each named for
-        // the one the walks emit there: `@opened` once a tag's name and
-        // attributes are read (its duplicates are found there), `@dup` at
-        // an attribute's name, `@start` and `@empty` once the `>` or the
-        // `/>` says which it is, `@end` once an end tag's `>` is read, and
-        // `@run_text`/`@run_entity` once a run of text is whole. An action
-        // of more than one symbol reduces on the token after its prefix,
-        // so its event is made as the next token is looked at, never after
-        // it: a start tag before its first child, a run before the markup
-        // that ends it. One of a single symbol (`@dup`, `@start`, `@empty`)
-        // the walk reduces as that symbol is shifted, whatever stands after.
         rule document {
             misc prolog element misc = "document",
         }
-        rule prolog {
+        silent choose rule prolog {
                          = "none",
             doctype misc = "doctyped",
         }
-        rule misc {
-                     = "nil",
+        silent choose rule misc {
+                       = "nil",
             mitem misc = "cons",
         }
-        rule mitem {
-            TopComment = "comment",
-            TopPI      = "pi",
+        choose rule mitem {
+            Comment = "comment",
+            PI      = "pi",
         }
-        rule doctype {
-            'D' docitems '!' = "doctype",
+        silent rule doctype {
+            DocOpen docitems DocEnd = "doctype",
         }
-        rule docitems {
-                     = "nil",
+        silent choose rule docitems {
+                             = "nil",
             docitem docitems = "cons",
         }
-        rule docitem {
-            DocText = "text",
-            DocDq   = "dq",
-            DocSq   = "sq",
-            '[' subitems ']' = "subset",
+        silent choose rule docitem {
+            DocText                 = "text",
+            DocDq                   = "dq",
+            DocSq                   = "sq",
+            Subset subitems SubEnd  = "subset",
         }
-        rule subitems {
-                     = "nil",
+        silent choose rule subitems {
+                             = "nil",
             subitem subitems = "cons",
         }
-        rule subitem {
-            SubText    = "text",
-            'g'        = "gt",
-            SubDq      = "dq",
-            SubSq      = "sq",
-            SubComment = "comment",
-            SubPI      = "pi",
-            'e'        = "entity",
-            'l'        = "element",
-            't'        = "attlist",
-            'n'        = "notation",
+        silent choose rule subitem {
+            SubText     = "text",
+            SubGt       = "gt",
+            SubDq       = "dq",
+            SubSq       = "sq",
+            Comment     = "comment",
+            PI          = "pi",
+            SubEntity   = "entity",
+            SubElement  = "element",
+            SubAttlist  = "attlist",
+            SubNotation = "notation",
         }
-        rule element {
-            '<' tag = "root",
+        silent choose rule element {
+            Open tag = "root",
         }
-        rule child {
-            '(' tag = "child",
+        silent rule child {
+            Child tag = "child",
         }
-        rule tag {
+        silent rule tag {
             Name attrs @opened close = "tag",
         }
-        rule close {
-            '>' @start content '\\' EndName ')' @end = "pair",
-            '?' @empty                           = "empty",
+        silent choose rule close {
+            Enter @start content Closing EndName End @end = "pair",
+            Empty @empty                                  = "empty",
         }
-        rule attrs {
-                     = "nil",
+        silent choose rule attrs "'>' or an attribute" {
+                       = "nil",
             attr attrs = "cons",
         }
         rule attr {
-            Name @dup '=' value = "attr",
+            Name @dup Eq value = "attr",
         }
-        rule value {
+        choose rule value "a quoted value" {
             AttrDq = "dq",
             AttrSq = "sq",
         }
         // Text and entities that touch are one run, which is one text event: a run
         // is its first piece and `more`, and what comes `after` it is markup or the
-        // end tag, never another run. The pieces are written into the productions
-        // and not given a rule of their own, which would be a reduction for each.
-        rule content {
-                                      = "nil",
+        // end tag, never another run.
+        silent choose rule content {
+                                          = "nil",
             Text more @run_text after     = "text",
             Entity more @run_entity after = "entity",
             markup content                = "markup",
         }
-        rule after {
+        silent choose rule after {
                            = "nil",
             markup content = "markup",
         }
-        rule more {
+        silent choose rule more {
                                       = "nil",
             Text @piece_text more     = "text",
             Entity @piece_entity more = "entity",
         }
-        rule markup {
+        choose rule markup {
             child   = "elem",
             Comment = "comment",
             Cdata   = "cdata",
@@ -249,7 +188,7 @@ grammar! {
 /// differential; the emitted `lex` returns the struct-of-arrays shape, zipped here
 /// for the public `Spanned` list).
 pub fn lex(input: &str) -> Result<Vec<Spanned>, crate::Error> {
-    xmllex::structural(input)
+    xml::token::structural(input)
         .map(|s| {
             s.spans
                 .iter()
@@ -279,6 +218,6 @@ pub fn round_trip(input: &str) -> Result<String, crate::Error> {
 /// that doesn't replay through the modes or wouldn't lex back.
 pub fn print_tokens(input: &str, spans: &[Spanned]) -> Option<String> {
     let tokens: Vec<_> = spans.iter().map(|s| (s.kind, input[s.start..s.start + s.len].as_bytes())).collect();
-    String::from_utf8(xmllex::IR.print(&tokens)?).ok()
+    String::from_utf8(xml::token::IR.print(&tokens)?).ok()
 }
 

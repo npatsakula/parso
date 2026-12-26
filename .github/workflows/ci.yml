@@ -14,12 +14,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check workspace with warnings denied
         run: |
-          RUSTFLAGS="-D warnings" cargo check --workspace --lib --bins
-          RUSTFLAGS="-D warnings" cargo check --workspace --all-features --lib --bins
+          RUSTFLAGS="-D warnings" cargo check --workspace --all-targets
+          RUSTFLAGS="-D warnings" cargo check --workspace --all-features --all-targets
       - name: Run workspace tests (default features)
         run: |
           cargo test --profile test-fast --workspace --exclude parso-plan-lab
-          cargo test --profile test-fast -p parso-plan-lab --test growth
+          cargo test --profile test-fast -p parso-plan-lab --test growth --test handle
       - name: Run workspace tests (all features)
         run: cargo test --profile test-fast --workspace --all-features --exclude parso-plan-lab
       - name: Run facade no-default-features tests
@@ -34,7 +34,9 @@ jobs:
       - name: Check macro refusal pins
         run: python3 tools/plan-lab/pins.py spans && python3 tools/plan-lab/pins.py builds
       - name: Run cross-crate parser include tests
-        run: cargo test --manifest-path tools/refusals/outer/Cargo.toml
+        run: |
+          cargo test --manifest-path tools/refusals/outer/Cargo.toml
+          cargo run --manifest-path tools/refusals/outer/Cargo.toml --example dstamp
 
   jit-macos:
     runs-on: macos-latest
@@ -43,7 +45,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run Cranelift JIT tests
-        run: cargo test --profile test-fast -p parso-jit-cranelift
+        run: |
+          cargo test --profile test-fast -p parso-jit-cranelift
+          cargo test --profile test-fast -p parso-plan-lab --test growth --test handle
 
   formal:
     runs-on: ubuntu-latest

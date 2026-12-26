@@ -120,6 +120,34 @@ pub(crate) fn role(f: &model::Field, text: bool) -> syn::Result<Role> {
     }
 }
 
+pub(crate) fn tokens_mention(ts: &TokenStream2, params: &[&Ident]) -> bool {
+    ts.clone().into_iter().any(|tt| match tt {
+        proc_macro2::TokenTree::Ident(id) => params.iter().any(|p| *p == &id),
+        proc_macro2::TokenTree::Group(g) => tokens_mention(&g.stream(), params),
+        _ => false,
+    })
+}
+
+pub(crate) fn push_unique(preds: &mut Vec<TokenStream2>, seen: &mut Vec<String>, pred: TokenStream2) {
+    let key = pred.to_string();
+    if !seen.contains(&key) {
+        seen.push(key);
+        preds.push(pred);
+    }
+}
+
+pub(crate) fn build_where(where_clause: Option<&syn::WhereClause>, extra: Vec<TokenStream2>) -> TokenStream2 {
+    let mut preds: Vec<TokenStream2> = where_clause
+        .map(|w| w.predicates.iter().map(|p| quote! { #p }).collect())
+        .unwrap_or_default();
+    preds.extend(extra);
+    if preds.is_empty() {
+        quote! {}
+    } else {
+        quote! { where #(#preds),* }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Many {
     One,
@@ -479,25 +507,49 @@ fn expand_struct(
     } else {
         (quote! {}, quote! {}, quote! {}, quote! {})
     };
+    let type_params: Vec<&Ident> = generics.type_params().map(|t| &t.ident).collect();
+    let where_read = if type_params.is_empty() {
+        quote! { #where_clause }
+    } else {
+        let (mut extra, mut seen) = (Vec::new(), Vec::new());
+        for h in &heads {
+            let ty = &h.ty;
+            if h.as_pair.is_none() && tokens_mention(&quote! { #ty }, &type_params) {
+                push_unique(&mut extra, &mut seen, quote! { #ty: #krate::HeadValue });
+            }
+        }
+        if let Some((_, ty, None)) = &text
+            && tokens_mention(&quote! { #ty }, &type_params)
+        {
+            push_unique(&mut extra, &mut seen, quote! { #ty: #krate::HeadValue });
+        }
+        for c in &children {
+            let read = read_ty(c);
+            if tokens_mention(&read, &type_params) {
+                push_unique(&mut extra, &mut seen, quote! { #read: #krate::ReadXml });
+            }
+        }
+        build_where(where_clause, extra)
+    };
     Ok(quote! {
         const _: () = {
             #meet_outer
             #ns_node
             #[doc(hidden)]
             #[allow(non_camel_case_types)]
-            pub struct #state_name #impl_generics #where_clause {
+            pub struct #state_name #impl_generics #where_read {
                 #( #head_fields )*
                 #marker_field
             }
 
             #[allow(non_camel_case_types)]
-            enum __Pending #impl_generics #where_clause {
+            enum __Pending #impl_generics #where_read {
                 #( #pending_variants )*
                 #unknown_variant
                 #pending_marker_variant
             }
 
-            impl #impl_generics #krate::ReadXml for #name #ty_generics #where_clause {
+            impl #impl_generics #krate::ReadXml for #name #ty_generics #where_read {
                 type State = #state_name #ty_generics;
                 #ns_const
                 #namespaced
@@ -689,17 +741,32 @@ fn expand_enum(
         (quote! {}, quote! {})
     };
 
+    let type_params: Vec<&Ident> = generics.type_params().map(|t| &t.ident).collect();
+    let where_read = if type_params.is_empty() {
+        quote! { #where_clause }
+    } else {
+        let (mut extra, mut seen) = (Vec::new(), Vec::new());
+        for v in &variants {
+            if let Some(ty) = &v.ty
+                && tokens_mention(&quote! { #ty }, &type_params)
+            {
+                push_unique(&mut extra, &mut seen, quote! { #ty: #krate::ReadXml });
+            }
+        }
+        build_where(where_clause, extra)
+    };
+
     Ok(quote! {
         const _: () = {
             #ns_node
             #[doc(hidden)]
             #[allow(non_camel_case_types)]
-            pub enum #state_name #impl_generics #where_clause {
+            pub enum #state_name #impl_generics #where_read {
                 #( #state_variants )*
                 #marker_variant
             }
 
-            impl #impl_generics #krate::ReadXml for #name #ty_generics #where_clause {
+            impl #impl_generics #krate::ReadXml for #name #ty_generics #where_read {
                 type State = #state_name #ty_generics;
                 const TAGS: ::core::option::Option<&'static [&'static str]> =
                     ::core::option::Option::Some(&[ #( #tags ),* ]);

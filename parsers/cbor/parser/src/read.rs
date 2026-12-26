@@ -217,6 +217,7 @@ impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for parso_format::WithRaw<'i, T> {
 impl<'i> Read<'i, Cbor> for parso_format::TextAt<'i> {
     const KINDS: u16 = kind::TEXT;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        cur.untag();
         let at = cur.pos();
         let text = cur.text()?;
         Ok(parso_format::TextAt::new(text, at..cur.pos(), cur.raw_since(at), chunked))

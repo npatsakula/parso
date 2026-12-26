@@ -15,10 +15,8 @@ use crate::abi::kind_abi;
 use crate::head::head;
 
 
-fn module_of(name: &Ident) -> Ident {
-    let raw_name = name.to_string();
-    let lower = raw_name.strip_prefix("r#").unwrap_or(&raw_name).to_lowercase();
-    Ident::new(&lower, name.span())
+fn module_of(name: &Ident) -> Option<Ident> {
+    crate::head::module_ident(name, true).ok()
 }
 
 /// The names at the start of `Name = …;` statements, modes looked into.
@@ -81,7 +79,9 @@ pub(crate) fn lexer_module(vis: &TokenStream2, name: &Ident, variants: &[Ident],
     if variants.len() > 254 {
         return TokenStream2::new();
     }
-    let module = module_of(name);
+    let Some(module) = module_of(name) else {
+        return TokenStream2::new();
+    };
     // The kind ABI, its names alone: the count and `kind_index` are
     // what holds code to the kinds, and a refused lexer holds nothing
     // to them — the constants stay, for what asks a token's kind of
@@ -90,10 +90,10 @@ pub(crate) fn lexer_module(vis: &TokenStream2, name: &Ident, variants: &[Ident],
     let (consts, text) = (&abi.consts, &abi.text);
     let spellings = variants
         .iter()
-        .map(|v| Ident::new(&format!("S_{v}"), v.span()));
+        .map(|v| Ident::new(&format!("S_{}", crate::head::strip_raw(v)), v.span()));
     let markers = variants
         .iter()
-        .map(|v| Ident::new(&format!("__token_{v}"), v.span()));
+        .map(|v| Ident::new(&format!("__token_{}", crate::head::strip_raw(v)), v.span()));
     let token_trait = crate::bridge::token_trait(name, &variants.iter().collect::<Vec<_>>());
     // What a grammar's `reader` stands on, so that it has no error of
     // its own to add to the lexer's.
@@ -108,7 +108,7 @@ pub(crate) fn lexer_module(vis: &TokenStream2, name: &Ident, variants: &[Ident],
     quote! {
         #[allow(non_camel_case_types, non_upper_case_globals, non_snake_case, dead_code, missing_docs)]
         #vis mod #module {
-            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+            #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash)]
             pub enum #name { #(#variants),* }
             #consts
             #(#[doc(hidden)] pub struct #markers;)*
@@ -162,13 +162,15 @@ pub(crate) fn grammar_names(grammar: &parso_dsl::grammar::Grammar) -> (Vec<Ident
 
 /// The module `name` with `Node` and `Prod` of these variants.
 pub(crate) fn grammar_module(name: &Ident, nodes: &[Ident], prods: &[Ident]) -> TokenStream2 {
-    let module = module_of(name);
+    let Some(module) = module_of(name) else {
+        return TokenStream2::new();
+    };
     quote! {
         #[allow(non_camel_case_types, non_snake_case, dead_code, missing_docs)]
         pub mod #module {
-            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+            #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash)]
             pub enum Node { #(#nodes),* }
-            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+            #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash)]
             pub enum Prod { #(#prods),* }
         }
     }

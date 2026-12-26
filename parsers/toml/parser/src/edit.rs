@@ -41,7 +41,7 @@
 //! newline, a value its first token to its last. A value set is written
 //! as [`crate::write`] writes one on a line, a table inline.
 
-use crate::grammar::tomllex as k;
+use crate::grammar::toml::token as k;
 use crate::{text, Error, Toml, Write};
 use std::ops::Range;
 
@@ -420,7 +420,7 @@ impl Toks<'_> {
                 let mut at = at;
                 loop {
                     match self.kinds[at] {
-                        k::K_Array | k::K_Nested | k::K_Table | k::K_Inline => depth += 1,
+                        k::K_Array | k::K_Inline => depth += 1,
                         k::K_End | k::K_EndInline => depth -= 1,
                         _ => {}
                     }

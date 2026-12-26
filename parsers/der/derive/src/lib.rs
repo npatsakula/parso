@@ -92,7 +92,7 @@ struct Marks {
 fn oid_bytes(text: &str) -> Result<Vec<u8>, String> {
     let arcs: Vec<u64> = text
         .split('.')
-        .map(|a| if a.is_empty() || (a.len() > 1 && a.starts_with('0')) { None } else { a.parse().ok() })
+        .map(|a| if a.is_empty() || !a.bytes().all(|b| b.is_ascii_digit()) || (a.len() > 1 && a.starts_with('0')) { None } else { a.parse().ok() })
         .collect::<Option<_>>()
         .ok_or_else(|| format!("`{text}` is no object identifier: numbers with dots between"))?;
     let (first, second) = match arcs[..] {
@@ -215,6 +215,7 @@ fn write_of(
                 out.constructed(#krate::Tag::context(#n), |out| <#a as #krate::WriteAs<#krate::Der, #t>>::write_as(#value, out))?;
             },
             Tagged::Implicit(n) => quote_spanned! {t.span()=>
+                #krate::__private::assert_own_tag::<#krate::Got<#a, #t>>();
                 out.implicit(#krate::Tag::context(#n));
                 <#a as #krate::WriteAs<#krate::Der, #t>>::write_as(#value, out)?;
             },
@@ -224,9 +225,13 @@ fn write_of(
             Tagged::Explicit(n) => quote! {
                 out.constructed(#krate::Tag::context(#n), |out| #krate::Write::<#krate::Der>::write(#value, out))?;
             },
-            Tagged::Implicit(n) => quote! {
-                out.implicit(#krate::Tag::context(#n));
-                #krate::Write::<#krate::Der>::write(#value, out)?;
+            Tagged::Implicit(n) => {
+                let own_ty = inside(ty, "Option").unwrap_or(ty);
+                quote_spanned! {ty.span()=>
+                    #krate::__private::assert_own_tag::<#own_ty>();
+                    out.implicit(#krate::Tag::context(#n));
+                    #krate::Write::<#krate::Der>::write(#value, out)?;
+                }
             },
         },
     };
@@ -399,6 +404,12 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     let life = trait_lifetime(&input.generics);
     let header = model::impl_header(&c, &life);
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    let mut read_preds: Vec<TokenStream2> = where_clause.map(|w| w.predicates.iter().map(|p| quote! { #p }).collect()).unwrap_or_default();
+    for tp in input.generics.type_params() {
+        let id = &tp.ident;
+        read_preds.push(quote! { #id: #krate::Read<#life, #krate::Der> + #krate::At<#life> });
+    }
+    let where_read = if read_preds.is_empty() { quote! {} } else { quote! { where #(#read_preds),* } };
     // The checks of the tags, a constant beside the impls, or for a type
     // of parameters, which no constant outside can name, one in `read`,
     // held where the type is built with its parameters said.
@@ -407,16 +418,30 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
         (_, true) => (TokenStream2::new(), quote! { const { #checks }; }),
         _ => {
             let statics = input.generics.lifetimes().map(|_| quote! { 'static });
-            (
-                quote! {
-                    impl #impl_generics #name #ty_generics #where_clause {
-                        #[doc(hidden)]
-                        const __PARSO_DER_TAGS: () = { #checks };
-                    }
-                    const _: () = #name::<#(#statics),*>::__PARSO_DER_TAGS;
-                },
-                TokenStream2::new(),
-            )
+            let check_life = input.generics.lifetimes().count();
+            if check_life > 1 {
+                let mut check_checks = checks.to_string();
+                let first_life = input.generics.lifetimes().next().unwrap().lifetime.to_string();
+                check_checks = check_checks.replace(&format!("At < {first_life}"), "At < 'static");
+                let check_tokens: TokenStream2 = check_checks.parse().unwrap_or(checks);
+                (
+                    quote! {
+                        const _: () = { #check_tokens };
+                    },
+                    TokenStream2::new(),
+                )
+            } else {
+                (
+                    quote! {
+                        impl #impl_generics #name #ty_generics #where_clause {
+                            #[doc(hidden)]
+                            const __PARSO_DER_TAGS: () = { #checks };
+                        }
+                        const _: () = #name::<#(#statics),*>::__PARSO_DER_TAGS;
+                    },
+                    TokenStream2::new(),
+                )
+            }
         }
     };
     // A struct is a SEQUENCE, under a tag an IMPLICIT one may replace, and
@@ -428,14 +453,14 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     .then(|| quote! { impl #impl_generics #krate::OwnTag for #name #ty_generics #where_clause {} });
     quote! {
         const _: () = {
-            #header #krate::Read<#life, #krate::Der> for #name #ty_generics #where_clause {
+            #header #krate::Read<#life, #krate::Der> for #name #ty_generics #where_read {
                 fn read(cur: &mut #krate::Reader<#life>) -> ::core::result::Result<Self, #krate::Error> {
                     #inside
                     #body
                 }
             }
 
-            #header #krate::At<#life> for #name #ty_generics #where_clause {
+            #header #krate::At<#life> for #name #ty_generics #where_read {
                 const FIRST: #krate::Tags = #first;
             }
 
@@ -722,9 +747,15 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
         _ => unreachable!("the model refuses a union"),
     };
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    let mut write_preds: Vec<TokenStream2> = where_clause.map(|w| w.predicates.iter().map(|p| quote! { #p }).collect()).unwrap_or_default();
+    for tp in input.generics.type_params() {
+        let id = &tp.ident;
+        write_preds.push(quote! { #id: #krate::Write<#krate::Der> });
+    }
+    let where_write = if write_preds.is_empty() { quote! {} } else { quote! { where #(#write_preds),* } };
     quote! {
         const _: () = {
-            impl #impl_generics #krate::Write<#krate::Der> for #name #ty_generics #where_clause {
+            impl #impl_generics #krate::Write<#krate::Der> for #name #ty_generics #where_write {
                 fn write(&self, out: &mut #krate::Writer) -> ::core::result::Result<(), #krate::Error> {
                     #body
                 }

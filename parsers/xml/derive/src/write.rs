@@ -8,7 +8,7 @@
 //! each, an `Option` none where `None`). An enum is the element of its
 //! variant's name, `Variant(T)` written as `T` and a unit variant empty.
 
-use crate::read::{Container, Role, container, role, variant_tag};
+use crate::read::{build_where, container, push_unique, role, tokens_mention, variant_tag, Container, Role};
 use parso_derive::model::{self, Body, Direction, Shape, inside};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
@@ -44,18 +44,21 @@ pub(crate) fn expand_input(krate: &TokenStream2, input: &DeriveInput) -> syn::Re
     };
 
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    let type_params: Vec<&syn::Ident> = input.generics.type_params().map(|t| &t.ident).collect();
+    let (mut extra_bounds, mut seen_bounds) = (Vec::new(), Vec::new());
     let body = match &c.model.body {
-        Body::Struct { shape: Shape::Named(f), .. } => write_struct(krate, f, &ns)?,
+        Body::Struct { shape: Shape::Named(f), .. } => write_struct(krate, f, &ns, &type_params, &mut extra_bounds, &mut seen_bounds)?,
         Body::Struct { .. } => {
             return Err(syn::Error::new(
                 name.span(),
                 "WriteXml derives on structs with named fields",
             ));
         }
-        Body::Enum { vars, .. } => write_enum(krate, &c, vars, &ns)?,
+        Body::Enum { vars, .. } => write_enum(krate, &c, vars, &ns, &type_params, &mut extra_bounds, &mut seen_bounds)?,
     };
+    let where_write = build_where(where_clause, extra_bounds);
     Ok(quote! {
-        impl #impl_generics #krate::WriteXml for #name #ty_generics #where_clause {
+        impl #impl_generics #krate::WriteXml for #name #ty_generics #where_write {
             fn write(&self, tag: &str, out: &mut #krate::Writer) -> ::core::result::Result<(), #krate::Error> {
                 #body
             }
@@ -80,6 +83,9 @@ fn write_struct(
     krate: &TokenStream2,
     fields: &[model::Field],
     ns: &TokenStream2,
+    type_params: &[&syn::Ident],
+    extra_bounds: &mut Vec<TokenStream2>,
+    seen_bounds: &mut Vec<String>,
 ) -> syn::Result<TokenStream2> {
     let mut attrs = Vec::new();
     let mut children = Vec::new();
@@ -94,7 +100,15 @@ fn write_struct(
             }
             Role::Attr => {
                 names.push(n);
-                attrs.push(match (inside(&f.ty, "Option"), adapted(f)) {
+                let inner = inside(&f.ty, "Option");
+                let ad = adapted(f);
+                if ad.is_none() && !type_params.is_empty() {
+                    let attr_ty = inner.unwrap_or(&f.ty);
+                    if tokens_mention(&quote! { #attr_ty }, type_params) {
+                        push_unique(extra_bounds, seen_bounds, quote! { #attr_ty: #krate::WriteValue });
+                    }
+                }
+                attrs.push(match (inner, ad) {
                     (Some(_), Some((a, t))) => quote! {
                         if let ::core::option::Option::Some(v) = &self.#field {
                             out.attr(#n, &#krate::__private::shown::<#a, #t>(v))?;
@@ -114,7 +128,14 @@ fn write_struct(
                 })
             }
             Role::Text => {
-                text = Some(match f.adapted() {
+                let ad = f.adapted();
+                if ad.is_none() && !type_params.is_empty() {
+                    let ty = &f.ty;
+                    if tokens_mention(&quote! { #ty }, type_params) {
+                        push_unique(extra_bounds, seen_bounds, quote! { #ty: #krate::WriteValue });
+                    }
+                }
+                text = Some(match ad {
                     Some((a, t)) => {
                         quote! { out.text(&#krate::__private::shown::<#a, #t>(&self.#field))?; }
                     }
@@ -122,7 +143,14 @@ fn write_struct(
                 })
             }
             Role::Child => {
-                children.push(match (adapted(f), inside(&f.ty, "Vec"), inside(&f.ty, "Option")) {
+                let ad = adapted(f);
+                if ad.is_none() && !type_params.is_empty() {
+                    let ty = &f.ty;
+                    if tokens_mention(&quote! { #ty }, type_params) {
+                        push_unique(extra_bounds, seen_bounds, quote! { #ty: #krate::WriteXml });
+                    }
+                }
+                children.push(match (ad, inside(&f.ty, "Vec"), inside(&f.ty, "Option")) {
                     (None, _, _) => quote! { #krate::WriteXml::write(&self.#field, #n, out)?; },
                     (Some((a, t)), Some(_), _) => quote! {
                         for v in &self.#field {
@@ -156,6 +184,9 @@ fn write_enum(
     c: &Container,
     vars: &[model::Var],
     ns: &TokenStream2,
+    type_params: &[&syn::Ident],
+    extra_bounds: &mut Vec<TokenStream2>,
+    seen_bounds: &mut Vec<String>,
 ) -> syn::Result<TokenStream2> {
     let name = &c.model.ident;
     let mut arms = Vec::new();
@@ -175,12 +206,20 @@ fn write_enum(
                     out.end()
                 }
             },
-            Shape::Tuple(f) if f.len() == 1 => quote! {
-                #name::#ident(v) => {
-                    #ns
-                    #krate::WriteXml::write(v, #tag, out)
+            Shape::Tuple(f) if f.len() == 1 => {
+                let ty = &f[0].ty;
+                if !type_params.is_empty() && tokens_mention(&quote! { #ty }, type_params) {
+                    push_unique(extra_bounds, seen_bounds, quote! { #ty: #krate::WriteXml });
                 }
-            },
+                quote! {
+                    #name::#ident(v) => {
+                        #ns
+                        let __res = #krate::WriteXml::write(v, #tag, out);
+                        out.clear_next_in();
+                        __res
+                    }
+                }
+            }
             _ => {
                 return Err(syn::Error::new(
                     v.ident.span(),

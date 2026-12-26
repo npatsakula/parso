@@ -45,7 +45,7 @@ pub trait Scanner {
         // kernel is called only where vector width pays). An empty `ws_bytes`
         // never passes the first check.
         if p < b.len() && Self::is_ws(b[p]) {
-            if b.len() - p >= 9 {
+            if !Self::ws_bytes().is_empty() && b.len() - p >= 9 {
                 p += 1;
                 let mut n = 7usize;
                 while n > 0 && Self::is_ws(b[p]) {
@@ -81,4 +81,27 @@ pub trait Scanner {
     /// caller asking for its tokens one after another keeps: see
     /// [`Failed`](crate::ir::Failed).
     fn scan_one(b: &[u8], from: usize, failed: &mut crate::ir::Failed) -> Result<(u8, usize), LexError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NonAsciiWs;
+
+    impl Scanner for NonAsciiWs {
+        fn is_ws(b: u8) -> bool {
+            b == b' ' || b == b'\t'
+        }
+        fn scan_one(_b: &[u8], _from: usize, _failed: &mut crate::ir::Failed) -> Result<(u8, usize), LexError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn default_skip_ws_handles_empty_ws_bytes_on_long_run() {
+        assert!(NonAsciiWs::ws_bytes().is_empty());
+        let input = b"            x";
+        assert_eq!(NonAsciiWs::skip_ws(input, 0), 12);
+    }
 }

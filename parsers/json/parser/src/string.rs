@@ -1,7 +1,7 @@
 //! A string's body in both directions: escapes decoded on the way in
 //! and written on the way out, from one table.
 
-use crate::grammar::jsontoken;
+use crate::grammar::json::token as jsontoken;
 use crate::{Error, ErrorKind, Result};
 
 /// An escape that is none, at no byte yet: the caller places it.

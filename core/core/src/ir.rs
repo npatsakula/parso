@@ -1531,9 +1531,13 @@ pub struct ModeIr {
     /// Whitespace that is no set of bytes, a comment or a character past
     /// ASCII: its automaton, of one kind, and `ws` is empty.
     gap: Option<Automaton>,
-    /// The flat kind of the mode's first token, and how many it has.
+    /// The flat kind of the mode's first token (when contiguous), and how many it has.
     first_kind: u32,
     kinds: u32,
+    /// Optional explicit local→flat kind map (empty when contiguous `first_kind + local`).
+    kind_map: Cow<'static, [u32]>,
+    /// Per-local transitions (length `kinds` when moded; empty for single-mode).
+    then: Cow<'static, [Transition]>,
     automaton: Tables,
 }
 
@@ -1544,7 +1548,10 @@ pub struct ModeIr {
 pub struct LexIr {
     alphabet: Alphabet,
     modes: Cow<'static, [ModeIr]>,
-    /// What a token does to the stack of modes, by flat kind.
+    /// Total count of unique flat kinds across all modes.
+    total_kinds: u32,
+    /// What a token does to the stack of modes, by flat kind (empty when
+    /// modes share kinds; use [`LexIr::then_in`] / [`ModeIr::then`] instead).
     then: Cow<'static, [Transition]>,
 }
 
@@ -1940,7 +1947,9 @@ impl Automaton {
             let stays = |b: u8| self.row(s)[b as usize] as usize == s;
             // A way's own bounds, which its search reads as far as the
             // array it has.
-            if let Way::Needles { n, below, .. } = *way && (n > 3 || below > 0x80) {
+            if let Way::Needles { needles, n, below, .. } = *way
+                && (n > 3 || below > 0x80 || needles[..n as usize].iter().any(|&b| b >= 0x80))
+            {
                 return Err(format!("state {s} is not passed as it says: {way:?}"));
             }
             // The bytes past ASCII may be passed as whole characters
@@ -1972,29 +1981,58 @@ impl LexIr {
         let bytes = lexer.compile_bytes().ok_or(NoIr::States)?;
         let mut sep = [0u8; 4];
         let sep = lexer.separator().encode_utf8(&mut sep).as_bytes().to_vec();
-        Ok(LexIr { alphabet: Alphabet::Utf8, modes: vec![ModeIr::of(&bytes, Some(sep), 0)?].into(), then: vec![Transition::Stay; lexer.regexes().len()].into() })
+        let total = lexer.regexes().len();
+        Ok(LexIr {
+            alphabet: Alphabet::Utf8,
+            modes: vec![ModeIr::of(&bytes, Some(sep), 0, Vec::new(), Vec::new())?].into(),
+            total_kinds: total as u32,
+            then: vec![Transition::Stay; total].into(),
+        })
     }
 
     /// The IR of a lexer of bytes.
     pub fn of_raw(lexer: &Lexer<u8>) -> Result<LexIr, NoIr> {
         let bytes = lexer.compile_bytes().ok_or(NoIr::States)?;
         let sep = vec![*lexer.separator()];
-        Ok(LexIr { alphabet: Alphabet::Raw, modes: vec![ModeIr::of(&bytes, Some(sep), 0)?].into(), then: vec![Transition::Stay; lexer.regexes().len()].into() })
+        let total = lexer.regexes().len();
+        Ok(LexIr {
+            alphabet: Alphabet::Raw,
+            modes: vec![ModeIr::of(&bytes, Some(sep), 0, Vec::new(), Vec::new())?].into(),
+            total_kinds: total as u32,
+            then: vec![Transition::Stay; total].into(),
+        })
     }
 
     /// The IR of a lexer of text with modes.
     pub fn of_modes(lexer: &ModedLexer<char>) -> Result<LexIr, NoIr> {
         let bytes: ModedByteLexer = lexer.compile_bytes().ok_or(NoIr::States)?;
-        let (parts, then) = bytes.parts();
-        let modes = parts
-            .iter()
-            .zip(lexer.separators())
-            .map(|((bytes, first_kind), sep)| {
-                let mut utf8 = [0u8; 4];
-                ModeIr::of(bytes, sep.map(|sep| sep.encode_utf8(&mut utf8).as_bytes().to_vec()), *first_kind)
-            })
-            .collect::<Result<Vec<ModeIr>, NoIr>>()?;
-        Ok(LexIr { alphabet: Alphabet::Utf8, modes: modes.into(), then: then.to_vec().into() })
+        let (parts, total_kinds) = bytes.parts();
+        let mut next_contig = 0usize;
+        let is_shared = parts.iter().any(|(_, kinds, _)| {
+            let ok = kinds.iter().enumerate().all(|(i, &k)| k == next_contig + i);
+            next_contig += kinds.len();
+            !ok
+        }) || next_contig != total_kinds;
+        let mut flat_then = if is_shared { Vec::new() } else { Vec::with_capacity(total_kinds) };
+        let mut modes = Vec::with_capacity(parts.len());
+        for ((bytes, kinds, mode_then), sep) in parts.iter().zip(lexer.separators()) {
+            let mut utf8 = [0u8; 4];
+            let sep_bytes = sep.map(|sep| sep.encode_utf8(&mut utf8).as_bytes().to_vec());
+            if is_shared {
+                let kind_map: Vec<u32> = kinds.iter().map(|&k| k as u32).collect();
+                modes.push(ModeIr::of(bytes, sep_bytes, 0, kind_map, mode_then.clone())?);
+            } else {
+                let first_kind = kinds.first().copied().unwrap_or(0);
+                flat_then.extend_from_slice(mode_then);
+                modes.push(ModeIr::of(bytes, sep_bytes, first_kind, Vec::new(), mode_then.clone())?);
+            }
+        }
+        Ok(LexIr {
+            alphabet: Alphabet::Utf8,
+            modes: modes.into(),
+            total_kinds: total_kinds as u32,
+            then: flat_then.into(),
+        })
     }
 
     /// How many modes, and how many kinds across them.
@@ -2003,12 +2041,25 @@ impl LexIr {
     }
 
     pub fn kinds(&self) -> usize {
-        self.then.len()
+        self.total_kinds as usize
     }
 
-    /// What a token of `kind` does to the stack of modes.
+    /// What a token of `kind` does to the stack of modes. Only valid when
+    /// modes do not share token kinds; prefer [`LexIr::then_in`].
     pub fn then(&self, kind: usize) -> Transition {
         self.then[kind]
+    }
+
+    /// What a token of flat `kind` does to the stack of modes when lexed in
+    /// `mode`.
+    #[inline]
+    pub fn then_in(&self, mode: usize, kind: usize) -> Transition {
+        let m = &self.modes[mode];
+        if !m.then.is_empty() {
+            m.local_kind(kind).map_or(Transition::Stay, |local| m.then[local])
+        } else {
+            self.then.get(kind).copied().unwrap_or(Transition::Stay)
+        }
     }
 
     /// Of all the modes: the states, and of them the ones with a way and
@@ -2029,15 +2080,37 @@ impl LexIr {
         if self.modes.is_empty() {
             return Err("no mode".to_string());
         }
+        let shared = self.modes.iter().any(|m| !m.kind_map.is_empty());
         let mut next: u32 = 0;
         for (at, mode) in self.modes.iter().enumerate() {
-            if mode.first_kind != next {
-                return Err(format!("mode {at}: its kinds do not follow the mode's before"));
+            if shared {
+                if mode.kind_map.len() != mode.kinds as usize {
+                    return Err(format!("mode {at}: kind map length does not match mode kinds"));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for &k in &*mode.kind_map {
+                    if k >= self.total_kinds || !seen.insert(k) {
+                        return Err(format!("mode {at}: invalid or duplicate kind {k} in kind map"));
+                    }
+                }
+                if mode.then.len() != mode.kinds as usize {
+                    return Err(format!("mode {at}: transitions length does not match mode kinds"));
+                }
+            } else {
+                if mode.first_kind != next {
+                    return Err(format!("mode {at}: its kinds do not follow the mode's before"));
+                }
+                let Some(after_mode) = next.checked_add(mode.kinds) else {
+                    return Err(format!("mode {at}: kind count overflows u32"));
+                };
+                next = after_mode;
+                if !mode.then.is_empty() && mode.then.len() != mode.kinds as usize {
+                    return Err(format!("mode {at}: transitions length does not match mode kinds"));
+                }
             }
-            let Some(after_mode) = next.checked_add(mode.kinds) else {
-                return Err(format!("mode {at}: kind count overflows u32"));
-            };
-            next = after_mode;
+            if let Some(then) = mode.then.iter().find(|then| matches!(then, Transition::Push(m) | Transition::Goto(m) if *m >= self.modes.len())) {
+                return Err(format!("mode {at}: {then:?} is to no mode"));
+            }
             match &mode.automaton {
                 Tables::Merged(one) => one.verify(self.alphabet, mode.kinds).map_err(|e| format!("mode {at}: {e}"))?,
                 Tables::Apart(all) => {
@@ -2056,7 +2129,7 @@ impl LexIr {
                 }
             }
         }
-        if next as usize != self.then.len() {
+        if !shared && (next != self.total_kinds || next as usize != self.then.len()) {
             return Err("the transitions are not one a kind".to_string());
         }
         match self.then.iter().find(|then| matches!(then, Transition::Push(mode) | Transition::Goto(mode) if *mode >= self.modes.len())) {
@@ -2100,11 +2173,11 @@ impl LexIr {
             if pos == bytes.len() {
                 return Ok(stack.depth());
             }
-            let (_, Some((kind, end))) = mode.automaton.walk(bytes, pos, whole, Some((&mut failed, m))) else {
+            let (_, Some((local, end))) = mode.automaton.walk(bytes, pos, whole, Some((&mut failed, m))) else {
                 return Err(ModedLexError::Stuck(mode.automaton.stuck(bytes, pos)));
             };
-            let kind = mode.first_kind as usize + kind;
-            stack.apply(self.then[kind]).map_err(|_| ModedLexError::PopAtBase { offset: pos })?;
+            let kind = mode.flat_kind(local);
+            stack.apply(mode.then(local)).map_err(|_| ModedLexError::PopAtBase { offset: pos })?;
             sink(kind, pos, end);
             pos = end;
         }
@@ -2115,6 +2188,35 @@ impl LexIr {
         let mut out = Vec::with_capacity(input.len() / 8 + 1);
         let open = self.lex(input.as_bytes(), true, |kind, start, end| out.push(Spanned { kind, start, len: end - start }))?;
         Ok((out, open))
+    }
+
+    /// Scans one token in the current mode of `stack`, advancing `pos` and
+    /// updating `stack`; returns `Ok(None)` at the end of `bytes`.
+    pub fn next_moded_span(
+        &self,
+        bytes: &[u8],
+        pos: &mut usize,
+        stack: &mut ModeStack,
+        failed: &mut Failed,
+    ) -> Result<Option<Spanned>, ModedLexError> {
+        let m = stack.current();
+        let mode = &self.modes[m];
+        let whole = self.alphabet == Alphabet::Utf8;
+        if *pos >= bytes.len() {
+            return Ok(None);
+        }
+        *pos = mode.skip_with(bytes, *pos, whole);
+        if *pos >= bytes.len() {
+            return Ok(None);
+        }
+        let start = *pos;
+        let (_, Some((local, end))) = mode.automaton.walk(bytes, start, whole, Some((failed, m))) else {
+            return Err(ModedLexError::Stuck(mode.automaton.stuck(bytes, start)));
+        };
+        let kind = mode.flat_kind(local);
+        stack.apply(mode.then(local)).map_err(|_| ModedLexError::PopAtBase { offset: start })?;
+        *pos = end;
+        Ok(Some(Spanned { kind, start, len: end - start }))
     }
 
     /// The tokens of bytes as spans, which need not be UTF-8; an input
@@ -2143,12 +2245,17 @@ impl LexIr {
     /// `pos`, the token there, `pos` after it; `None` at the end.
     pub fn next_span(&self, input: &str, pos: &mut usize, failed: &mut Failed) -> Result<Option<Spanned>, LexError> {
         let (mode, bytes) = (&self.modes[0], input.as_bytes());
-        *pos = mode.skip_with(bytes, *pos, true);
-        if *pos == bytes.len() {
+        if *pos >= bytes.len() {
+            return Ok(None);
+        }
+        let whole = input.is_char_boundary(*pos);
+        *pos = mode.skip_with(bytes, *pos, whole);
+        if *pos >= bytes.len() {
             return Ok(None);
         }
         let start = *pos;
-        match mode.automaton.walk(bytes, start, true, Some((failed, 0))) {
+        let whole = input.is_char_boundary(start);
+        match mode.automaton.walk(bytes, start, whole, Some((failed, 0))) {
             (_, Some((kind, end))) => {
                 *pos = end;
                 Ok(Some(Spanned { kind, start, len: end - start }))
@@ -2197,6 +2304,7 @@ impl LexIr {
         let whole = self.alphabet == Alphabet::Raw;
         if let Tables::Merged(aut) = &mode.automaton {
             let gap = mode.gap.as_ref().map(|g| (&*g.trans, &*g.accept, &*g.ways, g.plain as usize, g.first_final as usize, g.start));
+            let exec_first = if mode.kind_map.is_empty() { mode.first_kind } else { 0 };
             return match scan_step_merged_exec(
                 &mode.skips,
                 gap,
@@ -2206,7 +2314,7 @@ impl LexIr {
                 aut.plain as usize,
                 aut.first_final as usize,
                 aut.start,
-                mode.first_kind,
+                exec_first,
                 mode.kinds,
                 Ghost::assume_new(),
                 chunk,
@@ -2217,7 +2325,10 @@ impl LexIr {
             ) {
                 ScanStepOutcome::NeedInput { carry_from } => Step::NeedInput { carry_from },
                 ScanStepOutcome::Done => Step::Done,
-                ScanStepOutcome::Token { kind, start, end } => Step::Token { kind, start, end },
+                ScanStepOutcome::Token { kind, start, end } => {
+                    let flat = if mode.kind_map.is_empty() { kind } else { mode.kind_map[kind] as usize };
+                    Step::Token { kind: flat, start, end }
+                }
                 ScanStepOutcome::Stuck { offset, at } => Step::Stuck(LexError { offset: offset as usize, ..mode.automaton.stuck(chunk, at) }),
             };
         }
@@ -2250,10 +2361,10 @@ impl LexIr {
             return Step::NeedInput { carry_from: *pos };
         }
         match best {
-            Some((kind, end)) => {
+            Some((local, end)) => {
                 let start = *pos;
                 *pos = base + end as u64;
-                Step::Token { kind: mode.first_kind as usize + kind, start, end: *pos }
+                Step::Token { kind: mode.flat_kind(local), start, end: *pos }
             }
             None => Step::Stuck(LexError { offset: *pos as usize, ..mode.automaton.stuck(chunk, i) }),
         }
@@ -2270,7 +2381,7 @@ impl LexIr {
         let mut out = Vec::new();
         for (index, (kind, text)) in tokens.iter().enumerate() {
             let mode = &self.modes[stack.current()];
-            let local = kind.checked_sub(mode.first_kind as usize).filter(|local| *local < mode.kinds as usize)?;
+            let local = mode.local_kind(*kind)?;
             if mode.automaton.kind_of(text) != Some(local) {
                 return None;
             }
@@ -2280,7 +2391,7 @@ impl LexIr {
                 out.extend_from_slice(sep);
             }
             out.extend_from_slice(text);
-            stack.apply(self.then[*kind]).ok()?;
+            stack.apply(mode.then(local)).ok()?;
         }
         if stack.depth() != 0 {
             return None;
@@ -2301,7 +2412,7 @@ impl LexIr {
     pub fn dump(&self) -> String {
         use std::fmt::Write;
         let bytes = |set: &ByteSet| set.ranges().iter().map(|(lo, hi)| if lo == hi { format!("{lo:02x}") } else { format!("{lo:02x}-{hi:02x}") }).collect::<Vec<_>>().join(" ");
-        let mut out = format!("lexer ir: {}, {} kinds\n", if self.alphabet == Alphabet::Utf8 { "text" } else { "bytes" }, self.then.len());
+        let mut out = format!("lexer ir: {}, {} kinds\n", if self.alphabet == Alphabet::Utf8 { "text" } else { "bytes" }, self.total_kinds);
         for (at, mode) in self.modes.iter().enumerate() {
             let digest = |a: &Automaton| a.trans.iter().chain(a.accept.iter()).fold(0xcbf2_9ce4_8422_2325u64, |hash, word| (hash ^ *word as u64).wrapping_mul(0x0100_0000_01b3));
             let sep = mode.sep.as_ref().map_or("none".to_string(), |sep| sep.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
@@ -2309,20 +2420,25 @@ impl LexIr {
                 Some(gap) => format!("an automaton of {} states", gap.states() - 1),
                 None => bytes(&mode.ws),
             };
-            writeln!(out, "mode {at}: kinds {}..{}, sep {sep}, ws {ws}", mode.first_kind, mode.first_kind + mode.kinds).unwrap();
+            if mode.kind_map.is_empty() {
+                writeln!(out, "mode {at}: kinds {}..{}, sep {sep}, ws {ws}", mode.first_kind, mode.first_kind + mode.kinds).unwrap();
+            } else {
+                let mapped: Vec<String> = mode.kind_map.iter().map(u32::to_string).collect();
+                writeln!(out, "mode {at}: kinds [{}], sep {sep}, ws {ws}", mapped.join(", ")).unwrap();
+            }
             let a = match &mode.automaton {
                 Tables::Merged(one) => one,
                 Tables::Apart(all) => {
                     writeln!(out, "  past the cap of states, an automaton a kind:").unwrap();
                     for (kind, a) in all.iter().enumerate() {
-                        writeln!(out, "  kind {}: {} states, {} passed; tables {:016x}", mode.first_kind as usize + kind, a.states() - 1, a.ways.len(), digest(a)).unwrap();
+                        writeln!(out, "  kind {}: {} states, {} passed; tables {:016x}", mode.flat_kind(kind), a.states() - 1, a.ways.len(), digest(a)).unwrap();
                     }
                     continue;
                 }
             };
             writeln!(out, "  {} states: plain 1..={}, passed, final from {}; start {}; tables {:016x}", a.states() - 1, a.plain, a.first_final, a.start, digest(a)).unwrap();
             for (s, way) in (a.plain as usize + 1..).zip(&*a.ways) {
-                let accept = if a.accept[s] == 0 { String::new() } else { format!(", ends kind {}", mode.first_kind + a.accept[s] as u32 - 1) };
+                let accept = if a.accept[s] == 0 { String::new() } else { format!(", ends kind {}", mode.flat_kind(a.accept[s] as usize - 1)) };
                 match way {
                     Way::Needles { needles, n, below, high } => writeln!(
                         out,
@@ -2377,11 +2493,52 @@ pub mod baked {
             Some(sep) => Some(Cow::Borrowed(sep)),
             None => None,
         };
-        ModeIr { sep, ws, skips: skips_of(ws), gap, first_kind, kinds, automaton }
+        ModeIr {
+            sep,
+            ws,
+            skips: skips_of(ws),
+            gap,
+            first_kind,
+            kinds,
+            kind_map: Cow::Borrowed(&[]),
+            then: Cow::Borrowed(&[]),
+            automaton,
+        }
+    }
+
+    pub const fn mode_mapped(
+        sep: Option<&'static [u8]>,
+        ws: ByteSet,
+        gap: Option<Automaton>,
+        first_kind: u32,
+        kinds: u32,
+        kind_map: &'static [u32],
+        then: &'static [Transition],
+        automaton: Tables,
+    ) -> ModeIr {
+        let sep = match sep {
+            Some(sep) => Some(Cow::Borrowed(sep)),
+            None => None,
+        };
+        ModeIr {
+            sep,
+            ws,
+            skips: skips_of(ws),
+            gap,
+            first_kind,
+            kinds,
+            kind_map: Cow::Borrowed(kind_map),
+            then: Cow::Borrowed(then),
+            automaton,
+        }
     }
 
     pub const fn ir(alphabet: Alphabet, modes: &'static [ModeIr], then: &'static [Transition]) -> LexIr {
-        LexIr { alphabet, modes: Cow::Borrowed(modes), then: Cow::Borrowed(then) }
+        LexIr { alphabet, modes: Cow::Borrowed(modes), total_kinds: then.len() as u32, then: Cow::Borrowed(then) }
+    }
+
+    pub const fn ir_mapped(alphabet: Alphabet, modes: &'static [ModeIr], total_kinds: u32, then: &'static [Transition]) -> LexIr {
+        LexIr { alphabet, modes: Cow::Borrowed(modes), total_kinds, then: Cow::Borrowed(then) }
     }
 }
 
@@ -2416,6 +2573,7 @@ impl LexIr {
                 write!(out, "static APART_{at}: [{core}::ir::Automaton; {}] = [{}]; ", all.len(), all.join(",")).unwrap();
             }
         }
+        let any_mapped = self.modes.iter().any(|m| !m.kind_map.is_empty() || !m.then.is_empty());
         write!(out, "static MODES: [{core}::ir::ModeIr; {}] = [", self.modes.len()).unwrap();
         for (at, mode) in self.modes.iter().enumerate() {
             let tables = match &mode.automaton {
@@ -2424,9 +2582,29 @@ impl LexIr {
             };
             let sep = mode.sep.as_ref().map_or("None".to_string(), |sep| format!("Some(&{:?})", &**sep));
             let gap = mode.gap.as_ref().map_or("None".to_string(), |gap| format!("Some({})", automaton(gap)));
-            write!(out, "{core}::ir::baked::mode({sep}, {}, {gap}, {}, {}, {}),", set(&mode.ws), mode.first_kind, mode.kinds, tables).unwrap();
+            if mode.kind_map.is_empty() && mode.then.is_empty() {
+                write!(out, "{core}::ir::baked::mode({sep}, {}, {gap}, {}, {}, {}),", set(&mode.ws), mode.first_kind, mode.kinds, tables).unwrap();
+            } else {
+                let kmap: Vec<String> = mode.kind_map.iter().map(u32::to_string).collect();
+                let mthen: Vec<String> = mode.then.iter().map(|t| format!("{core}::modes::Transition::{t:?}")).collect();
+                write!(
+                    out,
+                    "{core}::ir::baked::mode_mapped({sep}, {}, {gap}, {}, {}, &[{}], &[{}], {}),",
+                    set(&mode.ws),
+                    mode.first_kind,
+                    mode.kinds,
+                    kmap.join(","),
+                    mthen.join(","),
+                    tables
+                )
+                .unwrap();
+            }
         }
-        write!(out, "]; {core}::ir::baked::ir({core}::ir::Alphabet::{:?}, &MODES, &[", self.alphabet).unwrap();
+        if any_mapped {
+            write!(out, "]; {core}::ir::baked::ir_mapped({core}::ir::Alphabet::{:?}, &MODES, {}, &[", self.alphabet, self.total_kinds).unwrap();
+        } else {
+            write!(out, "]; {core}::ir::baked::ir({core}::ir::Alphabet::{:?}, &MODES, &[", self.alphabet).unwrap();
+        }
         for then in &*self.then {
             write!(out, "{core}::modes::Transition::{then:?},").unwrap();
         }
@@ -2542,9 +2720,45 @@ impl ModeIr {
     }
 
     /// The flat kind of the mode's first token; a token's is its kind
-    /// in the mode after it.
+    /// in the mode after it (when contiguous).
     pub fn first_kind(&self) -> usize {
         self.first_kind as usize
+    }
+
+    /// How many local tokens this mode defines.
+    pub fn kinds(&self) -> usize {
+        self.kinds as usize
+    }
+
+    /// The flat kind of local token `local` in this mode.
+    #[inline]
+    pub fn flat_kind(&self, local: usize) -> usize {
+        if self.kind_map.is_empty() {
+            self.first_kind as usize + local
+        } else {
+            self.kind_map[local] as usize
+        }
+    }
+
+    /// The local token index of `flat` in this mode, if present.
+    #[inline]
+    pub fn local_kind(&self, flat: usize) -> Option<usize> {
+        if self.kind_map.is_empty() {
+            flat.checked_sub(self.first_kind as usize).filter(|&local| local < self.kinds as usize)
+        } else {
+            self.kind_map.iter().position(|&k| k as usize == flat)
+        }
+    }
+
+    /// The optional explicit local→flat kind map (empty when contiguous).
+    pub fn kind_map(&self) -> &[u32] {
+        &self.kind_map
+    }
+
+    /// What local token `local` in this mode does to the mode stack.
+    #[inline]
+    pub fn then(&self, local: usize) -> Transition {
+        self.then.get(local).copied().unwrap_or(Transition::Stay)
     }
 
     pub fn tables(&self) -> &Tables {
@@ -2579,7 +2793,7 @@ impl ModeIr {
         pos
     }
 
-    fn of(bytes: &ByteLexer, sep: Option<Vec<u8>>, first_kind: usize) -> Result<ModeIr, NoIr> {
+    fn of(bytes: &ByteLexer, sep: Option<Vec<u8>>, first_kind: usize, kind_map: Vec<u32>, then: Vec<Transition>) -> Result<ModeIr, NoIr> {
         let alphabet = if bytes.raw { Alphabet::Raw } else { Alphabet::Utf8 };
         let (ws, gap) = match (&bytes.ws_bytes, &sep) {
             (Some(ws), _) => (ws.iter().fold(ByteSet::empty(), |set, b| set.union(ByteSet::single(*b))), None),
@@ -2596,7 +2810,17 @@ impl ModeIr {
             Some(merged) => Tables::Merged(Automaton::of(merged, alphabet)),
             None => Tables::Apart(bytes.tokens.iter().map(|token| Automaton::of_one(token, alphabet)).collect::<Option<Vec<_>>>().ok_or(NoIr::States)?.into()),
         };
-        Ok(ModeIr { sep: sep.map(Cow::Owned), ws, skips: skips_of(ws), gap, first_kind: first_kind as u32, kinds: bytes.tokens.len() as u32, automaton })
+        Ok(ModeIr {
+            sep: sep.map(Cow::Owned),
+            ws,
+            skips: skips_of(ws),
+            gap,
+            first_kind: first_kind as u32,
+            kinds: bytes.tokens.len() as u32,
+            kind_map: kind_map.into(),
+            then: then.into(),
+            automaton,
+        })
     }
 }
 

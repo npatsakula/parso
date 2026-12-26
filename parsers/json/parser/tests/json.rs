@@ -36,7 +36,7 @@ enum Shape {
 /// The grammar rides the LR tables, not the span forest.
 #[test]
 fn the_grammar_is_lr() {
-    assert!(parso_json::grammar::json_grammar::grammar().checked(&parso_json::grammar::json_grammar::START).unwrap().lr().is_some());
+    assert!(parso_json::grammar::json::grammar::grammar().checked(&parso_json::grammar::json::grammar::START).unwrap().lr().is_some());
 }
 
 const DOCS: &[&str] = &[
@@ -286,7 +286,7 @@ fn borrowed_fields_parse_zero_copy() {
 fn generated_scanner_agrees_with_checked_engine() {
     // The lexer!-generated scanner must agree byte-for-byte with the
     // runtime table engine (spans, kinds, error offsets).
-    let engine = parso_core::ir::LexIr::of_text(&parso_json::grammar::jsontoken::lexer()).unwrap();
+    let engine = parso_core::ir::LexIr::of_text(&parso_json::grammar::json::token::lexer()).unwrap();
     let mut docs: Vec<&str> = DOCS.to_vec();
     docs.extend_from_slice(&[
         "[1,]", "{\"a\":}", "[1] 2", "", "[-]", "\"a\\q\"", "{", "}",
@@ -318,7 +318,7 @@ fn generated_scanner_agrees_with_checked_engine() {
 // drives the whole enumeration.
 #[test]
 fn unescape_agrees_with_the_str_automaton() {
-    let engine = parso_core::ir::LexIr::of_text(&parso_json::grammar::jsontoken::lexer()).unwrap();
+    let engine = parso_core::ir::LexIr::of_text(&parso_json::grammar::json::token::lexer()).unwrap();
 
     let lexes_one = |doc: &str| -> bool {
         by_ir(&engine, doc)
@@ -681,8 +681,8 @@ fn numtext_validates_through_the_grammar_itself() {
 /// only with a recorded reason.
 #[test]
 fn golden_lr_plan() {
-    let grammar = parso_json::grammar::json_grammar::grammar();
-    let lr = parso_core::lr::Lr::try_compile(&grammar.checked(&parso_json::grammar::json_grammar::START).unwrap()).unwrap();
+    let grammar = parso_json::grammar::json::grammar::grammar();
+    let lr = parso_core::lr::Lr::try_compile(&grammar.checked(&parso_json::grammar::json::grammar::START).unwrap()).unwrap();
     let dump = lr.plan().dump();
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         std::fs::write("tests/plan_golden_lr.txt", &dump).unwrap();
@@ -747,8 +747,8 @@ fn rows_round_trip() {
         assert_eq!(held.len(), plan.states(), "every state is walked as its rows");
     }
 
-    let grammar = parso_json::grammar::json_grammar::grammar();
-    let checked = grammar.checked(&parso_json::grammar::json_grammar::START).unwrap();
+    let grammar = parso_json::grammar::json::grammar::grammar();
+    let checked = grammar.checked(&parso_json::grammar::json::grammar::START).unwrap();
     round_trip(&parso_core::lr::Lr::try_compile(&checked).unwrap());
 }
 
@@ -758,8 +758,8 @@ fn rows_round_trip() {
 /// with a recorded reason.
 #[test]
 fn golden_parse_plan() {
-    let grammar = parso_json::grammar::json_grammar::grammar();
-    let dump = grammar.checked(&parso_json::grammar::json_grammar::START).unwrap().plan().dump();
+    let grammar = parso_json::grammar::json::grammar::grammar();
+    let dump = grammar.checked(&parso_json::grammar::json::grammar::START).unwrap().plan().dump();
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         std::fs::write("tests/plan_golden_parse.txt", &dump).unwrap();
         return;
@@ -774,7 +774,7 @@ fn golden_parse_plan() {
 /// time; that derivation is held in core, in compat's tests.)
 #[test]
 fn writers_spell_as_the_lexer_reads() {
-    use parso_json::grammar::json_grammar::spelling as sp;
+    use parso_json::grammar::json::grammar::spelling as sp;
     let v = parso_json::read::<parso_json::Value>(
         "{\"a\": [true, false, null], \"b\": {\"c\": []}}",
     )
@@ -918,7 +918,7 @@ fn string_bodies_decode_as_serde_json_decodes_them() {
 /// spaces and one by a tab, and the two must give the same tokens.
 #[test]
 fn the_scan_is_the_table_engines() {
-    let engine = parso_core::ir::LexIr::of_text(&parso_json::grammar::jsontoken::lexer()).unwrap();
+    let engine = parso_core::ir::LexIr::of_text(&parso_json::grammar::json::token::lexer()).unwrap();
     let mut rng = Lcg(0x5eed_1de7);
     let (mut indented, mut refused) = (0, 0);
     for case in 0..6_000 {
@@ -969,7 +969,7 @@ fn the_scan_is_the_table_engines() {
         let mut verdicts = Vec::new();
         for head in ["[\n  ", "[\n\t "] {
             let doc = format!("{head}{body}");
-            let (ours, theirs) = (parso_json::grammar::jsontoken::structural(&doc), by_ir(&engine, &doc));
+            let (ours, theirs) = (parso_json::grammar::json::token::structural(&doc), by_ir(&engine, &doc));
             match (&ours, &theirs) {
                 (Ok(a), Ok(b)) => {
                     assert_eq!(a.kinds.len(), b.len(), "count on {doc:?}");
@@ -993,7 +993,7 @@ fn the_scan_is_the_table_engines() {
 /// lexer while the program runs.
 #[test]
 fn the_baked_ir_is_the_ir_of_the_lexer() {
-    use parso_json::grammar::jsontoken;
+    use parso_json::grammar::json::token as jsontoken;
     let ir = parso_core::ir::LexIr::of_text(&jsontoken::lexer()).unwrap();
     assert_eq!(jsontoken::IR, ir);
     jsontoken::IR.verify().unwrap();
@@ -1124,7 +1124,7 @@ fn a_value_owned_outlives_its_input() {
 
 #[test]
 fn json_grammar_semantics_matches_value_and_lr() {
-    use parso_json::grammar::json_grammar::semantics;
+    use parso_json::grammar::json::semantics;
     use std::borrow::Cow;
 
     struct JBuilder;
@@ -1207,11 +1207,11 @@ fn json_grammar_semantics_matches_value_and_lr() {
         "[]",
     ] {
         let want: parso_json::Value<'_> = parso_json::read(doc).unwrap();
-        let scan = parso_json::grammar::jsontoken::structural(doc).unwrap();
+        let scan = parso_json::grammar::json::token::structural(doc).unwrap();
         let got_parse = semantics::parse(doc, &mut JBuilder).unwrap();
         let got_tok = semantics::parse_tokens(doc, &scan.spans, &scan.kinds, &mut JBuilder).unwrap();
         let got_lr = semantics::__parso_parse_tokens_lr(doc, &scan.spans, &scan.kinds, &mut JBuilder).unwrap();
-        let mut ahead = parso_json::grammar::jsontoken::ahead(doc);
+        let mut ahead = parso_json::grammar::json::token::ahead(doc);
         let got_cur = semantics::parse_cursor(&mut ahead, &mut JBuilder).unwrap();
         let mut batch = parso_core::read::Batch::new(doc, scan.spans.clone(), scan.kinds.clone());
         let got_one = semantics::parse_one(&mut batch, &mut JBuilder).unwrap();

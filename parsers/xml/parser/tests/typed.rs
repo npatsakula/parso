@@ -823,3 +823,34 @@ fn what_follows_the_root_is_read() {
         assert_eq!(each(doc), Ok(1), "{doc:?}");
     }
 }
+
+#[test]
+fn regression_comments_pis_cdata_and_generic_xml_derive() {
+    // Text/elements skip comments and PIs and accept CDATA.
+    let doc = "<a><!--c--><?pi x?><![CDATA[42]]></a>";
+    assert_eq!(parso_xml::read::<u32>(doc, "a").unwrap(), 42);
+
+    let list_doc = "<r><!--c--><i>1</i><?pi y?><i>2</i></r>";
+    assert_eq!(parso_xml::each::<u32>(list_doc, &["r"], "i", |_| Ok(())).unwrap(), 2);
+
+    #[derive(Debug, PartialEq, ReadXml, parso_xml::WriteXml)]
+    struct Boxed<T> {
+        #[xml(attr)]
+        k: u32,
+        inner: T,
+    }
+    let b = Boxed { k: 3, inner: 7u32 };
+    let mut out = String::new();
+    parso_xml::write_into(&b, "b", &mut out).unwrap();
+    assert_eq!(parso_xml::read::<Boxed<u32>>(&out, "b").unwrap(), b);
+
+    #[derive(Debug, PartialEq, ReadXml, parso_xml::WriteXml)]
+    enum Choice<T> {
+        Item(T),
+        Empty,
+    }
+    let c = Choice::Item(9u32);
+    out.clear();
+    parso_xml::write_into(&c, "item", &mut out).unwrap();
+    assert_eq!(parso_xml::read::<Choice<u32>>(&out, "item").unwrap(), c);
+}

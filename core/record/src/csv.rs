@@ -116,6 +116,9 @@ pub trait FromCell<'i>: Sized {
 impl<'i, T: Scan<'i>> FromCell<'i> for T {
     #[inline(always)]
     fn from_cell(cell: Cell<'i>, name: &str) -> Result<Self, Error> {
+        if cell.doubled {
+            return Err(borrowed_doubled(cell, name));
+        }
         let mut at = 0;
         match T::scan(cell.bytes, &mut at) {
             Ok(value) if at == cell.bytes.len() => Ok(value),

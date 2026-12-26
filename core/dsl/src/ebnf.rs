@@ -64,6 +64,7 @@ fn expr(expr: &Expr, under: u8, out: &mut String) {
             out.push('i');
         }
         ExprKind::Named(name) => out.push_str(name),
+        ExprKind::Any => out.push_str("any"),
         ExprKind::Class(ranges, negated) => {
             out.push('[');
             if *negated {

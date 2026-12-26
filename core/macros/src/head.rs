@@ -47,6 +47,40 @@ pub(crate) fn macro_head(input: TokenStream2, plan: bool) -> syn::Result<(Option
     .parse2(input)
 }
 
+/// Lowers a lexer/grammar name to a module identifier, escaping Rust
+/// keywords as raw identifiers and rejecting un-escapable keywords.
+pub(crate) fn module_ident(name: &Ident, lowercase: bool) -> syn::Result<Ident> {
+    let raw_name = name.to_string();
+    let stripped = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
+    let text = if lowercase { stripped.to_lowercase() } else { stripped.to_string() };
+    if text.is_empty() || matches!(text.as_str(), "self" | "Self" | "super" | "crate" | "_") {
+        return Err(syn::Error::new(name.span(), format!("`{raw_name}` cannot name a module")));
+    }
+    if syn::parse_str::<Ident>(&text).is_ok() {
+        Ok(Ident::new(&text, name.span()))
+    } else if syn::parse_str::<Ident>(&format!("r#{text}")).is_ok() {
+        Ok(Ident::new_raw(&text, name.span()))
+    } else {
+        Err(syn::Error::new(name.span(), format!("`{raw_name}` is not a valid module identifier")))
+    }
+}
+
+/// Builds an identifier from `name`, raw-escaping Rust keywords.
+pub(crate) fn raw_safe_ident(name: &str, span: proc_macro2::Span) -> Ident {
+    let raw = name.strip_prefix("r#").unwrap_or(name);
+    if syn::parse_str::<Ident>(raw).is_ok() {
+        Ident::new(raw, span)
+    } else {
+        Ident::new_raw(raw, span)
+    }
+}
+
+/// Strips a leading `r#` from an identifier's spelling for prefixing.
+pub(crate) fn strip_raw(name: &Ident) -> String {
+    let s = name.to_string();
+    s.strip_prefix("r#").unwrap_or(&s).to_string()
+}
+
 /// The visibility written before the name, the name, and the body in
 /// braces: `pub Name { … }` or `name { … }`, attributes passed over.
 pub(crate) fn head(input: TokenStream2) -> Option<(TokenStream2, Ident, TokenStream2)> {

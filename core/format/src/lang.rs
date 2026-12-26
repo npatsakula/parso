@@ -1040,6 +1040,14 @@ impl Message {
             self.len += 1;
             i += 1;
         }
+        if i < bytes.len() {
+            while self.len > 0 && (self.bytes[self.len - 1] & 0xC0) == 0x80 {
+                self.len -= 1;
+            }
+            if self.len > 0 && (self.bytes[self.len - 1] & 0x80) != 0 {
+                self.len -= 1;
+            }
+        }
         self
     }
 

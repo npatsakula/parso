@@ -126,6 +126,9 @@ pub struct Chunked {
     /// empty line, those before having none: what came is not lexed
     /// again until it has. 0 before the last chunk.
     scanned: usize,
+    /// Where the trailer section began within the current buffer (`0`
+    /// before the last chunk).
+    trailer_start: usize,
 }
 
 impl Default for Chunked {
@@ -142,7 +145,7 @@ impl Chunked {
 
     /// At a body's first byte, under `limits`.
     pub fn with_limits(limits: ChunkLimits) -> Chunked {
-        Chunked { state: State::Line { after_data: false }, limits, seen: 0, scanned: 0 }
+        Chunked { state: State::Line { after_data: false }, limits, seen: 0, scanned: 0, trailer_start: 0 }
     }
 
     /// Whether the body's end was read: [`Piece::End`] was given.
@@ -185,7 +188,7 @@ impl Chunked {
                 let read = Prefix::of_read(read, cur.ran_out(), input.len())?;
                 match read {
                     Prefix::Value((piece, state), took) => {
-                        (self.state, self.scanned) = (state, 0);
+                        (self.state, self.scanned, self.trailer_start) = (state, 0, 0);
                         if let Piece::Chunk { size, .. } = piece {
                             self.seen += size;
                         }
@@ -225,6 +228,7 @@ impl Chunked {
         // The last chunk, and the trailer section to its empty line.
         let start = token.start() + token.len();
         self.scanned = start;
+        self.trailer_start = start;
         let limits = &self.limits.trailers;
         let mut trailers = Vec::new();
         loop {
@@ -252,6 +256,16 @@ impl Chunked {
     /// A read cut short, held to the limits: a chunk's line, or the last
     /// one and its trailers, whose bytes there already pass them.
     fn bounded<T>(&self, input: &[u8], needed: usize) -> Result<Prefix<T>> {
+        if self.trailer_start > 0 {
+            if input.len().saturating_sub(self.trailer_start) > self.limits.trailers.head {
+                return Err(Error::limit(self.trailer_start, "bytes in a trailer section", self.limits.trailers.head));
+            }
+            let start = input.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
+            if input.len() - start > self.limits.trailers.line {
+                return Err(Error::limit(start, "bytes in a line", self.limits.trailers.line));
+            }
+            return Ok(Prefix::Needed(needed));
+        }
         let start = input.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
         // A line that begins the input, or the data's end before it, is
         // a chunk's; any after it, a trailer field.

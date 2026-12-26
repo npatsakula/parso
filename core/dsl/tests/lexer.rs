@@ -116,12 +116,60 @@ fn modes_are_named_and_checked() {
     let Built::Moded(built) = lowered.build().unwrap() else { panic!("a lexer of modes") };
     assert_eq!(built.seps, [Some(' '), None]);
     use parso_core::modes::Transition;
-    assert_eq!(built.transitions, [Transition::Push(1), Transition::Stay, Transition::Stay, Transition::Pop]);
+    assert_eq!(built.mode_transitions, [vec![Transition::Push(1), Transition::Stay], vec![Transition::Stay, Transition::Pop]]);
 
     let (at, message) = said(&format!(r#"T {{ ws = [' ']; Quote = '"' => push text; Id = ['a'..='z']+; {string} }}"#));
     assert_eq!((&at[..4], message.as_str()), ("text", "no mode is named `text`"));
     let (at, message) = said(&format!(r#"T {{ ws = [' ']; Quote = '"' => push string; {string} mode string {{ }} }}"#));
     assert_eq!((&at[..10], message.as_str()), ("string { }", "mode `string` is declared twice (`main` is the top level)"));
     let (at, message) = said(&format!(r#"T {{ ws = [' ']; Quote = '"' => push string; Id = ['a'..='z']+; mode string {{ Id = 'x'; End = '"' => pop; }} }}"#));
-    assert_eq!((&at[..9], message.as_str()), ("Id = 'x';", "duplicate token name: a token belongs to exactly one mode"));
+    assert_eq!(
+        (&at[..9], message.as_str()),
+        ("Id = 'x';", "token `Id` in mode `string` does not match `Id` in mode `main`: tokens shared across modes must match the same language")
+    );
+    let (at, message) = said(r#"T { ws = [' ']; Id = ['a'..='z']+; Id = 'x'; }"#);
+    assert_eq!((&at[..9], message.as_str()), ("Id = 'x';", "duplicate token name in mode `main`"));
+}
+
+#[test]
+fn any_and_bounded_repetitions_match_print_and_refuse() {
+    use parso_dsl::print;
+
+    let src = r#"T {
+        ws = [' '];
+        let hex = ['0'..='9' 'a'..='f' 'A'..='F'];
+        Code = "0x" hex{4};
+        Word = ['a'..='z']{2..=4};
+        Tag = '#' ['A'..='Z']{1..3};
+        Char = '\'' any '\'';
+    }"#;
+    let lexer = read(src);
+    let printed = print::lexer(&lexer);
+    assert_eq!(text::lexer(&printed).unwrap(), lexer, "round-trip:\n{printed}");
+    assert_eq!(print::lexer(&text::lexer(&printed).unwrap()), printed);
+
+    let Built::Plain(plain) = lexer.lower().unwrap().build().unwrap() else {
+        panic!("expected plain lexer");
+    };
+    let lex_kinds = |input: &str| plain.checked.lex(input.chars()).map(|ts| ts.into_iter().map(|(kind, _)| kind).collect::<Vec<_>>());
+    assert_eq!(lex_kinds("0x1a2B"), Ok(vec![0]));
+    assert!(lex_kinds("0x123").is_err());
+    assert_eq!(lex_kinds("ab abc abcd"), Ok(vec![1, 1, 1]));
+    assert!(lex_kinds("abcde").is_err());
+    assert_eq!(lex_kinds("#A #AB"), Ok(vec![2, 2]));
+    assert!(lex_kinds("#ABC").is_err());
+    assert_eq!(lex_kinds("'x' 'λ' '😀'"), Ok(vec![3, 3, 3]));
+    assert!(lex_kinds("''").is_err());
+
+    for bad in [
+        r#"T { ws = [' ']; A = 'a'{2..}; }"#,
+        r#"T { ws = [' ']; A = 'a'{..}; }"#,
+        r#"T { ws = [' ']; A = 'a'{4..=2}; }"#,
+        r#"T { ws = [' ']; A = 'a'{3..3}; }"#,
+        r#"T { ws = [' ']; A = 'a'{10000}; }"#,
+        r#"T { ws = [' ']; any = 'a'; }"#,
+        r#"T { ws = [' ']; let any = 'a'; A = 'a'; }"#,
+    ] {
+        assert!(text::lexer(bad).and_then(|l| l.lower()).is_err(), "expected refusal for: {bad}");
+    }
 }

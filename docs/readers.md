@@ -184,9 +184,9 @@ What the types do not check:
   streaming walk).
 - A position or a `Root` can be dropped; `#[must_use]` warns.
 
-JSON's readers and derive, and XML's two event walks, are written on
-`steps`. `tests/steps.rs` holds readers written with nothing but steps to
-the LR parser on three grammars.
+JSON's readers and derive, and XML's event walks, are written on
+`steps` and the structured semantic walk. `tests/steps.rs` holds readers
+written with nothing but steps to the LR parser on three grammars.
 
 ## The typed tree
 

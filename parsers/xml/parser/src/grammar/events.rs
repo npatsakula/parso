@@ -60,8 +60,7 @@ use std::borrow::Cow;
 use parso_core::read::Reader;
 use parso_core::span::Span;
 
-use super::xml_grammar::semantics::{self, Progress, Semantics};
-use super::xmllex::{self, XmlLex as K};
+use super::xml::{semantics::{self, Progress, Semantics}, token::{self as xmllex, Token as K}};
 use crate::events::{attr_value, expand_entity, tokens};
 use crate::{Attr, Error, Event, checks};
 
@@ -420,7 +419,7 @@ impl<'i> Session<'i> {
                         && self.parser.kind_at(pos - 1) == Some(xmllex::K_End)
                         && self.parser.kind_at(pos - 2) == Some(xmllex::K_EndName)
                         && let Some(kind) = self.parser.kind_at(pos)
-                        && !matches!(xmllex::kind_of(kind as usize), K::TopComment | K::TopPI)
+                        && !matches!(xmllex::kind_of(kind as usize), K::Comment | K::PI)
                     {
                         let (nfrom, nto) = self.parser.span_at(pos - 2).expect("end name span");
                         let end_name = &self.input[nfrom as usize..nto as usize];
@@ -445,7 +444,7 @@ impl<'i> Session<'i> {
                     if self.builder.seen_root
                         && self.builder.stack.is_empty()
                         && let Some(kind) = self.parser.kind_at(pos)
-                        && !matches!(xmllex::kind_of(kind as usize), K::TopComment | K::TopPI)
+                        && !matches!(xmllex::kind_of(kind as usize), K::Comment | K::PI)
                     {
                         let (from, to) = self.parser.span_at(pos).expect("epilog token span");
                         let text = &self.input[from as usize..to as usize];
@@ -579,7 +578,7 @@ fn between(kind: Option<u8>) -> bool {
     kind.is_none_or(|k| {
         matches!(
             xmllex::kind_of(k as usize),
-            K::Enter | K::Empty | K::End | K::Text | K::Entity | K::Comment | K::Cdata | K::PI | K::TopComment | K::TopPI | K::DocEnd
+            K::Enter | K::Empty | K::End | K::Text | K::Entity | K::Comment | K::Cdata | K::PI | K::DocEnd
         )
     })
 }

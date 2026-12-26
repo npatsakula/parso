@@ -73,14 +73,6 @@ impl Response<'_> {
 /// What `Transfer-Encoding` says, its fields' lists one list: `None`
 /// where there is none, whether the last coding is `chunked` else.
 fn transfer_coding(headers: &[Header<'_>], minor: u8) -> Result<Option<bool>> {
-    let mut codings = headers
-        .iter()
-        .filter(|h| h.name.eq_ignore_ascii_case("transfer-encoding"))
-        .flat_map(|h| h.value.split(|&b| b == b','))
-        // RFC 9110 §5.6.1: an empty element of a list is no element.
-        .map(|coding| coding.split(|&b| b == b';').next().unwrap_or_default().trim_ascii())
-        .filter(|coding| !coding.is_empty())
-        .peekable();
     if headers.iter().all(|h| !h.name.eq_ignore_ascii_case("transfer-encoding")) {
         return Ok(None);
     }
@@ -91,10 +83,65 @@ fn transfer_coding(headers: &[Header<'_>], minor: u8) -> Result<Option<bool>> {
     if minor == 0 {
         return refused("no Transfer-Encoding in HTTP/1.0", last_value(headers, "transfer-encoding"));
     }
+    let is_tchar = |b: u8| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            )
+    };
+    let mut parsed: Vec<(&[u8], bool)> = Vec::new();
+    for h in headers.iter().filter(|h| h.name.eq_ignore_ascii_case("transfer-encoding")) {
+        let mut i = 0usize;
+        let bytes = h.value;
+        while i <= bytes.len() {
+            let start = i;
+            let mut in_quote = false;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_quote {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_quote = false;
+                    }
+                } else if b == b'"' {
+                    in_quote = true;
+                } else if b == b',' {
+                    break;
+                }
+                i += 1;
+            }
+            if in_quote {
+                return refused("a closed quoted transfer parameter", &bytes[start..]);
+            }
+            let elem = bytes[start..i].trim_ascii();
+            if !elem.is_empty() {
+                let (name, has_params) = match elem.iter().position(|&b| b == b';') {
+                    Some(semi) => (elem[..semi].trim_ascii(), true),
+                    None => (elem, false),
+                };
+                if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+                    return refused("a valid transfer coding token", elem);
+                }
+                parsed.push((name, has_params));
+            }
+            if i == bytes.len() {
+                break;
+            }
+            i += 1;
+        }
+    }
     let mut last_chunked = None;
-    while let Some(coding) = codings.next() {
+    for (idx, &(coding, has_params)) in parsed.iter().enumerate() {
         let chunked = coding.eq_ignore_ascii_case(b"chunked");
-        if chunked && codings.peek().is_some() {
+        if chunked && has_params {
+            return refused("`chunked` without transfer parameters", coding);
+        }
+        if chunked && idx + 1 < parsed.len() {
             return refused("`chunked` as the last transfer coding", coding);
         }
         last_chunked = Some(chunked);

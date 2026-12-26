@@ -1,11 +1,11 @@
 struct msgpack true 9032 bytes 4cce4fb0b65d22fb
-struct msgpack false 2942 bytes f14c12317a86f64c
+struct msgpack false 2970 bytes ffa7927c9feecbbe
 struct cbor true 8864 bytes 0ade4ac1ee798c1b
-struct cbor false 2789 bytes 309a749ade3caeae
+struct cbor false 2817 bytes cbf5150120c14300
 struct bson true 8864 bytes b89f451a8d1aa4af
-struct bson false 2789 bytes 99d9529d89993b22
+struct bson false 2817 bytes 697b8d4becaa87c4
 struct toml true 8864 bytes 6e81a6a32e3fa797
-struct toml false 2789 bytes 064bb0154cfcce2c
+struct toml false 2817 bytes f91176499198db1e
 newtype msgpack true 614 bytes d6df3f3c5c6c6113
 newtype msgpack false 444 bytes 5bfc0d45727d0986
 newtype cbor true 581 bytes b6cd17da18e283ab
@@ -94,25 +94,25 @@ names bson true 17699 bytes a8265c8dfb17e129
 names bson false 597 bytes c92df37254df2976
 names toml true 17699 bytes 84849dc5cb449557
 names toml false 597 bytes b3b7772a658e1b0e
-tag msgpack true 15308 bytes 1387621fd53e187e
+tag msgpack true 18093 bytes ca00528c18ede897
 tag msgpack false 7485 bytes 4e8ec9e0e0cc03d2
-tag cbor true 14897 bytes d04b6659ea9677fe
+tag cbor true 17634 bytes c240e070486aa259
 tag cbor false 7140 bytes 1dafec7c0f0d1056
-tag bson true 14897 bytes 7ef0446a2239cb6c
+tag bson true 17634 bytes 3b86111495342aab
 tag bson false 7140 bytes c179b7250e663bcc
-tag toml true 14897 bytes fedd21d3fb40eeee
+tag toml true 17634 bytes 4889fcfae6d296d1
 tag toml false 7140 bytes 923452a9c7357dba
-adjacent msgpack true 3832 bytes 6de1b0fad7fb1a22
+adjacent msgpack true 3843 bytes 470d68b5cee82180
 adjacent msgpack false 1504 bytes 6186fe66b0a78e65
-adjacent cbor true 3760 bytes 96ef3332cf6984dc
+adjacent cbor true 3771 bytes 4670982d563fca36
 adjacent cbor false 1423 bytes d18cd5bbdf76a4ef
-adjacent bson true 3760 bytes 0fcd05e61dbc4580
+adjacent bson true 3771 bytes a59ea88c9f5f826a
 adjacent bson false 1423 bytes b8d09ef605605dc9
-adjacent toml true 3760 bytes f38607b4b1796d20
+adjacent toml true 3771 bytes fb84831df87d51a2
 adjacent toml false 1423 bytes bdc8f7b62572940f
-adjacent index msgpack true 2878 bytes a864f2dae0450f15
+adjacent index msgpack true 2889 bytes a9d71dc77d78b67d
 adjacent index msgpack false 960 bytes d8b567c9fc81ed50
-adjacent index cbor true 2815 bytes a5b3a8dcaeba61f5
+adjacent index cbor true 2826 bytes ece9493a467e752d
 adjacent index cbor false 897 bytes f77e4ae1fd26e9a8
 adjacent index bson true 147 bytes ee480cd4cc16c24a
 adjacent index bson false 147 bytes ee480cd4cc16c24a
@@ -126,13 +126,13 @@ untagged bson true 12019 bytes e1990bc3c3d84f2a
 untagged bson false 1275 bytes a993a4dc71539a0b
 untagged toml true 12019 bytes 03ac7d26011e3866
 untagged toml false 1275 bytes 6c634ebc10f637dd
-other msgpack true 1500 bytes c285407c02797b2c
+other msgpack true 1224 bytes da1c3f016347a953
 other msgpack false 1195 bytes e7b729a1aff40041
-other cbor true 1461 bytes 1c5df8969b70a5d4
+other cbor true 1191 bytes e272a18ac854111b
 other cbor false 1159 bytes 94890a7c1d61e8df
-other bson true 1461 bytes 3bcb1ad28972cc76
+other bson true 1191 bytes ae1c302faae9665d
 other bson false 1159 bytes d492045593853593
-other toml true 1461 bytes 13971ee15ec732dc
+other toml true 1191 bytes f8f89aa409aa3d5f
 other toml false 1159 bytes 2e7e7f46b7a7dd43
 index msgpack true 1791 bytes 15a9a5debcf0fd04
 index msgpack false 806 bytes 165635c857b6e3b7
@@ -142,9 +142,9 @@ index bson true 147 bytes ee480cd4cc16c24a
 index bson false 147 bytes ee480cd4cc16c24a
 index toml true 147 bytes 0d73649dfa318e60
 index toml false 147 bytes 0d73649dfa318e60
-tagged index msgpack true 8867 bytes 34d4a9b52d8a3d5f
+tagged index msgpack true 9708 bytes 67f3934255d633e3
 tagged index msgpack false 3798 bytes c45962cf7f960d2a
-tagged index cbor true 8606 bytes ff64316de5fdebc3
+tagged index cbor true 9441 bytes 6cc4b8b03a29c895
 tagged index cbor false 3603 bytes 66659c7e8dc17cb8
 tagged index bson true 147 bytes ee480cd4cc16c24a
 tagged index bson false 147 bytes ee480cd4cc16c24a
@@ -183,13 +183,13 @@ validate bson false 1501 bytes 68d4d98b8551414b
 validate toml true 4535 bytes 79b6ca12d7fc3140
 validate toml false 1501 bytes 1c0215f4343cf2e1
 generic msgpack true 5946 bytes cd167c4c1022e84a
-generic msgpack false 2599 bytes 225d0168e6550de4
+generic msgpack false 2613 bytes 355d672fdb2b4126
 generic cbor true 5835 bytes 376670596a0bb130
-generic cbor false 2464 bytes dbec05e758ca41e6
+generic cbor false 2478 bytes 8c55ead97be8ab6c
 generic bson true 5835 bytes 34cffa837c7ca8ba
-generic bson false 2294 bytes 72ad3ea542f9485c
+generic bson false 2308 bytes 4d72f59044a1331e
 generic toml true 5835 bytes bac897268f188eb4
-generic toml false 2294 bytes 20d74b58c4f786d6
+generic toml false 2308 bytes d95451555c00217c
 lifetimes msgpack true 6243 bytes 07a7f4bce5a3da4e
 lifetimes msgpack false 2513 bytes f9393710f68b3dea
 lifetimes cbor true 6111 bytes 367ce1c4064b25bc

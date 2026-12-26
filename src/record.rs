@@ -96,7 +96,7 @@ assert_eq!(line, b"10.0.0.1:443 open");
 //! it is compiled, with the field named. Two numbers side by side:
 //!
 #![cfg_attr(feature = "macros", doc = r##"
-```compile_fail
+```compile_fail,E0080
 #[derive(parso::record::Scan)]
 #[scan("{hours}{minutes}")]
 struct Time { hours: u8, minutes: u8 }
@@ -115,7 +115,7 @@ struct Time { hours: u8, minutes: u8 }
 //! nothing after it to end it is refused too:
 //!
 #![cfg_attr(feature = "macros", doc = r##"
-```compile_fail
+```compile_fail,E0080
 #[derive(parso::record::Scan)]
 #[scan("{key}{value}")]
 struct Pair<'a> { key: &'a str, value: &'a str }

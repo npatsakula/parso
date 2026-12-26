@@ -404,6 +404,7 @@ impl<T: Write<Cbor>> Write<Cbor> for Embedded<T> {
 impl<'i> Read<'i, Cbor> for std::time::SystemTime {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         use parso_format::Spanned;
+        let at = cur.pos();
         match cur.tag() {
             Some(0) => {
                 let Spanned { value, span } = Spanned::<Cow<'i, str>>::read(cur)?;
@@ -417,7 +418,8 @@ impl<'i> Read<'i, Cbor> for std::time::SystemTime {
                     .flatten();
                 at.ok_or_else(|| Error::custom(format!("{value} seconds since 1970 is past what a `SystemTime` holds")).with_span(span))
             }
-            _ => Err(cur.refused("a time, under tag 0 or 1")),
+            Some(n) => Err(Error::mismatch(at, "a time, under tag 0 or 1", format!("tag {n}"))),
+            None => Err(cur.refused("a time, under tag 0 or 1")),
         }
     }
 }

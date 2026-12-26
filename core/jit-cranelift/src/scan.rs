@@ -62,6 +62,7 @@ struct Frame {
 }
 
 // Each field is a word, read and written by the code at its offset.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 const _: () = assert!(std::mem::size_of::<usize>() == 8 && std::mem::size_of::<Frame>() == 12 * 8);
 const BYTES: i32 = offset_of!(Frame, bytes) as i32;
 const LEN: i32 = offset_of!(Frame, len) as i32;
@@ -113,7 +114,10 @@ pub(crate) fn scan(ir: &Arc<LexIr>, ignored: &[bool], checked: bool) -> Result<A
     if ignored.len() != ir.kinds() {
         return Err(Declined("the ignored kinds are not the lexer's".to_string()));
     }
-    let mut states = 0;
+    if ir.modes() > STATES {
+        return Err(Declined(format!("{} modes are more than are compiled", ir.modes())));
+    }
+    let mut states = ir.modes();
     for m in 0..ir.modes() {
         let mode = ir.mode(m);
         if mode.tables().all().iter().any(|a| a.accepts(a.start()).is_some()) {
@@ -236,14 +240,16 @@ impl Pool {
     fn word(&mut self, word: u64) -> i32 {
         *self.consts.entry(word).or_insert_with(|| {
             self.words.push(word);
-            (self.words.len() as i32 - 1) * 8
+            let off = (self.words.len() - 1).checked_mul(8).and_then(|n| i32::try_from(n).ok());
+            off.expect("constant pool offset overflow")
         })
     }
 
     /// Where a set's table of 256 bytes is.
     fn set(&mut self, set: &[bool; 256]) -> i32 {
         *self.sets.entry(set.to_vec()).or_insert_with(|| {
-            let at = self.words.len() as i32 * 8;
+            let at = self.words.len().checked_mul(8).and_then(|n| i32::try_from(n).ok());
+            let at = at.expect("constant pool offset overflow");
             self.words.extend(set.chunks(8).map(|bytes| bytes.iter().rev().fold(0u64, |word, is| word << 8 | *is as u64)));
             at
         })
@@ -630,8 +636,8 @@ impl<'a> Gen<'a, '_> {
     /// before anything is written, and where there is none the token is
     /// lexed again by the next call.
     fn token(&mut self, m: usize, kind: usize, c: Option<Value>) {
-        let flat = self.ir.mode(m).first_kind() + kind;
-        let then = if self.ir.modes() == 1 { Transition::Stay } else { self.ir.then(flat) };
+        let flat = self.ir.mode(m).flat_kind(kind);
+        let then = if self.ir.modes() == 1 { Transition::Stay } else { self.ir.mode(m).then(kind) };
         let past = self.b.use_var(self.i);
         let end = match c {
             Some(_) => self.b.ins().iadd_imm_s(past, -1),
@@ -1319,22 +1325,13 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
             })
             .collect();
         let any_ignored = ignored.iter().any(|&b| b);
-        let mode_range = |src: usize| {
-            let start = ir.mode(src).first_kind();
-            let end = if src + 1 < ir.modes() {
-                ir.mode(src + 1).first_kind()
-            } else {
-                ir.kinds()
-            };
-            start..end
-        };
         let mut return_modes: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); ir.modes()];
         if ir.modes() > 0 {
             return_modes[0].insert(usize::MAX);
         }
         for src in 0..ir.modes() {
-            for flat in mode_range(src) {
-                if let Transition::Push(dst) = ir.then(flat) {
+            for local in 0..ir.mode(src).kinds() {
+                if let Transition::Push(dst) = ir.mode(src).then(local) {
                     return_modes[dst].insert(src);
                 }
             }
@@ -1345,8 +1342,8 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
                 changed = false;
                 for src in 0..ir.modes() {
                     let callers: Vec<usize> = return_modes[src].iter().copied().collect();
-                    for flat in mode_range(src) {
-                        if let Transition::Goto(dst) = ir.then(flat) {
+                    for local in 0..ir.mode(src).kinds() {
+                        if let Transition::Goto(dst) = ir.mode(src).then(local) {
                             for &c in &callers {
                                 if return_modes[dst].insert(c) {
                                     changed = true;
