@@ -569,6 +569,193 @@ impl<T: Clone + Ord> Dfa<T> {
     }
 }
 
+/// The merged char-level automaton — the class-compressed analogue of
+/// the byte-level merged automaton: states are tuples of per-token
+/// [`Dfa`] states over a shared global class partition (the union of
+/// every component's leaves plus the shared "other" class), so scanning
+/// is one table lookup per symbol instead of one per token regex.
+///
+/// Accepting tags are unique because the token languages are pairwise
+/// disjoint (lexer check 2). Adversarial token sets can blow the
+/// product up; past the state cap the caller falls back to per-token
+/// scanning.
+#[derive(Debug)]
+pub struct MergedDfa<T> {
+    /// Sorted by symbol; contiguous for cache-friendly binary search.
+    class_of_leaf: Vec<(T, u32)>,
+    n_leaf_classes: u32,
+    other_class_exists: bool,
+    n_classes: usize,
+    /// Flat table: `transitions[state * n_classes + global class]`.
+    transitions: Vec<u32>,
+    /// The unique accepting component per state, if any.
+    accepting: Vec<Option<usize>>,
+    start: u32,
+}
+
+/// Cap on the merged char automaton; past this the lexer falls back to
+/// the per-token scan.
+pub const MERGED_DFA_STATE_LIMIT: usize = 4096;
+
+/// Builds the merged automaton over the per-token DFAs. Returns `None`
+/// past the state cap or for an empty token set.
+pub fn compile_merged_dfas<T: Probe>(dfas: &[Dfa<T>]) -> Option<MergedDfa<T>> {
+    let n = dfas.len();
+    if n == 0 {
+        return None;
+    }
+
+    // The shared class partition: every component's leaves, plus the
+    // "other" class when the alphabet exceeds them.
+    let mut leaf_set: BTreeSet<T> = BTreeSet::new();
+    for d in dfas {
+        for (t, _) in &d.class_of_leaf {
+            leaf_set.insert(t.clone());
+        }
+    }
+    let other = T::fresh_not_in(&leaf_set);
+    let other_class_exists = other.is_some();
+    let mut representatives: Vec<T> = leaf_set.into_iter().collect();
+    let n_leaf_classes = representatives.len() as u32;
+    if let Some(other) = other {
+        representatives.push(other);
+    }
+    let n_classes = representatives.len();
+
+    // Per-component remap: global class → component class (or dead for
+    // symbols outside that component's alphabet).
+    let remaps: Vec<Vec<u32>> = dfas
+        .iter()
+        .map(|d| {
+            representatives
+                .iter()
+                .map(|r| d.class_of(r).unwrap_or(u32::MAX))
+                .collect()
+        })
+        .collect();
+
+    let mut index: BTreeMap<Vec<u32>, u32> = BTreeMap::new();
+    let mut states: Vec<Vec<u32>> = vec![vec![0u32; n]]; // state 0: sink
+    index.insert(vec![0u32; n], 0);
+    let start_tuple: Vec<u32> = dfas.iter().map(|d| d.start).collect();
+    let start = match index.get(&start_tuple) {
+        Some(&i) => i,
+        None => {
+            let i = states.len() as u32;
+            states.push(start_tuple.clone());
+            index.insert(start_tuple, i);
+            i
+        }
+    };
+
+    let mut transitions: Vec<u32> = Vec::new();
+    let mut accepting: Vec<Option<usize>> = Vec::new();
+    let mut next: Vec<u32> = Vec::with_capacity(n);
+    let mut cursor = 0usize;
+    while cursor < states.len() {
+        if states.len() > MERGED_DFA_STATE_LIMIT {
+            return None;
+        }
+        let tuple = states[cursor].clone();
+        let mut tag = None;
+        for (kind, d) in dfas.iter().enumerate() {
+            let s = tuple[kind];
+            if s != 0 && d.accepting[s as usize] {
+                debug_assert!(tag.is_none(), "token languages overlap");
+                tag = Some(kind);
+            }
+        }
+        accepting.push(tag);
+        for (class, rep) in representatives.iter().enumerate() {
+            next.clear();
+            let mut all_dead = true;
+            for (kind, d) in dfas.iter().enumerate() {
+                let mapped = remaps[kind][class];
+                let s = if mapped == u32::MAX {
+                    0
+                } else {
+                    d.transitions[tuple[kind] as usize * d.n_classes + mapped as usize]
+                };
+                if s != 0 {
+                    all_dead = false;
+                }
+                next.push(s);
+            }
+            let id = if all_dead {
+                0
+            } else {
+                match index.get(next.as_slice()).copied() {
+                    Some(i) => i,
+                    None => {
+                        let i = states.len() as u32;
+                        states.push(next.clone());
+                        index.insert(next.clone(), i);
+                        i
+                    }
+                }
+            };
+            let _ = rep;
+            transitions.push(id);
+        }
+        cursor += 1;
+    }
+
+    Some(MergedDfa {
+        class_of_leaf: leaf_set_from(&representatives, n_leaf_classes),
+        n_leaf_classes,
+        other_class_exists,
+        n_classes,
+        transitions,
+        accepting,
+        start,
+    })
+}
+
+fn leaf_set_from<T: Clone>(representatives: &[T], n_leaf_classes: u32) -> Vec<(T, u32)> {
+    representatives[..n_leaf_classes as usize]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.clone(), i as u32))
+        .collect()
+}
+
+impl<T: Clone + Ord> MergedDfa<T> {
+    /// The start state.
+    pub fn start(&self) -> u32 {
+        self.start
+    }
+
+    /// The dead state (a sink); `0` by construction.
+    pub fn dead(&self) -> u32 {
+        0
+    }
+
+    fn class_of(&self, t: &T) -> Option<u32> {
+        self.class_of_leaf
+            .binary_search_by(|(k, _)| k.cmp(t))
+            .ok()
+            .map(|i| self.class_of_leaf[i].1)
+            .or(if self.other_class_exists {
+                Some(self.n_leaf_classes)
+            } else {
+                None
+            })
+    }
+
+    /// One table lookup: transition from `state` on symbol `t`.
+    pub fn step_sym(&self, state: u32, t: &T) -> u32 {
+        match self.class_of(t) {
+            Some(class) => self.transitions[state as usize * self.n_classes + class as usize],
+            None => self.dead(),
+        }
+    }
+
+    /// The unique accepting token kind at `state`, if any.
+    pub fn accepting_kind(&self, state: u32) -> Option<usize> {
+        self.accepting[state as usize]
+    }
+}
+
 fn derive_concat<T: Clone + Ord>(parts: &[Re<T>], c: &T) -> Re<T> {
     // D(r1 r2 … rn) = D(r1)·r2…rn  ∪  δ(r1)·D(r2…rn)
     let (head, rest) = parts.split_first().expect("Concat has 2+ parts");

@@ -18,7 +18,9 @@
 use std::collections::VecDeque;
 use std::fmt;
 
+use crate::re::compile_merged_dfas;
 use crate::re::Dfa;
+use crate::re::MergedDfa;
 use crate::re::Re;
 
 /// A token lexed from input: index of the regex that matched, and the
@@ -102,7 +104,13 @@ pub struct Spanned {
 /// used as the differential-testing oracle).
 #[derive(Debug)]
 enum Engine<T> {
-    Dfa { ws: Dfa<T>, tokens: Vec<Dfa<T>> },
+    Dfa {
+        ws: Dfa<T>,
+        tokens: Vec<Dfa<T>>,
+        /// The merged product automaton over `tokens` (one lookup per
+        /// symbol); `None` past the state cap — the per-token scan then.
+        merged: Option<MergedDfa<T>>,
+    },
     Reference,
 }
 
@@ -128,7 +136,10 @@ impl<T: Probe> Lexer<T> {
     pub fn new(ws_out: T, ws: Re<T>, regexes: Vec<Re<T>>) -> Result<Self, LexCtorError> {
         Self::check(&ws_out, &ws, &regexes)?;
         let engine = match (ws.compile_dfa(), compile_all(&regexes)) {
-            (Ok(ws), Ok(tokens)) => Engine::Dfa { ws, tokens },
+            (Ok(ws), Ok(tokens)) => {
+                let merged = compile_merged_dfas(&tokens);
+                Engine::Dfa { ws, tokens, merged }
+            }
             _ => Engine::Reference,
         };
         Ok(Lexer {
@@ -257,7 +268,8 @@ impl<T: Probe> Lexer<T> {
         // by construction (check 2). The DFA engine scans all automata
         // in a single pass over the symbols.
         let best = match &self.engine {
-            Engine::Dfa { tokens, .. } => scan_tokens(tokens, scanner),
+            Engine::Dfa { tokens: _, merged: Some(m), .. } => scan_merged(m, scanner),
+            Engine::Dfa { tokens, merged: None, .. } => scan_tokens(tokens, scanner),
             Engine::Reference => {
                 let mut best: Option<(usize, usize)> = None;
                 for (i, re) in self.regexes.iter().enumerate() {
@@ -559,6 +571,31 @@ where
         }
         if !any_alive {
             break;
+        }
+    }
+    scanner.unread_scratch();
+    best
+}
+
+/// [`scan_tokens`], merged: one automaton, one lookup per symbol.
+fn scan_merged<T, I>(merged: &MergedDfa<T>, scanner: &mut Scanner<T, I>) -> Option<(usize, usize)>
+where
+    T: Clone + Ord,
+    I: Iterator<Item = T>,
+{
+    let mut state = merged.start();
+    let mut best: Option<(usize, usize)> = None; // (kind, len)
+    loop {
+        let Some(c) = scanner.pull() else {
+            break; // end of input
+        };
+        scanner.scratch_syms.push(c.clone());
+        state = merged.step_sym(state, &c);
+        if state == merged.dead() {
+            break; // no extension of the read so far can match
+        }
+        if let Some(kind) = merged.accepting_kind(state) {
+            best = Some((kind, scanner.scratch_syms.len()));
         }
     }
     scanner.unread_scratch();
