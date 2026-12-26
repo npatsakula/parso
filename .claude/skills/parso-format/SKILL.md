@@ -49,8 +49,10 @@ Consumption paths, all over the same token set:
    name is the lowercased *lexer* name, so name the lexer `XLex` to
    keep `XTok` free for your payload enum, as json does) with
    `lex(&str) -> Result<Vec<(Kind, Range<usize>)>, LexError>`, byte
-   spans, plus `structural()` when the shape gate qualifies (see
-   below). **Declaration order is ABI**: runtime-API walkers match
+   spans, plus `structural()`: for a lexer with modes, each mode's
+   automaton printed as code, a state a block
+   (`parso-macros/src/ir_arms.rs`), of tokens of any form; for a lexer
+   of one mode, when the shape gate qualifies (see below). **Declaration order is ABI**: runtime-API walkers match
    `span.kind` against hand-maintained `K_*` constants — add tokens at
    the end or renumber, and let the emitted-vs-runtime differential
    catch drift.
@@ -189,7 +191,10 @@ parso::lexer! {                       // parso_macros::lexer! in members
   for checks 1–6 (disjointness is about languages, not first bytes) —
   it only disqualifies the *structural* fast path (its gate wants
   pairwise-disjoint first bytes); the grammar then rides the merged
-  tables + group emission. Document; don't contort tokens to qualify.
+  tables + group emission. A lexer with modes has no gate: its
+  scanner is the automaton as code, and tokens that begin alike part
+  at the state where they differ. Document; don't contort tokens to
+  qualify.
 - `grammar!` accepts only what it can prove unambiguous: LR(1) tables,
   else the noncanonical test (`parso_core::nu`), which reaches past
   LR(1) but serves the grammar on the cubic forest engine. Anything else

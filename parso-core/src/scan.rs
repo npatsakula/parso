@@ -197,6 +197,54 @@ pub fn range_run_end<const HEAD: usize>(
 }
 
 // ---------------------------------------------------------------------
+// span_run_end
+
+/// Index of the first byte at/after `from` that `class` has not, or
+/// `bytes.len()`: the body of a string that may hold nearly any
+/// printable byte. Up to `HEAD` bytes singly, then words while every
+/// byte is in `lo..=hi` and none is one of `holes`; the byte a word is
+/// stopped at is asked of the table, and the words go on past one the
+/// class has, a tab among printable bytes.
+///
+/// The marks are [`range_run_end`]'s and [`find_any_of`]'s together,
+/// each exact at its lowest, so the lowest of both is. `hi` must be
+/// ASCII, and `class` must have every byte of `lo..=hi` that is no hole.
+#[inline]
+pub fn span_run_end<const HEAD: usize>(bytes: &[u8], from: usize, class: &[bool; 256], lo: u8, hi: u8, holes: &[u8]) -> usize {
+    debug_assert!(lo <= hi && hi < 0x80);
+    let below = ONES * lo as u64;
+    let above = ONES * (0x7F - hi) as u64;
+    let mut i = from;
+    for _ in 0..HEAD {
+        if !(i < bytes.len() && class[bytes[i] as usize]) {
+            return i;
+        }
+        i += 1;
+    }
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let mut flags = (w | w.wrapping_sub(below) | w.wrapping_add(above)) & HIGH;
+        for &hole in holes {
+            let x = w ^ (hole as u64).wrapping_mul(ONES);
+            flags |= x.wrapping_sub(ONES) & !x & HIGH;
+        }
+        if flags == 0 {
+            i += 8;
+            continue;
+        }
+        i += (flags.trailing_zeros() / 8) as usize;
+        if !class[bytes[i] as usize] {
+            return i;
+        }
+        i += 1;
+    }
+    while i < bytes.len() && class[bytes[i] as usize] {
+        i += 1;
+    }
+    i
+}
+
+// ---------------------------------------------------------------------
 // find_any_of
 
 /// Index of the first byte at/after `from` that is one of `needles`,
@@ -358,6 +406,31 @@ fn first_not_in_set_vec<S: Simd>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `span_run_end` is the table's own walk, from every start, of
+    /// texts with every kind of byte at every place in a word.
+    #[test]
+    fn span_run_end_is_the_table_walk() {
+        let class: [bool; 256] = std::array::from_fn(|b| b == 9 || ((0x20..=0x7e).contains(&b) && b != 0x22 && b != 0x5c));
+        let pieces: [&[u8]; 8] = [b"a", b"\t", b"\"", b"\\", b"\x1f", b"\x7f", "é".as_bytes(), b"~ "];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for round in 0..4000 {
+            let mut text = Vec::new();
+            for _ in 0..(round % 40) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                // Mostly bytes the class has, so that words are read.
+                let pick = (seed % 64) as usize;
+                text.extend_from_slice(if pick < 8 { pieces[pick] } else { b"a" });
+            }
+            for from in 0..=text.len() {
+                let want = (from..text.len()).find(|at| !class[text[*at] as usize]).unwrap_or(text.len());
+                assert_eq!(span_run_end::<0>(&text, from, &class, 0x20, 0x7e, b"\"\\"), want, "{text:?} from {from}");
+                assert_eq!(span_run_end::<4>(&text, from, &class, 0x20, 0x7e, b"\"\\"), want, "{text:?} from {from}");
+            }
+        }
+    }
 
     const EXITS: &[u8] = b"<>&/='\"\t\n\r ";
 

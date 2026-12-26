@@ -1,6 +1,6 @@
 lexer TomlLex
   mode main: 13 tokens; one automaton of 105 states
-    emitted: the automaton, since `Newline` is no literal, run, delimited or staged shape
+    emitted: the automaton as code, a state a block
     Newline    automaton               alone a byte a step, 13 states
     Hash       automaton               alone a byte a step, 9 states
     Bare       automaton               alone a byte a step, 9 states
@@ -15,7 +15,7 @@ lexer TomlLex
     Comma      automaton               alone a byte a step, 9 states
     EndInline  automaton               alone a byte a step, 9 states
   mode value: 13 tokens; one automaton of 445 states
-    emitted: the automaton, since `LitStr` is no literal, run, delimited or staged shape
+    emitted: the automaton as code, a state a block
     Pad       automaton               alone a byte a step, 9 states
     Str       automaton               alone a byte a step, 49 states
     MlStr     automaton               alone a byte a step, 81 states
@@ -30,7 +30,7 @@ lexer TomlLex
     Array     automaton               alone a byte a step, 9 states
     Inline    automaton               alone a byte a step, 9 states
   mode array: 17 tokens; one automaton of 493 states
-    emitted: the automaton, since `Line` is no literal, run, delimited or staged shape
+    emitted: the automaton as code, a state a block
     Line       automaton               alone a byte a step, 13 states
     Note       automaton               alone a byte a step, 17 states
     AStr       automaton               alone a byte a step, 49 states
@@ -49,7 +49,7 @@ lexer TomlLex
     Sep        automaton               alone a byte a step, 9 states
     End        automaton               alone a byte a step, 9 states
   mode comment: 2 tokens; one automaton of 17 states
-    emitted: the automaton, since `EndNote` is no literal, run, delimited or staged shape
+    emitted: the automaton as code, a state a block
     Text     automaton               alone a byte a step, 9 states
     EndNote  automaton               alone a byte a step, 13 states
   at run time, by the IR: 339 states, 32 passed by a way of their own, 34 final

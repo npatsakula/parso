@@ -6,8 +6,11 @@
 > code, checked at construction, and `0xC1` simply starts no token. See
 > docs/counted.md. The `TokSource` trait below is gone too: JSON's and
 XML's readers stand on `parso_core::read::Batch`, one lexed input under
-the cursor every format has; see docs/reader.md. The rest is as it was
-written.
+the cursor every format has; see docs/reader.md. And a lexer with
+modes no longer has arms: since November 2026 its scanner is each
+mode's automaton printed from the lexer's IR, a state a block
+(`parso-macros/src/ir_arms.rs`, docs/runtime.md); a lexer of one mode
+keeps the arms below. The rest is as it was written.
 
 The scanner/detector redesign round (2026-10-30/31), replacing three
 parallel scanner architectures and their hand-maintained semantic

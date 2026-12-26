@@ -399,6 +399,15 @@ impl Automaton {
         self.first_final as usize
     }
 
+    /// Whether text read from `state` may be passed a character at a
+    /// time where it is past ASCII: every such character leads back to
+    /// the state through states no token ends in, and the state is not
+    /// inside one. What [`Way::Needles`] says by `high` of a state with
+    /// three needles or fewer, asked of any state.
+    pub fn passes_text(&self, state: usize) -> bool {
+        self.utf8_closed(state) && !self.inside_a_character()[state]
+    }
+
     /// The way past `state`, where its row has one.
     pub fn way(&self, state: usize) -> Option<Way> {
         (state > self.plain as usize && state < self.first_final as usize).then(|| self.ways[state - self.plain as usize - 1])
@@ -1017,6 +1026,37 @@ impl LexIr {
     /// A mode, as a back end reads it.
     pub fn mode(&self, at: usize) -> &ModeIr {
         &self.modes[at]
+    }
+
+    /// The longest token of `mode` that goes on from `state`, come to
+    /// with the bytes before `at` read: its kind in the mode and where
+    /// it ends, the state's own end among them. What code printed from
+    /// the rows asks where it has no code for a state; a row a byte,
+    /// no way taken.
+    #[doc(hidden)]
+    pub fn resume(&self, mode: usize, state: usize, bytes: &[u8], at: usize) -> Option<(usize, usize)> {
+        let Tables::Merged(a) = &self.modes[mode].automaton else { return None };
+        let (mut state, mut i, mut best) = (state, at, None);
+        loop {
+            if let Some(kind) = a.accepts(state) {
+                best = Some((kind, i));
+            }
+            let Some(b) = bytes.get(i) else { return best };
+            state = a.row(state)[*b as usize] as usize;
+            if state == 0 {
+                return best;
+            }
+            i += 1;
+        }
+    }
+
+    /// Why no token of `mode` starts at `at`: what printed code says,
+    /// cold, where it found none.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn refusal(&self, mode: usize, bytes: &[u8], at: usize) -> LexError {
+        self.modes[mode].automaton.stuck(bytes, at)
     }
 }
 

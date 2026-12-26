@@ -1,6 +1,6 @@
 lexer Token
   mode main: 56 tokens; one automaton of 429 states
-    emitted: the automaton, since `Float` is no literal, run, delimited or staged shape
+    emitted: the automaton as code, a state a block
     Colon       automaton               alone a byte a step, 9 states
     At          automaton               alone a byte a step, 9 states
     Assert      automaton               alone a byte a step, 29 states
@@ -58,7 +58,7 @@ lexer Token
     Hash        automaton               alone a byte a step, 9 states
     Block       automaton               alone a run passed over by words, 21 states
   mode text: 6 tokens; one automaton of 33 states
-    emitted: the automaton, since `Escape` is no literal, run, delimited or staged shape
+    emitted: the automaton as code, a state a block
     Chars     automaton               alone a run passed over by words, 9 states
     Escape    automaton               alone a byte a step, 13 states
     Dollar    automaton               alone a byte a step, 9 states
@@ -66,7 +66,7 @@ lexer Token
     Interp    automaton               alone a byte a step, 13 states
     EndQuote  automaton               alone a byte a step, 9 states
   mode lines: 10 tokens; one automaton of 49 states
-    emitted: the automaton, since `LQuoted` is no literal, run, delimited or staged shape
+    emitted: the automaton as code, a state a block
     LChars      automaton               alone a run passed over by words, 9 states
     LQuote      automaton               alone a byte a step, 9 states
     LQuoted     automaton               alone a byte a step, 13 states
@@ -78,7 +78,7 @@ lexer Token
     LInterp     automaton               alone a byte a step, 13 states
     EndQuotes   automaton               alone a byte a step, 13 states
   mode comment: 2 tokens; one automaton of 13 states
-    emitted: the automaton, since another mode has no shapes
+    emitted: the automaton as code, a state a block
     Words    automaton               alone a run passed over by words, 9 states
     EndLine  automaton               alone a byte a step, 9 states
   at run time, by the IR: 169 states, 19 passed by a way of their own, 39 final

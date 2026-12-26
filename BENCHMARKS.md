@@ -3922,3 +3922,81 @@ is lexed twice, by the code and then by the IR for its error; a state entered at
 byte that ends its way reads a word first, which is what `twitterescaped.json` pays;
 a set of more than six bytes off ASCII is passed a byte at a time; no profile was
 taken, the threshold being met by the first build; only aarch64 macOS.
+
+## XML's, TOML's and Nix's scanners printed from their IR (2026-11-16, M4 Max, parso-plan-lab)
+
+The scanner `lexer!` emits for a lexer with modes is each mode's merged automaton as it
+stands in the lexer's IR, printed as Rust by `parso-macros/src/ir_arms.rs`: a state a
+block of code, its way and then a `match` of the next byte by its row, a state one
+other leads to written inside that one's arm, a state several lead to a labelled place,
+the places nested so that every jump is a `break` or a `continue`. It was the
+planner's shapes, a literal, a run, a delimited body or a family a token, and where a
+mode had a token of no shape, a number or a date beside another, the merged automaton
+walked from its tables a byte at a time, which is what TOML and Nix had in every mode.
+A lexer of one mode, JSON's, keeps the shapes; see below.
+
+Bin `accel`, the emitted scanner, a byte of the document; instructions the least of 3
+passes, cycles on a performance core of 7, the base in two runs, on a machine with
+other work:
+
+| document | instructions before | after | cycles before | after |
+|---|---|---|---|---|
+| `gigantic.svg` | 3.08 | 3.12 | 0.42, 0.42 | 0.42 |
+| `huge.xml` | 13.63 | 11.77 | 2.16, 2.14 | 2.07 |
+| `large.plist` | 18.64 | 16.26 | 3.14, 3.10 | 3.18 |
+| `libreoffice_document.fodt` | 14.91 | 12.53 | 2.39, 2.36 | 2.20 |
+| `medium.svg` | 10.40 | 8.51 | 1.61, 1.55 | 1.57 |
+| `rpm_other.xml` | 12.95 | 10.70 | 2.04, 1.98 | 1.87 |
+| `rpm_primary.xml` | 18.51 | 15.50 | 2.98, 2.81 | 2.87 |
+| `sample_rss.xml` | 8.56 | 7.37 | 1.32, 1.34 | 1.35 |
+| `Cargo.lock` | 20.57 | 13.33 | 4.02, 4.09 | 2.09 |
+| nixpkgs, 34,232 files | 20.77 | 15.28 | 5.28, 5.28 | 3.89 |
+
+Nix's scanner and emitted walk together, 27.90 instructions to 22.42 and 7.50 cycles to
+6.14. The lab's `counters` bin, under root, the user-mode cycles a token of
+`structural` in two runs each: `libreoffice_document.fodt` 21.2 and 20.8 to 19.2 and
+19.1, `huge.xml` 20.6 and 20.4 to 19.2 and 18.8, `medium.svg` level, 24.3 and 24.0
+to 24.7 and 24.2, its branches missed going from 0.057 a token to 0.105 and paid for by
+a fifth fewer instructions. `ab.py 0742226 . --bin typed`, MB/s, median of four
+layouts beside the base's spread: `scan-struct` +1.9% to +19.1% on the eight XML
+documents, `rpm_other.xml` +19.1%, `huge.xml` +12.8%, `sample_rss.xml` +10.2%,
+`libreoffice_document.fodt` +9.8%; `events` +0.9% to +7.2%; no XML row slower. The rows
+past their spread are of code this does not touch: `marine_ik.json` `dom` -0.7% with its
+best +2.2%, MessagePack's and CBOR's rows, `numbers.cbor` `typed` -4.4% past 3.5.
+
+What it costs: TOML's lexer expansion 2,513,365 bytes to 600,342, XML's 532,734 to
+385,522; the dumps, TOML 2,573,386 to 728,169, Nix 1,576,080 to 696,295; parso-nix's
+library 12,062,632 bytes to 9,516,704; built, the least of two after its grammar is
+touched, parso-nix 30.6 s to 33.7, parso-toml 12.3 to 13.3, parso-xml 2.1 and 2.1.
+
+The first build had XML slower than the shapes: `libreoffice_document.fodt` 2.80 cycles
+for 2.39, `medium.svg` 1.75 for 1.61, and in the screen `scan-struct` -15.2% and -9.9%.
+A name, `[^'<' '>' '/' …]+`, is all of ASCII but thirteen bytes, so it was read by words
+of eight while every byte is in 48..=127 and no hole, the words stopping at each byte
+outside that, and `style:font-name` stops at its dash; the shapes read it a byte at a
+time by a table. A run within two bytes of a token's start now asks `SPAN_HEAD`,
+sixteen, bytes singly before words. Eight left `libreoffice_document.fodt` at 2.67 and
+2.69; sixty-four put it at 2.31 and 2.24 and gave back `huge.xml`, 2.08 and 2.04, and
+`rpm_primary.xml`, 2.79 and 2.81; sixteen is the one with no XML document over the
+shapes. That was chosen on the eight XML documents it is judged on here, all of them
+seen while choosing, so for XML it is not a held-out figure. `Cargo.lock`, whose
+expansion it changes too, was not looked at while choosing: at none, eight, sixteen and
+sixty-four it is at 2.10 and 2.05, 2.10 and 2.02, 2.07 and 2.08, 2.11 and 2.12 cycles,
+unmoved. Nix's expansion has no such run near a token's start and is the same at
+each.
+
+The lexer of one mode, an anti-result. Printed the same way, JSON's scanner took 1% to
+10% fewer instructions, `numbers.json` `scan` +28% and `canada.json` +7% to +11% in the
+screens, and the `counters` bin had its user-mode cycles a token level or under the
+shapes' on all fourteen documents, `github_events.json` 17.1 and 16.6 to 16.7 and
+16.7, `twitter.json` 14.6 and 14.7 to 14.8 and 14.7. But `ab.py 0742226 . --bin tree`
+had the stage `scan` slower past its spread in three runs: `github_events.json` -4.8%,
+-6.8% and -5.1%, `twitter.json` -4.0% to -7.1%, `citm_catalog.json` -4.3% in one, and
+the stages after it by as much; with the two binaries held to a performance core,
+`taskpolicy -t 0 -l 0`, `github_events.json` 3,918 MB/s to 3,644 and `twitter.json`
+3,521 to 3,276, again; with every function aligned to 64 bytes, still 5% under. The
+`typed` bin times the same call, `jsontoken::structural`, and had `twitter.json` +1.5%.
+The wrappers that allocate the buffers are the same text; the token pushed before its
+span, as the shapes do, changed nothing. The cause was not found, so the lexer of one
+mode keeps the shapes, and the rewrite of both, with these figures, is on the branch
+`scanner-from-ir`, 38ff60a and ec6ccd0.

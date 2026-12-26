@@ -113,6 +113,25 @@ beside `DSL`: the tables written out, held to `verify` as the macro
 expanded and not looked at again, with nothing built when a program
 starts.
 
+The scanner a macro emits for a lexer with modes is that IR printed as
+Rust, `parso-macros/src/ir_arms.rs`: each mode a function, a state a
+block of code, its way and then a `match` of the next byte by its row.
+A state one other leads to is written inside that state's arm, a path
+of single bytes one compare; a state several lead to is a labelled
+place, the places laid out as nested blocks and loops so that a jump is
+a `break` or a `continue`, and a knot of places with more ways in than
+one is a `match` of the place, gone round. A way is a search for a
+string's end, up to six bytes sought, words for a run of nearly any
+printable byte (the first sixteen bytes singly near a token's start) or
+of one range, and a byte a step by a table for the rest. The token that
+ended is said where the code knows it and kept as the states are
+passed elsewhere; an error is the IR's, cold. 256 states of a mode are
+code and the rest walked by the IR's tables. A lexer of one mode keeps
+the planner's shapes: printed this way, JSON's scanner took fewer
+instructions and no more cycles, but one lab binary read three JSON
+documents slower and the cause was not found (BENCHMARKS.md, "XML's,
+TOML's and Nix's scanners printed from their IR").
+
 It walks the grammar's tables by `parso_core::ir_walk::ParseIr`: a cell
 says a whole step, and a rule of one symbol that a state is left by
 whatever comes next is written with the shift or the goto before it,

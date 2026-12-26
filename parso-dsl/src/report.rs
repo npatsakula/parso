@@ -68,6 +68,10 @@ pub struct ModeReport {
 pub struct LexerReport {
     pub name: String,
     pub modes: Vec<ModeReport>,
+    /// Whether the scanner a macro emits is each mode's automaton printed
+    /// as code, a state a block, as it is for a lexer with modes; else it
+    /// is the shapes of `modes`.
+    pub printed: bool,
     /// What a lexer built at run time runs, its IR: the states of all
     /// the modes once those that lead to no token are out, and of them
     /// the ones passed by a way of their own and the final ones; or why
@@ -193,14 +197,15 @@ pub fn lexer(lexer: &lexer::Lexer) -> Result<LexerReport, Error> {
             modes.push(mode(&each.name, names(each), &regexes, &ws, facts, false));
         }
     }
-    // A lexer with modes is scanned by shapes in all of them or in none.
-    if modes.iter().any(|mode| mode.shapes.is_err()) {
+    // A lexer with modes is scanned by its automata printed as code.
+    let printed = lowered.is_moded();
+    if printed {
         for token in modes.iter_mut().flat_map(|mode| &mut mode.tokens) {
             token.emitted = Scan::Automaton;
         }
     }
     let ir = lowered.ir()?.map(|ir| ir.census()).map_err(|e| e.to_string());
-    Ok(LexerReport { name: lowered.name.clone(), modes, ir })
+    Ok(LexerReport { name: lowered.name.clone(), modes, printed, ir })
 }
 
 /// What a lexer over bytes is made of; refused as the lexer is.
@@ -327,7 +332,6 @@ fn decline(why: &Decline, tokens: &[TokenReport]) -> String {
 impl fmt::Display for LexerReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "lexer {}", self.name)?;
-        let shaped = self.modes.iter().all(|mode| mode.shapes.is_ok());
         for mode in &self.modes {
             let merged = match mode.merged {
                 Some(states) => format!("one automaton of {states} states"),
@@ -335,8 +339,8 @@ impl fmt::Display for LexerReport {
             };
             writeln!(f, "  mode {}: {} tokens; {merged}", mode.name, mode.tokens.len())?;
             match &mode.shapes {
-                Ok(()) if shaped => writeln!(f, "    emitted: a shape a token, by its first byte")?,
-                Ok(()) => writeln!(f, "    emitted: the automaton, since another mode has no shapes")?,
+                _ if self.printed => writeln!(f, "    emitted: the automaton as code, a state a block")?,
+                Ok(()) => writeln!(f, "    emitted: a shape a token, by its first byte")?,
                 Err(why) => writeln!(f, "    emitted: the automaton, since {}", decline(why, &mode.tokens))?,
             }
             let width = mode.tokens.iter().map(|token| token.name.chars().count()).max().unwrap_or(0);

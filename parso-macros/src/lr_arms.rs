@@ -370,6 +370,12 @@ pub(super) fn direct_lr(
         /// with the decisions and errors of `Lr::parse`. `pos` in an error
         /// indexes `kinds`, and a kind this grammar doesn't use is an
         /// error there. Inputs past `u32::MAX` tokens panic.
+        ///
+        /// What a refused input leaves in `tape` is not what the tables
+        /// would have: a rule of one symbol that always follows a shift
+        /// or a goto is written with it, before the token after it is
+        /// looked at. A caller that reads the tape after an error reads
+        /// no parse.
         pub fn parse_kinds(
             kinds: &[u8],
             tape: &mut ::std::vec::Vec<#runtime::tape::Reduction>,

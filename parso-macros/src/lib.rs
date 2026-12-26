@@ -50,7 +50,6 @@ use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::{Ident, Lit, Token};
 
-use parso_core::re::Re;
 use parso_dsl::grammar::{Alt, Assoc, Item as SeqItem, Named, Rule, Terminal, Tier, NEXT_TIER};
 use parso_dsl::lexer::{expand_ranges, Expr, ExprKind, Then};
 use parso_dsl::Pos;
@@ -64,6 +63,7 @@ mod reader;
 mod steps;
 mod stub;
 mod lr_arms;
+mod ir_arms;
 
 use arms::{
     byte_set_expr, emit_group_member, structural_arm_code,
@@ -1166,7 +1166,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
         if !parsed.overrides.is_empty() {
             return syn::Error::new(
                 parsed.name.span(),
-                "`#[plan]` has nothing to force on a lexer with modes: they have no planner path",
+                "`#[plan]` has nothing to force on a lexer with modes: their scanners are printed from the IR",
             )
             .to_compile_error();
         }
@@ -1953,131 +1953,98 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     expanded
 }
 
-/// The `lexer!` lowering for an input with modes: the same kind ABI as
-/// the plain path (the enum, `K_*`, `KIND_COUNT`, `kind_index`,
-/// `kind_of`, the `grammar!` markers), over the runtime engine. The
-/// baked scan tier is off: its mask classification does not know the
-/// mode.
-/// The emitted scan of a moded lexer, or nothing if some mode doesn't plan. Each mode's
-/// arms are the plain emission over that mode's own kinds, and they run in a function of
-/// their own until a token changes the mode, so a scan's speed choices stay per mode and
-/// a mode that never changes pays for one test per token. The kinds become flat on the
-/// way out, and the stack changes only between those functions.
+/// A mode of a lexer as the place its scanner's code is put: a token
+/// pushed with its flat kind, and the loop gone round or, where the
+/// token changes the mode, the function left.
+struct ModeSite<'a> {
+    runtime: &'a TokenStream2,
+    mode: usize,
+    first_kind: u8,
+    leaves: &'a [bool],
+}
+
+impl ir_arms::Site for ModeSite<'_> {
+    fn accept(&self, kind: ir_arms::Kind) -> TokenStream2 {
+        let first = self.first_kind;
+        let push = |kind: TokenStream2| quote! {
+            kinds.push(#kind);
+            out.push((start as u32, i as u32));
+        };
+        let on = |leaves: bool| if leaves { quote! { return ::core::result::Result::Ok(i); } } else { quote! { continue 'outer; } };
+        match kind {
+            ir_arms::Kind::Is(kind) => {
+                let (push, on) = (push({ let flat = first + kind as u8; quote! { #flat } }), on(self.leaves[kind]));
+                quote! { #push #on }
+            }
+            ir_arms::Kind::In(kind, class) => {
+                let (push, on) = (push(quote! { #kind + #first }), on(class == 1));
+                quote! { #push #on }
+            }
+            ir_arms::Kind::Any(kind) => {
+                let push = push(quote! { #kind + #first });
+                quote! {
+                    #push
+                    if LEAVES[#kind as usize] {
+                        return ::core::result::Result::Ok(i);
+                    }
+                    continue 'outer;
+                }
+            }
+        }
+    }
+
+    fn refuse(&self) -> TokenStream2 {
+        let mode = self.mode;
+        quote! { return ::core::result::Result::Err(IR.refusal(#mode, bytes, start)); }
+    }
+
+    fn class(&self, kind: usize) -> usize {
+        self.leaves[kind] as usize
+    }
+
+    fn resume(&self) -> TokenStream2 {
+        let mode = self.mode;
+        quote! { IR.resume(#mode, __from, bytes, i) }
+    }
+
+    fn runtime(&self) -> &TokenStream2 {
+        self.runtime
+    }
+}
+
+/// The emitted scan of a moded lexer, or nothing if some mode has no code: its whitespace
+/// no set of bytes, its automaton past the cap of states, or a token of no bytes. Each
+/// mode's automaton is printed as code, [`ir_arms`], in a function of its own that runs
+/// until a token changes the mode, so a mode that never changes pays nothing for the
+/// others, and the stack changes only between those functions.
 fn moded_structural_code(
-    modes: &[(Option<Vec<char>>, Vec<Re<char>>)],
+    ir: &parso_core::ir::LexIr,
     leaves: &[Vec<bool>],
     transitions: &[TokenStream2],
     runtime: &TokenStream2,
+    budget: usize,
 ) -> Option<TokenStream2> {
     let transition_count = transitions.len();
     let mut fns = Vec::new();
     let mut calls = Vec::new();
-    let mut first_kind = 0u8;
-    for (m, ((ws, lowered), leaves)) in modes.iter().zip(leaves).enumerate() {
-        let ws_all_ascii =
-            ws.as_ref().is_none_or(|w| w.iter().all(|c| (*c as u32) < 128));
-        if !ws_all_ascii {
+    for (m, leaves) in leaves.iter().enumerate() {
+        let mode = ir.mode(m);
+        let parso_core::ir::Tables::Merged(a) = mode.tables() else { return None };
+        if mode.gap().is_some() {
             return None;
         }
-        let ws_bytes: Vec<u8> =
-            ws.iter().flatten().map(|c| *c as u32 as u8).collect();
-        let parso_core::planner::Planned::Groups(lex_plan) = parso_core::planner::plan(
-            lowered,
-            &ws_bytes,
-            parso_core::planner::Mode::Lex,
-        )?
-        else {
-            unreachable!("Mode::Lex plans groups")
-        };
-        let planned = parso_core::planner::plan(
-            lowered,
-            &ws_bytes,
-            parso_core::planner::Mode::Structural,
-        );
-        // A token of the mode at `start`, pushed, and round the loop again.
-        let token = match planned {
-            Some(planned) => {
-                let decisions = parso_core::planner::decide(
-                    &lex_plan,
-                    Some(&planned),
-                    &parso_core::planner::PlanOverrides::default(),
-                )
-                .ok()?;
-                let parso_core::planner::Planned::Structural { arms, dispatch } = planned else {
-                    unreachable!("Mode::Structural plans arms")
-                };
-                let mut arm_code: Vec<TokenStream2> = arms
-                    .iter()
-                    .enumerate()
-                    .filter(|(k, _)| {
-                        (0..256usize).any(|b| dispatch[b] == (*k + 1) as u8)
-                            && !decisions.merged_arms.contains(k)
-                    })
-                    .map(|(k, arm)| structural_arm_code(arm, &dispatch, k, runtime, &decisions))
-                    .collect();
-                if !decisions.merged_arms.is_empty() {
-                    arm_code.push(structural_single_byte_arm(&decisions.merged_arms, &dispatch));
-                }
-                let starts: Vec<u8> = (0..256u32)
-                    .filter(|&b| dispatch[b as usize] != 0)
-                    .map(|b| b as u8)
-                    .collect();
-                let starts_set = byte_set_expr(runtime, starts);
-                quote! {
-                    match bytes[i] {
-                        #(#arm_code)*
-                        _ => {
-                            const STARTS: #runtime::lex::ByteSet = #starts_set;
-                            return ::core::result::Result::Err(
-                                #runtime::lex::LexError {
-                                    offset: start,
-                                    expected: #runtime::lex::Expected::Bytes(STARTS),
-                                    found: ::core::option::Option::Some(bytes[start]),
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-            // Tokens the scan has no shape for, numbers and dates that start
-            // alike: the mode's merged automaton, walked from its tables. It
-            // is every mode's tokens by definition, so a mode that plans no
-            // scan costs the lexer its speed there and nothing else.
-            None => {
-                if dumping() {
-                    eprintln!("mode {m} doesn't plan a structural scan and is read from its automaton's tables");
-                }
-                let merged = parso_core::modes::mode_automaton(ws.as_deref(), lowered);
-                merged.as_ref()?;
-                let walk = fallback_code(&merged, Tail::Pull, runtime);
-                quote! {
-                    #[inline]
-                    fn token(
-                        bytes: &[u8],
-                        start: usize,
-                    ) -> ::core::result::Result<
-                        ::core::option::Option<(u8, usize)>,
-                        #runtime::lex::LexError,
-                    > {
-                        #walk
-                    }
-                    if let ::core::option::Option::Some((kind, len)) = token(bytes, start)? {
-                        out.push((start as u32, (start + len) as u32));
-                        kinds.push(kind);
-                        i = start + len;
-                    }
-                }
-            }
-        };
-        let ws_skip = ws.as_ref().map(|_| ws_skip_code(runtime, true, quote! { i }));
-        let ws_table: Vec<bool> =
-            (0..=255u8).map(|b| ws_bytes.contains(&b)).collect();
+        if dumping() {
+            eprintln!("scanner of mode {m}: {}", ir_arms::census(a, budget));
+        }
+        let site = ModeSite { runtime, mode: m, first_kind: mode.first_kind() as u8, leaves };
+        let token = ir_arms::token(a, &site, budget)?;
+        let ws_table = mode.whitespace();
+        let ws_skip = ws_table.iter().any(|ws| *ws).then(|| ws_skip_code(runtime, true, quote! { i }));
         let leave_table: Vec<bool> =
             (0..256usize).map(|k| leaves.get(k).copied().unwrap_or(false)).collect();
         let f = format_ident!("__mode_{}", m);
-        let count = lowered.len() as u8;
         fns.push(quote! {
-            #[allow(unused_labels, unused_variables)]
+            #[allow(unused_labels, unused_variables, unused_mut, unused_assignments, unreachable_code)]
             fn #f(
                 bytes: &[u8],
                 from: usize,
@@ -2086,23 +2053,10 @@ fn moded_structural_code(
             ) -> ::core::result::Result<usize, #runtime::lex::LexError> {
                 #[allow(non_upper_case_globals, dead_code)]
                 const WS: [bool; 256] = [#(#ws_table),*];
+                #[allow(dead_code)]
                 const LEAVES: [bool; 256] = [#(#leave_table),*];
-                let mut seen = kinds.len();
                 let mut i = from;
-                'outer: loop {
-                    // The arms push this mode's own kinds. The last one becomes flat
-                    // here, once, and says whether the mode ends with it.
-                    if kinds.len() > seen {
-                        seen = kinds.len();
-                        let k = kinds[seen - 1];
-                        kinds[seen - 1] = k + #first_kind;
-                        if LEAVES[k as usize] {
-                            return ::core::result::Result::Ok(i);
-                        }
-                    }
-                    if i >= bytes.len() {
-                        break;
-                    }
+                'outer: while i < bytes.len() {
                     #ws_skip
                     if i >= bytes.len() {
                         break;
@@ -2114,7 +2068,6 @@ fn moded_structural_code(
             }
         });
         calls.push(quote! { #m => #f(bytes, i, &mut out, &mut kinds), });
-        first_kind += count;
     }
     Some(quote! {
         /// One scan's tokens: spans and flat kinds, side by side.
@@ -2170,6 +2123,11 @@ fn moded_structural_code(
     })
 }
 
+/// The `lexer!` lowering for an input with modes: the same kind ABI as
+/// the plain path (the enum, `K_*`, `KIND_COUNT`, `kind_index`,
+/// `kind_of`, the `grammar!` markers), over the runtime engine. The
+/// baked scan tier is off: its mask classification does not know the
+/// mode.
 fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream2 {
     struct Lowered<'a> {
         ws: Option<&'a Expr>,
@@ -2235,21 +2193,19 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
         });
     }
 
-    // The scan tier, when every mode plans: each mode is a plain structural scan that
-    // returns when one of its tokens changes the mode.
+    // The scan tier, when every mode has code: each mode's automaton printed by
+    // `ir_arms`, a scan of its own that returns when one of its tokens changes the mode.
     let structural_code = {
-        let mode_inputs: Vec<(Option<Vec<char>>, Vec<Re<char>>)> = modes
-            .iter()
-            .map(|m| {
-                let ws = m.ws.map(|e| e.ws_chars().unwrap_or_default());
-                (ws, m.tokens.iter().map(|t| t.1.re()).collect())
-            })
-            .collect();
         let mode_thens: Vec<Vec<bool>> = modes
             .iter()
             .map(|m| m.tokens.iter().map(|t| !matches!(t.2, Then::Stay)).collect())
             .collect();
-        moded_structural_code(&mode_inputs, &mode_thens, &transition_codes, runtime)
+        parsed
+            .lowered
+            .ir()
+            .ok()
+            .and_then(::core::result::Result::ok)
+            .and_then(|ir| moded_structural_code(&ir, &mode_thens, &transition_codes, runtime, ir_arms::CODED_STATES))
     };
 
     let vis = &parsed.vis;
@@ -4486,11 +4442,11 @@ mod plan_attr_tests {
         );
     }
 
-    /// A mode whose tokens the scan has no shape for, two that start with
-    /// the same digits, is still scanned by emitted code, from its
-    /// automaton's tables, and the lexer has `structural` as any has.
+    /// A mode whose tokens start alike, two with the same digits, is
+    /// code as any is, a function of its own, and nothing of the lexer
+    /// is a table of an automaton's rows.
     #[test]
-    fn a_mode_the_scan_cannot_shape_is_read_from_tables() {
+    fn a_mode_of_tokens_that_start_alike_is_code() {
         let out = expand(quote! {
             T {
                 ws = [' '];
@@ -4504,8 +4460,8 @@ mod plan_attr_tests {
             }
         });
         assert!(!out.contains("compile_error"), "{out}");
-        assert!(out.contains("pub fn structural_open"), "{out}");
-        assert!(out.contains("__PARSO_M_T"), "{out}");
+        assert!(out.contains("pub fn structural_open") && out.contains("fn __mode_1"), "{out}");
+        assert!(!out.contains("__PARSO_M_T") && !out.contains("IR . resume"), "{out}");
     }
 
     /// A string's escapes are chained: after one the arm asks the next
@@ -4591,7 +4547,7 @@ mod plan_attr_tests {
                 }
             }
         });
-        assert!(e.contains("no planner path"), "{e}");
+        assert!(e.contains("printed from the IR"), "{e}");
     }
 }
 
