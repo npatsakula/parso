@@ -52,65 +52,76 @@ macro_rules! driver_accept {
     };
 }
 
-/// Path reconstruction: walk the spans up to `at`, tracking open
-/// containers — objects set key segments from their key tokens,
-/// arrays count elements (rendered as `[i]` on the segment before
-/// them, the field the array is the value of).
-pub(crate) fn reconstruct_path(
-    spans: &[(u32, u32)],
-    kinds: &[u8],
+/// Path reconstruction: the tokens before an error replayed, tracking
+/// open containers — objects set key segments from their key tokens,
+/// arrays count elements (rendered as `[i]` on the segment before them,
+/// the field the array is the value of). Where it stands is kept, so a
+/// replay can go on from it.
+#[derive(Clone, Default)]
+pub(crate) struct PathAt {
+    /// The tokens replayed.
     at: usize,
-    input: &str,
-) -> Vec<(String, Option<usize>)> {
-    // Which tokens open, close and separate, by the scanner's names: this
-    // is no reader, it replays a prefix the reader already took.
-    use crate::grammar::jsontoken as tk;
-    #[derive(PartialEq, Eq)]
-    enum Frame {
-        Object,
-        Array,
-    }
-    let mut frames: Vec<Frame> = Vec::new();
-    let mut segs: Vec<(String, Option<usize>)> = Vec::new();
-    let mut expect_key = false;
-    for i in 0..at.min(spans.len()) {
-        let (s, e) = spans[i];
-        match kinds[i] {
-            tk::K_LBrace => {
-                frames.push(Frame::Object);
-                segs.push((String::new(), None));
-                expect_key = true;
+    /// For each container open, whether it is an object.
+    objects: Vec<bool>,
+    segs: Vec<(String, Option<usize>)>,
+    expect_key: bool,
+}
+
+impl PathAt {
+    /// Replays the tokens from where it stands to `to`, and gives where
+    /// it stood at `keep` if it passed it.
+    fn replay(&mut self, spans: &[(u32, u32)], kinds: &[u8], to: usize, input: &str, keep: usize) -> Option<PathAt> {
+        // Which tokens open, close and separate, by the scanner's names: this
+        // is no reader, it replays a prefix the reader already took.
+        use crate::grammar::jsontoken as tk;
+        let mut kept = None;
+        let to = to.min(spans.len());
+        while self.at < to {
+            if self.at == keep {
+                kept = Some(self.clone());
             }
-            tk::K_LBracket => {
-                frames.push(Frame::Array);
-                segs.push((String::new(), Some(0)));
-            }
-            tk::K_RBrace | tk::K_RBracket => {
-                frames.pop();
-                segs.pop();
-            }
-            tk::K_Str => {
-                if frames.last() == Some(&Frame::Object) && expect_key {
-                    let key = &input[s as usize + 1..e as usize - 1];
-                    if let Some(last) = segs.last_mut() {
-                        last.0 = key.to_string();
-                    }
-                    expect_key = false;
+            let (s, e) = spans[self.at];
+            match kinds[self.at] {
+                tk::K_LBrace => {
+                    self.objects.push(true);
+                    self.segs.push((String::new(), None));
+                    self.expect_key = true;
                 }
-            }
-            tk::K_Comma => {
-                if frames.last() == Some(&Frame::Array) {
-                    if let Some(last) = segs.last_mut() {
-                        last.1 = Some(last.1.map_or(0, |i| i + 1));
-                    }
-                } else {
-                    expect_key = true;
+                tk::K_LBracket => {
+                    self.objects.push(false);
+                    self.segs.push((String::new(), Some(0)));
                 }
+                tk::K_RBrace | tk::K_RBracket => {
+                    self.objects.pop();
+                    self.segs.pop();
+                }
+                tk::K_Str => {
+                    if self.objects.last() == Some(&true) && self.expect_key {
+                        let key = &input[s as usize + 1..e as usize - 1];
+                        if let Some(last) = self.segs.last_mut() {
+                            last.0 = key.to_string();
+                        }
+                        self.expect_key = false;
+                    }
+                }
+                tk::K_Comma => {
+                    if self.objects.last() == Some(&false) {
+                        if let Some(last) = self.segs.last_mut() {
+                            last.1 = Some(last.1.map_or(0, |i| i + 1));
+                        }
+                    } else {
+                        self.expect_key = true;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            self.at += 1;
         }
+        if self.at == keep {
+            kept = Some(self.clone());
+        }
+        kept
     }
-    segs
 }
 
 /// The depth-error sentinel: err_at's path reconstruction runs at the
@@ -131,6 +142,11 @@ pub struct Reader<'i> {
     first_key: bool,
     /// What an untagged enum's tries have read again, kept across a rewind.
     rereads: parso_core::format::Rereads,
+    /// A replay of the tokens for an error's path, kept where the last
+    /// untagged enum's tries began (`floor`): the paths of the errors
+    /// its tries throw away go on from it, and not from the first token.
+    path: std::cell::RefCell<PathAt>,
+    floor: usize,
 }
 
 // The token buffers of the last reader a thread dropped, for the next
@@ -168,6 +184,8 @@ impl<'i> Reader<'i> {
             skip_stack: Vec::new(),
             first_key: false,
             rereads: Default::default(),
+            path: Default::default(),
+            floor: 0,
         })
     }
 
@@ -183,6 +201,8 @@ impl<'i> Reader<'i> {
             skip_stack: Vec::new(),
             first_key: false,
             rereads: Default::default(),
+            path: Default::default(),
+            floor: 0,
         })
     }
 
@@ -195,12 +215,25 @@ impl<'i> Reader<'i> {
 
     // --- errors (all &self: coexist with text borrows) -----------
 
+    /// The containers open before the token `to`, each its key or index:
+    /// replayed from the kept replay where it is not past `to`, which then
+    /// is kept where the tries of the last untagged enum began.
+    #[cold]
+    fn path_to(&self, to: usize) -> Vec<(String, Option<usize>)> {
+        let mut kept = self.path.borrow_mut();
+        let mut walk = if kept.at <= to { kept.clone() } else { PathAt::default() };
+        if let Some(at_floor) = walk.replay(self.src.spans(), self.src.kinds(), to, self.src.input(), self.floor) {
+            *kept = at_floor;
+        }
+        walk.segs
+    }
+
     /// The error renderer: the path is reconstructed here (cold) —
     /// from the source's CURRENT index (driver flows) — the lowering
     /// passes its own index through [`Self::err_at`].
     #[cold]
     fn render_err(&self, kind: ErrorKind, index_for_path: usize, offset: usize) -> Error {
-        let segs = reconstruct_path(self.src.spans(), self.src.kinds(), index_for_path, self.src.input());
+        let segs = self.path_to(index_for_path);
         let mut e = Error::at(offset, kind);
         for (key, idx) in segs.into_iter().rev() {
             e = match (key.is_empty(), idx) {
@@ -241,7 +274,7 @@ impl<'i> Reader<'i> {
     /// object it is in.
     #[cold]
     pub fn error_at_key(&self, start: usize, len: usize, kind: ErrorKind) -> Error {
-        let mut segs = reconstruct_path(self.src.spans(), self.src.kinds(), self.tok_index(start), self.src.input());
+        let mut segs = self.path_to(self.tok_index(start));
         // The innermost is the object's own, still at the key before
         // this one: the key is no place inside the object, it is the
         // object's.
@@ -385,6 +418,7 @@ impl<'i> Reader<'i> {
             return Err(e);
         }
         self.rereads.charge(mark.0, self.pos()).map_err(|e| e.with_span(self.byte_pos() as usize..self.byte_pos() as usize))?;
+        self.floor = mark.0;
         self.rewind(mark);
         Ok(())
     }

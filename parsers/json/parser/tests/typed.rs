@@ -1558,3 +1558,29 @@ fn a_container_default_is_made_only_for_a_missing_field() {
     assert_eq!(read::<Defaulted>(r#"{"a":5}"#).unwrap(), Defaulted { a: 5, b: 2 });
     assert_eq!(DEFAULTS.load(SeqCst), 1);
 }
+
+#[derive(parso_json::ReadJson, Debug, PartialEq)]
+#[parso(untagged)]
+enum IntOrFloat {
+    Int(i64),
+    Float(f64),
+}
+
+/// An array of half a million values each read by an untagged enum's
+/// second variant is read in time linear in it: the path of each error a
+/// first try throws away goes on from where the last enum's tries began,
+/// where it was found from the document's first token.
+#[test]
+fn an_untagged_enum_in_a_long_array_is_read_in_linear_time() {
+    let n = 500_000;
+    let doc = format!("[{}]", vec!["1.5"; n].join(","));
+    let t = std::time::Instant::now();
+    let read: Vec<IntOrFloat> = read(&doc).unwrap();
+    assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+    assert_eq!(read.len(), n);
+    assert_eq!(read[n - 1], IntOrFloat::Float(1.5));
+    // An error past them is said with its path, as it was.
+    let bad = format!("[{{\"a\":[{},\"x\"]}}]", vec!["1.5"; 1000].join(","));
+    let e = parso_json::read::<Vec<std::collections::HashMap<String, Vec<IntOrFloat>>>>(&bad).unwrap_err();
+    assert!(e.to_string().contains("[0].a[1000]"), "{e}");
+}
