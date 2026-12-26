@@ -43,7 +43,7 @@
 //! other key says what is read or written, and a derive that cannot do
 //! what it says refuses it.
 
-use crate::names::{convert_case, parse_case, Case};
+use crate::names::{parse_case, Case};
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::ext::IdentExt as _;
@@ -743,12 +743,16 @@ fn spelled(ident: &Ident, case: Option<Case>, what: &str) -> syn::Result<String>
     let own = ident.unraw().to_string();
     match case {
         None => Ok(own),
-        Some(c) => convert_case(&own, c).ok_or_else(|| {
-            syn::Error::new(
-                ident.span(),
-                format!("the {what} name converts to nothing under `rename_all` (name it with `#[parso(name = \"…\")]`)"),
-            )
-        }),
+        Some(c) => {
+            let name = if what == "variant" { c.variant(&own) } else { c.field(&own) };
+            if name.is_empty() {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    format!("the {what} name converts to nothing under `rename_all` (name it with `#[parso(name = \"…\")]`)"),
+                ));
+            }
+            Ok(name)
+        }
     }
 }
 

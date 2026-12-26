@@ -749,16 +749,15 @@ fn rename_all_aliases_defaults_and_strict_mode() {
         Debug,
         PartialEq,
     )]
-    // (underscore-only segmentation: `content_type` → content-type;
-    // `ContentType` would lowercase to `contenttype` — serde's
-    // documented rule, ours for determinism)
+    // (a variant's words start at its capitals, as serde has it:
+    // `ContentType` → content-type)
     #[parso(rename_all = "kebab-case")]
     enum Header {
-        Content_type(String),
+        ContentType(String),
         #[parso(name = "empty")]
         Nothing {},
     }
-    let h = Header::Content_type("json".into());
+    let h = Header::ContentType("json".into());
     assert_eq!(
         parso_json::write(&h).unwrap(),
         r#"{"content-type":"json"}"#

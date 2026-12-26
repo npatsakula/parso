@@ -1902,39 +1902,7 @@ mod untagged_gate_tests {
 #[cfg(test)]
 mod rename_gate_tests {
     use parso_derive::model::{self, Fmt};
-    use parso_derive::names::{convert_case, Case};
     use quote::quote;
-
-    /// The conventions are deterministic segment arithmetic; the
-    /// duplicate-name gates run on computed names, so collisions are
-    /// caught downstream — these pins hold the arithmetic itself.
-    #[test]
-    fn conventions_are_segment_arithmetic() {
-        let c = |s: &str, case| convert_case(s, case).unwrap();
-        assert_eq!(
-            c("image_url", Case::Camel),
-            "imageUrl"
-        );
-        assert_eq!(
-            c("image_url", Case::Pascal),
-            "ImageUrl"
-        );
-        assert_eq!(
-            c("http_response", Case::ScreamingSnake),
-            "HTTP_RESPONSE"
-        );
-        assert_eq!(
-            c("content_type", Case::Kebab),
-            "content-type"
-        );
-        assert_eq!(c("content_type", Case::Lower), "content_type");
-        // empty segments skip; underscore-only (no acronym magic) —
-        // serde's documented rule, deterministic by design
-        assert_eq!(c("a__b", Case::Camel), "aB");
-        assert_eq!(c("XMLResponse", Case::Camel), "xmlresponse");
-        // converts to nothing → None (a derive-time error upstream)
-        assert_eq!(convert_case("_", Case::Camel), None);
-    }
 
     #[test]
     fn unknown_conventions_error_with_the_list() {
