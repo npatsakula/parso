@@ -404,7 +404,10 @@ shows an input it would break on.
      lexed in it, the tokens of a mode with no whitespace abutting;
    - `parso::ir::LexIr::print`, the IR an emitted lexer and a handle run;
    - `parso::counted::CountedLexer::print`, a lexer over bytes, whose counts
-     must be the items after them.
+     must be the items after them;
+   - `parso::dsl::handle::Handle::print`, a handle's lexer by its IR, an
+     `if` read as an identifier (`Id`'s kind, `if`'s text) refused as
+     `LexIr::print` refuses it.
 
    The other way round is not the identity: text lexed and printed has each
    run of whitespace made one separator. The lossless tree keeps the text.
@@ -413,7 +416,12 @@ shows an input it would break on.
    test, served by the forest engine.
 3. **Trees print back.** The lossless tree of a `parser!` or of a
    `grammar!` with `ast` prints the input byte for byte:
-   `lossless(input)?.print() == input`. `parso_core::cfg::Grammar::print`
+   `lossless(input)?.print() == input`, and so does a handle's,
+   `handle.lossless(input)?.print() == input` — the same tree as the
+   emitted parser's of the same description, the lab holding their
+   S-expressions equal on JSON, TOML and Nix — refused where `parse`
+   refuses, and built where a typed tree is past its `nesting`.
+   `parso_core::cfg::Grammar::print`
    prints a core `Ast` to the tokens that parse to it, with the fewest
    parentheses: the tree parsed from what it prints is the tree.
 

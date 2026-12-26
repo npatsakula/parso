@@ -16,10 +16,11 @@
 
 use std::path::Path;
 
-use parso_core::lr::{ExpectedTerm, ParseError, Term};
 use parso_core::error::Error as SyntaxError;
+use parso_core::lr::{ExpectedTerm, ParseError, RuleId, Term};
+use parso_core::lossless::{Lossless, Role};
 use parso_core::syntax::{unexpected, Lexing};
-use parso_core::tape::Reduction;
+use parso_core::tape::{Reduction, RuleShape};
 use parso_dsl::handle::Handle;
 use parso_dsl::parser::Tokens;
 use parso_dsl::text;
@@ -106,6 +107,42 @@ fn held(handle: &Handle, emitted: &dyn Fn(&[u8]) -> Option<Scan>, docs: &[Vec<u8
 
 fn text_of(input: &[u8]) -> Option<&str> {
     std::str::from_utf8(input).ok()
+}
+
+/// A lossless tree as the two sides are compared: its S-expression, and
+/// whether it prints its input back; refused, both.
+type Kept = Result<(String, bool), ()>;
+
+/// Each document that is text: the handle's lossless tree and the
+/// emitted parser's are one tree — the same nodes, the lowered grammar's
+/// names, the same tokens, as their S-expressions say — and each prints
+/// the document back; where one is refused the other is. How many trees.
+fn trees(handle: &Handle, emitted: &dyn Fn(&str) -> Kept, docs: &[Vec<u8>]) -> usize {
+    let mut kept = 0;
+    for doc in docs {
+        let Some(text) = text_of(doc) else { continue };
+        let ours = handle.lossless(doc).map(|tree| (tree.sexp(), tree.print() == doc.as_slice())).map_err(|_| ());
+        let theirs = (emitted)(text);
+        assert_eq!(ours, theirs, "{}", String::from_utf8_lossy(&doc[..doc.len().min(200)]));
+        kept += usize::from(ours.is_ok());
+    }
+    kept
+}
+
+/// The emitted parser's lossless tree of a `grammar!` that emits no
+/// `lossless` of its own, from what its `RECOVER` would be read with:
+/// the lexer's whole scan, the tables' tape over it and `rule_shape`.
+fn kept_of<Nd: std::fmt::Display + 'static, Pr: std::fmt::Display + 'static>(
+    text: &str,
+    scan: Result<(Vec<u8>, Vec<(u32, u32)>), ()>,
+    kinds: &dyn Fn(&[u8], &mut Vec<Reduction>) -> Result<(), ParseError<char, &'static str>>,
+    shape: fn(RuleId) -> RuleShape<'static, Nd, Pr>,
+) -> Kept {
+    let (scan_kinds, spans) = scan?;
+    let mut tape = Vec::new();
+    kinds(&scan_kinds, &mut tape).map_err(|_| ())?;
+    let tree = Lossless::build(text.as_bytes(), &scan_kinds, &spans, |_, _| Role::Token, &tape, shape).map_err(|_| ())?;
+    Ok((tree.sexp(), tree.print() == text.as_bytes()))
 }
 
 /// Where tokens are refused and what could have stood there, the names
@@ -258,6 +295,20 @@ fn json_is_read_as_emitted() {
     again(Handle::from_parts(&lexer, &text::grammar(json_grammar::DSL).unwrap()).unwrap().with_backend(compiled()), &emitted, &docs, 60, (cases, taken));
     println!("{taken} parsed of {cases}");
     assert!(cases > 400 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
+
+    // The lossless trees are one tree, and print the documents back.
+    let emitted = |text: &str| {
+        kept_of(
+            text,
+            jsontoken::structural(text).map(|scan| (scan.kinds, scan.spans)).map_err(|_| ()),
+            &|kinds, tape| json_grammar::parse_kinds(kinds, tape),
+            json_grammar::rule_shape,
+        )
+    };
+    let kept = trees(&handle, &emitted, &docs);
+    assert_eq!(trees(&handle.with_backend(compiled()), &emitted, &docs), kept);
+    println!("{kept} lossless trees of {}", docs.len());
+    assert!(kept >= 2 && kept < docs.len(), "{kept}");
 }
 
 /// XML's tokens, six modes of them: its grammar is walked by hand, so
@@ -341,6 +392,21 @@ fn toml_is_read_as_emitted() {
     again(Handle::from_parts(&lexer, &text::grammar(toml_grammar::DSL).unwrap()).unwrap().with_backend(compiled()), &emitted, &docs, 40, (cases, taken));
     println!("{taken} parsed of {cases}");
     assert!(cases > 800 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
+
+    // The lossless trees are one tree, comments in it, and print the
+    // documents back.
+    let emitted = |text: &str| {
+        kept_of(
+            text,
+            tomllex::structural(text).map(|scan| (scan.kinds, scan.spans)).map_err(|_| ()),
+            &|kinds, tape| toml_grammar::parse_kinds(kinds, tape),
+            toml_grammar::rule_shape,
+        )
+    };
+    let kept = trees(&handle, &emitted, &docs);
+    assert_eq!(trees(&handle.with_backend(compiled()), &emitted, &docs), kept);
+    println!("{kept} lossless trees of {}", docs.len());
+    assert!(kept >= 1, "{kept}");
 }
 
 #[test]
@@ -396,6 +462,14 @@ fn nix_is_read_as_emitted() {
     assert!(cases > 500 && taken >= 6 && taken < cases, "{taken} of {cases}");
     let too_deep = handle.parse(&format!("{}x{}", "(".repeat(3000), ")".repeat(3000))).err().expect("past the limit");
     assert_eq!(too_deep.message(), "nesting past the limit of 512");
+
+    // The lossless trees are one tree, the comments trivia in it, past
+    // the nesting of a typed tree too, and print the documents back.
+    let emitted = |text: &str| parso_nix::lossless(text).map(|tree| (tree.sexp(), tree.print() == text.as_bytes())).map_err(|_| ());
+    let kept = trees(&handle, &emitted, &docs);
+    assert_eq!(trees(&handle.with_backend(compiled()), &emitted, &docs), kept);
+    println!("{kept} lossless trees of {}", docs.len());
+    assert!(kept >= 6, "{kept}");
 }
 
 /// A handle of Nix made of its tables written out, as a `parser!`'s
@@ -423,6 +497,12 @@ fn a_handle_of_baked_tables_is_the_built_one() {
             (Ok(a), Ok(b)) => assert_eq!(a.sexpr(doc, true), b.sexpr(doc, true)),
             (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
             _ => panic!("one of the two refused {}", String::from_utf8_lossy(doc)),
+        }
+        // The lossless trees too, the baked handle's rules the built one's.
+        match (built.lossless(doc), baked.lossless(doc)) {
+            (Ok(a), Ok(b)) => assert_eq!(a.sexp(), b.sexp()),
+            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+            _ => panic!("one of the two refused {} losslessly", String::from_utf8_lossy(doc)),
         }
     }
 }

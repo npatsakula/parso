@@ -14,7 +14,9 @@ let calc = text::parser(r#"calc {
     ws  = [' ' '\n'];
     Num = ['0'..='9']+;
     Id  = ['a'..='z']+;
+    Comment = '#' [^'\n']*;
     start expr;
+    ignore Comment;
     rule expr {
         left sum  { expr "+" expr = "add" }
         left prod { expr "*" expr = "mul" }
@@ -96,6 +98,31 @@ tier belongs to its rule. What `x?`, `x*`, `x+`, a group and `sep` hold are
 children of the production they are written in; text a rule writes, `"+"`,
 is not a child. `events` gives the tree as enter, token, leave; `lex` the
 tokens alone; `tape` the reductions; `sexpr` an S-expression.
+
+Two round trips of the laws (`docs/dsl.md`) are a handle's too. `print`
+gives the text of tokens, each its kind and its bytes, that lexes back to
+them — a mode's separator, the smallest of its whitespace, between two
+tokens lexed in it — or `None` where a text is not of its kind, an `if`
+read as an identifier, a kind not the lexer's, or a mode left open: the
+rule of `parso_core::ir::LexIr::print`. `lossless` gives the tree with
+every token in it, the ones no rule sees and the bytes between them as
+trivia, which prints the input back byte for byte: a node a production as
+the grammar was lowered, `expr$lvl1` a tier's node of its own, a token the
+lexer's kind, read through `Rules`. It is refused as `parse` refuses, with
+the same words, and built where a typed tree is past its `nesting`, as an
+emitted `lossless` is; and it is the tree the emitted `lossless` gives for
+the same description, the lab's tests holding their S-expressions equal on
+JSON, TOML and Nix.
+
+```rust
+let text = "a + 12 * (b) # the rest";
+let tree = handle.lossless(text.as_bytes())?;
+assert_eq!(tree.print(), text.as_bytes());
+assert_eq!(tree.sexp().lines().next(), Some("(expr:add"));
+// `Num` is 4 and `Id` 5 in `handle.kinds()`; the separator is `'\n'`.
+assert_eq!(handle.print(&[(4, b"12"), (5, b"a")]).as_deref(), Some(&b"12\na"[..]));
+assert_eq!(handle.print(&[(5, b"12")]), None);
+```
 
 ### A compiled parser's handle
 

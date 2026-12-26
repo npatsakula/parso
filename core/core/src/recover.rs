@@ -404,7 +404,8 @@ where
             let seen: Vec<u8> = kinds.iter().copied().filter(|k| !self.ignored.contains(k)).collect();
             let mut tape = Vec::new();
             (self.parse_kinds)(&seen, &mut tape).ok()?;
-            let role = |_, k| if self.ignored.contains(&k) { Role::Trivia } else { Role::Token };
+            // A parser's kinds are a byte's, so the kind is the byte back.
+            let role = |_, k| if self.ignored.contains(&(k as u8)) { Role::Trivia } else { Role::Token };
             Lossless::build(input.as_ref(), &kinds, &spans, role, &tape, self.rule_shape).ok()
         })();
         // Past a typed tree's nesting the lossless one is still built:

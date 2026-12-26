@@ -19,19 +19,31 @@
 //! passes its one symbol on (a link) is no node.
 
 use std::fmt::{self, Display, Write as _};
+use std::marker::PhantomData;
 
 use crate::span::Span;
 use crate::lr::RuleId;
 use crate::tape::{Child, Reduction, RuleShape, RuleSym};
 
 /// A stretch of trivia: a token the rules don't see, by its kind, or
-/// bytes no token covers (`kind: None`), the layout a lexer skips; or,
-/// `skipped`, a token a repair left out (see [`crate::recover`]).
+/// bytes no token covers ([`Piece::LAYOUT`]), the layout a lexer skips;
+/// or, `skipped`, a token a repair left out (see [`crate::recover`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Piece {
-    pub kind: Option<u8>,
+    pub kind: u32,
     pub span: Span,
     pub skipped: bool,
+}
+
+impl Piece {
+    /// The kind of a piece that is no token: bytes no token covers,
+    /// the layout a lexer skips. No lexer has this many kinds.
+    pub const LAYOUT: u32 = u32::MAX;
+
+    /// The token's kind, `None` for bytes no token covers.
+    pub fn kind(&self) -> Option<u32> {
+        (self.kind != Self::LAYOUT).then_some(self.kind)
+    }
 }
 
 /// What a token of the scan is to the tree.
@@ -59,18 +71,39 @@ struct NodeData {
 
 #[derive(Clone, Copy, Debug)]
 struct TokenData {
-    kind: u8,
+    /// The kind, as the lexer counts it: a `u32`, a lexer built while a
+    /// program running having more than a byte's worth.
+    kind: u32,
     span: Span,
     parent: u32,
     /// Its leading trivia in `trivia`, from here to the next token's.
     trivia: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<TokenData>() == 20);
+
+/// What a lossless tree reads a rule's shape through: a function of the
+/// tape's rule id, as an emitted parser's `rule_shape` is, or the
+/// grammar's own tables.
+pub trait Shapes<Nd, Pr> {
+    /// The shape of the rule a tape names.
+    fn shape(&self, rule: RuleId) -> RuleShape<'_, Nd, Pr>;
+}
+
+impl<Nd, Pr> Shapes<Nd, Pr> for fn(RuleId) -> RuleShape<'static, Nd, Pr> {
+    fn shape(&self, rule: RuleId) -> RuleShape<'_, Nd, Pr> {
+        (self)(rule)
+    }
+}
+
 /// A lossless tree over `input`, its node kinds and productions read
-/// through the grammar's `rule_shape`.
-pub struct Lossless<'i, Nd: 'static, Pr: 'static> {
+/// through `shape`, a function of a rule's id (the default) or
+/// anything else that is [`Shapes`].
+pub struct Lossless<'i, Nd: 'static, Pr: 'static, S = fn(RuleId) -> RuleShape<'static, Nd, Pr>> {
     input: &'i [u8],
-    shape: fn(RuleId) -> RuleShape<'static, Nd, Pr>,
+    shape: S,
+    /// What the shapes are of; no byte of it.
+    of: PhantomData<fn() -> RuleShape<'static, Nd, Pr>>,
     nodes: Vec<NodeData>,
     kids: Vec<Child>,
     tokens: Vec<TokenData>,
@@ -78,7 +111,7 @@ pub struct Lossless<'i, Nd: 'static, Pr: 'static> {
     root: Child,
 }
 
-/// Why a scan and a tape make no tree: they are not of one parse.
+/// What a scan and a tape make no tree: they are not of one parse.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mismatch(pub &'static str);
 
@@ -90,7 +123,7 @@ impl Display for Mismatch {
 
 impl std::error::Error for Mismatch {}
 
-impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
+impl<'i, Nd: 'static, Pr: 'static, S: Shapes<Nd, Pr>> Lossless<'i, Nd, Pr, S> {
     /// The tree of `input` from the lexer's whole scan (`kinds`, `spans`
     /// in order, the ones the rules don't see among them), `role` saying
     /// what each is by its index and kind, and the `tape` a successful
@@ -99,13 +132,13 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
     /// A token a repair put in is one of an empty span, where it would
     /// stand; a lexer makes no empty token, so [`Lossless::missing`] says
     /// it.
-    pub fn build(
+    pub fn build<K: Copy + Into<u32>>(
         input: &'i [u8],
-        kinds: &[u8],
+        kinds: &[K],
         spans: &[(u32, u32)],
-        role: impl Fn(usize, u8) -> Role,
+        role: impl Fn(usize, u32) -> Role,
         tape: &[Reduction],
-        shape: fn(RuleId) -> RuleShape<'static, Nd, Pr>,
+        shape: S,
     ) -> Result<Self, Mismatch> {
         if kinds.len() != spans.len() {
             return Err(Mismatch("one span a kind"));
@@ -115,16 +148,17 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
         let mut trivia = Vec::new();
         let mut at = 0u32;
         for (i, (&kind, &(from, to))) in kinds.iter().zip(spans).enumerate() {
+            let kind = kind.into();
             if from < at || to < from || to as usize > input.len() {
                 return Err(Mismatch("spans out of order"));
             }
             if from > at {
-                trivia.push(Piece { kind: None, span: Span::new(at, from), skipped: false });
+                trivia.push(Piece { kind: Piece::LAYOUT, span: Span::new(at, from), skipped: false });
             }
             at = to;
             match role(i, kind) {
                 Role::Token => tokens.push(TokenData { kind, span: Span::new(from, to), parent: NONE, trivia: 0 }),
-                role => trivia.push(Piece { kind: Some(kind), span: Span::new(from, to), skipped: role == Role::Skipped }),
+                role => trivia.push(Piece { kind, span: Span::new(from, to), skipped: role == Role::Skipped }),
             }
         }
         // `trivia` is in order: a token's leading trivia are the pieces
@@ -143,7 +177,7 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
             token.trivia = start;
         }
         if (at as usize) < input.len() {
-            trivia.push(Piece { kind: None, span: Span::new(at, input.len() as u32), skipped: false });
+            trivia.push(Piece { kind: Piece::LAYOUT, span: Span::new(at, input.len() as u32), skipped: false });
         }
 
         // The fold, every symbol a child.
@@ -152,7 +186,7 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
         let mut stack: Vec<(Child, u32)> = Vec::new();
         let mut scratch: Vec<Child> = Vec::new();
         for r in tape {
-            let rule = shape(r.rule);
+            let rule = shape.shape(r.rule);
             if r.end as usize > tokens.len() {
                 return Err(Mismatch("a reduction past the tokens"));
             }
@@ -208,7 +242,7 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
         if owned + loose != tokens.len() {
             return Err(Mismatch("a token in no node"));
         }
-        Ok(Lossless { input, shape, nodes, kids, tokens, trivia, root })
+        Ok(Lossless { input, shape, of: PhantomData, nodes, kids, tokens, trivia, root })
     }
 
     /// The input the tree is of.
@@ -231,13 +265,13 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
     }
 
     /// The grammar's nonterminal `node` is of.
-    pub fn kind(&self, node: u32) -> &'static Nd {
-        (self.shape)(self.nodes[node as usize].rule).node
+    pub fn kind(&self, node: u32) -> &Nd {
+        self.shape.shape(self.nodes[node as usize].rule).node
     }
 
     /// The production `node` is of.
-    pub fn prod(&self, node: u32) -> &'static Pr {
-        (self.shape)(self.nodes[node as usize].rule).prod.expect("a node is of a production")
+    pub fn prod(&self, node: u32) -> &Pr {
+        self.shape.shape(self.nodes[node as usize].rule).prod.expect("a node is of a production")
     }
 
     /// The tape's rule id of `node`.
@@ -261,7 +295,7 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
     }
 
     /// The lexer's kind of token `token`.
-    pub fn token_kind(&self, token: u32) -> u8 {
+    pub fn token_kind(&self, token: u32) -> u32 {
         self.tokens[token as usize].kind
     }
 
@@ -341,7 +375,7 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
     }
 }
 
-impl<Nd: Display + 'static, Pr: Display + 'static> Lossless<'_, Nd, Pr> {
+impl<Nd: Display + 'static, Pr: Display + 'static, S: Shapes<Nd, Pr>> Lossless<'_, Nd, Pr, S> {
     /// The tree as an S-expression, one node a line, for snapshots:
     /// `(rule:production …)`, a token its text quoted, trivia not shown.
     pub fn sexp(&self) -> String {
@@ -380,7 +414,10 @@ mod tests {
     use super::*;
 
     // e → e '+' n | n ; n → Num. Rules: 0 `e → e + n` (add), 1 `e → n`
-    // (a link), 2 `n → Num` (num).
+    // (a link), 2 `n → Num` (num). `SHAPE` is it as the pointer a
+    // grammar's `rule_shape` is, what the default `S` is.
+    type Shape = fn(RuleId) -> RuleShape<'static, &'static str, &'static str>;
+    const SHAPE: Shape = shape;
     fn shape(rule: RuleId) -> RuleShape<'static, &'static str, &'static str> {
         const ADD: &[RuleSym] = &[RuleSym::Nt, RuleSym::Exact, RuleSym::Nt];
         const LINK: &[RuleSym] = &[RuleSym::Nt];
@@ -404,7 +441,7 @@ mod tests {
             Reduction { rule: RuleId(2), end: 3 },
             Reduction { rule: RuleId(0), end: 3 },
         ];
-        let tree = Lossless::build(input, &kinds, &spans, |_, k| if k == 9 { Role::Trivia } else { Role::Token }, &tape, shape).unwrap();
+        let tree = Lossless::build(input, &kinds, &spans, |_, k| if k == 9 { Role::Trivia } else { Role::Token }, &tape, SHAPE).unwrap();
         assert_eq!(tree.print(), input);
         assert_eq!(tree.sexp(), "(e:add\n  (n:num\n    \"1\")\n  \"+\"\n  (n:num\n    \"2\"))");
         let Child::Node(root) = tree.root() else { panic!() };
@@ -412,12 +449,24 @@ mod tests {
         assert_eq!(tree.parent(Child::Token(1)), Some(root));
         assert_eq!(tree.parent(tree.root()), None);
         // The comment and the newline before `2` are its; the space at the end the tree's.
-        assert_eq!(tree.leading(2), &[Piece { kind: None, span: Span::new(4, 5), skipped: false }, Piece { kind: Some(9), span: Span::new(5, 7), skipped: false }, Piece { kind: None, span: Span::new(7, 8), skipped: false }]);
-        assert_eq!(tree.leading(0), &[Piece { kind: None, span: Span::new(0, 1), skipped: false }]);
-        assert_eq!(tree.trailing(), &[Piece { kind: None, span: Span::new(9, 10), skipped: false }]);
+        assert_eq!(tree.leading(2), &[Piece { kind: Piece::LAYOUT, span: Span::new(4, 5), skipped: false }, Piece { kind: 9, span: Span::new(5, 7), skipped: false }, Piece { kind: Piece::LAYOUT, span: Span::new(7, 8), skipped: false }]);
+        assert_eq!(tree.leading(0), &[Piece { kind: Piece::LAYOUT, span: Span::new(0, 1), skipped: false }]);
+        assert_eq!(tree.trailing(), &[Piece { kind: Piece::LAYOUT, span: Span::new(9, 10), skipped: false }]);
+        assert_eq!((tree.leading(2)[1].kind(), tree.leading(2)[0].kind()), (Some(9), None));
         let Child::Node(two) = tree.children(root)[2] else { panic!() };
         assert_eq!(tree.parent(Child::Node(two)), Some(root));
         assert_eq!(tree.parent(Child::Token(2)), Some(two));
+        // The kinds of a lexer built while a program runs, counted in a
+        // `u32` past a byte; the same tree.
+        let kinds = [300u32, 301, 9, 300];
+        let tree = Lossless::build(input, &kinds, &spans, |_, k| if k == 9 { Role::Trivia } else { Role::Token }, &tape, SHAPE).unwrap();
+        assert_eq!(tree.print(), input);
+        assert_eq!((tree.token_kind(0), tree.token_kind(1), tree.token_kind(2)), (300, 301, 300));
+        // Shapes that are the tables themselves, not a function.
+        let rules = [shape(RuleId(0)), shape(RuleId(1)), shape(RuleId(2))];
+        let tree = Lossless::build(input, &kinds, &spans, |_, k| if k == 9 { Role::Trivia } else { Role::Token }, &tape, rules).unwrap();
+        assert_eq!(tree.print(), input);
+        assert_eq!(tree.sexp(), "(e:add\n  (n:num\n    \"1\")\n  \"+\"\n  (n:num\n    \"2\"))");
     }
 
     #[test]
@@ -425,6 +474,15 @@ mod tests {
         let kinds = [0u8];
         let spans = [(0, 1)];
         let tape = [Reduction { rule: RuleId(0), end: 1 }];
-        assert!(Lossless::build(b"1", &kinds, &spans, |_, _| Role::Token, &tape, shape).is_err());
+        assert!(Lossless::build(b"1", &kinds, &spans, |_, _| Role::Token, &tape, SHAPE).is_err());
+        // A span past the input's end.
+        assert_eq!(Lossless::build(b"1", &kinds, &[(0, 2)], |_, _| Role::Token, &tape, SHAPE).err(), Some(Mismatch("spans out of order")));
+    }
+
+    /// Shapes as an array of them, the tape's rule id an index.
+    impl<const N: usize> Shapes<&'static str, &'static str> for [RuleShape<'static, &'static str, &'static str>; N] {
+        fn shape(&self, rule: RuleId) -> RuleShape<'_, &'static str, &'static str> {
+            self[rule.0 as usize]
+        }
     }
 }

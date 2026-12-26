@@ -15,20 +15,26 @@
 //! says, a rule's and a production's label, since there are no types
 //! to give.
 //!
+//! Its tokens print back ([`Handle::print`]), and its lossless tree
+//! ([`Handle::lossless`]) keeps every token and the bytes between them,
+//! printing the input byte for byte: the two round trips of the laws,
+//! as the emitted lexer's and parser's.
+//!
 //! ```
 //! use parso_dsl::{handle::Handle, text};
 //!
-//! let calc = text::parser(r#"calc {
+//! let calc = text::parser(r##"calc {
 //!     ws  = [' '];
 //!     Num = ['0'..='9']+;
 //!     Id  = ['a'..='z']+;
+//!     comment "#";
 //!     start expr;
 //!     rule expr {
 //!         left sum  { expr "+" expr = "add" }
 //!         left prod { expr "*" expr = "mul" }
 //!         Num = "num", Id = "id", "(" expr ")" = "paren",
 //!     }
-//! }"#).unwrap();
+//! }"##).unwrap();
 //! let handle = Handle::build(&calc).unwrap();
 //!
 //! let tree = handle.parse("a + 12 * b").unwrap();
@@ -38,6 +44,18 @@
 //!     "(expr:add\n  (expr:id (Id \"a\"))\n  (expr:mul\n    (expr:num (Num \"12\"))\n    (expr:id (Id \"b\"))))\n");
 //! assert_eq!(format!("{tree:?}"),
 //!     "expr:add @0..10 [expr:id @0..1 [Id @0..1], expr:mul @4..10 [expr:num @4..6 [Num @4..6], expr:id @9..10 [Id @9..10]]]");
+//!
+//! // The text of tokens that lexes back to them, a mode's separator
+//! // between; `None` for a text not of its kind, `12` read as a name.
+//! assert_eq!(handle.print(&[(4, b"12"), (5, b"b")]).as_deref(), Some(&b"12 b"[..]));
+//! assert_eq!(handle.print(&[(5, b"12")]), None);
+//!
+//! // The tree with every token and the comment in it, which prints the
+//! // input back; a node the lowered grammar's, a tier's of its own.
+//! let text = "a + 12 * b # the rest";
+//! let whole = handle.lossless(text.as_bytes()).unwrap();
+//! assert_eq!(whole.print(), text.as_bytes());
+//! assert_eq!(whole.sexp().lines().next(), Some("(expr:add"));
 //!
 //! // A rule's new productions, as a new handle; `handle` is unchanged.
 //! let more = handle.extend(r#"more { rule expr { left prod { expr "%" expr = "rem" } } }"#).unwrap();
@@ -54,12 +72,13 @@ use parso_core::counted::CountedEngine;
 use parso_core::ir::{CompiledScan, LexIr, NoIr};
 use parso_core::ir_walk::{self, Backend, CompiledWalk, Interp, ParseIr};
 use parso_core::lex::Spanned;
+use parso_core::lossless::{Lossless, Role, Shapes};
 use parso_core::lr::{Col, ExpectedTerm, Explained, Lr, Nt, RuleId, Term};
 use parso_core::modes::ModedLexError;
 // The input's error, beside the crate's own of a grammar.
 use parso_core::error::Error as SyntaxError;
 use parso_core::syntax::{Found, Lexing};
-use parso_core::tape::{Reduction, RuleSym};
+use parso_core::tape::{Reduction, RuleShape, RuleSym};
 
 use std::borrow::Cow;
 
@@ -141,7 +160,29 @@ struct Built {
     /// it in.
     words: Vec<(String, String)>,
     rules: Vec<Rule>,
+    /// The rules as its lossless tree reads them, by a tape's rule id.
+    shapes: Vec<Shape>,
     nesting: Option<u32>,
+}
+
+/// A production as the lossless tree sees it: the nonterminal as the
+/// grammar was lowered (`expr$lvl1`, a tier's node of its own), its
+/// label — `None` a link, no node — and its symbols.
+struct Shape {
+    node: String,
+    prod: Option<String>,
+    syms: Vec<RuleSym>,
+}
+
+/// The rules of a handle's tables as a lossless tree reads them: the
+/// handle's own, kept by the tree, so a tree outlives the handle.
+pub struct Rules(Arc<Built>);
+
+impl Shapes<String, String> for Rules {
+    fn shape(&self, rule: RuleId) -> RuleShape<'_, String, String> {
+        let shape = &self.0.shapes[rule.0 as usize];
+        RuleShape { node: &shape.node, prod: shape.prod.as_ref(), syms: &shape.syms }
+    }
 }
 
 /// Why a back end made no walk of a handle's tables, or no scan of its
@@ -456,22 +497,27 @@ impl Handle {
                 (0..plan.cols()).find(|col| plan.term(Col(*col as u32)) == term).map_or(u32::MAX, |col| col as u32)
             })
             .collect();
-        let rules = (0..plan.rules())
-            .map(|rule| {
-                let rule = RuleId(rule as u16);
-                let lhs = plan.rule_lhs(rule);
-                // The augmented start is no nonterminal's, and is never reduced.
-                let nt = if (lhs.0 as usize) < plan.nonterminals() { plan.node(lhs).as_str() } else { "" };
-                let (of, made) = lowered.origin(nt);
-                let (name, sugar) = match made {
-                    Made::Tier => (of.to_string(), false),
-                    Made::Rule => (nt.to_string(), false),
-                    _ => (nt.to_string(), true),
-                };
-                let level = !sugar || matches!(made, Made::Group(_));
-                Rule { name, label: plan.rule_prod(rule).cloned(), syms: plan.rule_syms(rule), sugar, level }
-            })
-            .collect();
+        let mut rules = Vec::with_capacity(plan.rules());
+        // The same rules as the lossless tree reads them: the node as
+        // the lowering named it, a tier's own, which is the emitted
+        // `rule_shape`'s; the augmented start is never reduced.
+        let mut shapes = Vec::with_capacity(plan.rules());
+        for rule in 0..plan.rules() {
+            let rule = RuleId(rule as u16);
+            let lhs = plan.rule_lhs(rule);
+            // The augmented start is no nonterminal's, and is never reduced.
+            let nt = if (lhs.0 as usize) < plan.nonterminals() { plan.node(lhs).as_str() } else { "" };
+            let (of, made) = lowered.origin(nt);
+            let (name, sugar) = match made {
+                Made::Tier => (of.to_string(), false),
+                Made::Rule => (nt.to_string(), false),
+                _ => (nt.to_string(), true),
+            };
+            let level = !sugar || matches!(made, Made::Group(_));
+            let (prod, syms) = (plan.rule_prod(rule), plan.rule_syms(rule));
+            rules.push(Rule { name, label: prod.cloned(), syms: syms.clone(), sugar, level });
+            shapes.push(Shape { node: nt.to_string(), prod: prod.cloned(), syms });
+        }
         let Some(ir) = ParseIr::of(&lr) else {
             return Err(Error::new(grammar.pos, "the grammar's tables are past what a walk's cells hold"));
         };
@@ -479,7 +525,7 @@ impl Handle {
         let (lexing, no_scan) = lexing_of(lexer, &ignored, &*backend);
         let facts = lr.rule_facts(|name| parso_core::lr::said_rule(name));
         let words = grammar.token_labels.clone();
-        let built = Built { parser, tokens: tokens.clone(), names, ignored, lr, facts, cols, said, words, rules, nesting: grammar.nesting };
+        let built = Built { parser, tokens: tokens.clone(), names, ignored, lr, facts, cols, said, words, rules, shapes, nesting: grammar.nesting };
         Ok(Handle { built: Arc::new(built), lexing, walk, backend, declined: declined(no_walk, no_scan) })
     }
 
@@ -512,7 +558,7 @@ impl Handle {
             }
             Scanning::Counted(engine) => (engine.lex(input.as_bytes()).map_err(|e| e.into_syntax(end))?, 0),
         };
-        self.seen(tokens, open, end)
+        self.seen(&tokens, open, end)
     }
 
     /// [`Handle::lex`] of bytes; a lexer over text takes them as UTF-8.
@@ -520,7 +566,7 @@ impl Handle {
         match &self.lexing {
             Scanning::Counted(engine) => {
                 let tokens = engine.lex(input).map_err(|e| e.into_syntax(input.len()))?;
-                self.seen(tokens, 0, input.len())
+                self.seen(&tokens, 0, input.len())
             }
             Scanning::Text { .. } => self.lex(utf8(input)?),
         }
@@ -540,6 +586,72 @@ impl Handle {
         }
         let scan = self.lex_bytes(input)?;
         self.tree(scan, input.len(), |from, to| input[from..to].found())
+    }
+
+    /// The text of `tokens`, each its kind and its bytes, that lexes back
+    /// to them: a mode's separator between the tokens lexed in it, the
+    /// tokens of a raw mode abutting; a lexer over bytes prints them
+    /// one after another, an end token being no bytes. `None` where a
+    /// kind is not the lexer's, a text is not of its kind — an `if`
+    /// read as an identifier — a mode is not one the tokens before it
+    /// lead to, the modes are not all left at the end, or the text
+    /// does not lex back to the tokens ([`LexIr::print`]'s rule, the
+    /// first law). The other way round is not the identity: text lexed
+    /// and printed has each run of whitespace made one separator.
+    pub fn print(&self, tokens: &[(u32, &[u8])]) -> Option<Vec<u8>> {
+        match &self.lexing {
+            Scanning::Text { ir, .. } => {
+                let spelled: Vec<(usize, &[u8])> = tokens.iter().map(|&(kind, text)| (kind as usize, text)).collect();
+                ir.print(&spelled)
+            }
+            Scanning::Counted(engine) => {
+                let out: Vec<u8> = tokens.iter().flat_map(|(_, text)| text.iter().copied()).collect();
+                let back = engine.lex(&out).ok()?;
+                let same = back.len() == tokens.len()
+                    && back.iter().zip(tokens).all(|(token, &(kind, text))| token.kind == kind as usize && &out[token.start..token.start + token.len] == text);
+                same.then_some(out)
+            }
+        }
+    }
+
+    /// The tree of `input` with every token in it, the ones no rule sees
+    /// — comments — and the bytes between them as trivia, printing back
+    /// to `input` byte for byte (the third law): a node a production as
+    /// the grammar was lowered, `expr$lvl1` a tier's own node, read
+    /// through [`Rules`]; a token the lexer's kind. Refused as
+    /// [`Handle::parse`] refuses, in the same words; and, as an emitted
+    /// `lossless`, built where a typed tree is past the grammar's
+    /// `nesting`, its walks not recursing. A lexer over text takes the
+    /// bytes as UTF-8.
+    pub fn lossless<'i>(&self, input: &'i [u8]) -> Result<Lossless<'i, String, String, Rules>, SyntaxError> {
+        // The lexer's whole scan, the ignored tokens among them, read
+        // as the emitted `RECOVER` reads them: by the IR itself.
+        let tokens = self.whole(input)?;
+        let scan = self.kept(&tokens);
+        let mut tape = Vec::new();
+        if let Err(pos) = self.walk.walk(&scan.kinds, &mut tape) {
+            return Err(self.refused(&scan, pos, input.len(), &|from, to| input[from..to].found()));
+        }
+        let ignored = &self.built.ignored;
+        let (kinds, spans): (Vec<u32>, Vec<(u32, u32)>) = tokens.iter().map(|token| (token.kind as u32, (token.start as u32, (token.start + token.len) as u32))).unzip();
+        let role = |_, kind: u32| if ignored[kind as usize] { Role::Trivia } else { Role::Token };
+        Lossless::build(input, &kinds, &spans, role, &tape, Rules(self.built.clone())).map_err(|_| SyntaxError::custom("the lossless tree is not the parse's"))
+    }
+
+    /// Every token of `input`, the ones no rule sees among them, refused
+    /// as [`Handle::lex`] refuses: by the lexer's IR, for a text, and by
+    /// the engine for bytes.
+    fn whole(&self, input: &[u8]) -> Result<Vec<Spanned>, SyntaxError> {
+        match &self.lexing {
+            Scanning::Text { ir, .. } => {
+                let text = utf8(input)?;
+                let mut tokens = Vec::with_capacity(text.len() / 8 + 1);
+                let open = ir.lex_str(text, |kind, from, to| tokens.push(Spanned { kind, start: from, len: to - from })).map_err(|e| e.into_syntax(input.len()))?;
+                self.closed(&tokens, open, input.len())?;
+                Ok(tokens)
+            }
+            Scanning::Counted(engine) => engine.lex(input).map_err(|e| e.into_syntax(input.len())),
+        }
     }
 
     /// The reductions of `kinds`, a lexer's kinds with the ignored ones
@@ -568,24 +680,7 @@ impl Handle {
         };
         let mut tape = Vec::new();
         if let Err(pos) = self.walk.walk(&scan.kinds, &mut tape) {
-            let plan = self.built.lr.plan();
-            // What could have stood there, the rules that could, and the
-            // rules in progress: the tokens before it walked again once,
-            // on this cold path only.
-            let before: Vec<u32> = scan.kinds[..pos].iter().map(|kind| self.col(*kind)).collect();
-            let (first, rank) = &self.built.facts;
-            let (pos, Explained { expected, rules, frames }) = match parso_core::lr::Walk::explain(&self.built.lr, plan.cols(), pos, |i: usize| before[i] as usize, first, rank) {
-                Some(explained) => (pos, explained),
-                // Tables that are no grammar's: they say it in their way.
-                None => {
-                    let e = self.parse_kinds(&scan.kinds, &mut tape).expect_err("refused by the walk");
-                    let col_of = |t: &ExpectedTerm<char, String>| (0..self.built.said.len()).find(|&c| plan.term(Col(c as u32)) == *t).expect("a column of the tables");
-                    (e.pos, Explained { expected: e.expected.iter().map(col_of).collect(), ..Explained::default() })
-                }
-            };
-            let (offset, found) = at(pos);
-            let start = |pos: usize| scan.spans.get(pos).map_or(end, |&(from, _)| from as usize);
-            return Err(parso_core::syntax::refusal(&Explained { expected, rules, frames }, self, start, offset, found.as_ref()));
+            return Err(self.refused(&scan, pos, end, &found));
         }
         // The fold: a node a production, its children in `kids`; beside
         // each value where it starts and how deep it is.
@@ -625,21 +720,59 @@ impl Handle {
         Ok(Tree { handle: self, scan, end: end as u32, tape, nodes, kids, root })
     }
 
-    /// What the grammar sees of what was lexed: `open` is how many
-    /// modes the input ends inside.
-    fn seen(&self, tokens: Vec<Spanned>, open: usize, end: usize) -> Result<Scan, SyntaxError> {
-        // A comment may be the last thing there is, with nothing to end it.
-        let ignored = &self.built.ignored;
-        let last_ignored = tokens.last().is_some_and(|token| ignored[token.kind]);
+    /// What the walk's refusal at `pos` of the tokens the rules see is
+    /// as an error: what could have stood there, by the grammar's
+    /// `label`s, the rules that could and those in progress — the tokens
+    /// before it walked again once, on this cold path only.
+    fn refused(&self, scan: &Scan, pos: usize, end: usize, found: &dyn Fn(usize, usize) -> parso_core::error::Found) -> SyntaxError {
+        let plan = self.built.lr.plan();
+        let before: Vec<u32> = scan.kinds[..pos].iter().map(|kind| self.col(*kind)).collect();
+        let (first, rank) = &self.built.facts;
+        let (pos, Explained { expected, rules, frames }) = match parso_core::lr::Walk::explain(&self.built.lr, plan.cols(), pos, |i: usize| before[i] as usize, first, rank) {
+            Some(explained) => (pos, explained),
+            // Tables that are no grammar's: they say it in their way.
+            None => {
+                let mut tape = Vec::new();
+                let e = self.parse_kinds(&scan.kinds, &mut tape).expect_err("refused by the walk");
+                let col_of = |t: &ExpectedTerm<char, String>| (0..self.built.said.len()).find(|&c| plan.term(Col(c as u32)) == *t).expect("a column of the tables");
+                (e.pos, Explained { expected: e.expected.iter().map(col_of).collect(), ..Explained::default() })
+            }
+        };
+        let (offset, found) = match scan.spans.get(pos) {
+            Some(&(from, to)) => (from as usize, Some(Said(found(from as usize, to as usize)))),
+            None => (end, None),
+        };
+        let start = |pos: usize| scan.spans.get(pos).map_or(end, |&(from, _)| from as usize);
+        parso_core::syntax::refusal(&Explained { expected, rules, frames }, self, start, offset, found.as_ref())
+    }
+
+    /// A comment may be the last thing there is, with nothing to end it:
+    /// `open` is how many modes the input ends inside, refused unless
+    /// the last token is one no rule sees.
+    fn closed(&self, tokens: &[Spanned], open: usize, end: usize) -> Result<(), SyntaxError> {
+        let last_ignored = tokens.last().is_some_and(|token| self.built.ignored[token.kind]);
         if open > 1 || (open == 1 && !last_ignored) {
             return Err(ModedLexError::Unclosed { depth: open }.into_syntax(end));
         }
+        Ok(())
+    }
+
+    /// What the grammar sees of what was lexed: `open` is how many
+    /// modes the input ends inside.
+    fn seen(&self, tokens: &[Spanned], open: usize, end: usize) -> Result<Scan, SyntaxError> {
+        self.closed(tokens, open, end)?;
+        Ok(self.kept(tokens))
+    }
+
+    /// The tokens no rule ignores, as the grammar sees them.
+    fn kept(&self, tokens: &[Spanned]) -> Scan {
+        let ignored = &self.built.ignored;
         let mut scan = Scan::default();
         for token in tokens.iter().filter(|token| !ignored[token.kind]) {
             scan.kinds.push(token.kind as u32);
             scan.spans.push((token.start as u32, (token.start + token.len) as u32));
         }
-        Ok(scan)
+        scan
     }
 }
 

@@ -340,6 +340,101 @@ fn an_extension_is_refused() {
     assert_eq!(refused.to_string(), "the parser extended is refused: a handle of a lexer and a grammar written apart is not extended");
 }
 
+/// Tokens printed back to the text that lexes to them: a mode's
+/// separator between them, a keyword spelled as a name refused (`None`),
+/// a text of another kind and a kind past the last too.
+#[test]
+fn tokens_print_to_the_text_that_lexes_back() {
+    let src = r#"if {
+        ws  = [' '];
+        If  = "if";
+        keywords;
+        Num = ['0'..='9']+;
+        Id  = ['a'..='z']+;
+        start e;
+        rule e { If e = "then", Num = "num", Id = "id" }
+    }"#;
+    let handle = Handle::build(&text::parser(src).unwrap()).unwrap();
+    assert_eq!(handle.kinds(), ["If", "Num", "Id"]);
+    let (r#if, num, id) = (0u32, 1, 2);
+    assert_eq!(handle.print(&[(r#if, b"if"), (id, b"x")]).as_deref(), Some(&b"if x"[..]));
+    assert_eq!(handle.print(&[(r#if, b"if"), (num, b"12"), (r#if, b"if"), (id, b"y")]).as_deref(), Some(&b"if 12 if y"[..]));
+    // An `if` read as an identifier: the lexer makes `If` of its text,
+    // `keywords;` having taken it out of `Id`.
+    assert_eq!(handle.print(&[(id, b"if"), (id, b"x")]), None);
+    assert_eq!(handle.print(&[(num, b"x")]), None);
+    assert_eq!(handle.print(&[(id, b"x"), (3, b"?")]), None);
+    assert_eq!(handle.print(&[]).as_deref(), Some(&b""[..]));
+    // The tokens of a scan, printed: each run of whitespace one separator.
+    let input = "if  12   if x";
+    let scan = handle.lex(input).unwrap();
+    let tokens: Vec<(u32, &[u8])> = scan.kinds.iter().zip(&scan.spans).map(|(kind, &(from, to))| (*kind, &input[from as usize..to as usize].as_bytes()[..])).collect();
+    assert_eq!(handle.print(&tokens).as_deref(), Some(&b"if 12 if x"[..]));
+}
+
+/// The lossless tree of an input keeps every token, the comments and the
+/// layout between them, and prints back to the input byte for byte:
+/// comments in a mode, trailing trivia, and a comment nothing closes
+/// whole. A node is the grammar as it was lowered, a token the lexer's
+/// kind; refused as `parse` refuses, in the same words; and past the
+/// `nesting` of a typed tree it is still built, its walks not recursing.
+#[test]
+fn the_lossless_tree_prints_back_what_was_written() {
+    use parso_core::lossless::Piece;
+    use parso_core::tape::Child;
+    let src = r##"conf {
+        ws = [' ' '\n'];
+        Num = ['0'..='9']+;
+        comment "#";
+        comment "/*" "*/";
+        start list;
+        rule list { = "none", list Num = "more" }
+    }"##;
+    let handle = Handle::build(&text::parser(src).unwrap()).unwrap();
+    for input in ["1 # one\n/* two */ 2 # three", "1/* two */2", "", " # only a comment", "1 # two", "1 /* two */# three\n"] {
+        assert_eq!(handle.lossless(input.as_bytes()).unwrap().print(), input.as_bytes(), "{input:?}");
+    }
+    // A block comment nothing closes is no whole input.
+    assert!(handle.lossless(b"1 /* two").is_err());
+    // A tree outlives the handle: its shapes are the handle's tables, kept.
+    let tree = {
+        let handle = Handle::build(&text::parser(src).unwrap()).unwrap();
+        handle.lossless(b"1 2").unwrap()
+    };
+    let Child::Node(root) = tree.root() else { panic!("a node") };
+    assert_eq!(tree.print(), b"1 2");
+    assert_eq!((tree.kind(root), tree.prod(root)), (&"list".to_string(), &"more".to_string()));
+
+    let handle = Handle::build(&text::parser(src).unwrap()).unwrap();
+    let input = "1 # one\n/* two */ 2 # three";
+    let tree = handle.lossless(input.as_bytes()).unwrap();
+    assert_eq!(tree.print(), input.as_bytes());
+    assert_eq!((tree.tokens(), tree.nodes()), (2, 3));
+    assert_eq!(tree.sexp(), "(list:more\n  (list:more\n    (list:none)\n    \"1\")\n  \"2\")");
+    let Child::Node(root) = tree.root() else { panic!("a node") };
+    assert_eq!(tree.parent(tree.root()), None);
+    assert_eq!(tree.parent(Child::Token(1)), Some(root));
+    assert_eq!((tree.token_kind(0), tree.token_text(0)), (0, &b"1"[..]));
+    // A line comment is three tokens of its mode, a block comment one;
+    // the layout between them is no token's.
+    let said = |pieces: &[Piece]| pieces.iter().map(|p| (&input[p.span.range()], p.kind())).collect::<Vec<_>>();
+    assert_eq!(said(tree.leading(0)), []);
+    assert_eq!(
+        said(tree.leading(1)),
+        [(" ", None), ("#", Some(1)), (" one", Some(3)), ("\n", Some(4)), ("/* two */", Some(2)), (" ", None)]
+    );
+    assert_eq!(said(tree.trailing()), [(" ", None), ("#", Some(1)), (" three", Some(3))]);
+    // Refused as `parse` refuses, in the same words; and built where a
+    // typed tree is past its `nesting`, the lossless walk not recursing.
+    let input = "1 2 ?";
+    let (ours, theirs) = (handle.lossless(input.as_bytes()).err().unwrap(), handle.parse(input).unwrap_err());
+    assert_eq!((ours.offset(), ours.message()), (theirs.offset(), theirs.message()));
+    let deep = Handle::build(&text::parser(&src.replace("start list;", "nesting 3; start list;")).unwrap()).unwrap();
+    let input = "1 2 3 4 5 6";
+    assert_eq!(deep.parse(input).unwrap_err().message(), "nesting past the limit of 3");
+    assert_eq!(deep.lossless(input.as_bytes()).unwrap().print(), input.as_bytes());
+}
+
 /// A lexer built while a program runs counts its kinds in `u32`, so the
 /// byte an emitted lexer holds a kind in bounds it not: 300 words, each a
 /// token a rule names, lexed and parsed, the last of them kind 299; and
@@ -365,6 +460,11 @@ fn a_runtime_lexer_has_more_than_254_tokens() {
     let tree = handle.parse(&input).unwrap();
     let shown = shown(&tree, &input);
     assert_eq!(shown, "(words.more (words.more (words.more (words.none) (word.l0)) (word.l299)) (word.l254))");
+    // The lossless tree holds the kinds the lexer counts in `u32`.
+    let lossless = handle.lossless(input.as_bytes()).unwrap();
+    assert_eq!(lossless.print(), input.as_bytes());
+    assert_eq!((0..lossless.tokens() as u32).map(|t| lossless.token_kind(t)).collect::<Vec<_>>(), scan.kinds);
+    assert_eq!(handle.print(&scan.kinds.iter().zip(&scan.spans).map(|(kind, &(from, to))| (*kind, &input[from as usize..to as usize].as_bytes()[..])).collect::<Vec<_>>()).as_deref(), Some(&input.as_bytes()[..]));
 
     let split = parso_dsl::parser::split(&parser).unwrap();
     let parso_dsl::parser::Tokens::Text(lexer) = split.tokens else { panic!("a lexer of text") };
