@@ -354,3 +354,34 @@ load per byte is simply the better codegen. The cap of three is not
 an arbitrary budget; it is where SWAR stops paying. Corollary for
 fix (b): the family emission's Word arm must be a branchless class
 run (the `dsl/emitted` form), never a needle body.
+
+## The family-gate round (2026-10-30)
+
+The prefix-family structural gate (docs/family-gate.md) landed end to
+end: the trie gate in `shape.rs` (rung 2, 930ce3f) and the nested
+emission in the macro (rung 3, 8683bbd). XML numbers, same session:
+
+| path | before | after | |
+|---|---|---|---|
+| lex (emitted) | 3.29 ms | **1.89 ms** | **1.11 GiB/s** |
+| structural (new) | — | 2.04 ms | 1.03 GiB/s |
+| events | 6.76 ms | **5.38 ms** | −21%, **4.3×** quick-xml (was 7.2× pre-round) |
+| dom | 8.04 ms | 6.74 ms | −17% |
+
+The arc: 7.2× → 5.3× (batch walk) → 4.3× (this round). The payoff
+arrived through a side door — putting XML's `Word` on the emitted
+class walk (`high_continues` in the group tables) took the whole
+emitted lex down 43%, and the family structural pass *matches* the
+accelerated group emission (2.04 vs 1.89 ms) rather than beating it:
+`Word` is a class walk in both and comment bodies are table walks in
+both. The structural template's value here is generality (any
+shared-prefix grammar now qualifies), not additional speed over the
+group path for this token profile.
+
+The acceptance differential (structural vs lex: spans, kinds, verdicts,
+full error equality) caught four real bugs before going green: the
+bare-quote expected set, the ancestor-bare fallback for degraded
+nested families, kind_at's trie guess vs the scan's actual trial at
+degraded positions, and continuation-byte dispatch. JSON unchanged
+inside the band. Remaining events cost is the walk (text rejoin
+~23% of the path, attribute vectors), not the scanner.
