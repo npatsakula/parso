@@ -21,7 +21,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use crate::cfg::{Ast, Grammar, Sym, Tok};
+use crate::cfg::{Ast, Checked, Grammar, Sym, Tok};
 use crate::tape::{Reduction, RuleShape, RuleSym};
 
 /// Cap on automaton size; beyond this the grammar is simply not
@@ -921,21 +921,17 @@ where
     /// construction or size blow-up (the caller falls back to the
     /// span-forest engine). The states are the canonical ones merged
     /// by core where that is free of conflict.
-    pub fn try_compile<Nt: Ord + Clone>(
-        grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
-        start: &Nt,
-    ) -> Option<Lr<Ex, Pn, Pr, Nd>> {
-        Self::compile(grammar, start).ok().map(|(lr, _)| lr)
+    pub fn try_compile<Nt: Ord + Clone>(checked: &Checked<'_, Ex, Pn, Nt, Pr, Nd>) -> Option<Lr<Ex, Pn, Pr, Nd>> {
+        Self::compile(checked).ok().map(|(lr, _)| lr)
     }
 
     /// [`Lr::try_compile`]'s tables and the number of canonical states
     /// they are merged from, or [`Lr::diagnose`]'s refusal: the
     /// construction run once for all three.
     pub fn compile<Nt: Ord + Clone>(
-        grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
-        start: &Nt,
+        checked: &Checked<'_, Ex, Pn, Nt, Pr, Nd>,
     ) -> Result<(Lr<Ex, Pn, Pr, Nd>, usize), Refusal<Ex, Pn, Nt>> {
-        let (mut lr, cores) = Self::canonical(grammar, start)?;
+        let (mut lr, cores) = Self::canonical(checked)?;
         lr.merge(&cores);
         Ok((lr, cores.len()))
     }
@@ -943,29 +939,23 @@ where
     /// Why [`Lr::try_compile`] gives no tables, where it gives none:
     /// the conflict the construction stops at first, with what is read
     /// to reach it.
-    pub fn diagnose<Nt: Ord + Clone>(
-        grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
-        start: &Nt,
-    ) -> Option<Refusal<Ex, Pn, Nt>> {
-        Self::canonical(grammar, start).err()
+    pub fn diagnose<Nt: Ord + Clone>(checked: &Checked<'_, Ex, Pn, Nt, Pr, Nd>) -> Option<Refusal<Ex, Pn, Nt>> {
+        Self::canonical(checked).err()
     }
 
     /// The canonical tables, a state an item set: what [`Lr::try_compile`]
     /// decides on and is held to.
-    pub fn try_compile_canonical<Nt: Ord + Clone>(
-        grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
-        start: &Nt,
-    ) -> Option<Lr<Ex, Pn, Pr, Nd>> {
-        Self::canonical(grammar, start).ok().map(|(lr, _)| lr)
+    pub fn try_compile_canonical<Nt: Ord + Clone>(checked: &Checked<'_, Ex, Pn, Nt, Pr, Nd>) -> Option<Lr<Ex, Pn, Pr, Nd>> {
+        Self::canonical(checked).ok().map(|(lr, _)| lr)
     }
 
     /// The canonical tables and each state's core, its items without
     /// their lookaheads.
     #[allow(clippy::type_complexity)]
     fn canonical<Nt: Ord + Clone>(
-        grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
-        start: &Nt,
+        checked: &Checked<'_, Ex, Pn, Nt, Pr, Nd>,
     ) -> Result<(Lr<Ex, Pn, Pr, Nd>, Vec<Vec<(u32, u32)>>), Refusal<Ex, Pn, Nt>> {
+        let (grammar, start) = (checked.grammar(), checked.start());
         let Lowered {
             terms,
             rules,

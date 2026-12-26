@@ -1899,7 +1899,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         eprint!("grammar {}: {}", parsed.name, plan().dump());
     }
     // The LR(1) tables built once: the proof first, the direct tier's after.
-    let lr = parso_core::lr::Lr::try_compile(&grammar, &start_nt);
+    let lr = grammar.checked(&start_nt).ok().and_then(|checked| parso_core::lr::Lr::try_compile(&checked));
     let certificate = grammar.certify_given(&start_nt, lr.is_some());
     // A tree folded from the tables' tape wants the tables.
     let refused = match parsed.ast {

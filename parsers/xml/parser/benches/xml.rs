@@ -210,7 +210,7 @@ fn bench_xml(c: &mut Criterion) {
     });
     let grammar_ref = parso_xml::grammar::xml_grammar::grammar();
     let lr_ref =
-        parso_core::lr::Lr::try_compile(&grammar_ref, &parso_xml::grammar::xml_grammar::START).unwrap();
+        parso_core::lr::Lr::try_compile(&grammar_ref.checked(&parso_xml::grammar::xml_grammar::START).unwrap()).unwrap();
     let convert_ref = |t: &parso_xml::grammar::XmlTok<'_>| -> &'static str {
         use parso_xml::grammar::XmlTok as T;
         match t {

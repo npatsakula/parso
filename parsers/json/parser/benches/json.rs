@@ -364,7 +364,7 @@ fn bench_lr_tiers(c: &mut Criterion) {
     use parso_json::grammar::json_grammar as jg;
 
     let grammar = parso_json::grammar::json_grammar::grammar();
-    let lr = Lr::try_compile(&grammar, &jg::START).unwrap();
+    let lr = Lr::try_compile(&grammar.checked(&jg::START).unwrap()).unwrap();
     let shapes = jg::rule_shapes();
     let periodic = big_doc(10_000);
     let random = random_json(1_000_000, 0x9E37_79B9_7F4A_7C15);

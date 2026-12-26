@@ -373,7 +373,7 @@ impl Handle {
         // built once: the proof is that they are.
         let rows: Vec<Row> = lowered.rows.clone();
         let owned = parso_core::cfg::Grammar::from_prods(rows).expect("built once already");
-        let lr = Lr::try_compile(&owned, &lowered.start);
+        let lr = owned.checked(&lowered.start).ok().and_then(|checked| Lr::try_compile(&checked));
         let certificate = built.certify_given(&lowered.start.as_str(), lr.is_some());
         if let Some(refusal) = lowered.refusal_by_tables(&built, &certificate, spelling, "a handle parses by LR(1) tables only") {
             return Err(refusal);

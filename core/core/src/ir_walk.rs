@@ -463,7 +463,7 @@ mod tests {
             ("atom", "atom", Some(5), vec![E('('), N("sum"), E(')')]),
         ])
         .expect("a grammar");
-        Lr::try_compile(&g, &"sum").expect("LR(1)")
+        Lr::try_compile(&g.checked(&"sum").unwrap()).expect("LR(1)")
     }
 
     #[test]

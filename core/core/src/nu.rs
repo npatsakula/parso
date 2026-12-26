@@ -160,7 +160,7 @@ where
     where
         Pn: PartialEq,
     {
-        self.certify_given(start, Lr::diagnose(self, start).is_none())
+        self.certify_given(start, self.checked(start).is_ok_and(|checked| Lr::diagnose(&checked).is_none()))
     }
 
     /// [`Grammar::certify`] of a grammar whose LR(1) construction was
@@ -641,7 +641,7 @@ mod tests {
     fn g3_needs_exponential_lr_but_passes_with_no_lookahead() {
         for n in 1..=3 {
             let grammar = g3(n);
-            assert!(Lr::try_compile(&grammar, &"S").is_none(), "n = {n}");
+            assert!(Lr::try_compile(&grammar.checked(&"S").unwrap()).is_none(), "n = {n}");
             assert!(proven(&grammar, 0), "n = {n}");
         }
     }
@@ -672,7 +672,7 @@ mod tests {
             ("C", &["c", "C", "b"]),
             ("C", &["c", "b"]),
         ]);
-        assert!(Lr::try_compile(&g5, &"S").is_none());
+        assert!(Lr::try_compile(&g5.checked(&"S").unwrap()).is_none());
         assert!(proven(&g5, 0));
     }
 
@@ -764,7 +764,7 @@ mod tests {
             ("A", &["a"]),
             ("B", &["a"]),
         ]);
-        assert!(Lr::try_compile(&lr2, &"S").is_none());
+        assert!(Lr::try_compile(&lr2.checked(&"S").unwrap()).is_none());
         assert!(proven(&lr2, 0));
         assert_eq!(lr2.certify(&"S"), Certificate::Noncanonical { lookahead: 0 });
     }

@@ -125,7 +125,7 @@ proptest! {
 }
 
 fn lr() -> parso::lr::Lr<&'static str, &'static str, &'static str, &'static str> {
-    parso::lr::Lr::try_compile(&doc_grammar(), &"expr").unwrap()
+    parso::lr::Lr::try_compile(&doc_grammar().checked(&"expr").unwrap()).unwrap()
 }
 
 #[test]
@@ -228,7 +228,7 @@ fn plus_count(ast: &Ast<Counted, &str, &str>) -> usize {
 
 #[test]
 fn links_move_subtrees_without_cloning() {
-    let lr = parso::lr::Lr::try_compile(&doc_grammar(), &"expr").unwrap();
+    let lr = parso::lr::Lr::try_compile(&doc_grammar().checked(&"expr").unwrap()).unwrap();
     for depth in [1, 10, 100, 1000] {
         let tokens = nested(depth);
         CLONES.with(|c| c.set(0));

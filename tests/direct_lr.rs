@@ -11,7 +11,7 @@
 
 #![cfg(feature = "macros")]
 
-use parso_core::cfg::{Ast, Grammar, Sym, Tok};
+use parso_core::cfg::{Ast, CfgError, Grammar, Sym, Tok};
 use parso::lr::{ExpectedTerm, Lr, ParseError};
 use parso::tape::{Reduction, RuleShape, RuleSym, Tree};
 use proptest::prelude::*;
@@ -236,7 +236,7 @@ macro_rules! differential {
                 let convert = |p: &(u32, &'static str)| p.1;
                 let grammar = $m::grammar();
                 // As `grammar!` has them: a tier's step to the next taken out.
-                let lr = Lr::try_compile(&grammar, &$m::START)
+                let lr = Lr::try_compile(&grammar.checked(&$m::START).unwrap())
                     .unwrap()
                     .without_units(|prod| prod.is_some_and(|p| p.to_string() == "$next"));
                 let mut rng = Draws(draws.iter());
@@ -309,6 +309,19 @@ differential!(tables_agree, tabled);
 differential!(tiers_agree, tiers);
 differential!(tiers_from_tables_agree, tiers_tabled);
 
+/// The tables are built of a checked grammar only: a symbol naming no
+/// nonterminal, or a start that is none, is refused where it is checked
+/// and never reaches the construction (which indexed by both).
+#[test]
+fn tables_are_built_only_from_a_checked_grammar() {
+    type G = Grammar<char, char, &'static str, &'static str, &'static str>;
+    let dangling = G::from_prods([("n", "s", Some("p"), vec![Sym::NonTerm("missing")])]).unwrap();
+    assert_eq!(dangling.checked(&"s").err(), Some(CfgError::NtNotFound("missing")));
+    let one = G::from_prods([("n", "s", Some("p"), vec![Sym::Exact('a')])]).unwrap();
+    assert_eq!(one.checked(&"nostart").err(), Some(CfgError::StartNotFound("nostart")));
+    assert!(Lr::try_compile(&one.checked(&"s").unwrap()).is_some());
+}
+
 #[test]
 fn a_kind_outside_the_grammar_is_an_error_not_end_of_input() {
     let mut tape = Vec::new();
@@ -376,7 +389,7 @@ fn the_tree_rebuilds_lr_parse_on_random_grammars() {
     let mut r = Rng(0x9E37_79B9_7F4A_7C15);
     for _ in 0..200_000 {
         let Some(g) = random_grammar(&mut r) else { continue };
-        let Some(lr) = Lr::try_compile(&g, &0) else { continue };
+        let Some(lr) = Lr::try_compile(&g.checked(&0).unwrap()) else { continue };
         let mut toks: Vec<Tok<u8, (u32, u8)>> = Vec::new();
         // Walk the expected sets, stopping at a complete parse.
         while let Err(e) = lr.parse(&convert, &toks) {
@@ -439,12 +452,12 @@ fn merged_tables_and_tables_without_units_are_the_canonical_ones() {
     let mut r = Rng(0x2545_F491_4F6C_DD1D);
     for _ in 0..200_000 {
         let Some(g) = random_grammar(&mut r) else { continue };
-        let Some(canonical) = Lr::try_compile_canonical(&g, &0) else {
-            assert!(Lr::try_compile(&g, &0).is_none());
+        let Some(canonical) = Lr::try_compile_canonical(&g.checked(&0).unwrap()) else {
+            assert!(Lr::try_compile(&g.checked(&0).unwrap()).is_none());
             continue;
         };
-        let merged = Lr::try_compile(&g, &0).expect("LR(1) by the canonical states");
-        let units = Lr::try_compile(&g, &0).unwrap().without_units(|prod| prod.is_none());
+        let merged = Lr::try_compile(&g.checked(&0).unwrap()).expect("LR(1) by the canonical states");
+        let units = Lr::try_compile(&g.checked(&0).unwrap()).unwrap().without_units(|prod| prod.is_none());
         assert!(merged.plan().states() <= canonical.plan().states());
         fewer += usize::from(merged.plan().states() < canonical.plan().states());
         for _ in 0..4 {
@@ -506,8 +519,8 @@ fn states_that_would_conflict_are_not_merged() {
         (2, 2, Some(5), vec![c.clone()]),
     ])
     .unwrap();
-    let canonical = Lr::try_compile_canonical(&g, &0).expect("LR(1)");
-    let merged = Lr::try_compile(&g, &0).expect("LR(1)");
+    let canonical = Lr::try_compile_canonical(&g.checked(&0).unwrap()).expect("LR(1)");
+    let merged = Lr::try_compile(&g.checked(&0).unwrap()).expect("LR(1)");
     assert_eq!(merged.plan().states(), canonical.plan().states());
     let convert = |p: &(u32, u8)| p.1;
     for text in [&[0u8, 2, 3][..], &[1, 2, 3], &[0, 2, 4], &[1, 2, 4], &[0, 2], &[2, 3], &[0, 2, 2], &[]] {

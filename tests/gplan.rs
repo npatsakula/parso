@@ -58,7 +58,7 @@ fn cases() -> u32 {
 /// Both parsers on one input: the verdict, the tape, the error.
 fn same(g: &G, tokens: &[Tok<char, char>]) -> Result<bool, TestCaseError> {
     let plan = g.parse_plan(&'S');
-    let lr = Lr::try_compile(g, &'S').expect("LL(1) grammars are LR(1)");
+    let lr = Lr::try_compile(&g.checked(&'S').unwrap()).expect("LL(1) grammars are LR(1)");
     let (mut ours, mut theirs) = (Vec::new(), Vec::new());
     let a = plan.parse_reference(&convert, tokens, &mut ours);
     let b = lr.parse_tape(&convert, tokens, &mut theirs);
@@ -77,7 +77,7 @@ proptest! {
     #[test]
     fn predictive_implies_lr1(g in grammar()) {
         if g.parse_plan(&'S').is_ll1() && !g.language_is_empty(&'S') {
-            prop_assert!(Lr::try_compile(&g, &'S').is_some());
+            prop_assert!(Lr::try_compile(&g.checked(&'S').unwrap()).is_some());
         }
     }
 
@@ -152,7 +152,7 @@ fn conflicts_name_their_reason() {
     let plan = left.parse_plan(&'S');
     assert!(plan.conflicts().iter().any(|c| matches!(c, Conflict::LeftRecursive { .. })), "{}", plan.dump());
     assert!(!plan.is_ll1());
-    assert!(Lr::try_compile(&left, &'S').is_some());
+    assert!(Lr::try_compile(&left.checked(&'S').unwrap()).is_some());
     // The same list written the other way round is predictive.
     let plan = g(&[('S', "more", "aS"), ('S', "none", "")]).parse_plan(&'S');
     assert!(plan.is_ll1(), "{}", plan.dump());

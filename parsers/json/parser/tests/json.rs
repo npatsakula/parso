@@ -682,7 +682,7 @@ fn numtext_validates_through_the_grammar_itself() {
 #[test]
 fn golden_lr_plan() {
     let grammar = parso_json::grammar::json_grammar::grammar();
-    let lr = parso_core::lr::Lr::try_compile(&grammar, &parso_json::grammar::json_grammar::START).unwrap();
+    let lr = parso_core::lr::Lr::try_compile(&grammar.checked(&parso_json::grammar::json_grammar::START).unwrap()).unwrap();
     let dump = lr.plan().dump();
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         std::fs::write("tests/plan_golden_lr.txt", &dump).unwrap();

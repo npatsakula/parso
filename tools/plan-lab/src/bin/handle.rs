@@ -62,7 +62,7 @@ fn stages(name: &str, passes: usize, read: &dyn Fn() -> (lexer::Lexer, Grammar),
         }),
         least(passes, || drop(black_box(built.certify(&start)))),
         least(passes, || {
-            let lr = Lr::try_compile(&built, &start).unwrap().without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
+            let lr = Lr::try_compile(&built.checked(&start).unwrap()).unwrap().without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
             black_box(lr.plan().states());
         }),
         least(passes, || {

@@ -158,7 +158,7 @@ fn parses_and_prints_like_the_twin() {
 fn failures_name_the_expected_tokens() {
     let dsl_grammar = calc::grammar();
     let dsl = dsl_grammar.compile(&calc::START).unwrap();
-    let lr = parso::lr::Lr::try_compile(&calc::grammar(), &calc::START).unwrap();
+    let lr = parso::lr::Lr::try_compile(&calc::grammar().checked(&calc::START).unwrap()).unwrap();
     let _ = dsl;
     // `a + ` — a factor was required at the end.
     let err = lr.parse(&convert, &tokens("a + ")).unwrap_err();

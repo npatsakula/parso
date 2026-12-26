@@ -112,7 +112,7 @@ fn the_walk_alone_answers_as_the_interpreter() {
         ("atom", "atom", Some(6), vec![E('('), E(')')]),
     ])
     .unwrap();
-    let lr: Lr<char, &str, u8, &str> = Lr::try_compile(&grammar, &"sum").unwrap();
+    let lr: Lr<char, &str, u8, &str> = Lr::try_compile(&grammar.checked(&"sum").unwrap()).unwrap();
     let ir = ParseIr::of(&lr).unwrap();
     // A kind a column, the last the end's, which no kind is, and one
     // more that is of no column.

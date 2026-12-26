@@ -218,7 +218,8 @@ pub fn grammar(grammar: &Grammar, spelling: &[(char, String)]) -> Result<Grammar
         plan.nonterminals().iter().enumerate().filter(|(nt, _)| !plan.predictive(*nt as u32)).map(|(_, name)| name.to_string()).collect();
 
     // The construction once: the counts, the proof and the refusal.
-    let built_tables = Lr::compile(&built, &start);
+    let checked = built.checked(&start).map_err(|e| Error::new(lowered.pos, format!("the grammar fails validation: {e}")))?;
+    let built_tables = Lr::compile(&checked);
     let lr1 = built_tables.is_ok();
     let tables = match built_tables {
         Ok((merged, canonical)) => {

@@ -1044,7 +1044,7 @@ fn token_batches_agree_with_the_scanner() {
 fn parse_ast_matches_the_reference_tier() {
     let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
     let grammar = parso_xml::grammar::xml_grammar::grammar();
-    let lr = parso_core::lr::Lr::try_compile(&grammar, &parso_xml::grammar::xml_grammar::START).unwrap();
+    let lr = parso_core::lr::Lr::try_compile(&grammar.checked(&parso_xml::grammar::xml_grammar::START).unwrap()).unwrap();
     let convert = |t: &parso_xml::grammar::XmlTok<'_>| -> &'static str {
         use parso_xml::grammar::XmlTok as T;
         match t {

@@ -36,7 +36,7 @@ pub(crate) fn refusal(
                       engine is the permissive tier";
     let start = lowered.start.as_str();
     // Said only of a grammar that is refused: what the tables stop at.
-    let conflict = || Lr::diagnose(built, &start);
+    let conflict = || built.checked(&start).ok().and_then(|checked| Lr::diagnose(&checked));
     match certificate {
         Certificate::Lr1 => None,
         // Proven, but what parses it is the LR(1) tables: where they stop.

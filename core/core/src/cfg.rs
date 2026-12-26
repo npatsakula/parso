@@ -395,6 +395,31 @@ where
 
         Ok(())
     }
+
+    /// The grammar from `start`, validated: what the LR(1) construction
+    /// takes, so that it never meets a name the grammar lacks.
+    pub fn checked<'g>(&'g self, start: &'g Nt) -> Result<Checked<'g, Ex, Pn, Nt, Pr, Nd>, CfgError<Nt, Pr, Nd>> {
+        self.validate(start)?;
+        Ok(Checked { grammar: self, start })
+    }
+}
+
+/// A grammar and its start that [`Grammar::validate`] passed: every
+/// nonterminal named is one of the grammar's, and so is the start.
+#[derive(Debug)]
+pub struct Checked<'g, Ex, Pn, Nt, Pr, Nd> {
+    grammar: &'g Grammar<Ex, Pn, Nt, Pr, Nd>,
+    start: &'g Nt,
+}
+
+impl<'g, Ex, Pn, Nt, Pr, Nd> Checked<'g, Ex, Pn, Nt, Pr, Nd> {
+    pub fn grammar(&self) -> &'g Grammar<Ex, Pn, Nt, Pr, Nd> {
+        self.grammar
+    }
+
+    pub fn start(&self) -> &'g Nt {
+        self.start
+    }
 }
 
 /// Printing errors (`PrintError` in `Lex.hs`).
@@ -1139,8 +1164,8 @@ where
         &self,
         start: &Nt,
     ) -> Result<Parser<'_, Ex, Pn, Nt, Pr, Nd>, CfgError<Nt, Pr, Nd>> {
-        self.validate(start)?;
-        let engine = match crate::lr::Lr::try_compile(self, start) {
+        let checked = self.checked(start)?;
+        let engine = match crate::lr::Lr::try_compile(&checked) {
             Some(lr) => ParserEngine::Lr(lr),
             None => ParserEngine::Forest,
         };

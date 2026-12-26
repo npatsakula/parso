@@ -88,7 +88,7 @@ impl JsonGrammar {
             &json_grammar::TERMINAL_KINDS,
         )
         .map_err(|e| Error::custom(format!("scanner↔parser bridge failed: {e}")))?;
-        let lr = parso_core::lr::Lr::try_compile(&grammar, &json_grammar::START);
+        let lr = grammar.checked(&json_grammar::START).ok().and_then(|checked| parso_core::lr::Lr::try_compile(&checked));
         Ok(JsonGrammar { grammar, lr, bridge })
     }
 

@@ -67,7 +67,7 @@ proptest! {
     /// Theorem 5 at k = 1: the test covers LR(1).
     #[test]
     fn lr1_implies_noncanonical_with_lookahead(g in grammar()) {
-        if Lr::try_compile(&g, &'S').is_some() && !g.language_is_empty(&'S') {
+        if Lr::try_compile(&g.checked(&'S').unwrap()).is_some() && !g.language_is_empty(&'S') {
             prop_assert!(proven(&g, 1));
         }
     }
@@ -108,7 +108,7 @@ fn the_generator_is_not_vacuous() {
         if g.language_is_empty(&'S') {
             continue;
         }
-        if Lr::try_compile(&g, &'S').is_none() && proven(&g, 1) {
+        if Lr::try_compile(&g.checked(&'S').unwrap()).is_none() && proven(&g, 1) {
             beyond_lr1 += 1;
         }
         if matches!(g.check_ambiguity(&'S', 6), Ok(Ambiguity::Ambiguous(_))) {
