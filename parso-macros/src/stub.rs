@@ -147,6 +147,8 @@ pub(crate) enum Derive {
     ReadJson,
     WriteJson,
     ReadXml,
+    ReadMsgpack,
+    WriteMsgpack,
 }
 
 pub(crate) fn derive(which: Derive, input: TokenStream2) -> TokenStream2 {
@@ -167,6 +169,23 @@ pub(crate) fn derive(which: Derive, input: TokenStream2) -> TokenStream2 {
         Derive::WriteJson => quote! {
             impl #impl_generics ::parso_json::WriteJson for #name #ty_generics #where_clause {
                 fn write(&self, _: &mut ::std::string::String) -> ::core::result::Result<(), ::parso_json::Error> {
+                    ::core::unimplemented!()
+                }
+            }
+        },
+        Derive::ReadMsgpack => {
+            let params = &input.generics.params;
+            quote! {
+                impl<'__parso_i, #params> ::parso_msgpack::ReadMsgpack<'__parso_i> for #name #ty_generics #where_clause {
+                    fn read(_: &mut ::parso_msgpack::Reader<'__parso_i>) -> ::core::result::Result<Self, ::parso_msgpack::Error> {
+                        ::core::unimplemented!()
+                    }
+                }
+            }
+        }
+        Derive::WriteMsgpack => quote! {
+            impl #impl_generics ::parso_msgpack::WriteMsgpack for #name #ty_generics #where_clause {
+                fn write(&self, _: &mut ::std::vec::Vec<u8>) -> ::core::result::Result<(), ::parso_msgpack::Error> {
                     ::core::unimplemented!()
                 }
             }
@@ -283,6 +302,10 @@ mod tests {
         assert!(r.contains("impl < '__parso_i , 'a , T : Clone > :: parso_json :: ReadJson < '__parso_i > for P < 'a , T > where T : Copy"), "{r}");
         let w = flat(derive(Derive::WriteJson, ty.clone()));
         assert!(w.contains("impl < 'a , T : Clone > :: parso_json :: WriteJson for P < 'a , T > where T : Copy"), "{w}");
+        let m = flat(derive(Derive::ReadMsgpack, ty.clone()));
+        assert!(m.contains("impl < '__parso_i , 'a , T : Clone > :: parso_msgpack :: ReadMsgpack < '__parso_i > for P < 'a , T > where T : Copy"), "{m}");
+        let m = flat(derive(Derive::WriteMsgpack, ty.clone()));
+        assert!(m.contains("impl < 'a , T : Clone > :: parso_msgpack :: WriteMsgpack for P < 'a , T > where T : Copy"), "{m}");
         let x = flat(derive(Derive::ReadXml, ty));
         assert!(x.contains(":: parso_xml :: ReadXml for P < 'a , T > where T : Copy { type State = () ;"), "{x}");
     }

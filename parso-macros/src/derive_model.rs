@@ -16,7 +16,8 @@ pub(crate) struct Field {
     pub name: String,
     /// Other names it is read by.
     pub aliases: Vec<String>,
-    /// `#[default]` or `#[default = "path"]`: what an absent field is.
+    /// `#[default]` or `#[default = "Path"]`: an absent field is
+    /// `Default::default()` or `Path::default()`.
     pub default: Option<syn::Path>,
     pub ty: syn::Type,
     /// Whether the type is an `Option`, and of what.
@@ -175,6 +176,15 @@ pub(crate) fn parse_tag(attrs: &[syn::Attribute]) -> Result<Option<String>, syn:
         ));
     }
     Ok(tag)
+}
+
+/// The lifetime a reading trait takes, the input's: the type's own
+/// when it has exactly one, so its fields may borrow, and `'i` otherwise.
+pub(crate) fn trait_lifetime(generics: &syn::Generics) -> syn::Lifetime {
+    match generics.lifetimes().collect::<Vec<_>>().as_slice() {
+        [only] => only.lifetime.clone(),
+        _ => syn::Lifetime::new("'i", proc_macro2::Span::call_site()),
+    }
 }
 
 /// The type's own parameters but its lifetimes, each as an `impl`

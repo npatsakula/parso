@@ -1,0 +1,277 @@
+//! The derives against the same types through `rmp-serde`: a struct as
+//! a map is `to_vec_named`'s bytes, under `#[array]` it is `to_vec`'s,
+//! and each crate reads what the other wrote.
+
+use parso_msgpack::{read, write, ReadMsgpack, WriteMsgpack};
+use proptest::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)
+}
+
+#[derive(Debug, Clone, PartialEq, ReadMsgpack, WriteMsgpack, Serialize, Deserialize)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, ReadMsgpack, WriteMsgpack, Serialize, Deserialize)]
+enum Shape {
+    Empty,
+    Dot(Point),
+    Line(Point, Point),
+    Rect { at: Point, w: u32, h: Option<u32> },
+    Nested(Box<Shape>),
+}
+
+#[derive(Debug, Clone, PartialEq, ReadMsgpack, WriteMsgpack, Serialize, Deserialize)]
+#[rename_all = "camelCase"]
+#[serde(rename_all = "camelCase")]
+struct Record {
+    record_id: u64,
+    #[field = "title"]
+    #[serde(rename = "title")]
+    name: String,
+    score: Option<f64>,
+    tags: Vec<String>,
+    shapes: Vec<Shape>,
+    by_name: BTreeMap<String, Point>,
+    pair: (u8, bool),
+    r#type: i8,
+}
+
+/// The same types, written by position.
+mod compact {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, ReadMsgpack, WriteMsgpack, Serialize, Deserialize)]
+    #[array]
+    pub struct Point {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, ReadMsgpack, WriteMsgpack, Serialize, Deserialize)]
+    #[array]
+    pub enum Shape {
+        Empty,
+        Dot(Point),
+        Line(Point, Point),
+        Rect { at: Point, w: u32, h: Option<u32> },
+    }
+}
+
+fn point() -> impl Strategy<Value = Point> {
+    (any::<i32>(), any::<i32>()).prop_map(|(x, y)| Point { x, y })
+}
+
+fn shape() -> impl Strategy<Value = Shape> {
+    let leaf = prop_oneof![
+        Just(Shape::Empty),
+        point().prop_map(Shape::Dot),
+        (point(), point()).prop_map(|(a, b)| Shape::Line(a, b)),
+        (point(), any::<u32>(), proptest::option::of(any::<u32>())).prop_map(|(at, w, h)| Shape::Rect { at, w, h }),
+    ];
+    leaf.prop_recursive(4, 8, 1, |inner| inner.prop_map(|s| Shape::Nested(Box::new(s))))
+}
+
+fn record() -> impl Strategy<Value = Record> {
+    (
+        any::<u64>(),
+        ".{0,40}",
+        proptest::option::of(any::<f64>().prop_filter("NaN", |f| !f.is_nan())),
+        proptest::collection::vec(".{0,8}", 0..6),
+        proptest::collection::vec(shape(), 0..6),
+        proptest::collection::btree_map(".{0,6}", point(), 0..6),
+        any::<(u8, bool)>(),
+        any::<i8>(),
+    )
+        .prop_map(|(record_id, name, score, tags, shapes, by_name, pair, r#type)| Record {
+            record_id,
+            name,
+            score,
+            tags,
+            shapes,
+            by_name,
+            pair,
+            r#type,
+        })
+}
+
+fn compacted(shape: &Shape) -> Option<compact::Shape> {
+    let p = |p: &Point| compact::Point { x: p.x, y: p.y };
+    Some(match shape {
+        Shape::Empty => compact::Shape::Empty,
+        Shape::Dot(a) => compact::Shape::Dot(p(a)),
+        Shape::Line(a, b) => compact::Shape::Line(p(a), p(b)),
+        Shape::Rect { at, w, h } => compact::Shape::Rect { at: p(at), w: *w, h: *h },
+        Shape::Nested(_) => return None,
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases()))]
+
+    #[test]
+    fn a_struct_as_a_map_is_rmp_serdes_named(rec in record()) {
+        let ours = write(&rec).expect("writes");
+        prop_assert_eq!(&ours, &rmp_serde::to_vec_named(&rec).expect("writes"));
+        prop_assert_eq!(&read::<Record>(&ours).expect("reads"), &rec);
+        prop_assert_eq!(&rmp_serde::from_slice::<Record>(&ours).expect("reads"), &rec);
+        // By position, as `rmp-serde` writes by default, it reads as well.
+        let placed = rmp_serde::to_vec(&rec).expect("writes");
+        prop_assert_eq!(&read::<Record>(&placed).expect("reads"), &rec);
+    }
+
+    #[test]
+    fn under_array_it_is_rmp_serdes_default(shape in shape()) {
+        let Some(shape) = compacted(&shape) else { return Ok(()) };
+        let ours = write(&shape).expect("writes");
+        prop_assert_eq!(&ours, &rmp_serde::to_vec(&shape).expect("writes"));
+        prop_assert_eq!(&read::<compact::Shape>(&ours).expect("reads"), &shape);
+        prop_assert_eq!(&rmp_serde::from_slice::<compact::Shape>(&ours).expect("reads"), &shape);
+        let named = rmp_serde::to_vec_named(&shape).expect("writes");
+        prop_assert_eq!(&read::<compact::Shape>(&named).expect("reads"), &shape);
+    }
+
+    /// Cut anywhere or hit anywhere, a record is read or refused and
+    /// nothing else; what is read is what `rmp-serde` reads.
+    #[test]
+    fn a_damaged_record_is_read_or_refused(rec in record(), at in any::<prop::sample::Index>(), byte in any::<u8>()) {
+        let mut bytes = write(&rec).expect("writes");
+        let at = at.index(bytes.len());
+        prop_assert!(read::<Record>(&bytes[..at]).is_err());
+        bytes[at] = byte;
+        if let Ok(ours) = read::<Record>(&bytes) {
+            if let Ok(theirs) = rmp_serde::from_slice::<Record>(&bytes) {
+                prop_assert_eq!(format!("{ours:?}"), format!("{theirs:?}"));
+            }
+        }
+    }
+}
+
+fn refusal<'i, T: ReadMsgpack<'i> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
+    read::<T>(bytes).unwrap_err().to_string()
+}
+
+#[test]
+fn fields_absent_unknown_and_twice() {
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack, Serialize)]
+    struct Loose<'a> {
+        #[alias = "identifier"]
+        #[alias = "ID"]
+        id: u32,
+        name: &'a str,
+        #[default]
+        count: u8,
+        #[default = "Three"]
+        level: u8,
+        note: Option<&'a str>,
+    }
+    struct Three;
+    impl Three {
+        fn default() -> u8 {
+            3
+        }
+    }
+    #[derive(Serialize)]
+    struct Sent<'a> {
+        extra: Vec<(u8, &'a str)>,
+        identifier: u32,
+        name: &'a str,
+    }
+    let bytes = rmp_serde::to_vec_named(&Sent { extra: vec![(1, "skipped")], identifier: 7, name: "n" }).unwrap();
+    let got: Loose<'_> = read(&bytes).unwrap();
+    assert_eq!(got, Loose { id: 7, name: "n", count: 0, level: 3, note: None });
+    // What is written is the field's own name, and borrowed back.
+    let back = write(&got).unwrap();
+    assert_eq!(back, rmp_serde::to_vec_named(&got).unwrap());
+    assert_eq!(read::<Loose<'_>>(&back).unwrap(), got);
+    // A short array leaves the rest absent; a long one is skipped.
+    assert_eq!(read::<Loose<'_>>(&[0x92, 7, 0xa1, b'n']).unwrap(), got);
+    assert_eq!(
+        read::<Loose<'_>>(&[0x96, 7, 0xa1, b'n', 1, 2, 0xc0, 0x91, 0xc3]).unwrap(),
+        Loose { id: 7, name: "n", count: 1, level: 2, note: None }
+    );
+    assert_eq!(refusal::<Loose<'_>>(&[0x81, 0xa2, b'i', b'd', 7]), "syntax error at byte 0: `Loose` is missing its field `name`");
+    assert_eq!(refusal::<Loose<'_>>(&[0x91, 7]), "syntax error at byte 0: `Loose` is missing its field `name`");
+    assert_eq!(
+        refusal::<Loose<'_>>(&[0x82, 0xa2, b'i', b'd', 7, 0xa2, b'I', b'D', 8]),
+        "syntax error at byte 5: `Loose` has its field `id` twice"
+    );
+    assert_eq!(refusal::<Loose<'_>>(&[0x81, 1, 2]), "syntax error at byte 1: expected a string, found an integer");
+    assert_eq!(refusal::<Loose<'_>>(&[0x07]), "syntax error at byte 0: expected a map or an array, found an integer");
+
+    #[derive(Debug, PartialEq, ReadMsgpack)]
+    #[deny_unknown]
+    struct Strict {
+        a: u8,
+    }
+    assert_eq!(read::<Strict>(&[0x81, 0xa1, b'a', 1]).unwrap(), Strict { a: 1 });
+    assert_eq!(
+        refusal::<Strict>(&[0x82, 0xa1, b'a', 1, 0xa1, b'b', 2]),
+        "syntax error at byte 4: `Strict` has no field `b`"
+    );
+    assert_eq!(refusal::<Strict>(&[0x92, 1, 2]), "syntax error at byte 2: Strict has more in it than was expected");
+}
+
+#[test]
+fn variants_by_their_names() {
+    assert_eq!(read::<Shape>(b"\xa5Empty").unwrap(), Shape::Empty);
+    assert_eq!(refusal::<Shape>(b"\xa4Oval"), "syntax error at byte 0: `Shape` has no variant `Oval`");
+    assert_eq!(
+        refusal::<Shape>(b"\xa3Dot"),
+        "syntax error at byte 0: `Shape::Dot` holds a value: a map of its name to it was expected"
+    );
+    assert_eq!(
+        refusal::<Shape>(b"\x81\xa5Empty\xc0"),
+        "syntax error at byte 0: `Shape::Empty` holds nothing: its name alone was expected"
+    );
+    assert_eq!(
+        refusal::<Shape>(b"\x82\xa5Empty\xc0\xa5Empty\xc0"),
+        "syntax error at byte 0: expected a map of one pair, a variant, found one of 2"
+    );
+    assert_eq!(refusal::<Shape>(&[0x01]), "syntax error at byte 0: expected a string, found an integer");
+    // A tuple variant is an array of its length.
+    let line = write(&Shape::Line(Point { x: 1, y: 2 }, Point { x: 3, y: 4 })).unwrap();
+    assert_eq!(line, b"\x81\xa4Line\x92\x82\xa1x\x01\xa1y\x02\x82\xa1x\x03\xa1y\x04");
+    assert_eq!(
+        refusal::<Shape>(b"\x81\xa4Line\x91\x92\x01\x02"),
+        "syntax error at byte 10: expected a map or an array, found the end of a container"
+    );
+    assert_eq!(
+        refusal::<Shape>(b"\x81\xa4Line\x93\x92\x01\x02\x92\x03\x04\xc0"),
+        "syntax error at byte 13: Shape::Line has more in it than was expected"
+    );
+
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack, Serialize, Deserialize)]
+    #[rename_all = "lowercase"]
+    #[serde(rename_all = "lowercase")]
+    enum Event {
+        PageView,
+        #[field = "click"]
+        #[serde(rename = "click")]
+        ButtonPress { id: u8 },
+    }
+    for event in [Event::PageView, Event::ButtonPress { id: 9 }] {
+        let bytes = write(&event).unwrap();
+        assert_eq!(bytes, rmp_serde::to_vec_named(&event).unwrap());
+        assert_eq!(read::<Event>(&bytes).unwrap(), event);
+    }
+    assert_eq!(write(&Event::ButtonPress { id: 9 }).unwrap(), b"\x81\xa5click\x81\xa2id\x09");
+}
+
+/// A type with parameters of its own derives both.
+#[test]
+fn a_generic_type_derives() {
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    struct Page<'a, T: WriteMsgpack + ReadMsgpack<'a>> {
+        title: &'a str,
+        items: Vec<T>,
+    }
+    let page = Page { title: "t", items: vec![Point { x: 1, y: 2 }] };
+    let bytes = write(&page).unwrap();
+    assert_eq!(read::<Page<'_, Point>>(&bytes).unwrap(), page);
+}

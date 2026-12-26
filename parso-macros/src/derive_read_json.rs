@@ -41,7 +41,8 @@
 //! derive-time errors, never silent.
 
 use crate::derive_model::{
-    echoed_params, has_deny_unknown, is_untagged, parse_field, parse_tag, parse_variant, Field, Var, VarKind,
+    echoed_params, has_deny_unknown, is_untagged, parse_field, parse_tag, parse_variant, trait_lifetime, Field, Var,
+    VarKind,
 };
 use crate::names::parse_rename_all;
 use proc_macro::TokenStream;
@@ -442,12 +443,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
 
     // The trait lifetime: the type's own when it has exactly one, a
     // fresh 'i otherwise; other params echo alongside.
-    let trait_life = match input.generics.lifetimes().collect::<Vec<_>>()
-        .as_slice()
-    {
-        [only] => only.lifetime.clone(),
-        _ => syn::Lifetime::new("'i", proc_macro2::Span::call_site()),
-    };
+    let trait_life = trait_lifetime(&input.generics);
     let echoed = echoed_params(&input.generics);
     let generic_params = quote! { #trait_life #(, #echoed)* };
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();

@@ -17,7 +17,8 @@ impl Error {
         Error { offset: None, what: what.into() }
     }
 
-    pub(crate) fn at(offset: usize, what: impl Into<String>) -> Error {
+    /// An error at a byte of the input, as [`crate::Reader::pos`] gives one.
+    pub fn at(offset: usize, what: impl Into<String>) -> Error {
         Error { offset: Some(offset), what: what.into() }
     }
 

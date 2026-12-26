@@ -1,0 +1,423 @@
+//! `#[derive(ReadMsgpack)]` and `#[derive(WriteMsgpack)]`.
+//!
+//! A struct is written as a map from its fields' names to their values,
+//! or under `#[array]` on the type as an array of the values in order;
+//! it is read from either. An absent field is its `#[default]`, `None`
+//! for an `Option`, and otherwise an error; a key no field has is
+//! skipped, or under `#[deny_unknown]` refused.
+//!
+//! An enum is written as `rmp-serde` writes one: a variant of no fields
+//! as its name, any other as a map of one pair, the name and what it
+//! holds: the value of a newtype, an array for a tuple, and a struct
+//! variant as a struct is.
+//!
+//! The field and variant model, `#[field]`, `#[alias]`, `#[default]`
+//! and `#[rename_all]`, is `derive_model`'s, shared with the JSON
+//! derives. Nothing here knows a tag: what is emitted calls the crate's
+//! `Reader` and `put`.
+
+use crate::derive_model::{
+    echoed_params, has_deny_unknown, is_untagged, parse_fields, parse_tag, parse_variant,
+    trait_lifetime, Field, Var, VarKind,
+};
+use crate::names::parse_rename_all;
+use proc_macro::TokenStream;
+use proc_macro2::TokenStream as TokenStream2;
+use quote::{format_ident, quote};
+use std::collections::BTreeSet;
+use syn::{Data, DeriveInput, Fields, Ident};
+
+/// What both derives read off the type.
+enum Model {
+    Struct(Vec<Field>),
+    Enum(Vec<Var>),
+}
+
+struct Parsed {
+    input: DeriveInput,
+    model: Model,
+    /// `#[array]`: fields are written by position.
+    array: bool,
+    deny_unknown: bool,
+}
+
+fn parse(input: TokenStream, derive: &str) -> Result<Parsed, syn::Error> {
+    model(syn::parse(input)?, derive)
+}
+
+fn model(input: DeriveInput, derive: &str) -> Result<Parsed, syn::Error> {
+    let attrs = &input.attrs;
+    if is_untagged(attrs) || parse_tag(attrs)?.is_some() {
+        return Err(syn::Error::new(
+            input.ident.span(),
+            format!(
+                "{derive} writes an enum one way, a variant's name and then what it holds: \
+                 `#[untagged]` and `#[tag]` are the JSON derives'"
+            ),
+        ));
+    }
+    let case = parse_rename_all(attrs)?;
+    let model = match &input.data {
+        Data::Struct(s) => match &s.fields {
+            Fields::Named(named) => {
+                let fields = parse_fields(named, case)?;
+                distinct("field", &input.ident, fields.iter().flat_map(read_names))?;
+                Model::Struct(fields)
+            }
+            _ => {
+                return Err(syn::Error::new(
+                    input.ident.span(),
+                    format!("{derive} derives on structs with named fields or enums"),
+                ));
+            }
+        },
+        Data::Enum(e) => {
+            let vars: Vec<Var> =
+                e.variants.iter().map(|v| parse_variant(v, case)).collect::<Result<_, _>>()?;
+            distinct("variant", &input.ident, vars.iter().map(|v| (&v.ident, v.name.as_str())))?;
+            for v in &vars {
+                if let VarKind::Struct(fields) = &v.kind {
+                    distinct("field", &v.ident, fields.iter().flat_map(read_names))?;
+                }
+            }
+            Model::Enum(vars)
+        }
+        Data::Union(_) => {
+            return Err(syn::Error::new(
+                input.ident.span(),
+                format!("{derive} derives on structs or enums"),
+            ));
+        }
+    };
+    let array = attrs.iter().any(|a| a.path().is_ident("array"));
+    let deny_unknown = has_deny_unknown(attrs);
+    Ok(Parsed { input, model, array, deny_unknown })
+}
+
+/// Every name a field is read by, with the field to point an error at.
+fn read_names(f: &Field) -> impl Iterator<Item = (&Ident, &str)> {
+    std::iter::once(f.name.as_str()).chain(f.aliases.iter().map(String::as_str)).map(|n| (&f.ident, n))
+}
+
+/// Two fields or two variants of one name could not both be read.
+fn distinct<'a>(
+    what: &str,
+    of: &Ident,
+    names: impl Iterator<Item = (&'a Ident, &'a str)>,
+) -> Result<(), syn::Error> {
+    let mut seen = BTreeSet::new();
+    for (ident, name) in names {
+        if !seen.insert(name) {
+            return Err(syn::Error::new(
+                ident.span(),
+                format!("`{of}` has two {what}s named `{name}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ---- read -------------------------------------------------------------
+
+/// An expression that reads the fields of `path`, a struct or a struct
+/// variant, from a map by name or an array by position, and is the value.
+fn read_record(path: TokenStream2, shown: &str, fields: &[Field], deny_unknown: bool) -> TokenStream2 {
+    let slots: Vec<Ident> = (0..fields.len()).map(|i| format_ident!("__f{i}")).collect();
+    let tys = fields.iter().map(|f| &f.ty);
+    let by_name = fields.iter().zip(&slots).map(|(f, slot)| {
+        let names = std::iter::once(&f.name).chain(&f.aliases);
+        let twice = format!("`{shown}` has its field `{}` twice", f.name);
+        quote! {
+            #(#names)|* => {
+                if #slot.is_some() {
+                    return ::core::result::Result::Err(::parso_msgpack::Error::at(__key_at, #twice));
+                }
+                #slot = ::core::option::Option::Some(cur.value()?);
+            }
+        }
+    });
+    let unknown = if deny_unknown {
+        let message = format!("`{shown}` has no field `{{}}`");
+        quote! {
+            __other => return ::core::result::Result::Err(
+                ::parso_msgpack::Error::at(__key_at, ::std::format!(#message, __other)),
+            ),
+        }
+    } else {
+        quote! { _ => cur.skip_value()?, }
+    };
+    let by_place = slots.iter().map(|slot| {
+        quote! {
+            if !cur.at_end()? {
+                #slot = ::core::option::Option::Some(cur.value()?);
+            }
+        }
+    });
+    let longer = if deny_unknown {
+        quote! {}
+    } else {
+        quote! {
+            while !cur.at_end()? {
+                cur.skip_value()?;
+            }
+        }
+    };
+    let built = fields.iter().zip(&slots).map(|(f, slot)| {
+        let ident = &f.ident;
+        let absent = match (f.optional, &f.default) {
+            (true, _) => quote! { ::core::option::Option::None },
+            (false, Some(path)) => quote! { #path::default() },
+            (false, None) => {
+                let message = format!("`{shown}` is missing its field `{}`", f.name);
+                quote! {
+                    return ::core::result::Result::Err(::parso_msgpack::Error::at(__at, #message))
+                }
+            }
+        };
+        quote! {
+            #ident: match #slot {
+                ::core::option::Option::Some(__v) => __v,
+                ::core::option::Option::None => #absent,
+            }
+        }
+    });
+    quote! {{
+        let __at = cur.pos();
+        #( let mut #slots: ::core::option::Option<#tys> = ::core::option::Option::None; )*
+        match cur.begin_record()? {
+            ::parso_msgpack::Record::Map => {
+                while !cur.at_end()? {
+                    let __key_at = cur.pos();
+                    match cur.value::<&str>()? {
+                        #(#by_name)*
+                        #unknown
+                    }
+                }
+            }
+            ::parso_msgpack::Record::Array => {
+                #(#by_place)*
+                #longer
+            }
+        }
+        cur.end(#shown)?;
+        #path { #(#built),* }
+    }}
+}
+
+fn read_enum(name: &Ident, vars: &[Var], deny_unknown: bool) -> TokenStream2 {
+    let arms = vars.iter().map(|v| {
+        let (vident, vname) = (&v.ident, &v.name);
+        let shown = format!("{name}::{vident}");
+        let holds = !matches!(v.kind, VarKind::Unit);
+        let wrong = if holds {
+            format!("`{shown}` holds a value: a map of its name to it was expected")
+        } else {
+            format!("`{shown}` holds nothing: its name alone was expected")
+        };
+        let value = match &v.kind {
+            VarKind::Unit => quote! { #name::#vident },
+            VarKind::Newtype(_) => quote! { #name::#vident(cur.value()?) },
+            VarKind::Tuple(tys) => {
+                let each = tys.iter().map(|_| quote! { cur.value()? });
+                quote! {{
+                    cur.begin_array()?;
+                    let __v = #name::#vident(#(#each),*);
+                    cur.end(#shown)?;
+                    __v
+                }}
+            }
+            VarKind::Struct(fields) => {
+                read_record(quote! { #name::#vident }, &shown, fields, deny_unknown)
+            }
+        };
+        quote! {
+            #vname => {
+                if __held != #holds {
+                    return ::core::result::Result::Err(::parso_msgpack::Error::at(__at, #wrong));
+                }
+                #value
+            }
+        }
+    });
+    let unknown = format!("`{name}` has no variant `{{}}`");
+    quote! {{
+        let __at = cur.pos();
+        let (__name, __held) = cur.begin_variant()?;
+        let __value = match __name {
+            #(#arms)*
+            __other => return ::core::result::Result::Err(
+                ::parso_msgpack::Error::at(__at, ::std::format!(#unknown, __other)),
+            ),
+        };
+        if __held {
+            cur.end("a variant")?;
+        }
+        __value
+    }}
+}
+
+pub fn expand_read(input: TokenStream) -> TokenStream {
+    let parsed = match parse(input, "ReadMsgpack") {
+        Ok(parsed) => parsed,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    let name = &parsed.input.ident;
+    let life = trait_lifetime(&parsed.input.generics);
+    let echoed = echoed_params(&parsed.input.generics);
+    let (_, ty_generics, where_clause) = parsed.input.generics.split_for_impl();
+    let body = match &parsed.model {
+        Model::Struct(fields) => {
+            read_record(quote! { #name }, &name.to_string(), fields, parsed.deny_unknown)
+        }
+        Model::Enum(vars) => read_enum(name, vars, parsed.deny_unknown),
+    };
+    quote! {
+        const _: () = {
+            impl<#life #(, #echoed)*> ::parso_msgpack::ReadMsgpack<#life>
+            for #name #ty_generics #where_clause {
+                fn read(
+                    cur: &mut ::parso_msgpack::Reader<#life>,
+                ) -> ::core::result::Result<Self, ::parso_msgpack::Error> {
+                    ::core::result::Result::Ok(#body)
+                }
+            }
+        };
+    }
+    .into()
+}
+
+// ---- write ------------------------------------------------------------
+
+/// Statements that write fields as a map, or under `array` an array.
+/// `access` is how a field is reached, a reference to it.
+fn write_record(fields: &[Field], array: bool, access: impl Fn(&Ident) -> TokenStream2) -> TokenStream2 {
+    let count = fields.len();
+    let each = fields.iter().map(|f| {
+        let (name, value) = (&f.name, access(&f.ident));
+        let key = (!array).then(|| quote! { ::parso_msgpack::grammar::put::str(out, #name)?; });
+        quote! {
+            #key
+            ::parso_msgpack::WriteMsgpack::write(#value, out)?;
+        }
+    });
+    let open = if array { quote! { array } } else { quote! { map } };
+    quote! {
+        ::parso_msgpack::grammar::put::#open(out, #count)?;
+        #(#each)*
+    }
+}
+
+fn write_enum(name: &Ident, vars: &[Var], array: bool) -> TokenStream2 {
+    let arms = vars.iter().map(|v| {
+        let (vident, vname) = (&v.ident, &v.name);
+        let named = quote! {
+            ::parso_msgpack::grammar::put::map(out, 1)?;
+            ::parso_msgpack::grammar::put::str(out, #vname)?;
+        };
+        match &v.kind {
+            VarKind::Unit => quote! {
+                #name::#vident => ::parso_msgpack::grammar::put::str(out, #vname)?,
+            },
+            VarKind::Newtype(_) => quote! {
+                #name::#vident(__0) => {
+                    #named
+                    ::parso_msgpack::WriteMsgpack::write(__0, out)?;
+                }
+            },
+            VarKind::Tuple(tys) => {
+                let binds: Vec<Ident> = (0..tys.len()).map(|i| format_ident!("__{i}")).collect();
+                let count = tys.len();
+                quote! {
+                    #name::#vident(#(#binds),*) => {
+                        #named
+                        ::parso_msgpack::grammar::put::array(out, #count)?;
+                        #( ::parso_msgpack::WriteMsgpack::write(#binds, out)?; )*
+                    }
+                }
+            }
+            VarKind::Struct(fields) => {
+                let idents = fields.iter().map(|f| &f.ident);
+                let record = write_record(fields, array, |ident| quote! { #ident });
+                quote! {
+                    #name::#vident { #(#idents),* } => {
+                        #named
+                        #record
+                    }
+                }
+            }
+        }
+    });
+    quote! {
+        match self {
+            #(#arms)*
+        }
+    }
+}
+
+pub fn expand_write(input: TokenStream) -> TokenStream {
+    let parsed = match parse(input, "WriteMsgpack") {
+        Ok(parsed) => parsed,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    let name = &parsed.input.ident;
+    let (impl_generics, ty_generics, where_clause) = parsed.input.generics.split_for_impl();
+    let body = match &parsed.model {
+        Model::Struct(fields) => write_record(fields, parsed.array, |ident| quote! { &self.#ident }),
+        Model::Enum(vars) => write_enum(name, vars, parsed.array),
+    };
+    quote! {
+        const _: () = {
+            impl #impl_generics ::parso_msgpack::WriteMsgpack for #name #ty_generics #where_clause {
+                fn write(
+                    &self,
+                    out: &mut ::std::vec::Vec<u8>,
+                ) -> ::core::result::Result<(), ::parso_msgpack::Error> {
+                    #body
+                    ::core::result::Result::Ok(())
+                }
+            }
+        };
+    }
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model;
+
+    fn refusal(src: &str) -> String {
+        match model(syn::parse_str(src).unwrap(), "ReadMsgpack") {
+            Ok(_) => panic!("accepted: {src}"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_read_back_is_refused_by_name() {
+        for (src, want) in [
+            ("struct S { a: u8, #[field = \"a\"] b: u8 }", "`S` has two fields named `a`"),
+            ("struct S { a: u8, #[alias = \"a\"] b: u8 }", "`S` has two fields named `a`"),
+            ("enum E { A, #[field = \"A\"] B }", "`E` has two variants named `A`"),
+            ("enum E { V { a: u8, #[alias = \"a\"] b: u8 } }", "`V` has two fields named `a`"),
+            ("struct S(u8);", "ReadMsgpack derives on structs with named fields or enums"),
+            ("union U { a: u8 }", "ReadMsgpack derives on structs or enums"),
+            ("struct S { #[field] a: u8 }", "expected #[field = \"...\"]"),
+            (
+                "#[untagged] enum E { A(u8) }",
+                "ReadMsgpack writes an enum one way, a variant's name and then what it holds: \
+                 `#[untagged]` and `#[tag]` are the JSON derives'",
+            ),
+        ] {
+            assert_eq!(refusal(src), want, "{src}");
+        }
+        assert!(refusal("#[tag = \"t\"] enum E { A }").contains("`#[untagged]` and `#[tag]`"));
+    }
+
+    #[test]
+    fn the_container_attributes_are_read() {
+        let p = model(syn::parse_str("#[array] #[deny_unknown] struct S { a: u8 }").unwrap(), "x").ok().unwrap();
+        assert!(p.array && p.deny_unknown);
+        let p = model(syn::parse_str("struct S { a: u8 }").unwrap(), "x").ok().unwrap();
+        assert!(!p.array && !p.deny_unknown);
+    }
+}

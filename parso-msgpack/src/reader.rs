@@ -22,6 +22,13 @@ pub struct Token {
     pub count: u64,
 }
 
+/// How a struct's fields stand in the input: by name or by place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Record {
+    Map,
+    Array,
+}
+
 /// A cursor over one MessagePack input.
 ///
 /// A read by hand goes value by value: [`Reader::value`] for a type
@@ -147,6 +154,31 @@ impl<'i> Reader<'i> {
         match self.next_value("a map")? {
             (Prod::map, token) => Ok(token.count as usize / 2),
             (_, token) => Err(self.unexpected(token, "a map")),
+        }
+    }
+
+    /// Takes the opening of a struct's fields, a map of them by name or
+    /// an array of them in order, and says which.
+    pub fn begin_record(&mut self) -> Result<Record, Error> {
+        match self.next_value("a map or an array")? {
+            (Prod::map, _) => Ok(Record::Map),
+            (Prod::array, _) => Ok(Record::Array),
+            (_, token) => Err(self.unexpected(token, "a map or an array")),
+        }
+    }
+
+    /// Takes the name of an enum's variant and says whether a value
+    /// follows it: a string alone is a variant that holds nothing, and a
+    /// map of one pair is a name and what the variant holds, after which
+    /// the caller takes the map's [`Reader::end`].
+    pub fn begin_variant(&mut self) -> Result<(&'i str, bool), Error> {
+        let at = self.pos();
+        match self.peek_value()? {
+            Some(Prod::map) => match self.begin_map()? {
+                1 => Ok((self.value()?, true)),
+                pairs => Err(Error::at(at, format!("expected a map of one pair, a variant, found one of {pairs}"))),
+            },
+            _ => Ok((self.value()?, false)),
         }
     }
 

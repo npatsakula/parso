@@ -21,6 +21,39 @@
 //! # Ok::<(), parso_msgpack::Error>(())
 //! ```
 //!
+//! A type of your own derives both. A struct is a map of its fields by
+//! name, or under `#[array]` an array of them in order, and is read
+//! from either; an enum is a variant's name and what it holds.
+//!
+//! ```
+//! use parso_msgpack::{ReadMsgpack, WriteMsgpack};
+//!
+//! #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+//! struct Player<'a> {
+//!     name: &'a str,
+//!     #[field = "pts"]
+//!     points: u32,
+//!     team: Option<Team>,
+//! }
+//!
+//! #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+//! enum Team {
+//!     Red,
+//!     Other { colour: String },
+//! }
+//!
+//! let ada = Player { name: "ada", points: 9, team: Some(Team::Red) };
+//! let bytes = parso_msgpack::write(&ada)?;
+//! assert_eq!(bytes, b"\x83\xa4name\xa3ada\xa3pts\x09\xa4team\xa3Red");
+//! assert_eq!(parso_msgpack::read::<Player>(&bytes)?, ada);
+//! # Ok::<(), parso_msgpack::Error>(())
+//! ```
+//!
+//! The attributes: `#[field = "name"]` on a field or a variant,
+//! `#[alias = "name"]` for another name a field is read by, `#[default]`
+//! for a field that may be absent, and on the type `#[rename_all =
+//! "camelCase"]`, `#[array]` and `#[deny_unknown]`.
+//!
 //! What else is here:
 //!
 //! * [`Value`] borrows its strings and bytes from the input.
@@ -34,7 +67,8 @@
 
 pub use error::{Error, Result};
 pub use read::{read, ReadMsgpack};
-pub use reader::{Reader, Token};
+pub use parso_macros::{ReadMsgpack, WriteMsgpack};
+pub use reader::{Reader, Record, Token};
 pub use value::Value;
 pub use write::{write, WriteMsgpack};
 

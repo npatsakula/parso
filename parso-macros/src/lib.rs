@@ -68,6 +68,7 @@ use arms::{
 };
 
 mod derive_model;
+mod derive_msgpack;
 mod derive_read_json;
 mod derive_read_xml;
 mod derive_write_json;
@@ -95,6 +96,21 @@ pub fn derive_read_json(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(WriteJson, attributes(field, untagged, allow_undecided, rename_all, tag))]
 pub fn derive_write_json(input: TokenStream) -> TokenStream {
     with_skeleton(stub::Derive::WriteJson, input, derive_write_json::expand)
+}
+
+/// `#[derive(ReadMsgpack)]`: a struct from a map by its fields' names
+/// or an array by their places, an enum as `rmp-serde` writes one
+/// (attribute syntax in `derive_msgpack.rs`).
+#[proc_macro_derive(ReadMsgpack, attributes(field, rename_all, deny_unknown, default, alias, array))]
+pub fn derive_read_msgpack(input: TokenStream) -> TokenStream {
+    with_skeleton(stub::Derive::ReadMsgpack, input, derive_msgpack::expand_read)
+}
+
+/// `#[derive(WriteMsgpack)]`: a struct as a map of its fields by name,
+/// or under `#[array]` an array of them.
+#[proc_macro_derive(WriteMsgpack, attributes(field, rename_all, array))]
+pub fn derive_write_msgpack(input: TokenStream) -> TokenStream {
+    with_skeleton(stub::Derive::WriteMsgpack, input, derive_msgpack::expand_write)
 }
 
 /// A derive, and beside its error the trait implemented by a body never
