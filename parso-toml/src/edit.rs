@@ -247,11 +247,18 @@ impl Editor {
     /// The text with each range written over by its text, if what that
     /// makes reads as a document.
     fn keep(&mut self, mut patches: Vec<(Range<usize>, String)>) -> Result<(), Error> {
-        patches.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
-        let mut text = self.text.clone();
+        // One pass over the text, the patches in its order; of two at
+        // one place, the one said last is written first.
+        patches.reverse();
+        patches.sort_by_key(|(r, _)| r.start);
+        let mut text = String::with_capacity(self.text.len());
+        let mut from = 0;
         for (range, with) in patches {
-            text.replace_range(range, &with);
+            text.push_str(&self.text[from..range.start]);
+            text.push_str(&with);
+            from = range.end;
         }
+        text.push_str(&self.text[from..]);
         if let Err(e) = crate::Document::parse(&text) {
             return Err(Error::custom(format!("the edit would make a document that does not read: {e}")));
         }
@@ -503,7 +510,8 @@ impl Layout {
                     // A table of an array of them, or in one: no path names it.
                     let array = toks.kinds[at] == k::K_Tables
                         || arrays.iter().any(|a: &Vec<String>| path.len() > a.len() && path[..a.len()] == a[..]);
-                    if toks.kinds[at] == k::K_Tables {
+                    // Each array once, however many tables it holds.
+                    if toks.kinds[at] == k::K_Tables && !arrays.contains(&path) {
                         arrays.push(path.clone());
                     }
                     table = path.clone();
