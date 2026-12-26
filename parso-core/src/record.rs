@@ -1,0 +1,425 @@
+//! Records: lines of fields, read into types. An experiment.
+//!
+//! A record is a fixed run of fields and the literals between them:
+//! `{ip} - {user} [{time}] {status}`. No token is decided ahead of the
+//! place it stands at, so `12` is a number where a number is read and
+//! part of a word where a word is. A field ends in one of two ways:
+//!
+//! - **it ends itself**: a number, an address, a keyword. Such a type
+//!   is a [`Scan`], and says of itself what bytes it can begin with and
+//!   what bytes could make one longer;
+//! - **what follows ends it**: text up to the next literal
+//!   ([`until`]), up to a space ([`word`]) or to the end of the record
+//!   ([`rest`]). What is then made of the bytes is anybody's function:
+//!   [`text`], `str::parse`, a whole parser of another format.
+//!
+//! One rule keeps a record from being read two ways, and it is checked
+//! where the record is compiled, [`apart`]: what follows a field that
+//! ends itself begins with no byte the field could go on with. Two
+//! numbers with nothing between them are refused:
+//!
+//! ```compile_fail
+//! use parso_core::record::{apart, Scan};
+//! const _: () = assert!(apart(<u16 as Scan>::CONTINUE, <u64 as Scan>::FIRST));
+//! ```
+//!
+//! and a number and then a space are not:
+//!
+//! ```
+//! use parso_core::record::{apart, Scan, SPACE};
+//! const _: () = assert!(apart(<u16 as Scan>::CONTINUE, SPACE));
+//! ```
+//!
+//! A record is itself a [`Scan`], so records nest, and [`Records`]
+//! reads a buffer of them one at a time, keeping nothing: a file
+//! mapped into memory is read as it lies.
+
+use crate::lex::ByteSet;
+use crate::syntax::SyntaxError;
+use std::marker::PhantomData;
+
+/// A value that knows where it ends.
+pub trait Scan<'i>: Sized {
+    /// The bytes one can begin with.
+    const FIRST: ByteSet;
+    /// The bytes that could make a complete one longer.
+    const CONTINUE: ByteSet;
+    /// What an error calls one: `a number`.
+    const WHAT: &'static str;
+
+    /// Reads one at `at` and moves `at` past it. On an error `at` is
+    /// where it was.
+    fn scan(input: &'i [u8], at: &mut usize) -> Result<Self, SyntaxError>;
+
+    /// Writes it as it is read.
+    fn print(&self, out: &mut Vec<u8>);
+}
+
+/// A space in a record's pattern: one or more of these.
+pub const SPACE: ByteSet = ByteSet::single(b' ').union(ByteSet::single(b'\t'));
+
+const DIGITS: ByteSet = ByteSet::range(b'0', b'9');
+
+/// Whether what follows a field can't be taken for more of it: no byte
+/// the field could go on with is one the next thing begins with.
+pub const fn apart(continues: ByteSet, next: ByteSet) -> bool {
+    !continues.intersects(next)
+}
+
+/// The byte a literal begins with, as a set, for [`apart`].
+pub const fn first_of(literal: &[u8]) -> ByteSet {
+    assert!(!literal.is_empty(), "a literal of no bytes separates nothing");
+    ByteSet::single(literal[0])
+}
+
+/// The error for what stands at `at` and is not `what`.
+#[cold]
+pub fn refused(input: &[u8], at: usize, what: &str) -> SyntaxError {
+    let line = &input[at..];
+    let line = &line[..line.iter().position(|&b| b == b'\n').unwrap_or(line.len())];
+    let found = match line {
+        [] => "the end of the record".to_string(),
+        _ => {
+            let shown = String::from_utf8_lossy(&line[..line.len().min(16)]);
+            format!("`{}{}`", shown.escape_debug(), if line.len() > 16 { "…" } else { "" })
+        }
+    };
+    SyntaxError { offset: at, message: format!("expected {what}, found {found}") }
+}
+
+/// Reads the field `name` of a type that ends itself, and names the
+/// field where it can't.
+#[inline(always)]
+pub fn field<'i, T: Scan<'i>>(input: &'i [u8], at: &mut usize, name: &str) -> Result<T, SyntaxError> {
+    match T::scan(input, at) {
+        Ok(value) => Ok(value),
+        Err(e) => Err(named(e, name)),
+    }
+}
+
+/// An error with the field it is about.
+#[cold]
+pub fn named(mut e: SyntaxError, name: &str) -> SyntaxError {
+    e.message = format!("{} in `{name}`", e.message);
+    e
+}
+
+/// Takes a literal, exactly.
+#[inline(always)]
+pub fn literal(input: &[u8], at: &mut usize, literal: &'static [u8]) -> Result<(), SyntaxError> {
+    if input[*at..].starts_with(literal) {
+        *at += literal.len();
+        return Ok(());
+    }
+    Err(refused(input, *at, &format!("`{}`", String::from_utf8_lossy(literal).escape_debug())))
+}
+
+/// Takes one or more spaces or tabs.
+#[inline(always)]
+pub fn space(input: &[u8], at: &mut usize) -> Result<(), SyntaxError> {
+    let from = *at;
+    while input.get(*at).is_some_and(|&b| b == b' ' || b == b'\t') {
+        *at += 1;
+    }
+    if *at == from {
+        return Err(refused(input, from, "a space"));
+    }
+    Ok(())
+}
+
+/// The bytes up to `stop` on this line, which is taken too: a field
+/// that the literal after it ends.
+#[inline(always)]
+pub fn until<'i>(input: &'i [u8], at: &mut usize, stop: &'static [u8]) -> Result<&'i [u8], SyntaxError> {
+    let from = *at;
+    let first = stop[0];
+    let mut i = from;
+    loop {
+        match input[i..].iter().position(|&b| b == first || b == b'\n') {
+            Some(found) if input[i + found] == first => {
+                if input[i + found..].starts_with(stop) {
+                    *at = i + found + stop.len();
+                    return Ok(&input[from..i + found]);
+                }
+                i += found + 1;
+            }
+            _ => {
+                return Err(refused(input, input.len().min(from + line_len(&input[from..])), &format!(
+                    "`{}`",
+                    String::from_utf8_lossy(stop).escape_debug()
+                )));
+            }
+        }
+    }
+}
+
+/// The bytes up to the next space or tab, at least one: a field that a
+/// space ends. The space is not taken.
+#[inline(always)]
+pub fn word<'i>(input: &'i [u8], at: &mut usize, name: &str) -> Result<&'i [u8], SyntaxError> {
+    let from = *at;
+    let len = input[from..].iter().position(|&b| b == b' ' || b == b'\t' || b == b'\n').unwrap_or(input.len() - from);
+    if len == 0 {
+        return Err(named(refused(input, from, "a word"), name));
+    }
+    *at = from + len;
+    Ok(&input[from..from + len])
+}
+
+fn line_len(line: &[u8]) -> usize {
+    line.iter().position(|&b| b == b'\n').unwrap_or(line.len())
+}
+
+/// The bytes to the end of the record: a last field. A `\r` before the
+/// newline is not the field's.
+#[inline(always)]
+pub fn rest<'i>(input: &'i [u8], at: &mut usize) -> &'i [u8] {
+    let from = *at;
+    let len = line_len(&input[from..]);
+    *at = from + len;
+    match &input[from..from + len] {
+        [line @ .., b'\r'] => line,
+        line => line,
+    }
+}
+
+/// A field's bytes as text. `offset` is where they stand, for the error.
+#[inline(always)]
+pub fn text<'i>(bytes: &'i [u8], input: &'i [u8], name: &str) -> Result<&'i str, SyntaxError> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(e) => Err(not_text(bytes, input, e.valid_up_to(), name)),
+    }
+}
+
+#[cold]
+fn not_text(bytes: &[u8], input: &[u8], bad: usize, name: &str) -> SyntaxError {
+    let offset = bytes.as_ptr() as usize - input.as_ptr() as usize + bad;
+    SyntaxError { offset, message: format!("bytes that are not UTF-8 in `{name}`") }
+}
+
+/// A field's bytes, handed to a parser of all of them: `with` is
+/// `str::parse`, a `read` of another format, a grammar's `parse`. Its
+/// error is placed where the field stands.
+#[inline(always)]
+pub fn with<'i, T, E: std::fmt::Display>(
+    bytes: &'i [u8],
+    input: &'i [u8],
+    name: &str,
+    with: impl FnOnce(&'i str) -> Result<T, E>,
+) -> Result<T, SyntaxError> {
+    let text = text(bytes, input, name)?;
+    with(text).map_err(|e| {
+        let offset = bytes.as_ptr() as usize - input.as_ptr() as usize;
+        SyntaxError { offset, message: format!("{e} in `{name}`") }
+    })
+}
+
+/// A field that is `T` or the literal `none`: `-` for a size not known.
+/// `none` must begin with no byte a `T` does, [`apart`] of the two.
+#[inline(always)]
+pub fn or_none<'i, T: Scan<'i>>(
+    input: &'i [u8],
+    at: &mut usize,
+    none: &'static [u8],
+    name: &str,
+) -> Result<Option<T>, SyntaxError> {
+    if input[*at..].starts_with(none) {
+        *at += none.len();
+        return Ok(None);
+    }
+    field(input, at, name).map(Some)
+}
+
+macro_rules! unsigned {
+    ($($t:ty),*) => {$(
+        impl Scan<'_> for $t {
+            const FIRST: ByteSet = DIGITS;
+            const CONTINUE: ByteSet = DIGITS;
+            const WHAT: &'static str = "a number";
+
+            #[inline(always)]
+            fn scan(input: &[u8], at: &mut usize) -> Result<Self, SyntaxError> {
+                let from = *at;
+                let mut n: $t = 0;
+                let mut i = from;
+                while let Some(digit) = input.get(i).map(|b| b.wrapping_sub(b'0')).filter(|&d| d < 10) {
+                    n = match n.checked_mul(10).and_then(|n| n.checked_add(digit as $t)) {
+                        Some(n) => n,
+                        None => return Err(too_large(from, stringify!($t))),
+                    };
+                    i += 1;
+                }
+                if i == from {
+                    return Err(refused(input, from, Self::WHAT));
+                }
+                *at = i;
+                Ok(n)
+            }
+
+            fn print(&self, out: &mut Vec<u8>) {
+                out.extend_from_slice(self.to_string().as_bytes());
+            }
+        }
+    )*};
+}
+unsigned!(u8, u16, u32, u64, usize);
+
+#[cold]
+fn too_large(offset: usize, ty: &str) -> SyntaxError {
+    SyntaxError { offset, message: format!("a number too large for {ty}") }
+}
+
+macro_rules! signed {
+    ($($t:ty: $u:ty),*) => {$(
+        impl Scan<'_> for $t {
+            const FIRST: ByteSet = DIGITS.union(ByteSet::single(b'-'));
+            const CONTINUE: ByteSet = DIGITS;
+            const WHAT: &'static str = "a number";
+
+            #[inline(always)]
+            fn scan(input: &[u8], at: &mut usize) -> Result<Self, SyntaxError> {
+                let from = *at;
+                let negative = input.get(from) == Some(&b'-');
+                let mut i = from + usize::from(negative);
+                let magnitude = <$u as Scan>::scan(input, &mut i).map_err(|mut e| {
+                    e.offset = from;
+                    e
+                })?;
+                let value = match negative {
+                    false => <$t>::try_from(magnitude).ok(),
+                    true => <$t>::checked_sub_unsigned(0, magnitude),
+                };
+                match value {
+                    Some(value) => {
+                        *at = i;
+                        Ok(value)
+                    }
+                    None => Err(too_large(from, stringify!($t))),
+                }
+            }
+
+            fn print(&self, out: &mut Vec<u8>) {
+                out.extend_from_slice(self.to_string().as_bytes());
+            }
+        }
+    )*};
+}
+signed!(i8: u8, i16: u16, i32: u32, i64: u64, isize: usize);
+
+impl Scan<'_> for std::net::Ipv4Addr {
+    const FIRST: ByteSet = DIGITS;
+    const CONTINUE: ByteSet = DIGITS.union(ByteSet::single(b'.'));
+    const WHAT: &'static str = "an IPv4 address";
+
+    #[inline]
+    fn scan(input: &[u8], at: &mut usize) -> Result<Self, SyntaxError> {
+        let from = *at;
+        let mut i = from;
+        let mut parts = [0u8; 4];
+        for (n, part) in parts.iter_mut().enumerate() {
+            if n > 0 {
+                if input.get(i) != Some(&b'.') {
+                    return Err(refused(input, from, Self::WHAT));
+                }
+                i += 1;
+            }
+            *part = u8::scan(input, &mut i).map_err(|_| refused(input, from, Self::WHAT))?;
+        }
+        *at = i;
+        Ok(std::net::Ipv4Addr::from(parts))
+    }
+
+    fn print(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.to_string().as_bytes());
+    }
+}
+
+/// Reads one record, all of `input`: a line, with or without its newline.
+pub fn scan<'i, T: Scan<'i>>(input: &'i [u8]) -> Result<T, SyntaxError> {
+    let mut at = 0;
+    let record = T::scan(input, &mut at)?;
+    end(input, &mut at)?;
+    match at == input.len() {
+        true => Ok(record),
+        false => Err(refused(input, at, "one record")),
+    }
+}
+
+/// Takes the end of a record: a newline, with a `\r` before it or not,
+/// or the end of the input.
+#[inline(always)]
+pub fn end(input: &[u8], at: &mut usize) -> Result<(), SyntaxError> {
+    match &input[*at..] {
+        [] => Ok(()),
+        [b'\n', ..] => {
+            *at += 1;
+            Ok(())
+        }
+        [b'\r', b'\n', ..] => {
+            *at += 2;
+            Ok(())
+        }
+        _ => Err(refused(input, *at, "the end of the record")),
+    }
+}
+
+/// The records of a buffer, a line each, one at a time. A record that
+/// doesn't read is that record's error, and the next is read from the
+/// line after it.
+pub struct Records<'i, T> {
+    input: &'i [u8],
+    at: usize,
+    marker: PhantomData<fn() -> T>,
+}
+
+/// The records of `input`.
+pub fn records<'i, T: Scan<'i>>(input: &'i [u8]) -> Records<'i, T> {
+    Records { input, at: 0, marker: PhantomData }
+}
+
+impl<'i, T> Records<'i, T> {
+    /// Where the next record starts.
+    pub fn offset(&self) -> usize {
+        self.at
+    }
+
+    /// The same records in up to `parts` runs, cut where a line ends,
+    /// for as many threads. An error's offset is still the buffer's.
+    pub fn split(self, parts: usize) -> Vec<Records<'i, T>> {
+        let (input, end) = (self.input, self.input.len());
+        let mut cuts = vec![self.at];
+        for part in 1..parts.max(1) {
+            let aim = self.at + (end - self.at) / parts * part;
+            let cut = aim + line_len(&input[aim..]);
+            let cut = (cut + 1).min(end);
+            if cut > *cuts.last().expect("a first cut") {
+                cuts.push(cut);
+            }
+        }
+        cuts.push(end);
+        cuts.windows(2)
+            .filter(|w| w[0] < w[1])
+            .map(|w| Records { input: &input[..w[1]], at: w[0], marker: PhantomData })
+            .collect()
+    }
+}
+
+impl<'i, T: Scan<'i>> Iterator for Records<'i, T> {
+    type Item = Result<T, SyntaxError>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.at == self.input.len() {
+            return None;
+        }
+        let mut at = self.at;
+        let read = T::scan(self.input, &mut at).and_then(|record| end(self.input, &mut at).map(|()| record));
+        if read.is_err() {
+            at = self.at + line_len(&self.input[self.at..]);
+            at = (at + 1).min(self.input.len());
+        }
+        self.at = at;
+        Some(read)
+    }
+}

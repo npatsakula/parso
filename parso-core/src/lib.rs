@@ -32,6 +32,7 @@ pub mod lex;
 pub mod modes;
 pub mod counted;
 pub mod read;
+pub mod record;
 pub mod syntax;
 #[doc(hidden)]
 pub mod shape_dbg {

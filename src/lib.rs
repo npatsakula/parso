@@ -148,6 +148,7 @@ pub use parso_core::nu;
 pub use parso_core::planner;
 pub use parso_core::re;
 pub use parso_core::read;
+pub use parso_core::record;
 pub use parso_core::scan;
 pub use parso_core::scanner;
 pub use parso_core::shape;

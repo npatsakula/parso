@@ -629,6 +629,7 @@ dependencies = [
  "parso-msgpack",
  "parso-xml",
  "quick-xml",
+ "regex",
  "rmp-serde",
  "rmpv",
  "serde",

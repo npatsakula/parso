@@ -2,6 +2,7 @@
 
 pub mod counters;
 pub mod docs;
+pub mod logs;
 pub mod profile;
 
 use std::path::Path;
