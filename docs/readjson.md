@@ -273,7 +273,9 @@ have two formats of one type disagree on the data.
 |---|---|---|---|
 | `name = "…"` | field, variant | the name read and written, before every convention | all; XML's element or attribute name |
 | `alias = "…"` | field, variant | one more name read; the write keeps `name` | map formats |
-| `rename_all = "…"` | container | `lowercase`, `UPPERCASE`, `PascalCase`, `camelCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `kebab-case`, `SCREAMING-KEBAB-CASE`, underscore-only segmentation | map formats |
+| `rename_all = "…"` | container | `lowercase`, `UPPERCASE`, `PascalCase`, `camelCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `kebab-case`, `SCREAMING-KEBAB-CASE`, underscore-only segmentation; on an enum, its variants | map formats |
+| `rename_all = "…"` | variant | the fields of a struct variant; an enum's own names its variants, not their fields, as serde's | map formats |
+| `rename_all_fields = "…"` | enum | the fields of every struct variant | map formats |
 | `default` | field | an absent field is `Default::default()` | map formats |
 | `default = <expr>` | field | an absent field is the expression | map formats |
 | `default` | container | absent fields are taken from the type's `Default` | map formats |

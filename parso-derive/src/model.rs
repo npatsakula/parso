@@ -19,18 +19,21 @@
 //! A namespace of another format is that format's derive's to read, and
 //! goes unread here.
 //!
-//! On a struct or an enum: `rename_all = "camelCase"`, `deny_unknown`,
+//! On a struct or an enum: `rename_all = "camelCase"` (an enum's names
+//! its variants, as serde's does), `deny_unknown`,
 //! `default` (the type's `Default` fills what is absent), `transparent`,
 //! `from = T`, `try_from = T`, `into = T`, `bound = "T: Trait"`,
 //! `array` (fields by place), and on an enum `tag = "type"`, `untagged`,
-//! `allow_undecided`.
+//! `allow_undecided`, `rename_all_fields = "…"` (the fields of its struct
+//! variants).
 //!
 //! On a field: `name = "…"`, `alias = "…"` (any number), `default` or
 //! `default = <expr>`, `skip`, `skip_if = path`, `keep_none`,
 //! `with = module`, `flatten`, `prefix = "db_"` (with `flatten`),
 //! `key = 1`, `rest`, `bytes`.
 //!
-//! On a variant: `name = "…"`, `alias = "…"`, `index = 1`, `other`.
+//! On a variant: `name = "…"`, `alias = "…"`, `index = 1`, `other`,
+//! `rename_all = "…"` (its fields, over the enum's `rename_all_fields`).
 //!
 //! A key that is no attribute here, or one in the wrong place, is a
 //! compile error under the attribute that says it.
@@ -416,7 +419,8 @@ enum Kind {
 
 /// Every key this crate reads, where it may stand and what it holds.
 const KEYS: &[(&str, &[Place], Kind)] = &[
-    ("rename_all", &[Place::Container], Kind::Str),
+    ("rename_all", &[Place::Container, Place::Variant], Kind::Str),
+    ("rename_all_fields", &[Place::Container], Kind::Str),
     ("deny_unknown", &[Place::Container], Kind::Flag),
     ("default", &[Place::Container, Place::Field], Kind::FlagOrExpr),
     ("transparent", &[Place::Container], Kind::Flag),
@@ -738,6 +742,18 @@ pub fn is_bytes(ty: &syn::Type) -> bool {
     }
 }
 
+/// The convention a `rename_all` or `rename_all_fields` says.
+fn case_of(value: &Value) -> syn::Result<Case> {
+    let lit = str_lit(value);
+    parse_case(&lit.value()).ok_or_else(|| {
+        syn::Error::new_spanned(
+            lit,
+            "unknown rename_all convention (expected lowercase, UPPERCASE, PascalCase, camelCase, \
+             snake_case, SCREAMING_SNAKE_CASE, kebab-case, SCREAMING-KEBAB-CASE)",
+        )
+    })
+}
+
 /// A field's or variant's own name under `rename_all`.
 fn spelled(ident: &Ident, case: Option<Case>, what: &str) -> syn::Result<String> {
     let own = ident.unraw().to_string();
@@ -899,7 +915,15 @@ fn parse_fields(fields: &Fields, case: Option<Case>, fmt: Fmt, own: &[OwnKey]) -
     })
 }
 
-fn parse_variant(v: &syn::Variant, case: Option<Case>, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Var> {
+/// A variant, named under the enum's `rename_all`; its fields under its
+/// own `rename_all`, or else the enum's `rename_all_fields`, as serde's.
+fn parse_variant(
+    v: &syn::Variant,
+    case: Option<Case>,
+    mut fields_case: Option<Case>,
+    fmt: Fmt,
+    own: &[OwnKey],
+) -> syn::Result<Var> {
     let mut name = spelled(&v.ident, case, "variant")?;
     let mut aliases = Vec::new();
     let mut own_aliases: Option<Vec<String>> = None;
@@ -927,6 +951,7 @@ fn parse_variant(v: &syn::Variant, case: Option<Case>, fmt: Fmt, own: &[OwnKey])
                     index = Some(n)
                 }
             }
+            "rename_all" => fields_case = Some(case_of(&s.value)?),
             "other" => {
                 if !matches!(v.fields, Fields::Unit) {
                     return Err(syn::Error::new(s.span, "`other` is said of a variant of no fields, what a name none of the others has reads as"));
@@ -936,8 +961,7 @@ fn parse_variant(v: &syn::Variant, case: Option<Case>, fmt: Fmt, own: &[OwnKey])
             _ => {}
         }
     }
-    // The fields of a struct variant are named under the enum's convention too.
-    let shape = parse_fields(&v.fields, case, fmt, own)?;
+    let shape = parse_fields(&v.fields, fields_case, fmt, own)?;
     for f in shape.fields() {
         if !f.is_keyed() && !f.skip() {
             return Err(syn::Error::new(f.span, "`flatten` and `rest` are said of a struct's fields, not a variant's"));
@@ -950,7 +974,7 @@ fn parse_variant(v: &syn::Variant, case: Option<Case>, fmt: Fmt, own: &[OwnKey])
 /// and what cannot be read back refused. `own` are the keys of the
 /// format's own namespace that are its alone.
 pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Container> {
-    let mut rename_all = None;
+    let (mut rename_all, mut rename_all_fields) = (None, None);
     let mut c = Container {
         input: input.clone(),
         fmt,
@@ -973,16 +997,8 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
     c.said = Keys(said(&input.attrs, fmt, Place::Container, own)?);
     for s in c.said.0.clone() {
         match s.key.as_str() {
-            "rename_all" => {
-                let lit = str_lit(&s.value);
-                rename_all = Some(parse_case(&lit.value()).ok_or_else(|| {
-                    syn::Error::new_spanned(
-                        lit,
-                        "unknown rename_all convention (expected lowercase, UPPERCASE, PascalCase, camelCase, \
-                         snake_case, SCREAMING_SNAKE_CASE, kebab-case, SCREAMING-KEBAB-CASE)",
-                    )
-                })?);
-            }
+            "rename_all" => rename_all = Some(case_of(&s.value)?),
+            "rename_all_fields" => rename_all_fields = Some((case_of(&s.value)?, s.span)),
             "deny_unknown" => c.deny_unknown = true,
             "default" => {
                 c.default = Some(match s.value {
@@ -1034,8 +1050,8 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
     }
     c.body = match &input.data {
         Data::Struct(s) => {
-            if let Some(span) = tagged_at {
-                return Err(syn::Error::new(span, "`tag` and `untagged` are said of an enum"));
+            if let Some(span) = tagged_at.or(rename_all_fields.map(|(_, span)| span)) {
+                return Err(syn::Error::new(span, "`tag`, `untagged` and `rename_all_fields` are said of an enum"));
             }
             Body::Struct(parse_fields(&s.fields, rename_all, fmt, own)?)
         }
@@ -1046,7 +1062,7 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
             if let Some(span) = c.transparent {
                 return Err(syn::Error::new(span, "`transparent` is said of a struct of one field"));
             }
-            Body::Enum(e.variants.iter().map(|v| parse_variant(v, rename_all, fmt, own)).collect::<syn::Result<_>>()?)
+            Body::Enum(e.variants.iter().map(|v| parse_variant(v, rename_all, rename_all_fields.map(|(c, _)| c), fmt, own)).collect::<syn::Result<_>>()?)
         }
         Data::Union(_) => return Err(syn::Error::new(input.ident.span(), "a union is not derived: a struct or an enum is")),
     };
@@ -1348,6 +1364,28 @@ mod tests {
         }
         let c = parsed("#[parso(rename_all = \"kebab-case\", deny_unknown)] struct S { a_b: u8 }", Fmt::Xml);
         assert_eq!(c.fields()[0].name, "a-b");
+    }
+
+    /// An enum's `rename_all` names its variants and not their fields, as
+    /// serde's: the fields are named by `rename_all_fields`, or the
+    /// variant's own `rename_all` over it.
+    #[test]
+    fn an_enum_s_rename_all_names_its_variants_alone() {
+        let names = |src: &str| {
+            let Body::Enum(vars) = parsed(src, Fmt::Json).body else { unreachable!() };
+            vars.iter().map(|v| (v.name.clone(), v.shape.fields().iter().map(|f| f.name.clone()).collect())).collect::<Vec<(String, Vec<String>)>>()
+        };
+        let pair = |v: &str, f: &str| (v.to_string(), vec![f.to_string()]);
+        assert_eq!(
+            names("#[parso(rename_all = \"camelCase\")] enum E { ButtonPress { button_id: u8 } }"),
+            [pair("buttonPress", "button_id")]
+        );
+        assert_eq!(
+            names("#[parso(rename_all_fields = \"kebab-case\")] enum E { ButtonPress { button_id: u8 }, #[parso(rename_all = \"UPPERCASE\")] Key { key_code: u8 } }"),
+            [pair("ButtonPress", "button-id"), pair("Key", "KEY_CODE")]
+        );
+        assert!(refusal("#[parso(rename_all_fields = \"camelCase\")] struct S { a_b: u8 }", Fmt::Json)
+            .starts_with("`tag`, `untagged` and `rename_all_fields` are said of an enum"));
     }
 
     #[test]

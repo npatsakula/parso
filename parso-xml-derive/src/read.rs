@@ -619,7 +619,7 @@ mod tests {
         assert!(!s.contains("head . only") && !s.contains("ErrorKind :: Unknown"), "{s}");
         let e = expand("enum E { LinearGradient(B), #[parso(name = \"true\")] True, Dict(B) }").unwrap();
         assert!(e.contains("Some (& [\"linearGradient\" , \"true\" , \"dict\"])"), "{e}");
-        // `rename_all` names the fields and the variants, as it does in the other formats.
+        // `rename_all` names a struct's fields and an enum's variants, as it does in the other formats.
         let r = expand("#[parso(rename_all = \"UPPERCASE\")] enum E { LinearGradient(B), #[parso(name = \"T\")] True }").unwrap();
         assert!(r.contains("Some (& [\"LINEARGRADIENT\" , \"T\"])"), "{r}");
         let r = expand("#[parso(rename_all = \"camelCase\")] struct A { #[xml(attr)] the_id: u8, the_child: B }").unwrap();

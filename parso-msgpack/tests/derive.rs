@@ -277,6 +277,32 @@ fn variants_by_their_names() {
         assert_eq!(read::<Event>(&bytes).unwrap(), event);
     }
     assert_eq!(write(&Event::ButtonPress { id: 9 }).unwrap(), b"\x81\xa5click\x81\xa2id\x09");
+
+    // an enum's `rename_all` names its variants, not their fields
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack, Serialize, Deserialize)]
+    #[parso(rename_all = "camelCase")]
+    #[serde(rename_all = "camelCase")]
+    enum Key {
+        KeyDown { key_code: u8 },
+    }
+    let bytes = write(&Key::KeyDown { key_code: 1 }).unwrap();
+    assert_eq!(bytes, b"\x81\xa7keyDown\x81\xa8key_code\x01");
+    assert_eq!(bytes, rmp_serde::to_vec_named(&Key::KeyDown { key_code: 1 }).unwrap());
+    // the fields by `rename_all_fields`, or the variant's own `rename_all`
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack, Serialize, Deserialize)]
+    #[parso(rename_all_fields = "camelCase")]
+    #[serde(rename_all_fields = "camelCase")]
+    enum Input {
+        KeyDown { key_code: u8 },
+        #[parso(rename_all = "SCREAMING_SNAKE_CASE")]
+        #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+        MouseMove { delta_x: i8 },
+    }
+    for input in [Input::KeyDown { key_code: 1 }, Input::MouseMove { delta_x: -2 }] {
+        let bytes = write(&input).unwrap();
+        assert_eq!(bytes, rmp_serde::to_vec_named(&input).unwrap());
+        assert_eq!(read::<Input>(&bytes).unwrap(), input);
+    }
 }
 
 /// A type with parameters of its own derives both.
