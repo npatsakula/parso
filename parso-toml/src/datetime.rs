@@ -51,13 +51,9 @@ impl Date {
     fn parse(text: &[u8], at: usize) -> Result<Date, Error> {
         let year = u16::from(two(text, 0)) * 100 + u16::from(two(text, 2));
         let (month, day) = (two(text, 5), two(text, 8));
-        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-        let days = match month {
-            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-            4 | 6 | 9 | 11 => 30,
-            2 if leap => 29,
-            2 => 28,
-            _ => return Err(Error::range(at + 5, format!("{month:02}"), "a month, 01 to 12")),
+        let days = match parso_core::time::month_days(i64::from(year), u32::from(month)) {
+            0 => return Err(Error::range(at + 5, format!("{month:02}"), "a month, 01 to 12")),
+            days => days as u8,
         };
         if day == 0 || day > days {
             return Err(Error::range(at + 8, format!("{day:02}"), format!("a day of {year:04}-{month:02}, 01 to {days}")));

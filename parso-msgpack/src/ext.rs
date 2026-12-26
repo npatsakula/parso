@@ -4,7 +4,7 @@
 use crate::grammar::msgpack::grammar::Prod;
 use crate::grammar::put;
 use crate::{Error, Msgpack, Read, Reader, Write};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 /// An extension: the type the application gives it, and its data,
 /// borrowed from the input. Types 0 to 127 are the application's,
@@ -63,26 +63,12 @@ impl Timestamp {
 
     /// `at`, or `None` where it is past what 64 bits of seconds hold.
     pub fn from_system_time(at: SystemTime) -> Option<Timestamp> {
-        match at.duration_since(UNIX_EPOCH) {
-            Ok(d) => Some(Timestamp { secs: i64::try_from(d.as_secs()).ok()?, nanos: d.subsec_nanos() }),
-            Err(e) => {
-                let d = e.duration();
-                let (secs, nanos) = match d.subsec_nanos() {
-                    0 => (i64::try_from(d.as_secs()).ok()?.checked_neg()?, 0),
-                    n => (i64::try_from(d.as_secs()).ok()?.checked_neg()?.checked_sub(1)?, 1_000_000_000 - n),
-                };
-                Some(Timestamp { secs, nanos })
-            }
-        }
+        parso_core::time::to_unix(at).map(|(secs, nanos)| Timestamp { secs, nanos })
     }
 
     /// The moment, or `None` where `SystemTime` does not reach it.
     pub fn to_system_time(&self) -> Option<SystemTime> {
-        let nanos = Duration::from_nanos(u64::from(self.nanos));
-        match self.secs {
-            0.. => UNIX_EPOCH.checked_add(Duration::from_secs(self.secs as u64))?.checked_add(nanos),
-            _ => UNIX_EPOCH.checked_sub(Duration::from_secs(self.secs.unsigned_abs()))?.checked_add(nanos),
-        }
+        parso_core::time::from_unix(self.secs, self.nanos)
     }
 
     /// Its data, in the narrowest width that holds it.

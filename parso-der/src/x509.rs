@@ -33,7 +33,8 @@ use crate::{
 };
 use std::borrow::Cow;
 use std::fmt;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use parso_core::time;
+use std::time::SystemTime;
 
 pub use crate::{BmpString, NumericString, PrintableString, TeletexString, UniversalString, Utf8String, VisibleString};
 
@@ -356,9 +357,9 @@ impl Time {
     /// through 2049, a `GeneralizedTime` from 2050, to the second. A
     /// moment before the year 1 or past 9999 is `None`.
     pub fn from_system_time(at: SystemTime) -> Option<Time> {
-        let secs = unix_seconds(at);
-        let at = from_unix(secs, 0);
-        let (year, ..) = civil(secs.div_euclid(86_400));
+        let (secs, _) = unix(at);
+        let at = time::from_unix(secs, 0)?;
+        let (year, ..) = time::civil_from_days(secs.div_euclid(86_400));
         match year {
             1950..=2049 => Some(Time::Utc(at)),
             1..=9999 => Some(Time::Generalized(at)),
@@ -372,12 +373,8 @@ impl Time {
             Time::Utc(t) => (*t, true),
             Time::Generalized(t) => (*t, false),
         };
-        let secs = unix_seconds(t);
-        let nanos = match t.duration_since(UNIX_EPOCH) {
-            Ok(d) => d.subsec_nanos(),
-            Err(e) => (1_000_000_000 - e.duration().subsec_nanos()) % 1_000_000_000,
-        };
-        let (y, mo, d) = civil(secs.div_euclid(86_400));
+        let (secs, nanos) = unix(t);
+        let (y, mo, d) = time::civil_from_days(secs.div_euclid(86_400));
         let s = secs.rem_euclid(86_400);
         let mut out = match utc {
             true => format!("{:02}", y.rem_euclid(100)),
@@ -392,46 +389,11 @@ impl Time {
     }
 }
 
-/// Seconds since 1970, before it negative, the fraction dropped downward.
-fn unix_seconds(at: SystemTime) -> i64 {
-    match at.duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_secs() as i64,
-        Err(e) => {
-            let d = e.duration();
-            -(d.as_secs() as i64) - i64::from(d.subsec_nanos() > 0)
-        }
-    }
-}
-
-fn from_unix(secs: i64, nanos: u32) -> SystemTime {
-    match secs {
-        0.. => UNIX_EPOCH + Duration::new(secs as u64, nanos),
-        _ => UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs()) + Duration::from_nanos(u64::from(nanos)),
-    }
-}
-
-/// Days since 1970-01-01 of a date of the proleptic Gregorian calendar.
-fn days(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (i64::from(m) + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// The date of a count of [`days`].
-fn civil(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
+/// `at` as seconds since 1970 and the nanoseconds past them; a moment
+/// past what 64 bits of seconds hold, which no `SystemTime` of a 64-bit
+/// count is, as their last.
+fn unix(at: SystemTime) -> (i64, u32) {
+    time::to_unix(at).unwrap_or((i64::MAX, 0))
 }
 
 /// The moment `text` says, or `None`: digits for the year (two where
@@ -465,13 +427,11 @@ fn parse_time(text: &str, utc: bool) -> Option<SystemTime> {
     if rest != b"Z" || year == 0 || !(1..=12).contains(&mo) || h > 23 || mi > 59 || s > 59 {
         return None;
     }
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo as usize - 1];
-    if d == 0 || d > month_days {
+    if d == 0 || d > time::month_days(year, mo) {
         return None;
     }
-    let secs = days(year, mo, d) * 86_400 + i64::from(h * 3600 + mi * 60 + s);
-    Some(from_unix(secs, nanos))
+    let secs = time::days_from_civil(year, mo, d) * 86_400 + i64::from(h * 3600 + mi * 60 + s);
+    time::from_unix(secs, nanos)
 }
 
 impl UtcTime<'_> {
@@ -521,9 +481,9 @@ impl Write<Der> for Time {
             Time::Utc(_) => Tag::UTC_TIME,
             Time::Generalized(_) => Tag::GENERALIZED_TIME,
         };
-        let (year, ..) = civil(unix_seconds(match self {
+        let (year, ..) = time::civil_from_days(unix(match self {
             Time::Utc(t) | Time::Generalized(t) => *t,
-        })
+        }).0
         .div_euclid(86_400));
         match (self, year) {
             (Time::Utc(_), 1950..=2049) | (Time::Generalized(_), 1..=9999) => {}
@@ -693,18 +653,10 @@ impl OwnTag for KeyUsage {}
 pub mod pem {
     use crate::Error;
 
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
     /// `der` as PEM under `label`: base64 in lines of 64 characters
     /// (RFC 7468 §2), each ended by a line feed.
     pub fn encode(label: &str, der: &[u8]) -> String {
-        let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
-        for chunk in der.chunks(3) {
-            let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
-            for k in 0..4 {
-                b64.push(if k <= chunk.len() { ALPHABET[(n >> (18 - 6 * k) & 0x3F) as usize] as char } else { '=' });
-            }
-        }
+        let b64 = parso_core::base64::encode(der);
         let mut out = format!("-----BEGIN {label}-----\n");
         for line in b64.as_bytes().chunks(64) {
             out.push_str(std::str::from_utf8(line).expect("ASCII"));
@@ -732,7 +684,7 @@ pub mod pem {
                     if *l != end {
                         return Err(Error::custom(format!("line {}: `END {end}` closes `BEGIN {l}`", n + 1)));
                     }
-                    let bytes = base64(body).ok_or_else(|| Error::custom(format!("line {}: the block is not base64", n + 1)))?;
+                    let bytes = parso_core::base64::decode(body).ok_or_else(|| Error::custom(format!("line {}: the block is not base64", n + 1)))?;
                     out.push((std::mem::take(l), bytes));
                     open = None;
                 }
@@ -755,35 +707,5 @@ pub mod pem {
             (None, _) => Err(Error::custom(format!("no `{label}` block"))),
             (Some(_), Some(_)) => Err(Error::custom(format!("more than one `{label}` block"))),
         }
-    }
-
-    fn base64(text: &str) -> Option<Vec<u8>> {
-        let b = text.as_bytes();
-        if b.len() % 4 != 0 {
-            return None;
-        }
-        let pad = b.iter().rev().take_while(|&&c| c == b'=').count();
-        if pad > 2 {
-            return None;
-        }
-        let mut out = Vec::with_capacity(b.len() / 4 * 3);
-        for (q, quad) in b.chunks(4).enumerate() {
-            let last = q + 1 == b.len() / 4;
-            let mut n = 0u32;
-            for (k, &c) in quad.iter().enumerate() {
-                let six = match c {
-                    b'=' if last && k >= 4 - pad => 0,
-                    _ => ALPHABET.iter().position(|&a| a == c)? as u32,
-                };
-                n |= six << (18 - 6 * k);
-            }
-            let keep = if last { 3 - pad } else { 3 };
-            // The bits under the padding are zero, so one text is one value.
-            if last && n & ((1 << (8 * (3 - keep))) - 1) != 0 {
-                return None;
-            }
-            out.extend_from_slice(&n.to_be_bytes()[1..1 + keep]);
-        }
-        Some(out)
     }
 }

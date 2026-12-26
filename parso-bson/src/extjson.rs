@@ -77,45 +77,6 @@ fn double_text(v: f64) -> String {
     }
 }
 
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
-        for k in 0..4 {
-            out.push(if k <= chunk.len() { BASE64[(n >> (18 - 6 * k) & 0x3F) as usize] as char } else { '=' });
-        }
-    }
-    out
-}
-
-fn unbase64(text: &str) -> Option<Vec<u8>> {
-    let b = text.as_bytes();
-    if b.len() % 4 != 0 {
-        return None;
-    }
-    let pad = b.iter().rev().take_while(|&&c| c == b'=').count();
-    if pad > 2 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(b.len() / 4 * 3);
-    for (q, quad) in b.chunks(4).enumerate() {
-        let last = q + 1 == b.len() / 4;
-        let mut n = 0u32;
-        for (k, &c) in quad.iter().enumerate() {
-            let six = match c {
-                b'=' if last && k >= 4 - pad => 0,
-                _ => BASE64.iter().position(|&a| a == c)? as u32,
-            };
-            n |= six << (18 - 6 * k);
-        }
-        let keep = if last { 3 - pad } else { 3 };
-        out.extend_from_slice(&n.to_be_bytes()[1..1 + keep]);
-    }
-    Some(out)
-}
-
 impl Value<'_> {
     /// The value as Extended JSON, a `parso_json::Value`.
     pub fn to_extjson(&self, mode: Mode) -> Result<Json<'static>, Error> {
@@ -128,7 +89,7 @@ impl Value<'_> {
                 elements.iter().map(|(k, v)| Ok((Cow::Owned(k.to_string()), v.to_extjson(mode)?))).collect::<Result<_, Error>>()?,
             ),
             Value::Array(values) => Json::Arr(values.iter().map(|v| v.to_extjson(mode)).collect::<Result<_, Error>>()?),
-            Value::Binary(b) => obj([("$binary", obj([("base64", s(base64(&b.bytes))), ("subType", s(format!("{:02x}", b.subtype)))]))]),
+            Value::Binary(b) => obj([("$binary", obj([("base64", s(parso_core::base64::encode(&b.bytes))), ("subType", s(format!("{:02x}", b.subtype)))]))]),
             Value::Undefined => obj([("$undefined", Json::Bool(true))]),
             Value::ObjectId(id) => obj([("$oid", s(id.to_hex()))]),
             Value::Boolean(b) => Json::Bool(*b),
@@ -243,7 +204,7 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)]) -> Result<Option<Value<'static>
         ["$numberDecimal"] => Value::Decimal128(text(value, "a string of a decimal")?.parse::<Decimal128>()?),
         ["$binary"] => {
             exactly(value, &["base64", "subType"])?;
-            let bytes = unbase64(&text(&field(value, "base64")?, "base64")?).ok_or_else(|| bad("base64"))?;
+            let bytes = parso_core::base64::decode(&text(&field(value, "base64")?, "base64")?).ok_or_else(|| bad("base64"))?;
             let sub = text(&field(value, "subType")?, "a subtype")?;
             let subtype = match sub.len() {
                 1 | 2 => u8::from_str_radix(&sub, 16).map_err(|_| bad("a subtype of hex digits"))?,

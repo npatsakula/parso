@@ -53,12 +53,7 @@ impl TryFrom<Timestamp> for std::time::SystemTime {
         if !(0..1_000_000_000).contains(&at.nanos) {
             return Err(OutOfRange);
         }
-        let epoch = std::time::UNIX_EPOCH;
-        let whole = match at.seconds >= 0 {
-            true => epoch.checked_add(std::time::Duration::from_secs(at.seconds as u64)),
-            false => epoch.checked_sub(std::time::Duration::from_secs(at.seconds.unsigned_abs())),
-        };
-        whole.and_then(|t| t.checked_add(std::time::Duration::from_nanos(at.nanos as u64))).ok_or(OutOfRange)
+        parso_core::time::from_unix(at.seconds, at.nanos as u32).ok_or(OutOfRange)
     }
 }
 
@@ -66,17 +61,8 @@ impl TryFrom<std::time::SystemTime> for Timestamp {
     type Error = OutOfRange;
 
     fn try_from(at: std::time::SystemTime) -> Result<Self, OutOfRange> {
-        Ok(match at.duration_since(std::time::UNIX_EPOCH) {
-            Ok(after) => Timestamp { seconds: i64::try_from(after.as_secs()).map_err(|_| OutOfRange)?, nanos: after.subsec_nanos() as i32 },
-            Err(before) => {
-                let before = before.duration();
-                let seconds = i64::try_from(before.as_secs()).map_err(|_| OutOfRange)?;
-                match before.subsec_nanos() {
-                    0 => Timestamp { seconds: -seconds, nanos: 0 },
-                    n => Timestamp { seconds: -seconds - 1, nanos: (1_000_000_000 - n) as i32 },
-                }
-            }
-        })
+        let (seconds, nanos) = parso_core::time::to_unix(at).ok_or(OutOfRange)?;
+        Ok(Timestamp { seconds, nanos: nanos as i32 })
     }
 }
 

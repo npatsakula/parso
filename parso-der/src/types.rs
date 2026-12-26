@@ -98,15 +98,7 @@ fn time_form(b: &[u8], utc: bool) -> bool {
         [b'Z'] => true,
         _ => false,
     };
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = match mo {
-        2 if leap => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        1..=12 => 31,
-        _ => 0,
-    };
-    rest && year != 0 && (1..=days).contains(&d) && h < 24 && mi < 60 && s < 60
+    rest && year != 0 && (1..=parso_core::time::month_days(i64::from(year), mo)).contains(&d) && h < 24 && mi < 60 && s < 60
 }
 
 impl Write<Der> for Integer<'_> {

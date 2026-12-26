@@ -291,7 +291,7 @@ proptest! {
         let text = ours.to_rfc3339().unwrap();
         prop_assert_eq!(&text, &theirs.try_to_rfc3339_string().unwrap());
         prop_assert_eq!(DateTime::parse_rfc3339(&text).unwrap(), ours);
-        prop_assert_eq!(ours.to_system_time(), theirs.to_system_time());
+        prop_assert_eq!(ours.to_system_time(), Some(theirs.to_system_time()));
         prop_assert_eq!(DateTime::from_system_time(theirs.to_system_time()), ours);
     }
 
@@ -626,6 +626,8 @@ fn extended_json_s_wrappers_held_to_their_shapes() {
     for bad in [
         r#"{"$oid":"5f2b"}"#, r#"{"$numberInt":"1.5"}"#, r#"{"$numberInt":"2147483648"}"#, r#"{"$numberLong":" 1"}"#,
         r#"{"$binary":{"base64":"AA==","subType":"100"}}"#, r#"{"$binary":{"base64":"A","subType":"00"}}"#,
+        // Bits under the padding that are not zero: two texts of one value.
+        r#"{"$binary":{"base64":"AB==","subType":"00"}}"#,
         r#"{"$timestamp":{"t":-1,"i":0}}"#, r#"{"$minKey":2}"#, r#"{"$date":"yesterday"}"#, r#"{"$numberDouble":"one"}"#,
         r#"{"$code":"x","$scope":1}"#,
     ] {

@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod base64;
 pub mod cfg;
 pub mod compat;
 pub mod diagnostic;
@@ -28,6 +29,7 @@ pub mod lossless;
 pub mod recover;
 pub mod lr;
 pub mod tape;
+pub mod time;
 pub mod nu;
 pub mod lex;
 pub mod modes;
