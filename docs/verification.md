@@ -9,7 +9,7 @@ The initial proof boundary is the safe scanner/interpreter and its validators. T
 - `rustc`/LLVM, the operating system, and the execution platform;
 - Kani/CBMC or Verus/Z3, as named for each theorem;
 - successful allocation;
-- the Cranelift JIT, its generated AArch64 code, ABI, and memory safety;
+- the Cranelift JIT, its generated machine code, ABI, and memory safety;
 - external code explicitly listed in a theorem entry.
 
 Panic freedom does not include allocator failure or an arbitrary user trait implementation that panics. Termination is a separate claim from partial correctness. A Kani proof over fixed-width words can quantify over every word value while still having explicit bounds for arrays and loops; its ledger entry must state those bounds.

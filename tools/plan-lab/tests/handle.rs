@@ -33,7 +33,7 @@ fn compiled() -> std::sync::Arc<dyn parso_core::ir_walk::Backend> {
 /// the interpreter's did; where the back end compiles for this machine
 /// it is the compiled walk that ran.
 fn again(by_code: Handle, emitted: &Emitted<'_>, docs: &[Vec<u8>], damage: usize, want: (usize, usize)) {
-    assert_eq!(by_code.declined().is_none(), cfg!(all(target_arch = "aarch64", target_os = "macos")), "{:?}", by_code.declined());
+    assert_eq!(by_code.declined().is_none(), parso_jit_cranelift::SUPPORTED, "{:?}", by_code.declined());
     assert_eq!(parsed(&by_code, emitted, docs, damage), want);
 }
 
@@ -374,7 +374,7 @@ fn xml_is_lexed_as_emitted() {
     assert!(cases > 60 && taken >= 2 && taken < cases, "{taken} of {cases}");
     // And by the compiled scan, checking itself.
     let by_code = handle.with_backend(compiled());
-    assert_eq!(by_code.declined().is_none(), cfg!(all(target_arch = "aarch64", target_os = "macos")), "{:?}", by_code.declined());
+    assert_eq!(by_code.declined().is_none(), parso_jit_cranelift::SUPPORTED, "{:?}", by_code.declined());
     assert_eq!(held(&by_code, &emitted, &docs, 40), (cases, taken));
 }
 

@@ -327,8 +327,12 @@ mod tests {
     #[test]
     fn converts_sample_files() {
         let handle = build_handle(SAMPLE_GRAMMAR, "access.parso").expect("sample grammar builds");
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        assert!(handle.declined().is_none(), "expected Cranelift JIT, got declined: {:?}", handle.declined());
+        assert_eq!(
+            handle.declined().is_none(),
+            parso::jit::SUPPORTED,
+            "unexpected Cranelift JIT status: {:?}",
+            handle.declined()
+        );
         let projection = Projection::parse(SAMPLE_PROJECTION)
             .expect("sample projection parses")
             .bind(&handle)

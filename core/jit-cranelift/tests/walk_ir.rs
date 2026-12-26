@@ -7,7 +7,7 @@
 //! (`num_kinds + 2 > 64`), corrupted `WalkIr` rejection, deep nesting off the
 //! Rust stack, and concurrent compilation/execution.
 
-#![cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#![cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(target_os = "linux", target_os = "macos")))]
 
 use parso_core::cfg::{Grammar, Sym};
 use parso_core::gplan::ParsePlan;

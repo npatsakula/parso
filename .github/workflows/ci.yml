@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, grammar-walks]
+    branches: [master, main, grammar-walks]
   pull_request:
 
 jobs:
@@ -35,6 +35,10 @@ jobs:
           jout=$(cargo test --profile test-fast -p parso-json-derive -- --ignored)
           echo "$jout"
           echo "$jout" | grep -qE 'test result: ok\. [1-9][0-9]* passed; 0 failed'
+      - name: Run Cranelift JIT tests (Linux x86_64)
+        run: |
+          cargo test --profile test-fast -p parso-jit-cranelift
+          cargo test --profile test-fast -p parso-plan-lab --test growth --test handle
       - name: Check rustdoc with warnings denied
         run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features
       - name: Check macro refusal pins

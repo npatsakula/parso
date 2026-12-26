@@ -229,7 +229,7 @@ via `Backend::wants_walk_ir` (which `Cranelift` compiles through
 | back end | what it is | when to use it |
 |---|---|---|
 | `Interp` | interprets the IR; safe Rust, nothing to build, every platform | the default; a handle built to read a little |
-| `parso::jit::Cranelift` (feature `jit`) | compiles the scan and the walk to machine code while the program runs; aarch64 macOS only, it declines elsewhere and the handle falls back to the interpreter | a handle built once that reads a lot |
+| `parso::jit::Cranelift` (feature `jit`) | compiles the scan and the walk to machine code while the program runs; `aarch64` and `x86_64` on Linux and macOS, declines elsewhere and falls back to the interpreter | a handle built once that reads a lot |
 
 ```rust
 let faster = handle.with_backend(Arc::new(Cranelift::new()));
@@ -254,6 +254,6 @@ a back end receives.
   next token does not decide between.
 - Compiled code under the hardened runtime, which requires memory mapped
   with `MAP_JIT`.
-- Cranelift on targets other than aarch64 macOS.
+- Cranelift on targets other than `aarch64` and `x86_64` on Linux and macOS.
 - A counted lexer's frames as IR: their headers have one, the frames are
   the counted engine's, which no back end compiles.

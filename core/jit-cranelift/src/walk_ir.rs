@@ -39,7 +39,7 @@ use std::sync::Arc;
 use crate::{BROKEN, CANARY, CHAIN, DONE, Guard, Memory, REFUSED, STACK_FULL, TAPE_FULL, define, module};
 
 // Packed 64-bit store layout: low 16 bits = rule, high 32 bits = end.
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(target_os = "linux", target_os = "macos")))]
 const _: () = assert!(
     cfg!(target_endian = "little")
         && std::mem::size_of::<Reduction>() == 8
@@ -66,7 +66,7 @@ struct WalkFrame {
     regs: *mut u64,
 }
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(target_os = "linux", target_os = "macos")))]
 const _: () = assert!(std::mem::size_of::<usize>() == 8 && std::mem::size_of::<WalkFrame>() == 12 * 8);
 const F_KINDS: i32 = offset_of!(WalkFrame, kinds) as i32;
 const F_COUNT: i32 = offset_of!(WalkFrame, count) as i32;

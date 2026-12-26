@@ -371,7 +371,7 @@ fn json_unknown_variant_name() {
 /// interpreter, which learns from it, so the walks are as long as the
 /// input once.
 #[test]
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(target_os = "linux", target_os = "macos")))]
 fn jit_scan_backup() {
     use parso_core::ir_walk::Backend;
     use parso_core::lex::Lexer;

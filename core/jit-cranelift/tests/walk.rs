@@ -1,7 +1,7 @@
 //! The compiled walk held to the interpreter's: the same tapes, the
 //! same token refused, at the ends of its buffers and under threads.
 
-#![cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#![cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(target_os = "linux", target_os = "macos")))]
 
 use parso_core::lr::RuleId;
 use parso_core::tape::Reduction;

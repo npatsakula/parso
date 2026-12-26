@@ -2,7 +2,7 @@
 //! spans, the same error at the same byte, at the ends of its buffers,
 //! through its modes and under threads.
 
-#![cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#![cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(target_os = "linux", target_os = "macos")))]
 
 use parso_dsl::handle::{Handle, Scan};
 use parso_dsl::text;

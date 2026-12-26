@@ -154,7 +154,7 @@ the interpreter, and `Handle::declined` says why, of the walk and of the scan.
 |---|---|---|---|
 | emitted Rust | `core/macros/src/ir_arms.rs` | `lr_arms.rs`, `semantics/walk.rs` | at compile time, every macro |
 | interpreter | `LexIr::lex_str`, `scan_step`, `next_moded_span` | `ParseIr::walk`, `Interp`, `WalkIr::run` | everywhere, safe |
-| Cranelift | `core/jit-cranelift/src/scan.rs` | `lib.rs`, `walk_ir.rs` | aarch64 macOS, the one crate with `unsafe` |
+| Cranelift | `core/jit-cranelift/src/scan.rs` | `lib.rs`, `walk_ir.rs` | `aarch64`/`x86_64` Linux & macOS, the one crate with `unsafe` |
 
 **Emitted.** A mode's automaton printed as Rust, a state a block: a
 state one other leads to inside that one's arm, a state several lead to
@@ -205,7 +205,7 @@ caller keeps the stack of modes by `then`. docs/streaming.md.
 
 ## Declined
 
-- By the Cranelift back end: machines other than aarch64 macOS; a token
+- By the Cranelift back end: machines other than `aarch64`/`x86_64` Linux and macOS; a token
   or whitespace that may be no bytes, which no lexer of parso's checks
   lets through; more than 32,768 states in all, where the compile costs
   more than the lexing saves; a process of the hardened runtime, which

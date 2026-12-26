@@ -62,7 +62,7 @@ struct Frame {
 }
 
 // Each field is a word, read and written by the code at its offset.
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(target_os = "linux", target_os = "macos")))]
 const _: () = assert!(std::mem::size_of::<usize>() == 8 && std::mem::size_of::<Frame>() == 12 * 8);
 const BYTES: i32 = offset_of!(Frame, bytes) as i32;
 const LEN: i32 = offset_of!(Frame, len) as i32;

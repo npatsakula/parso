@@ -21,14 +21,14 @@
 //!     rule expr { left { expr "+" expr = "add" } Num = "num" }
 //! }"#).unwrap();
 //! let handle = Handle::build(&parser).unwrap().with_backend(Arc::new(Cranelift::new()));
-//! // Off aarch64 macOS the back end declines and `declined` says why;
+//! // Off aarch64/x86_64 Linux and macOS the back end declines and `declined` says why;
 //! // the handle then runs the interpreter, with the same results.
 //! println!("declined: {:?}", handle.declined());
 //! assert!(handle.parse("1 + 2 + 3").is_ok());
 //! assert!(handle.parse("1 +").is_err());
 //! ```
 //!
-//! It compiles for aarch64 macOS and declines elsewhere, the handle
+//! It compiles for `aarch64`/`x86_64` Linux and macOS and declines elsewhere, the handle
 //! then lexing and walking by the interpreter. A lexer with a token or
 //! whitespace that may be no bytes, or of more states than are compiled,
 //! is declined, and its handle lexes by the interpreter and walks by
@@ -110,8 +110,16 @@ struct Frame {
     end: usize,
 }
 
+/// Whether this back end compiles native code on the current target
+/// (`aarch64` or `x86_64` on Linux or macOS). On other targets
+/// [`Cranelift`] declines and handles fall back to the interpreter.
+pub const SUPPORTED: bool = cfg!(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "linux", target_os = "macos"),
+));
+
 // Each field is a word, read and written by the code at its offset.
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(target_os = "linux", target_os = "macos")))]
 const _: () = assert!(std::mem::size_of::<usize>() == 8 && std::mem::size_of::<Frame>() == 10 * 8);
 const KINDS: i32 = offset_of!(Frame, kinds) as i32;
 const COUNT: i32 = offset_of!(Frame, count) as i32;
@@ -176,8 +184,8 @@ impl Cranelift {
 /// What the walk and the scan ask before they compile: a machine
 /// compiled for, and an IR that holds.
 fn gate(verify: impl FnOnce() -> Result<(), String>) -> Result<(), Declined> {
-    if !cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-        return Err(Declined("the Cranelift back end compiles for aarch64 macOS".to_string()));
+    if !SUPPORTED {
+        return Err(Declined("the Cranelift back end compiles for aarch64/x86_64 Linux and macOS".to_string()));
     }
     verify().map_err(|why| Declined(format!("the IR does not hold: {why}")))
 }
@@ -244,10 +252,13 @@ impl Drop for Memory {
 /// A module to compile into, for this machine.
 pub(crate) fn module(verify: bool) -> Result<JITModule, String> {
     let mut flags = settings::builder();
+    // cranelift-jit requires `is_pic = true` on x86_64 (for GOT-relative
+    // symbol addresses) and `false` elsewhere.
+    let is_pic = if cfg!(target_arch = "x86_64") { "true" } else { "false" };
     for (name, value) in [
         ("opt_level", "speed"),
         ("use_colocated_libcalls", "false"),
-        ("is_pic", "false"),
+        ("is_pic", is_pic),
         ("enable_verifier", if verify { "true" } else { "false" }),
         // What the code jumps and reads by is a lexer's kinds or an
         // input's bytes of the same process, into its own tables.
