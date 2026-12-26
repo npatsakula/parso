@@ -223,3 +223,51 @@ fn an_http_head_a_byte_at_a_time() {
         assert_eq!(got.unwrap(), Some(whole));
     });
 }
+
+
+/// A trailer section of 4, 16 and 64 KiB, handed to `Chunked` a byte
+/// more a call, is lexed once, when its empty line has come.
+#[test]
+fn chunk_trailers_a_byte_at_a_time() {
+    use parso_http::{ChunkLimits, Chunked, HeadLimits, Piece, Prefix};
+    linear("chunk trailers a byte at a time", 4 << 10, |size| {
+        let mut body = b"0\r\n".to_vec();
+        for i in 0..size / 64 {
+            body.extend(format!("X-{i:05}: {}\r\n", "v".repeat(64 - 11)).bytes());
+        }
+        body.extend(b"\r\n");
+        let trailers = HeadLimits { headers: 1 << 20, head: 1 << 20, ..HeadLimits::DEFAULT };
+        let mut chunked = Chunked::with_limits(ChunkLimits { trailers, ..ChunkLimits::DEFAULT });
+        let mut end = 1;
+        let got = loop {
+            match chunked.read(&body[..end]).unwrap() {
+                Prefix::Value(Piece::End { trailers, .. }, took) => break (trailers.len(), took),
+                Prefix::Value(..) => unreachable!("a last chunk"),
+                Prefix::Needed(_) => end += 1,
+            }
+        };
+        assert_eq!(got, (size / 64, body.len()));
+    });
+}
+
+/// A CBOR array of no count, of 5k, 20k and 80k items, a byte a read,
+/// is read once by `parso_cbor::buffered`; a MessagePack array of as
+/// many arrays of one, by `parso_msgpack::buffered`.
+#[test]
+fn a_cbor_indefinite_array_a_byte_at_a_time() {
+    linear("a cbor indefinite array a byte at a time", 5_000, |items| {
+        let mut bytes = vec![0x9f];
+        bytes.extend(std::iter::repeat_n(0x01, items));
+        bytes.push(0xff);
+        let got = parso_cbor::buffered(Trickle(&bytes))
+            .next(|b| Ok(parso_cbor::read_prefix::<parso_cbor::Value>(b)?.map(|v| matches!(v, parso_cbor::Value::Array(a) if a.len() == items))));
+        assert_eq!(got.unwrap(), Some(true));
+    });
+    linear("a msgpack array of arrays a byte at a time", 5_000, |items| {
+        let mut bytes = vec![0xdd];
+        bytes.extend((items as u32).to_be_bytes());
+        bytes.extend(std::iter::repeat_n([0x91, 0x01], items).flatten());
+        let got = parso_msgpack::buffered(Trickle(&bytes)).next(|b| Ok(parso_msgpack::read_prefix::<parso_msgpack::Value>(b)?.map(|_| ())));
+        assert_eq!(got.unwrap(), Some(()));
+    });
+}

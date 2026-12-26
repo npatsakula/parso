@@ -45,9 +45,7 @@ by a length the application puts before it.
 **The loop.** `parso::stream::Buffered<R: std::io::Read>` keeps the bytes:
 
 ```rust,ignore
-let mut stream = parso::msgpack::Buffered::new(socket)
-    .with_ends(parso::msgpack::ends())
-    .with_max_message(1 << 20);
+let mut stream = parso::msgpack::buffered(socket).with_max_message(1 << 20);
 while let Some(event) = stream.next(|b| parso::msgpack::read_prefix::<Event>(b))? {
     // …
 }
@@ -76,10 +74,13 @@ a container of no count, or one nested in others, would be read again at
 each read of the source: quadratic in its size over a slow link. Their
 `ends()` walks the value's tokens as the bytes come, keeping where it
 stopped (`parso_core::counted::Walk`), and the value is read once, when it
-is whole: linear however the bytes come. An HTTP head likewise:
+is whole: linear however the bytes come. `parso_msgpack::buffered(source)`
+and `parso_cbor::buffered(source)` are `Buffered` with their `ends()`, the
+way to read them off a stream. An HTTP head likewise:
 `parso_http::buffered(source)` scans for the head's end once
 (`parso_http::ends()`, or `ends_with(limits)` for a `Parser`'s) and reads
-the head when it is whole or past a limit.
+the head when it is whole or past a limit; `Chunked` lexes a trailer
+section once its empty line has come, not at each read.
 
 **Limits.** The lexer knows no place in the grammar, so a refusal can come
 later than a dedicated parser's: an HTTP line cut at `Ho st` may still be a

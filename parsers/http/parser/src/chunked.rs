@@ -122,6 +122,10 @@ pub struct Chunked {
     limits: ChunkLimits,
     /// The data's bytes so far.
     seen: u64,
+    /// In the trailer section, the bytes from which to look on for its
+    /// empty line, those before having none: what came is not lexed
+    /// again until it has. 0 before the last chunk.
+    scanned: usize,
 }
 
 impl Default for Chunked {
@@ -138,7 +142,7 @@ impl Chunked {
 
     /// At a body's first byte, under `limits`.
     pub fn with_limits(limits: ChunkLimits) -> Chunked {
-        Chunked { state: State::Line { after_data: false }, limits, seen: 0 }
+        Chunked { state: State::Line { after_data: false }, limits, seen: 0, scanned: 0 }
     }
 
     /// Whether the body's end was read: [`Piece::End`] was given.
@@ -168,12 +172,20 @@ impl Chunked {
                 Ok(Prefix::Value(Piece::Data(&input[..n as usize]), n as usize))
             }
             State::Line { after_data } => {
+                // `\n\r\n`: the line before the empty one with it.
+                if self.scanned > 0
+                    && let Some(rest) = input.get(self.scanned - 1..)
+                    && !rest.windows(3).any(|w| w == b"\n\r\n")
+                {
+                    self.scanned = self.scanned.max(input.len() - 2);
+                    return self.bounded(input, input.len() + 1);
+                }
                 let mut cur = Reader::new(input);
                 let read = self.line(&mut cur, after_data);
                 let read = Prefix::of_read(read, cur.ran_out(), input.len())?;
                 match read {
                     Prefix::Value((piece, state), took) => {
-                        self.state = state;
+                        (self.state, self.scanned) = (state, 0);
                         if let Piece::Chunk { size, .. } = piece {
                             self.seen += size;
                         }
@@ -189,7 +201,7 @@ impl Chunked {
     /// A chunk's line, the end of the data before it where `after_data`,
     /// and the trailer section after the last: the piece, the state after
     /// it, and the bytes it took.
-    fn line<'i>(&self, cur: &mut Reader<'i>, after_data: bool) -> Result<((Piece<'i>, State), usize)> {
+    fn line<'i>(&mut self, cur: &mut Reader<'i>, after_data: bool) -> Result<((Piece<'i>, State), usize)> {
         if after_data {
             cur.expect(K_Blank, "the end of a chunk's data")?;
         }
@@ -211,7 +223,9 @@ impl Chunked {
             return Ok(((Piece::Chunk { size, extensions }, State::Data { left: size }), token.start() + token.len()));
         }
         // The last chunk, and the trailer section to its empty line.
-        let (start, limits) = (token.start() + token.len(), &self.limits.trailers);
+        let start = token.start() + token.len();
+        self.scanned = start;
+        let limits = &self.limits.trailers;
         let mut trailers = Vec::new();
         loop {
             let Some(token) = cur.peek() else { return Err(cur.refused("a trailer field or an empty line")) };

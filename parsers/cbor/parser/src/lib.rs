@@ -139,6 +139,13 @@ pub use parso_core::stream::{Buffered, Ends, Prefix};
 pub fn ends() -> impl Ends + Send {
     parso_core::counted::Walk::new(grammar::cbor::token::scanner())
 }
+
+/// `source`'s bytes kept until values are read of them, each value's
+/// end found by [`ends`] as they come: the way to read CBOR values
+/// off a stream, a value read once, when it is whole.
+pub fn buffered<R>(source: R) -> Buffered<R> {
+    Buffered::new(source).with_ends(ends())
+}
 pub use reader::{Items, Reader, Token};
 pub use canonical::{canonical, read_canonical, write_canonical};
 pub use value::{Embedded, Required, Tagged, Value};
