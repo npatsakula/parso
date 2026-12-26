@@ -89,6 +89,16 @@ pub trait TokSource<'i, E> {
     fn input(&self) -> &'i str;
     fn index(&self) -> usize;
     fn set_index(&mut self, i: usize);
+    /// The raw arrays as ONE view (the batch fast path's combined
+    /// read — one accessor, one discriminant check per token instead
+    /// of a `pairs()`+`kinds()` pair). Same contract as the two
+    /// accessors above: parallel, equal-length, `None` = pull-only.
+    /// Once `Some`, always `Some` with the same arrays — a consumer
+    /// may cache its index against them.
+    fn raw(&self) -> Option<(&[(u32, u32)], &[u8])> {
+        let k = self.kinds();
+        (!k.is_empty()).then(|| (self.pairs(), k))
+    }
     /// The path at `at`, reconstructed by walking the spans up to it
     /// — the cold side of the lazy-path rule.
     fn path_here(&self, at: usize) -> Vec<(String, Option<usize>)> {

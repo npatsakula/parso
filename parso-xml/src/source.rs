@@ -196,6 +196,14 @@ impl<'a> TokSource<'a, Error> for BatchSource<'a> {
     fn set_index(&mut self, i: usize) {
         self.i = i;
     }
+    // The combined read — one match, both arrays (the event cursor's
+    // fast path calls THIS, once per token).
+    fn raw(&self) -> Option<(&[(u32, u32)], &[u8])> {
+        match &self.batch {
+            Batch::Ready { spans, kinds } => Some((spans, kinds)),
+            _ => None,
+        }
+    }
 }
 
 /// The batch producer: the emitted scanner (baked tables, zero

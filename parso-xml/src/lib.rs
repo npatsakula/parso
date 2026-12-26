@@ -692,8 +692,16 @@ pub struct EventCursor<'a, S: TokSource<'a, Error>> {
     src: S,
     /// Tokens pulled but not yet consumed — `text_run`'s probes read
     /// ahead without committing; a peeked span waits here for the
-    /// consuming pull.
+    /// consuming pull. (Empty in the raw regime — see `raw_i`.)
     pending: VecDeque<Spanned>,
+    /// The raw regime: when the source exposes its arrays
+    /// (`raw() -> Some`, the batch fast path), the cursor indexes
+    /// them directly — its OWN index, one accessor per token — and
+    /// the buffer stays empty. Entered once (the arrays, once
+    /// exposed, never change; the source's index hands over the
+    /// position at the boundary).
+    in_raw: bool,
+    raw_i: usize,
     /// Open elements: (name, byte offset of the `<`).
     stack: Vec<(&'a str, usize)>,
     seen_root: bool,
@@ -735,6 +743,8 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
             input,
             src,
             pending: VecDeque::new(),
+            in_raw: false,
+            raw_i: 0,
             stack: Vec::new(),
             seen_root: false,
             depth: 0,
@@ -748,6 +758,12 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
     pub fn byte_offset(&self) -> usize {
         if let Some(s) = self.pending.front() {
             return s.start;
+        }
+        if self.in_raw
+            && let Some((pairs, _)) = self.src.raw()
+            && let Some(&(s, _)) = pairs.get(self.raw_i)
+        {
+            return s as usize;
         }
         self.src.offset()
     }
@@ -769,20 +785,36 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
         }))
     }
 
+    /// Enters the raw regime when the buffer is drained and the
+    /// source exposes its arrays (once in, always in — the arrays
+    /// never change once exposed).
+    fn enter_raw(&mut self) {
+        if !self.in_raw && self.pending.is_empty() && self.src.raw().is_some() {
+            self.in_raw = true;
+            self.raw_i = self.src.index();
+        }
+    }
+
+    /// The raw read at the cursor's index, as a `Spanned`.
+    fn raw_at(&self, pairs: &[(u32, u32)], kinds: &[u8]) -> Option<Spanned> {
+        pairs.get(self.raw_i).map(|&(s, e)| Spanned {
+            kind: kinds[self.raw_i] as usize,
+            start: s as usize,
+            len: (e - s) as usize,
+        })
+    }
+
     /// Peeks the next unconsumed token — the lookahead primitive
-    /// (does not consume). Over a source that exposes its raw arrays
-    /// (the batch fast path) the peek is one index read; over a pull
-    /// tier it pulls into the buffer.
+    /// (does not consume). In the raw regime: one accessor, one index
+    /// read, no buffering. Over a pull tier: pulls into the buffer.
     fn peek(&mut self) -> Result<Option<Spanned>, Error> {
         if self.pending.front().is_none() {
-            let (pairs, kinds) = (self.src.pairs(), self.src.kinds());
-            if !kinds.is_empty() {
-                let i = self.src.index();
-                return Ok(pairs.get(i).map(|&(s, e)| Spanned {
-                    kind: kinds[i] as usize,
-                    start: s as usize,
-                    len: (e - s) as usize,
-                }));
+            self.enter_raw();
+            if self.in_raw {
+                let Some((pairs, kinds)) = self.src.raw() else {
+                    unreachable!("raw arrays, once exposed, never disappear")
+                };
+                return Ok(self.raw_at(pairs, kinds));
             }
             if let Some(s) = self.pull()? {
                 self.pending.push_back(s);
@@ -792,11 +824,10 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
     }
 
     /// Consumes one peeked token: the buffered one (pull tiers), or
-    /// the raw-indexed one (the batch fast path — nothing was
-    /// buffered, the index bumps).
+    /// the raw index bump (nothing was buffered).
     fn consume(&mut self) {
-        if self.pending.pop_front().is_none() {
-            self.src.set_index(self.src.index() + 1);
+        if self.pending.pop_front().is_none() && self.in_raw {
+            self.raw_i += 1;
         }
     }
 
@@ -805,17 +836,13 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
         if let Some(s) = self.pending.pop_front() {
             return Ok(Some(s));
         }
-        let (pairs, kinds) = (self.src.pairs(), self.src.kinds());
-        if !kinds.is_empty() {
-            let i = self.src.index();
-            let t = pairs.get(i).map(|&(s, e)| Spanned {
-                kind: kinds[i] as usize,
-                start: s as usize,
-                len: (e - s) as usize,
-            });
-            if t.is_some() {
-                self.src.set_index(i + 1);
-            }
+        self.enter_raw();
+        if self.in_raw {
+            let Some((pairs, kinds)) = self.src.raw() else {
+                unreachable!("raw arrays, once exposed, never disappear")
+            };
+            let t = self.raw_at(pairs, kinds);
+            self.raw_i += 1;
             return Ok(t);
         }
         self.pull()
