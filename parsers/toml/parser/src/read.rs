@@ -134,16 +134,13 @@ impl<'t> Read<'t, Toml> for std::time::SystemTime {
     const KINDS: u16 = kind::OTHER;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let node = cur.take()?;
-        let What::Datetime(Datetime { date: Some(d), time: Some(t), offset: Some(o) }) = node.what else {
+        let What::Datetime(Datetime::OffsetDateTime(d, t, o)) = node.what else {
             return Err(Reader::unexpected(node, "an offset date-time"));
         };
-        let minutes = match o {
-            crate::datetime::Offset::Z => 0,
-            crate::datetime::Offset::Minutes(m) => i64::from(m),
-        };
-        let days = parso_core::time::days_from_civil(i64::from(d.year), u32::from(d.month), u32::from(d.day));
-        let secs = days * 86_400 + i64::from(t.hour) * 3600 + (i64::from(t.minute) - minutes) * 60 + i64::from(t.second);
-        parso_core::time::from_unix(secs, t.nanosecond).ok_or_else(|| Reader::unexpected(node, "a moment a `SystemTime` holds"))
+        let minutes = i64::from(o.as_minutes().unwrap_or(0));
+        let days = parso_core::time::days_from_civil(i64::from(d.year()), u32::from(d.month()), u32::from(d.day()));
+        let secs = days * 86_400 + i64::from(t.hour()) * 3600 + (i64::from(t.minute()) - minutes) * 60 + i64::from(t.second());
+        parso_core::time::from_unix(secs, t.nanosecond()).ok_or_else(|| Reader::unexpected(node, "a moment a `SystemTime` holds"))
     }
 }
 

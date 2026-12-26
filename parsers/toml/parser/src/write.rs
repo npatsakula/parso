@@ -370,11 +370,10 @@ impl Write<Toml> for std::time::SystemTime {
         let outside = || Error::custom(format!("{self:?} is outside the years 0 to 9999, which TOML writes"));
         let (secs, nanos) = parso_core::time::to_unix(*self).ok_or_else(outside)?;
         let (y, month, day) = parso_core::time::civil_from_days(secs.div_euclid(86_400));
-        let year = u16::try_from(y).ok().filter(|y| *y <= 9999).ok_or_else(outside)?;
+        let date = u16::try_from(y).ok().and_then(|y| Date::new(y, month as u8, day as u8)).ok_or_else(outside)?;
         let s = secs.rem_euclid(86_400);
-        let date = Date { year, month: month as u8, day: day as u8 };
-        let time = Time { hour: (s / 3600) as u8, minute: (s / 60 % 60) as u8, second: (s % 60) as u8, nanosecond: nanos };
-        out.datetime(&Datetime { date: Some(date), time: Some(time), offset: Some(Offset::Z) })
+        let time = Time::new((s / 3600) as u8, (s / 60 % 60) as u8, (s % 60) as u8, nanos).ok_or_else(outside)?;
+        out.datetime(&Datetime::OffsetDateTime(date, time, Offset::Z))
     }
 }
 

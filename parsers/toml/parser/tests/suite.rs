@@ -13,21 +13,21 @@ fn in_version() -> HashSet<&'static Path> {
 
 /// A date or time as the `toml` crate has it, which is what ours is held to.
 fn same_datetime(ours: &Datetime, theirs: &toml::value::Datetime) -> bool {
-    let date = match (ours.date, theirs.date) {
-        (Some(a), Some(b)) => (a.year, a.month, a.day) == (b.year, b.month, b.day),
+    let date = match (ours.date(), theirs.date) {
+        (Some(a), Some(b)) => (a.year(), a.month(), a.day()) == (b.year, b.month, b.day),
         (None, None) => true,
         _ => false,
     };
-    let time = match (ours.time, theirs.time) {
+    let time = match (ours.time(), theirs.time) {
         (Some(a), Some(b)) => {
-            (a.hour, a.minute, a.second, a.nanosecond) == (b.hour, b.minute, b.second.unwrap_or(0), b.nanosecond.unwrap_or(0))
+            (a.hour(), a.minute(), a.second(), a.nanosecond()) == (b.hour, b.minute, b.second.unwrap_or(0), b.nanosecond.unwrap_or(0))
         }
         (None, None) => true,
         _ => false,
     };
-    let offset = match (ours.offset, theirs.offset) {
-        (Some(Offset::Z), Some(toml::value::Offset::Z)) => true,
-        (Some(Offset::Minutes(a)), Some(toml::value::Offset::Custom { minutes })) => a == minutes,
+    let offset = match (ours.offset(), theirs.offset) {
+        (Some(a), Some(toml::value::Offset::Z)) => a == Offset::Z,
+        (Some(a), Some(toml::value::Offset::Custom { minutes })) => a.as_minutes() == Some(minutes),
         (None, None) => true,
         _ => false,
     };

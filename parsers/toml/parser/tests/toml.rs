@@ -7,15 +7,15 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 fn datetimes() -> impl Strategy<Value = Datetime> {
-    let date = (0u16..=9999, 1u8..=12, 1u8..=28).prop_map(|(year, month, day)| Date { year, month, day });
+    let date = (0u16..=9999, 1u8..=12, 1u8..=28).prop_map(|(year, month, day)| Date::new(year, month, day).unwrap());
     let time = (0u8..24, 0u8..60, 0u8..=60, prop_oneof![Just(0u32), 0u32..1_000_000_000])
-        .prop_map(|(hour, minute, second, nanosecond)| Time { hour, minute, second, nanosecond });
-    let offset = prop_oneof![Just(Offset::Z), (-1439i16..=1439).prop_map(Offset::Minutes)];
+        .prop_map(|(hour, minute, second, nanosecond)| Time::new(hour, minute, second, nanosecond).unwrap());
+    let offset = prop_oneof![Just(Offset::Z), (-1439i16..=1439).prop_map(|m| Offset::minutes(m).unwrap())];
     prop_oneof![
-        date.clone().prop_map(|date| Datetime { date: Some(date), time: None, offset: None }),
-        time.clone().prop_map(|time| Datetime { date: None, time: Some(time), offset: None }),
-        (date, time, proptest::option::of(offset))
-            .prop_map(|(date, time, offset)| Datetime { date: Some(date), time: Some(time), offset }),
+        date.clone().prop_map(Datetime::LocalDate),
+        time.clone().prop_map(Datetime::LocalTime),
+        (date.clone(), time.clone()).prop_map(|(date, time)| Datetime::LocalDateTime(date, time)),
+        (date, time, offset).prop_map(|(date, time, offset)| Datetime::OffsetDateTime(date, time, offset)),
     ]
 }
 
@@ -375,6 +375,26 @@ fn what_cannot_be_written_is_refused() {
     let map = BTreeMap::from([("a", None), ("b", Some(1))]);
     assert_eq!(write(&map).unwrap(), "b = 1\n");
     assert_eq!(write(&BTreeMap::from([("nan", f64::NAN), ("inf", f64::NEG_INFINITY), ("one", 1.0)])).unwrap(), "inf = -inf\nnan = nan\none = 1.0\n");
+}
+
+/// A date or time is one of the format's four kinds, of parts the format
+/// writes: no `Datetime` writes as nothing, no offset or day out of range.
+#[test]
+fn a_datetime_is_one_of_four_kinds_and_reads_back() {
+    assert!(Offset::minutes(i16::MIN).is_none() && Offset::minutes(1440).is_none());
+    assert!(Date::new(2024, 2, 30).is_none() && Date::new(10_000, 1, 1).is_none());
+    assert!(Time::new(24, 0, 0, 0).is_none() && Time::new(0, 0, 60, 1_000_000_000).is_none());
+    let (date, time) = (Date::new(2024, 2, 29).unwrap(), Time::new(23, 59, 60, 5).unwrap());
+    for (datetime, text) in [
+        (Datetime::OffsetDateTime(date, time, Offset::minutes(-1439).unwrap()), "a = 2024-02-29T23:59:60.000000005-23:59\n"),
+        (Datetime::LocalDateTime(date, time), "a = 2024-02-29T23:59:60.000000005\n"),
+        (Datetime::LocalDate(date), "a = 2024-02-29\n"),
+        (Datetime::LocalTime(time), "a = 23:59:60.000000005\n"),
+    ] {
+        let map = BTreeMap::from([("a".to_string(), datetime)]);
+        assert_eq!(write(&map).unwrap(), text);
+        assert_eq!(read::<BTreeMap<String, Datetime>>(text).unwrap(), map);
+    }
 }
 
 #[test]
