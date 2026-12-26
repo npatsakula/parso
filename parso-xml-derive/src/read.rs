@@ -49,17 +49,18 @@ pub fn expand(input: TokenStream) -> TokenStream {
 }
 
 fn expand_input(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    let c = container(&input.attrs)?;
     match &input.data {
         Data::Struct(s) => match &s.fields {
-            Fields::Named(f) => expand_struct(&input.ident, &f.named, deny_unknown(&input.attrs)?.is_some()),
+            Fields::Named(f) => expand_struct(&input.ident, &f.named, c.deny.is_some(), &c.ns),
             _ => Err(syn::Error::new(input.ident.span(), "ReadXml derives on structs with named fields")),
         },
-        Data::Enum(e) => match deny_unknown(&input.attrs)? {
+        Data::Enum(e) => match c.deny {
             Some(a) => Err(syn::Error::new(
                 a,
                 "`deny_unknown` goes on a struct; an enum already refuses an element none of its variants names",
             )),
-            None => expand_enum(&input.ident, e),
+            None => expand_enum(&input.ident, e, &c.ns),
         },
         Data::Union(_) => Err(syn::Error::new(input.ident.span(), "ReadXml derives on structs and enums")),
     }
@@ -76,6 +77,7 @@ pub(crate) struct Marks {
 const OWN: &[OwnKey] = &[
     OwnKey { key: "attr", places: &[Place::Field], valued: false },
     OwnKey { key: "text", places: &[Place::Field], valued: false },
+    OwnKey { key: "ns", places: &[Place::Container], valued: true },
 ];
 
 pub(crate) fn marks(attrs: &[syn::Attribute], place: Place) -> syn::Result<Marks> {
@@ -93,15 +95,34 @@ pub(crate) fn marks(attrs: &[syn::Attribute], place: Place) -> syn::Result<Marks
     Ok(m)
 }
 
-/// `deny_unknown` on the container, where it is said.
-pub(crate) fn deny_unknown(attrs: &[syn::Attribute]) -> syn::Result<Option<proc_macro2::Span>> {
+/// What the attributes on a struct or an enum say: `deny_unknown`, where
+/// it is said, and the namespace its element is in.
+pub(crate) struct Container {
+    pub(crate) deny: Option<proc_macro2::Span>,
+    pub(crate) ns: Option<String>,
+}
+
+pub(crate) fn container(attrs: &[syn::Attribute]) -> syn::Result<Container> {
+    let mut c = Container { deny: None, ns: None };
     for s in model::said(attrs, Fmt::Xml, Place::Container, OWN)? {
-        match s.key.as_str() {
-            "deny_unknown" => return Ok(Some(s.span)),
-            key => return Err(syn::Error::new(s.span, format!("`{key}` is not read from XML; `deny_unknown` is"))),
+        match (s.key.as_str(), s.value) {
+            ("deny_unknown", _) => c.deny = Some(s.span),
+            ("ns", Value::Expr(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(uri), .. }))) if !uri.value().is_empty() => {
+                c.ns = Some(uri.value())
+            }
+            ("ns", _) => return Err(syn::Error::new(s.span, "`ns` is a namespace's URI, a string not empty")),
+            (key, _) => return Err(syn::Error::new(s.span, format!("`{key}` is not read from XML; `deny_unknown` and `ns` are"))),
         }
     }
-    Ok(None)
+    Ok(c)
+}
+
+/// `const NS` of an impl, where a namespace is said.
+pub(crate) fn ns_const(ns: &Option<String>) -> TokenStream2 {
+    match ns {
+        Some(uri) => quote! { const NS: ::core::option::Option<&'static str> = ::core::option::Option::Some(#uri); },
+        None => quote! {},
+    }
 }
 
 /// `Wrapper<Inner>` for the named wrapper, as the field's type spells it.
@@ -129,6 +150,7 @@ fn expand_struct(
     name: &Ident,
     fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>,
     deny: bool,
+    ns: &Option<String>,
 ) -> syn::Result<TokenStream2> {
     struct Head {
         field: Ident,
@@ -252,12 +274,18 @@ fn expand_struct(
     });
     let routes = children.iter().zip(&variant).zip(&slot).map(|((c, v), s)| {
         let (ty, tag) = (&c.ty, &c.tag);
+        // Where no namespace is said here, the name as written, as it was
+        // before namespaces; the child's own type may still say one.
+        let route = match ns {
+            Some(_) => quote! { ::parso_xml::__private::tag_in::<#ty>(head, #tag, <#name as ::parso_xml::ReadXml>::NS) },
+            None => quote! { ::parso_xml::__private::tag_in::<#ty>(head, #tag, ::core::option::Option::None) },
+        };
         let index = match c.many {
             Many::All => quote! { ::core::option::Option::Some(#s.len()) },
             _ => quote! { ::core::option::Option::None },
         };
         quote! {
-            if let ::core::option::Option::Some(tag) = ::parso_xml::__private::tag_of::<#ty>(head.name, #tag) {
+            if let ::core::option::Option::Some(tag) = #route {
                 return match <#ty as ::parso_xml::ReadXml>::head(head) {
                     Ok(st) => Ok(__Pending::#v(st, tag)),
                     Err(e) => Err((e, tag, #index)),
@@ -320,6 +348,7 @@ fn expand_struct(
         None => (quote! {}, quote! { ::core::option::Option::None }, quote! {}),
     };
 
+    let ns_const = ns_const(ns);
     Ok(quote! {
         const _: () = {
             #[doc(hidden)]
@@ -336,6 +365,7 @@ fn expand_struct(
 
             impl ::parso_xml::ReadXml for #name {
                 type State = #state_name;
+                #ns_const
                 fn head(
                     head: &::parso_xml::ElementHead<'_>,
                 ) -> Result<#state_name, ::parso_xml::Error> {
@@ -374,7 +404,7 @@ fn expand_struct(
     })
 }
 
-fn expand_enum(name: &Ident, data: &syn::DataEnum) -> syn::Result<TokenStream2> {
+fn expand_enum(name: &Ident, data: &syn::DataEnum, ns: &Option<String>) -> syn::Result<TokenStream2> {
     struct Variant {
         ident: Ident,
         tag: String,
@@ -419,13 +449,14 @@ fn expand_enum(name: &Ident, data: &syn::DataEnum) -> syn::Result<TokenStream2> 
         Some(ty) => quote! { #s(<#ty as ::parso_xml::ReadXml>::State), },
         None => quote! { #s, },
     });
-    let heads = variants.iter().zip(&slot).map(|(v, s)| {
+    let ns_const = ns_const(ns);
+    let heads: Vec<TokenStream2> = variants.iter().zip(&slot).map(|(v, s)| {
         let tag = &v.tag;
         match &v.ty {
             Some(ty) => quote! { #tag => Ok(#state_name::#s(<#ty as ::parso_xml::ReadXml>::head(head)?)), },
             None => quote! { #tag => Ok(#state_name::#s), },
         }
-    });
+    }).collect();
     let bodies = variants.iter().zip(&slot).map(|(v, s)| {
         let (ident, tag) = (&v.ident, &v.tag);
         match &v.ty {
@@ -458,12 +489,17 @@ fn expand_enum(name: &Ident, data: &syn::DataEnum) -> syn::Result<TokenStream2> 
                 type State = #state_name;
                 const TAGS: ::core::option::Option<&'static [&'static str]> =
                     ::core::option::Option::Some(&[ #( #tags ),* ]);
+                #ns_const
                 fn head(
                     head: &::parso_xml::ElementHead<'_>,
                 ) -> Result<#state_name, ::parso_xml::Error> {
                     match head.name {
                         #( #heads )*
-                        _ => Err(head.error(concat!("no variant of ", stringify!(#name), " reads this element"))),
+                        // Routed here by its namespace, under a prefix.
+                        _ => match head.local_name() {
+                            #( #heads )*
+                            _ => Err(head.error(concat!("no variant of ", stringify!(#name), " reads this element"))),
+                        },
                     }
                 }
                 fn body<S: ::parso_xml::EventSource>(
@@ -511,6 +547,10 @@ mod tests {
                 "#[parso(deny_unknown)] enum A { B }",
                 "`deny_unknown` goes on a struct; an enum already refuses an element none of its variants names",
             ),
+            ("#[xml(ns = \"\")] struct A { a: u8 }", "`ns` is a namespace's URI, a string not empty"),
+            ("#[xml(ns = 3)] struct A { a: u8 }", "`ns` is a namespace's URI, a string not empty"),
+            ("#[xml(ns)] struct A { a: u8 }", "`ns` takes a value: `ns = …`"),
+            ("struct A { #[xml(ns = \"u\")] a: u8 }", "`ns` goes on a struct or an enum, not on a field"),
         ];
         for (src, why) in cases {
             assert_eq!(expand(src).expect_err(src), why, "{src}");
@@ -518,15 +558,28 @@ mod tests {
     }
 
     /// What is emitted: an attribute and a child that may be missing are read as such,
-    /// a child is routed by `tag_of` under the field's tag, and an enum names its tags.
+    /// a child is routed by `tag_in` under the field's tag, and an enum names its tags.
+    #[test]
+    fn a_namespace_said() {
+        let s = expand("#[xml(ns = \"urn:a\")] struct A { b: B }").unwrap();
+        for part in [
+            "const NS : :: core :: option :: Option < & 'static str > = :: core :: option :: Option :: Some (\"urn:a\") ;",
+            ":: parso_xml :: __private :: tag_in :: < B > (head , \"b\" , < A as :: parso_xml :: ReadXml > :: NS)",
+        ] {
+            assert!(s.contains(part), "{part}\n{s}");
+        }
+        let s = expand("#[xml(ns = \"urn:a\")] enum E { B(u8) }").unwrap();
+        assert!(s.contains("match head . local_name ()"), "{s}");
+    }
+
     #[test]
     fn emitted_shapes() {
         let s = expand("struct A { #[xml(attr)] a: Option<u8>, #[xml(attr)] b: u8, #[parso(name = \"x:c\")] c: Option<B>, d: Vec<B>, #[xml(text)] t: String }").unwrap();
         for part in [
             "a : head . optional (\"a\") ?",
             "b : head . require (\"b\") ?",
-            ":: parso_xml :: __private :: tag_of :: < B > (head . name , \"x:c\")",
-            ":: parso_xml :: __private :: tag_of :: < B > (head . name , \"d\")",
+            ":: parso_xml :: __private :: tag_in :: < B > (head , \"x:c\" , :: core :: option :: Option :: None)",
+            ":: parso_xml :: __private :: tag_in :: < B > (head , \"d\" , :: core :: option :: Option :: None)",
             "from_text (__text)",
             "__Pending :: Unknown => cur . skip_child (closed) ?",
         ] {

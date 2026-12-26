@@ -8,7 +8,7 @@
 //! each, an `Option` none where `None`). An enum is the element of its
 //! variant's name, `Variant(T)` written as `T` and a unit variant empty.
 
-use crate::read::{deny_unknown, marks};
+use crate::read::{container, marks};
 use parso_derive::model::Place;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
@@ -22,16 +22,24 @@ pub fn expand(input: TokenStream2) -> TokenStream2 {
 }
 
 pub(crate) fn expand_input(input: &DeriveInput) -> syn::Result<TokenStream2> {
-    // Said for the read derive; nothing to the writer, but read all the same.
-    deny_unknown(&input.attrs)?;
+    // `deny_unknown` is the read derive's; nothing to the writer, but read
+    // all the same.
+    let c = container(&input.attrs)?;
     let name = &input.ident;
+    // The element in its namespace: the start tag says it, `xmlns`, where
+    // the element it is in has another default.
+    let ns = match &c.ns {
+        Some(uri) => quote! { out.next_in(#uri); },
+        None => quote! {},
+    };
+
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let body = match &input.data {
         Data::Struct(s) => match &s.fields {
-            Fields::Named(f) => write_struct(&f.named)?,
+            Fields::Named(f) => write_struct(&f.named, &ns)?,
             _ => return Err(syn::Error::new(name.span(), "WriteXml derives on structs with named fields")),
         },
-        Data::Enum(e) => write_enum(name, e)?,
+        Data::Enum(e) => write_enum(name, e, &ns)?,
         Data::Union(_) => return Err(syn::Error::new(name.span(), "WriteXml derives on structs and enums")),
     };
     Ok(quote! {
@@ -43,7 +51,7 @@ pub(crate) fn expand_input(input: &DeriveInput) -> syn::Result<TokenStream2> {
     })
 }
 
-fn write_struct(fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>) -> syn::Result<TokenStream2> {
+fn write_struct(fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>, ns: &TokenStream2) -> syn::Result<TokenStream2> {
     let mut attrs = Vec::new();
     let mut children = Vec::new();
     let mut text = None;
@@ -78,6 +86,7 @@ fn write_struct(fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>
         }
     }
     Ok(quote! {
+        #ns
         out.start(tag)?;
         #( #attrs )*
         #text
@@ -86,7 +95,7 @@ fn write_struct(fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>
     })
 }
 
-fn write_enum(name: &syn::Ident, data: &syn::DataEnum) -> syn::Result<TokenStream2> {
+fn write_enum(name: &syn::Ident, data: &syn::DataEnum, ns: &TokenStream2) -> syn::Result<TokenStream2> {
     let mut arms = Vec::new();
     let mut tags: Vec<String> = Vec::new();
     for v in &data.variants {
@@ -109,12 +118,16 @@ fn write_enum(name: &syn::Ident, data: &syn::DataEnum) -> syn::Result<TokenStrea
         arms.push(match &v.fields {
             Fields::Unit => quote! {
                 #name::#ident => {
+                    #ns
                     out.start(#tag)?;
                     out.end(#tag)
                 }
             },
             Fields::Unnamed(f) if f.unnamed.len() == 1 => quote! {
-                #name::#ident(v) => ::parso_xml::WriteXml::write(v, #tag, out),
+                #name::#ident(v) => {
+                    #ns
+                    ::parso_xml::WriteXml::write(v, #tag, out)
+                }
             },
             _ => {
                 return Err(syn::Error::new(

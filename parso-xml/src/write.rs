@@ -53,6 +53,8 @@ pub struct Writer {
     /// of the one whose start tag is being written.
     defaults: Vec<Option<String>>,
     pending_default: Option<Option<String>>,
+    /// The namespace the next element started is in, said before it.
+    next_ns: Option<&'static str>,
 }
 
 impl Writer {
@@ -78,7 +80,18 @@ impl Writer {
         self.out.push_str(tag);
         self.open = true;
         self.pending_default = None;
+        if let Some(uri) = self.next_ns.take() {
+            self.namespace(uri)?;
+        }
         Ok(())
+    }
+
+    /// The next element [`Writer::start`] starts is in the namespace `uri`,
+    /// as [`Writer::namespace`] says it: what a type of `#[xml(ns = "…")]`
+    /// writes before its start tag, and an enum of one before its
+    /// variant's, whose own type may say another.
+    pub fn next_in(&mut self, uri: &'static str) {
+        self.next_ns = Some(uri);
     }
 
     /// The element just started is in the namespace `uri`: unprefixed, as

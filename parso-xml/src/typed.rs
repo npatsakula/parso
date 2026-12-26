@@ -78,9 +78,65 @@ pub struct ElementHead<'e> {
     /// it owned across the phases.
     pub at: usize,
     attrs: &'e [Attr<'e>],
+    /// The namespace declarations in scope, this tag's own last.
+    scope: &'e [Decl],
+}
+
+/// A namespace declaration in scope: `xmlns:prefix="uri"`, or `xmlns="uri"`
+/// with the prefix empty, on the element at `depth` in the path.
+#[derive(Debug)]
+pub(crate) struct Decl {
+    depth: usize,
+    prefix: Box<str>,
+    uri: Box<str>,
+}
+
+/// The namespace the prefix `xml` is bound to, by definition and undeclared.
+pub const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
+
+/// The namespace `prefix` (empty: the default) stands for in `scope`: the
+/// innermost declaration of it, none where it is undeclared or declared
+/// empty (`xmlns=""`).
+fn resolve<'s>(scope: &'s [Decl], prefix: &str) -> Option<&'s str> {
+    if prefix == "xml" {
+        return Some(XML_NAMESPACE);
+    }
+    scope.iter().rev().find(|d| &*d.prefix == prefix).map(|d| &*d.uri).filter(|u| !u.is_empty())
+}
+
+/// The scope as it is inside the element whose tag holds `attrs`, opened
+/// at `depth`: the declarations of elements no longer open dropped, its
+/// own pushed.
+#[inline]
+fn enter(scope: &mut Vec<Decl>, depth: usize, attrs: &[Attr<'_>]) {
+    while scope.last().is_some_and(|d| d.depth >= depth) {
+        scope.pop();
+    }
+    for a in attrs {
+        if let Some(rest) = a.name.strip_prefix("xmlns") {
+            let prefix = match rest.strip_prefix(':') {
+                Some(p) => p,
+                None if rest.is_empty() => "",
+                None => continue,
+            };
+            scope.push(Decl { depth, prefix: prefix.into(), uri: (*a.value).into() });
+        }
+    }
 }
 
 impl<'e> ElementHead<'e> {
+    /// The name after its prefix: `entry` of `atom:entry` and of `entry`.
+    pub fn local_name(&self) -> &'e str {
+        self.name.split_once(':').map_or(self.name, |(_, local)| local)
+    }
+
+    /// The namespace the element is in, by its prefix or the default in
+    /// scope; none where its prefix, or the default, is undeclared.
+    pub fn namespace(&self) -> Option<&'e str> {
+        let prefix = self.name.split_once(':').map_or("", |(p, _)| p);
+        resolve(self.scope, prefix)
+    }
+
     pub fn attr(&self, name: &str) -> Option<&'e Attr<'e>> {
         self.attrs.iter().find(|a| a.name == name)
     }
@@ -222,6 +278,10 @@ pub trait ReadXml: Sized {
     /// is every other type, which reads whatever element its place names, a
     /// field's name or the tag a caller asks for.
     const TAGS: Option<&'static [&'static str]> = None;
+    /// The namespace this type's element is in, matched by its URI
+    /// whatever prefix names it (`#[xml(ns = "…")]`). `None`: by the name
+    /// as written, or, as a field of a type that has one, in that one.
+    const NS: Option<&'static str> = None;
     fn head(_head: &ElementHead<'_>) -> Result<Self::State, Error>;
     fn body<S: EventSource>(
         cur: &mut Typed<S>,
@@ -238,6 +298,21 @@ pub fn tag_of<'p, T: ReadXml>(name: &str, place: &'p str) -> Option<&'p str> {
     match T::TAGS {
         None => (name == place).then_some(place),
         Some(tags) => tags.iter().copied().find(|t| *t == name),
+    }
+}
+
+/// [`tag_of`] where namespaces are said: `T`'s, or else `parent`'s, the
+/// struct `T` is a field of, the element's namespace by URI and its name
+/// after its prefix; where neither says one, the name as written.
+#[inline]
+pub fn tag_in<'p, T: ReadXml>(head: &ElementHead<'_>, place: &'p str, parent: Option<&str>) -> Option<&'p str> {
+    let ns = match (T::NS, parent) {
+        (Some(ns), _) | (None, Some(ns)) => ns,
+        (None, None) => return tag_of::<T>(head.name, place),
+    };
+    match head.namespace() == Some(ns) {
+        true => tag_of::<T>(head.local_name(), place),
+        false => None,
     }
 }
 
@@ -266,6 +341,10 @@ pub struct Typed<'p, S> {
     /// Where the child [`Typed::child`] last opened starts, kept for
     /// [`Typed::child_body`], which is called once the event is gone.
     child_at: usize,
+    /// The namespace declarations of the open elements, outermost first,
+    /// each at its depth; those of an element closed are dropped at the
+    /// next start tag.
+    scope: Vec<Decl>,
 }
 
 /// `at byte N (path: a.b[2])` — rendered only on errors.
@@ -301,7 +380,7 @@ fn anchor(path: &[PathSeg<'_>], at: usize, e: Error) -> Error {
 
 impl<'p, S: EventSource> Typed<'p, S> {
     pub fn new(src: S) -> Self {
-        Typed { src, path: Vec::new(), end_consumed: false, child_at: 0 }
+        Typed { src, path: Vec::new(), end_consumed: false, child_at: 0, scope: Vec::new() }
     }
 
     /// The source, returned — readers that finish early hand it back.
@@ -342,7 +421,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
     /// from the source, so errors still render), the event is dropped
     /// to release the source, and only then does the body pull.
     pub fn element<T: ReadXml>(&mut self, want: &'p str) -> Result<T, Error> {
-        let Typed { src, path, .. } = self;
+        let Typed { src, path, scope, .. } = self;
         // At the root, comments and processing instructions are the
         // prolog — skipped, not errors (the bench document opens with
         // an xml declaration and a comment). The pull lives inside
@@ -367,12 +446,14 @@ impl<'p, S: EventSource> Typed<'p, S> {
             return Err(err_at(path, at,
                 wanted(format!("<{want}>"), Found::Named(format!("{ev:?}").into()))));
         };
-        let Some(want) = tag_of::<T>(name, want) else {
+        enter(scope, path.len() + 1, attrs);
+        let head = ElementHead { name, at, attrs, scope };
+        let Some(want) = tag_in::<T>(&head, want, None) else {
             return Err(err_at(path, at,
                 wanted(format!("<{want}>"), Found::Named(format!("<{name}>").into()))));
         };
         path.push(PathSeg { tag: want, index: None, at });
-        let state = match T::head(&ElementHead { name, at, attrs }) {
+        let state = match T::head(&head) {
             Ok(st) => st,
             Err(e) => {
                 // anchor before the pop: the failing element belongs
@@ -404,7 +485,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
             self.src.skip_blank()?;
             let at = self.src.offset();
             match self.src.next_event() {
-                Ok(Some(Event::EndTag { name })) if name == want => {}
+                Ok(Some(Event::EndTag { name })) if name == want || name.split_once(':').is_some_and(|(_, l)| l == want) => {}
                 Ok(Some(other)) => {
                     self.path.pop();
                     return Err(err_at(&self.path, at,
@@ -461,7 +542,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
         // deser's listeners[1].port) — not the parent.
         let mut index = 0usize;
         loop {
-            let Typed { src, path, end_consumed, .. } = self;
+            let Typed { src, path, end_consumed, scope, .. } = self;
             src.skip_blank()?;
             let at = src.offset();
             let ev = match src.next_event() {
@@ -474,7 +555,9 @@ impl<'p, S: EventSource> Typed<'p, S> {
             };
             match ev {
                 Event::StartTag { name, attrs, self_closing } => {
-                    let Some(tag) = tag_of::<T>(name, tag) else {
+                    enter(scope, path.len() + 1, &attrs);
+                    let head = ElementHead { name, at, attrs: &attrs[..], scope };
+                    let Some(tag) = tag_in::<T>(&head, tag, None) else {
                         return Err(err_at(path, at, wanted(format!("<{tag}> or the end tag"), Found::Named(format!("<{name}>").into()))));
                     };
                     path.push(PathSeg {
@@ -484,11 +567,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
                     });
                     index += 1;
                     let state =
-                        match T::head(&ElementHead {
-                            name,
-                            at,
-                            attrs: &attrs[..],
-                        }) {
+                        match T::head(&head) {
                             Ok(st) => st,
                             Err(e) => {
                                 let anchored = anchor(path, at, e);
@@ -544,13 +623,14 @@ impl<'p, S: EventSource> Typed<'p, S> {
         head: impl FnOnce(&ElementHead<'_>) -> Result<P, (Error, &'p str, Option<usize>)>,
     ) -> Result<Option<(P, bool)>, Error> {
         loop {
-            let Typed { src, path, end_consumed, child_at } = self;
+            let Typed { src, path, end_consumed, child_at, scope } = self;
             src.skip_blank()?;
             let at = src.offset();
             match src.next_event()? {
                 Some(Event::StartTag { name, attrs, self_closing }) => {
                     *child_at = at;
-                    return match head(&ElementHead { name, at, attrs: &attrs[..] }) {
+                    enter(scope, path.len() + 1, &attrs);
+                    return match head(&ElementHead { name, at, attrs: &attrs[..], scope }) {
                         Ok(p) => Ok(Some((p, self_closing))),
                         Err((e, tag, index)) => {
                             path.push(PathSeg { tag, index, at });
@@ -691,6 +771,7 @@ impl ReadXml for String {
 impl<T: ReadXml> ReadXml for Box<T> {
     type State = T::State;
     const TAGS: Option<&'static [&'static str]> = T::TAGS;
+    const NS: Option<&'static str> = T::NS;
     fn head(head: &ElementHead<'_>) -> Result<T::State, Error> {
         T::head(head)
     }

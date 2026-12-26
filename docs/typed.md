@@ -130,11 +130,10 @@ not have it.)
    opinions diverge by design, and every divergence would mean only
    that. Oracles must share the specification; ours are the six
    checks, the print∘lex round-trip, and the differentials between
-   our own tiers. (Namespace matching remains a recorded decision to
+   our own tiers. (Namespace matching was a recorded decision to
    revisit: deser matches by namespace, quick-xml's serde reader
-   matches local names, and ours matches the name as written, prefix
-   included, so `itunes:author` and `author` are two children here and
-   one field there.)
+   matches local names, and ours matched the name as written, prefix
+   included. Rung 7 adds matching by namespace where a type asks.)
 6. **`#[derive(WriteXml)]`** (`parso-xml-derive/src/write.rs`), the
    read derive's twin over the same attributes: a struct the element
    of its place's name, `#[xml(attr)]` fields its attributes in their
@@ -149,6 +148,21 @@ not have it.)
    nothing in it `<a/>`. A character XML 1.0 has no place for is an
    error. Held to quick-xml: generated trees written by both writers
    and read by both readers to the same tree (tests/write.rs).
+7. **Namespaces by URI**: `#[xml(ns = "…")]` on a struct or an enum
+   (`ReadXml::NS`) matches its element by the namespace its prefix, or
+   the default, stands for in scope, whatever the prefix is, and the
+   name after the prefix (`ElementHead::namespace`, `local_name`). A
+   field whose type says no namespace is in the namespace of the
+   struct it is a field of; under a type with none, names are matched
+   as written, as before. The driver keeps the declarations of the open
+   elements, each at its depth, dropping a closed element's at the
+   next start tag; an element with no `xmlns` attribute pushes nothing
+   and a type without a namespace routes by `tag_of` as it did (the
+   branch is a constant). The writer declares the default namespace
+   where it changes (`xmlns="…"`, `Writer::next_in`); attributes are
+   matched by the name as written, an unprefixed one being in no
+   namespace. Not built: prefixed attributes by URI, and writing under
+   a prefix.
 
 ## Non-goals (recorded, not forever)
 
