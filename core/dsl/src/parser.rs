@@ -493,11 +493,14 @@ impl Parser {
             grammar.rules.push(crate::grammar::Rule { name, pos: cx.place(rule.pos), tiers: tiers.collect(), alts: cx.alts(&rule.alts) });
         }
         // The `use`s of the whole: this parser's own, this one, and the
-        // parser included's, their places in its source.
+        // parser included's, their places in its source — the mode one
+        // of its own named renamed as its tokens are, so a rule of what
+        // it included resolves its text to a token of that mode.
         let mut uses = self.uses.clone();
         uses.push(Use { alias: prefix.to_string(), mode: mode.map(str::to_string), at, text: inner.text.clone() });
         for mut use_ in inner.uses.iter().cloned() {
             use_.at = At { at: use_.at.at, source: source + use_.at.source };
+            use_.mode = use_.mode.as_ref().map(|mode| cx.mode(mode, use_.at).0);
             uses.push(use_);
         }
         let whole = self.extended(&Extension { pos: at, lets, tokens, modes, keywords: false, comments, grammar });
@@ -545,6 +548,13 @@ struct Rewrite<'a> {
     declared: HashMap<&'a str, (&'a str, At)>,
     /// The first token declared as each text.
     declared_as: HashMap<&'a str, &'a str>,
+    /// The first token declared as each text in each mode: a rule whose
+    /// place is of a `use` that named one writes text that resolves to
+    /// a token of the mode, and not the top level's of the same text.
+    in_mode: HashMap<&'a str, HashMap<&'a str, &'a str>>,
+    /// The mode each `use` included in, by the source id of the places
+    /// of what it included: `None` where it named none.
+    sources: Vec<Option<&'a str>>,
     taken: HashSet<&'a str>,
     /// `lits` by token name, the made ones by text too, and the
     /// characters given: a grammar of many pieces of text looked in once
@@ -555,17 +565,28 @@ struct Rewrite<'a> {
 }
 
 impl<'a> Rewrite<'a> {
-    fn new(declared: &'a [(String, String, At)], taken: &'a [String]) -> Self {
+    fn new(
+        declared: &'a [(String, String, At)],
+        taken: &'a [String],
+        sources: Vec<Option<&'a str>>,
+        per_mode: &'a [(String, String, String)],
+    ) -> Self {
         let mut by_name = HashMap::new();
         let mut by_text = HashMap::new();
         for (name, text, at) in declared {
             by_name.entry(name.as_str()).or_insert((text.as_str(), *at));
             by_text.entry(text.as_str()).or_insert(name.as_str());
         }
+        let mut in_mode: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
+        for (mode, text, token) in per_mode {
+            in_mode.entry(mode.as_str()).or_default().entry(text.as_str()).or_insert(token.as_str());
+        }
         Rewrite {
             lits: Vec::new(),
             declared: by_name,
             declared_as: by_text,
+            in_mode,
+            sources,
             taken: taken.iter().map(String::as_str).collect(),
             named: HashMap::new(),
             made: HashMap::new(),
@@ -607,9 +628,10 @@ impl<'a> Rewrite<'a> {
 
     /// The exact terminal for `text`. Said by a token's name it is that
     /// token's; said as text it is the first token declared as that
-    /// text, or one made for it.
+    /// text — of the mode of the `use` that included the parser whose
+    /// rule writes it, where one was named, the top level's otherwise.
     fn terminal(&mut self, text: &str, pos: At, named: Option<&String>) -> Item {
-        let declared = named.cloned().or_else(|| self.declared_as.get(text).map(|token| token.to_string()));
+        let declared = named.cloned().or_else(|| self.token_of(text, pos));
         // A declared token is where it was declared, a made one where
         // its text is first said.
         let declared = declared.map(|token| {
@@ -647,6 +669,22 @@ impl<'a> Rewrite<'a> {
         };
         self.lits[at].written |= named.is_none();
         Item::Char(self.lits[at].ch)
+    }
+
+    /// The token a rule's text resolves to, `pos` saying whose text it
+    /// is: of the mode of the `use` that included the parser the rule
+    /// is of, where the `use` named one — one text two tokens then, the
+    /// top level's and the mode's, each rule's its own side's — and
+    /// otherwise the first token declared as the text, the top level's
+    /// before each mode's.
+    fn token_of(&self, text: &str, pos: At) -> Option<String> {
+        let of_mode = pos
+            .source
+            .checked_sub(1)
+            .and_then(|source| self.sources.get(source as usize))
+            .and_then(|mode| *mode)
+            .and_then(|mode| self.in_mode.get(mode)?.get(text).copied());
+        of_mode.or_else(|| self.declared_as.get(text).map(|token| *token)).map(str::to_string)
     }
 
     /// A token name for a piece of text: `true` is `True`, `+` is `Plus`,
@@ -735,9 +773,23 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
     };
     taken.extend(declared.iter().map(|(token, _, _)| token.clone()));
 
+    // The mode each `use` included in, and the first token each mode
+    // declares as one piece of text: a rule of a parser a `use` included
+    // in a mode writes text that resolves to a token of the mode, and
+    // not the top level's of the same text.
+    let sources: Vec<Option<&str>> = parser.uses.iter().map(|use_| use_.mode.as_deref()).collect();
+    let per_mode: Vec<(String, String, String)> = match &parser.tokens {
+        Tokens::Text(lexer) => lexer
+            .modes
+            .iter()
+            .flat_map(|mode| mode.tokens.iter().filter_map(literal).map(|(token, text, _)| (mode.name.clone(), text, token)))
+            .collect(),
+        Tokens::Bytes(_) => Vec::new(),
+    };
+
     // The rules, with each piece of text and each name of a declared one
     // turned into the exact terminal it stands for.
-    let mut cx = Rewrite::new(&declared, &taken);
+    let mut cx = Rewrite::new(&declared, &taken, sources, &per_mode);
     let mut rules = Vec::with_capacity(source.rules.len());
     for rule in &source.rules {
         let tiers = rule.tiers.iter().map(|tier| crate::grammar::Tier { alts: cx.alts(&tier.alts), ..tier.clone() }).collect();

@@ -540,12 +540,50 @@ The inner's tokens join the top level, and what skips between them must
 be what skipped them there. Where its language is read inside one of
 the includer's tokens — a `mode`, delimited by the one token that opens
 and closes it — the `use` names the mode, `use … as d in mode;`, and
-the inner's tokens join that mode. The inner's `ws`, `start`, `nesting`
-and what it asks a macro to emit are its own and are not included. The
-includer's tree has types of its own for the included rules, copies of
-their shapes and not the inner's, and it exports its whole — the union,
-the `use`s gone — so whoever includes it fetches that and fetches
-nothing of the inner's again.
+the inner's tokens join that mode. The same text may be a token of the
+top level and of the mode then, the includer's `+` and the included's,
+and a rule that writes it says the one of the side it is on. The
+inner's `ws`, `start`, `nesting` and what it asks a macro to emit are
+its own and are not included. The includer's tree has types of its own
+for the included rules, copies of their shapes and not the inner's, and
+it exports its whole — the union, the `use`s gone — so whoever includes
+it fetches that and fetches nothing of the inner's again.
+
+```rust
+mod inner {
+    parso::parser! {
+        pub sum {
+            ws = [' '];
+            let digit = ['0'..='9'];
+            Num = digit+;
+            start sum;
+            rule sum { lhs:Num "+" rhs:Num }
+        }
+    }
+}
+
+parso::parser! {
+    pub tpl {
+        use inner::sum as d in interp;
+        ws = [' '];
+        Word = ['a'..='z']+;
+        Plus = "+";
+        Open = "${" => push interp;
+        mode interp { ws = [' ']; Close = "}" => pop; }
+        start tpl;
+        rule tpl { parts:part+ }
+        rule part { sum = "sum", Open on:d_sum Close = "interp", }
+        rule sum { lhs:Word "+" rhs:Word }
+    }
+}
+
+fn main() {
+    // `+` is the top level's `Plus` outside the mode and the mode's
+    // own inside it, one text two tokens.
+    let tree = tpl::parse("left + right ${ 1 + 2 }").unwrap();
+    assert_eq!(tree.parts[1].span().range(), 13..23);
+}
+```
 
 ## A description in a file
 

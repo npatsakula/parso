@@ -22,6 +22,16 @@ fn read(name: &str) -> Option<parser::Parser> {
     (name == "date").then(|| text::parser(DATE).unwrap())
 }
 
+/// A sum whose `+` is written as the text it is and declared no token
+/// of its own: included in a mode, the mode makes the token.
+const SUM: &str = r#"sum {
+    ws = [' '];
+    let digit = ['0'..='9'];
+    Num = digit+;
+    start sum;
+    rule sum { lhs:Num "+" rhs:Num }
+}"#;
+
 fn whole(outer: &str, mode: Option<&str>) -> Result<Handle, String> {
     let (outer, date) = (text::parser(outer).unwrap(), text::parser(DATE).unwrap());
     let whole = outer.include("d", At { at: 0, source: 0 }, &date, mode).map_err(|e| e.message)?;
@@ -181,4 +191,94 @@ fn other_whitespace_than_the_parsers_own_is_refused() {
         rule tpl { Open on:d_stamp Close }
     }"#;
     assert!(text::parser_with(by_mode, &read).is_ok());
+}
+
+#[test]
+fn the_same_text_inside_the_mode_is_the_modes_token() {
+    let outer = r#"tpl {
+        use sum as d in interp;
+        ws = [' '];
+        Word = ['a'..='z']+;
+        Plus = "+";
+        Open = "${" => push interp;
+        mode interp { ws = [' ']; Close = "}" => pop; }
+        start tpl;
+        rule tpl { part+ }
+        rule part { sum = "sum", Open on:d_sum Close = "interp", }
+        rule sum { lhs:Word "+" rhs:Word }
+    }"#;
+    let read = |name: &str| (name == "sum").then(|| text::parser(SUM).unwrap());
+    let whole = text::parser_with(outer, &read).unwrap();
+    // The one text is two tokens — the top level's `Plus` and the mode's
+    // made `DPlus` — each rule's text its own side's, and the whole as
+    // printed says both and no `use`.
+    let printed = print::parser(&whole);
+    assert!(printed.contains("Plus = \"+\";") && printed.contains("DPlus = \"+\";"), "{printed}");
+    assert!(printed.contains("rule d_sum") && printed.contains("mode interp") && !printed.contains("use "), "{printed}");
+    let handle = Handle::build(&whole).unwrap();
+    let text = "left + right ${ 1 + 2 }";
+    let tree = handle.parse(text).expect("the one text parses on both sides of the mode");
+    assert_eq!(
+        tree.sexpr(text.as_bytes(), false),
+        "(tpl\n  (part:sum\n    (sum (Word \"left\") (Word \"right\")))\n  (part:interp\n    (d_sum (DNum \"1\") (DNum \"2\"))))\n"
+    );
+    // One text, two tokens, two kinds: the top level's `Plus` beside
+    // the mode's made `DPlus`.
+    assert_eq!(handle.kinds(), ["Word", "Plus", "Open", "Close", "DNum", "DPlus"]);
+    assert_eq!(handle.parse("${ 1 + }").err().unwrap().offset(), Some(7));
+}
+
+/// A `use` in a mode, in a parser a `use` includes in a mode of its
+/// own: the inner's mode is renamed under the includer's prefix, and
+/// the text of what it included resolves in the renamed one, one text
+/// the top level's and each mode's own.
+#[test]
+fn a_use_in_a_mode_included_in_a_mode_keeps_its_own() {
+    // The middle parser: its `calc` mode, the sum included in it.
+    const EXPRS: &str = r#"exprs {
+        use sum as d in calc;
+        ws = [' '];
+        Open = "(" => push calc;
+        mode calc { ws = [' ']; Close = ")" => pop; }
+        start exprs;
+        rule exprs { Open on:d_sum Close }
+    }"#;
+    let outer = r#"deep {
+        use exprs as e in interp;
+        ws = [' '];
+        Word = ['a'..='z']+;
+        Plus = "+";
+        Open = "${" => push interp;
+        mode interp { ws = [' ']; Close = "}" => pop; }
+        start deep;
+        rule deep { Open on:e_exprs Close }
+    }"#;
+    let read = |name: &str| match name {
+        "sum" => Some(text::parser(SUM).unwrap()),
+        "exprs" => Some(text::parser_with(EXPRS, &|name| (name == "sum").then(|| text::parser(SUM).unwrap())).unwrap()),
+        _ => None,
+    };
+    let whole = text::parser_with(outer, &read).unwrap();
+    // The middle's `use` is kept with its mode renamed as its tokens
+    // are, so the rule of the sum it included resolves its `+` there.
+    assert_eq!(
+        whole.uses.iter().map(|use_| (use_.alias.as_str(), use_.mode.as_deref())).collect::<Vec<_>>(),
+        [("e", Some("interp")), ("d", Some("e_calc"))]
+    );
+    let handle = Handle::build(&whole).unwrap();
+    let text = "${ ( 1 + 2 ) }";
+    let tree = handle.parse(text).expect("the sum's `+` is the renamed mode's own");
+    assert_eq!(
+        tree.sexpr(text.as_bytes(), false),
+        "(deep\n  (e_exprs\n    (e_d_sum (EDNum \"1\") (EDNum \"2\"))))\n"
+    );
+    // The kinds: the top level's `Plus`, and each mode's own — `EPlus`
+    // made in `interp` for the middle's reached text, `EDPlus` in
+    // `e_calc` for the sum's, the one text three tokens.
+    assert_eq!(
+        handle.kinds(),
+        ["Word", "Plus", "Open", "Close", "EOpen", "EPlus", "EClose", "EDNum", "EDPlus"]
+    );
+    // The one text three tokens: the top level's, and each mode's own.
+    assert!(handle.parse("( 1 + 2 )").is_err(), "the modes' tokens are not the top level's");
 }

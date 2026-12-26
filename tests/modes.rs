@@ -827,3 +827,74 @@ fn the_baked_ir_is_the_ir_of_the_lexer() {
     let (spans, left) = tpl::IR.spans_open(src).unwrap();
     assert_eq!((by_ir, open), (spans.iter().map(|t| (t.kind, t.start, t.start + t.len)).collect(), left));
 }
+
+// ---- a use in a mode: the include lane's mode form ----
+
+/// The parser a `use` includes: a sum, whose `+` is written as the text
+/// it is and not declared a token of its own.
+mod inner {
+    parso::parser! {
+        pub sum {
+            ws = [' '];
+            let digit = ['0'..='9'];
+            Num = digit+;
+            start sum;
+            rule sum { lhs:Num "+" rhs:Num }
+        }
+    }
+}
+
+// The `${ expr }` template: `interp` is the mode the string is read in,
+// `${` entering it and `}` leaving, and the sum included in it — so what
+// stands between the two is the included parser's language, its `+` the
+// mode's own token, the same text as the top level's.
+parso::parser! {
+    pub interp {
+        use inner::sum as d in interp;
+        ws = [' '];
+        Word = ['a'..='z']+;
+        Plus = "+";
+        Open = "${" => push interp;
+        mode interp { ws = [' ']; Close = "}" => pop; }
+        start tpl;
+        rule tpl { parts:part+ }
+        rule part {
+            sum = "sum",
+            Open on:d_sum Close = "interp",
+        }
+        rule sum { lhs:Word "+" rhs:Word }
+    }
+}
+
+/// The same text both outside the mode and inside it: `+` is the top
+/// level's `Plus` there and the mode's `DPlus` in it, one text two
+/// tokens, and a rule that writes it says the one of where it is —
+/// the includer's own rule the top level's, the included rule the
+/// mode's.
+#[test]
+fn a_use_in_a_mode_parses_the_included_language_between_the_braces() {
+    let text = "left + right ${ 1 + 2 } after + more";
+    let tree = interp::parse(text).expect("the one text parses on both sides of the mode");
+    let interp::Tpl { parts, .. } = &tree;
+    // Outside the mode: the includer's own `+`, its rule its own.
+    let interp::PartKind::Sum(outer) = &parts[0].kind else { panic!("the first part is a sum: {parts:?}") };
+    assert_eq!((outer.lhs, outer.rhs), ("left", "right"));
+    assert_eq!(outer.span().range(), 0..12);
+    // Inside the mode: the included `d_sum` between `${` and `}`, its
+    // `+` the mode's token and not the top level's.
+    let interp::PartKind::Interp { on: inner } = &parts[1].kind else { panic!("the second part is an interpolation: {parts:?}") };
+    let interp::DSum { lhs, rhs, .. } = inner;
+    assert_eq!((*lhs, *rhs), ("1", "2"));
+    assert_eq!(inner.span().range(), 16..21);
+    assert_eq!(parts[1].span().range(), 13..23);
+    // The rest is the top level's again, the mode left.
+    let interp::PartKind::Sum(after) = &parts[2].kind else { panic!("the last part is a sum: {parts:?}") };
+    assert_eq!((after.lhs, after.rhs), ("after", "more"));
+    // The union is flat: whoever includes this one fetches the mode and
+    // its tokens, and no `use` of its own.
+    assert!(interp::DSL.contains("mode interp") && !interp::DSL.contains("use "), "{}", interp::DSL);
+    // A sum cut short in the mode is refused where it stops, and a
+    // token of the mode is not one of the top level outside it.
+    assert!(interp::parse("${ 1 + }").unwrap_err().offset().is_some());
+    assert!(interp::parse("1 + 2").is_err(), "the mode's tokens are not the top level's");
+}
