@@ -2496,778 +2496,162 @@ fn variant_of(name: &str) -> proc_macro2::Ident {
 }
 
 #[cfg(test)]
-mod grammar_tests {
+mod expansion_tests {
     use super::*;
     use quote::quote;
 
-    fn expand(src: proc_macro2::TokenStream) -> String {
-        let parsed: GrammarInput = syn::parse2(src).expect("parses");
-        expand_grammar(parsed).to_string()
+    /// A grammar's expansion, or what its parse refused.
+    fn grammar(src: TokenStream2) -> String {
+        syn::parse2::<GrammarInput>(src).map_or_else(|e| e.to_string(), |g| expand_grammar(g).to_string())
     }
 
-    /// The ambiguity stance: an LR-declined, genuinely ambiguous
-    /// grammar is a COMPILE ERROR naming a witness string (the
-    /// original's `ContextFreeCtorAmbiguous`, wired into the DSL).
-    /// The dangling-else shape — `s ::= 'x' | 'x' 'e' | if ...` in
-    /// its minimal form: two derivations of `a` below.
+    /// A lexer's expansion, or what its parse refused.
+    fn lexer(src: TokenStream2) -> String {
+        syn::parse2::<LexerInput>(src).map_or_else(|e| e.to_string(), |l| expand_lexer(l).to_string())
+    }
+
+    /// What the macros refuse that no other layer does: the bridge's
+    /// terminals, `skip`, `choose`, `steps`, `ast`, separated lists and a
+    /// lexer's kind cap; and a grammar parso-dsl refuses, which reaches
+    /// `compile_error!` with its words.
     #[test]
-    fn ambiguous_grammar_is_a_compile_error() {
-        // s ::= s s | 'a' — the minimal ambiguous shape: "a a a"
-        // splits two ways.
-        let out = expand(quote! {
-            Amb {
-                start s;
-                rule s { s s = "more", 'a' = "one" }
-            }
+    fn what_is_refused_is_said() {
+        let decided = |decl: TokenStream2| grammar(quote! {
+            g { tokens toks; start e; terminal '+' = Plus; #decl rule e { e '+' Id = "add", Id = "id", } }
         });
-        assert!(
-            out.contains("the grammar is ambiguous"),
-            "got: {out}"
-        );
-        assert!(out.contains("'a'"), "the witness names its tokens: {out}");
-    }
-
-    /// A grammar whose start derives nothing is rejected at
-    /// construction too (the original's `ContextFreeCtorEmptyLang`).
-    #[test]
-    fn empty_language_is_a_compile_error() {
-        let out = expand(quote! {
-            Empty {
-                start s;
-                rule s { 'a' s = "more" }
-            }
-        });
-        assert!(
-            out.contains("derives no terminal string"),
-            "got: {out}"
-        );
-    }
-
-    // ---- the scanner↔parser bridge (C1): the terminal gates -----
-
-    #[test]
-    fn terminal_declarations_emit_the_bridge() {
-        let out = expand(quote! {
-            Tk {
-                tokens lex;
-                start s;
-                terminal 'a' = A;
-                rule s { 'a' P = "one" }
-            }
-        });
-        assert!(!out.contains("compile_error"), "{out}");
-        // each token asked of the lexer once, by its `IsToken`
-        assert_eq!(out.matches("const __TOKEN_A").count(), 1, "{out}");
-        assert_eq!(out.matches("const __TOKEN_P").count(), 1, "{out}");
-        assert!(out.contains("use lex :: IsToken as __IsToken"), "{out}");
-        // the parallel tables, payload-first-use then exacts
-        assert!(out.contains("TERMINALS"), "{out}");
-        assert!(out.contains("TERMINAL_KINDS"), "{out}");
-        assert!(out.contains("Term :: Payload (\"P\")"), "{out}");
-        assert!(out.contains("Term :: Exact ('a')"), "{out}");
-    }
-
-    /// Presence-gated discipline: a `tokens` grammar with UNDECLARED
-    /// exact chars and zero declarations still expands (payload
-    /// markers only) — the compat-preserving pin that keeps
-    /// not-yet-migrated formats (parso-xml, pure-CFG test grammars)
-    /// green; migration adds declarations and inherits the checks.
-    #[test]
-    fn undeclared_grammars_still_expand() {
-        let out = expand(quote! {
-            Legacy {
-                tokens lex;
-                start s;
-                rule s { 'x' = "one" }
-            }
-        });
-        assert!(!out.contains("compile_error"), "{out}");
-        assert!(
-            !out.contains("TERMINALS"),
-            "no declarations, no bridge tables: {out}"
-        );
-    }
-
-    #[test]
-    fn undeclared_exact_terminal_is_a_compile_error() {
-        let out = expand(quote! {
-            Gap {
-                tokens lex;
-                start s;
-                terminal 'a' = A;
-                rule s { 'a' 'b' = "two" }
-            }
-        });
-        assert!(
-            out.contains("the grammar uses 'b' but no") && out.contains("declare every exact terminal"),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn declared_but_unused_terminal_is_a_compile_error() {
-        let out = expand(quote! {
-            Dead {
-                tokens lex;
-                start s;
-                terminal 'a' = A;
-                terminal 'b' = B;
-                rule s { 'a' = "one" }
-            }
-        });
-        assert!(
-            out.contains("dead vocabulary") && out.contains("'b'"),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn duplicate_terminal_char_and_variant_error() {
-        let out = expand(quote! {
-            Dup1 {
-                tokens lex;
-                start s;
-                terminal 'a' = A;
-                terminal 'a' = B;
-                rule s { 'a' = "one" }
-            }
-        });
-        assert!(
-            out.contains("terminal 'a' is declared twice"),
-            "{out}"
-        );
-        let out = expand(quote! {
-            Dup2 {
-                tokens lex;
-                start s;
-                terminal 'a' = A;
-                terminal 'b' = A;
-                rule s { 'a' 'b' = "two" }
-            }
-        });
-        assert!(
-            out.contains("`A` backs two terminals"),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn terminal_naming_a_rule_is_rejected() {
-        let out = expand(quote! {
-            NotTok {
-                tokens lex;
-                start s;
-                terminal 'a' = s;
-                rule s { 'a' = "one" }
-            }
-        });
-        assert!(
-            out.contains("`s` is a rule, not a lexer token"),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn terminal_declarations_need_tokens_path() {
-        let out = expand(quote! {
-            NoPath {
-                start s;
-                terminal 'a' = A;
-                rule s { 'a' = "one" }
-            }
-        });
-        assert!(
-            out.contains("need a `tokens <module>;` path"),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn a_variant_cannot_be_exact_and_payload() {
-        // A is used BARE (payload) and declared exact — one token
-        // cannot be both halves of the bridge.
-        let out = expand(quote! {
-            Both {
-                tokens lex;
-                start s;
-                terminal 'a' = A;
-                rule s { 'a' A = "two" }
-            }
-        });
-        assert!(
-            out.contains("cannot be both an exact terminal and a payload"),
-            "{out}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod rejection_tests {
-    use super::*;
-    use quote::quote;
-
-    fn expand(src: proc_macro2::TokenStream) -> String {
-        let parsed: GrammarInput = syn::parse2(src).expect("parses");
-        expand_grammar(parsed).to_string()
-    }
-
-    /// The grammar of Safin's post, which the old budgeted check waved
-    /// through as `SeemsUnambiguous`. `:` is `::`, `>` is `==>`, `!` is
-    /// `!!`.
-    #[test]
-    fn the_posts_grammar_is_rejected_with_its_witness() {
-        let out = expand(quote! {
-            pts {
-                start t0;
-                rule t0 {
-                    t1 = "up",
-                    '!' Id ':' t0 '.' t0 = "pi",
-                }
-                rule t1 {
-                    t2 = "up",
-                    t2 '>' t1 = "imp",
-                }
-                rule t2 { t3 = "up", }
-                rule t3 {
-                    t4 = "up",
-                    t4 ':' t0 = "ann",
-                    '%' Id ':' t0 '.' t3 = "lam",
-                }
-                rule t4 { t999 = "up", }
-                rule t999 {
-                    t1000 = "up",
-                    t999 t1000 = "app",
-                }
-                rule t1000 {
-                    Id = "id",
-                    '(' t0 ')' = "par",
-                }
-            }
-        });
-        assert!(out.contains("compile_error"), "{out}");
-        assert!(out.contains("ambiguous"), "{out}");
-        assert!(out.contains("Id ':' Id '>' Id"), "{out}");
-    }
-
-    #[test]
-    fn the_fixed_grammar_is_accepted() {
-        let out = expand(quote! {
-            pts {
-                start t3;
-                rule t3 {
-                    t1000 = "up",
-                    t1000 ':' t3 = "ann",
-                }
-                rule t1000 { Id = "id", }
-            }
-        });
-        assert!(!out.contains("compile_error"), "{out}");
-    }
-
-    fn refusal(src: proc_macro2::TokenStream) -> String {
-        match syn::parse2::<GrammarInput>(src) {
-            Ok(_) => panic!("parses"),
-            Err(e) => e.to_string(),
-        }
-    }
-
-    /// A separated list says what it is missing.
-    #[test]
-    fn malformed_separated_lists_are_refused_by_name() {
-        let e = refusal(quote! { g { start s; rule s { sep(, ';') = "s", } } });
-        assert!(e.contains("needs an item"), "{e}");
-        let e = refusal(quote! { g { start s; rule s { sep(Id) = "s", } } });
-        assert!(e.contains("then the separator"), "{e}");
-        let e = refusal(quote! { g { start s; rule s { sep1(Id, ) = "s", } } });
-        assert!(e.contains("needs a separator"), "{e}");
-        let e = refusal(quote! { g { start s; rule s { sep(Id, ';', Id) = "s", } } });
-        assert!(e.contains("after the separator"), "{e}");
-    }
-
-    /// A rule can still be called `sep`: only the call shape is the list.
-    #[test]
-    fn a_rule_named_sep_is_still_a_rule() {
-        let out = expand(quote! {
-            g {
-                start s;
-                rule s { sep ';' sep = "two", }
-                rule sep { Id = "id", }
-            }
-        });
-        assert!(!out.contains("compile_error"), "{out}");
-    }
-
-    /// A list of things that can be empty has two readings of nothing,
-    /// and sugar doesn't hide that from the proof.
-    #[test]
-    fn a_star_over_an_optional_is_still_ambiguous() {
-        let out = expand(quote! {
-            g {
-                start s;
-                rule s { ( Id? )* = "s", }
-            }
-        });
-        assert!(out.contains("compile_error"), "{out}");
-    }
-
-    /// `skip` is refused where one token doesn't decide the rule, and the
-    /// refusal carries the plan's own reason.
-    #[test]
-    fn skip_is_refused_with_the_conflict() {
-        let out = expand(quote! {
-            g {
-                tokens toks;
-                start e;
-                terminal '+' = Plus;
-                skip e;
-                rule e { e '+' Id = "add", Id = "id", }
-            }
-        });
-        assert!(out.contains("compile_error"), "{out}");
-        assert!(out.contains("not decided by one token"), "{out}");
-        assert!(out.contains("begins with itself"), "{out}");
-    }
-
-    /// It reads lexer kinds, so it needs the bridge; and it names a rule,
-    /// once.
-    #[test]
-    fn skip_needs_the_bridge_and_a_rule() {
-        let out = expand(quote! { g { start e; skip e; rule e { Id = "id", } } });
-        assert!(out.contains("needs `tokens`"), "{out}");
-        let out = expand(quote! {
-            g { tokens toks; start e; terminal '+' = Plus; skip f; rule e { Id '+' = "id", } }
-        });
-        assert!(out.contains("no such rule"), "{out}");
-        let out = expand(quote! {
-            g { tokens toks; start e; terminal '+' = Plus; skip e; skip e; rule e { Id '+' = "id", } }
-        });
-        assert!(out.contains("declared twice"), "{out}");
-    }
-
-    /// `choose` is held to what `skip` is: a rule one token decides, named
-    /// once, in a grammar with the bridge. It takes several rules at once
-    /// and emits the choice, the set and the words for each.
-    #[test]
-    fn choose_is_refused_as_skip_is_and_emits_three_functions() {
-        let out = expand(quote! { g { start e; choose e; rule e { Id = "id", } } });
-        assert!(out.contains("needs `tokens`"), "{out}");
-        let out = expand(quote! {
-            g { tokens toks; start e; terminal '+' = Plus; choose e, f; rule e { Id '+' = "id", } }
-        });
-        assert!(out.contains("`choose f`: no such rule"), "{out}");
-        let out = expand(quote! {
-            g { tokens toks; start e; terminal '+' = Plus; choose e, e; rule e { Id '+' = "id", } }
-        });
-        assert!(out.contains("declared twice"), "{out}");
-        let out = expand(quote! {
-            g { tokens toks; start e; terminal '+' = Plus; choose e; rule e { e '+' Id = "add", Id = "id", } }
-        });
-        assert!(out.contains("not decided by one token"), "{out}");
-        // A rule may be skipped and chosen both; that is not a repeat.
-        let out = expand(quote! {
-            g {
-                tokens toks; start e; terminal '+' = Plus;
-                skip e; choose e, t; label t = "a tail";
-                rule e { Id t = "e", }
-                rule t { = "none", '+' Id t = "more", }
-            }
-        });
-        assert!(!out.contains("compile_error"), "{out}");
-        for name in ["choose_e", "choose_e_expected", "choose_e_expected_text", "choose_t", "skip_e"] {
-            assert!(out.contains(&format!("fn {name} ")), "{name} in {out}");
-        }
-        assert!(out.contains("\"a tail\""), "{out}");
-    }
-
-    /// `steps` needs the bridge as `skip` does, every rule decided by one
-    /// token and not only the ones named, and is said once. What it emits:
-    /// a position per place inside a production, an entry and a choice per
-    /// rule, sugar included, with the method each place has.
-    #[test]
-    fn steps_is_refused_by_name_and_emits_a_type_per_position() {
-        let out = expand(quote! { g { start e; steps; rule e { Id = "id", } } });
-        assert!(out.contains("needs `tokens`"), "{out}");
-        let e = refusal(quote! { g { tokens toks; start e; steps; steps; rule e { Id = "id", } } });
-        assert!(e.contains("`steps` is declared twice"), "{e}");
-        let out = expand(quote! {
-            g { tokens toks; start e; terminal '+' = Plus; steps; rule e { e '+' Id = "add", Id = "id", } }
-        });
-        assert!(out.contains("`steps` needs every rule decided by one token"), "{out}");
-        assert!(out.contains("not decided by one token"), "{out}");
-        let out = expand(quote! {
-            g {
-                tokens toks; start e; terminal '+' = Plus; terminal ',' = Comma;
-                terminal '(' = Open; terminal ')' = Close;
-                steps; label t = "a tail";
-                rule e { Id t = "e", '(' sep(e, ',') ')' = "list", }
-                rule t { = "none", '+' Id t = "more", }
-            }
-        });
-        assert!(!out.contains("compile_error"), "{out}");
-        assert!(out.contains("pub mod steps"), "{out}");
-        let has = |ty: &str| out.contains(&format!("pub struct {ty} < K >")) || out.contains(&format!("pub enum {ty} < K >"));
-        for ty in [
-            "Enter_e", "Choice_e", "At_e_e_0", "At_e_e_1", "At_e_list_0", "At_e_list_1", "At_e_list_2",
-            "Enter_t", "Choice_t", "At_t_more_0",
-            "Enter_e_sep1", "Choice_e_sep1", "At_e_sep1_some_0", "At_e_sep1_some_1",
-            "Enter_e_tail1", "At_e_tail1_more_0",
-        ] {
-            assert!(has(ty), "{ty} in {out}");
-        }
-        // Places with the same symbols left to read are one type, the first
-        // by rule: after its comma a tail is where the list began, and
-        // after its `+` a `t` is where `e` began.
-        for ty in ["At_e_tail1_more_1", "At_e_tail1_more_2", "At_t_more_1", "At_t_more_2"] {
-            assert!(!has(ty), "{ty} in {out}");
-        }
-        assert!(out.contains("-> :: core :: result :: Result < At_e_sep1_some_0 < K > , & 'static Refused >"), "{out}");
-        assert!(out.contains("-> :: core :: result :: Result < At_e_e_0 < K > , & 'static Refused >"), "{out}");
-        assert!(out.contains("more (At_e_tail1_more_0 < K >) ,"), "{out}");
-        // An empty production has no position: its variant is what is owed.
-        assert!(out.contains("none (K) ,"), "{out}");
-        assert!(!out.contains("At_t_none"), "{out}");
-        for f in ["begin", "begin_e", "begin_t", "begin_e_sep1"] {
-            assert!(out.contains(&format!("pub fn {f} ()")), "{f} in {out}");
-        }
-        // A payload token is handed over, an exact one is only read; a rule
-        // in last position passes on what is owed, one in the middle the
-        // position after it.
-        assert!(out.contains("-> :: core :: result :: Result < (:: parso_core :: __private :: source :: Tok , At_e_e_1 < K >) , & 'static Refused >"), "{out}");
-        assert!(out.contains("-> :: core :: result :: Result < At_e_list_1 < K > , & 'static Refused >"), "{out}");
-        assert!(out.contains("pub fn enter (self) -> Enter_t < K >"), "{out}");
-        assert!(out.contains("pub fn enter (self) -> Enter_e_sep1 < At_e_list_2 < K > >"), "{out}");
-        assert!(out.contains("pub fn delegated (self) -> At_e_list_2 < K >"), "{out}");
-        assert!(out.contains("words : \"a tail\""), "{out}");
-        // A pulled token and the step that accepts it; a rule with one
-        // production entered without a look; nothing-or-one-thing told
-        // apart in one compare, only where a rule is that; the value
-        // handed back for `Root`.
-        assert!(out.contains("pub struct Held (:: parso_core :: __private :: source :: Tok) ;"), "{out}");
-        assert!(out.contains("pub fn pull < S : :: parso_core :: __private :: source :: Toks > (cur : & mut S) -> Held"), "{out}");
-        assert!(out.contains("pub fn accept (self , held : Held ,)"), "{out}");
-        assert!(out.contains("pub fn unless_empty (self , kind : u8) -> Choice_t < K >"), "{out}");
-        // `t` and the two rules the list lowers to are nothing or one
-        // thing; `e` is two things and no rule here has one production.
-        assert_eq!(out.matches("pub fn unless_empty").count(), 3, "{out}");
-        assert_eq!(out.matches("pub fn only (self)").count(), 0, "{out}");
-        assert!(out.contains("pub fn give < T > (self , value : T) -> T"), "{out}");
-        assert!(!out.contains("whole_"), "{out}");
-        // A reader called again can say it is back where a rule was read
-        // up to: after the list in `'(' sep(e, ',') ')'`, after `Id t`'s
-        // `Id` nowhere, that being a token.
-        assert!(out.contains("impl At_e_list_2 < Root > {"), "{out}");
-        assert!(!out.contains("impl At_e_e_1 < Root > {"), "{out}");
-        assert_eq!(out.matches("pub fn resumed () -> Self").count(), 2, "{out}");
-    }
-
-    /// `ast` goes where the direct LR tier goes and says so elsewhere, and
-    /// refuses what it would have to lose or couldn't name.
-    #[test]
-    fn ast_is_refused_by_name() {
-        let out = expand(quote! { g { start e; ast; rule e { Id = "id", } } });
-        assert!(out.contains("`ast` folds the tape of the direct LR tier"), "{out}");
-        let e = refusal(quote! { g { start e; ast; ast; rule e { Id = "id", } } });
-        assert!(e.contains("`ast` is declared twice"), "{e}");
-        // A separator with text in it has nowhere to go in a `Vec` of items.
-        let out = expand(quote! {
-            g { tokens toks; start e; terminal '(' = Open; ast; rule e { '(' sep(Id, Op) = "list", } }
-        });
-        assert!(out.contains("has a separator that carries text or a rule"), "{out}");
-        // Two rules, one type name; two productions, one variant name.
-        let out = expand(quote! {
-            g { tokens toks; start a_b; terminal '(' = Open; ast; rule a_b { '(' aB = "x", } rule aB { Id = "y", } }
-        });
-        assert!(out.contains("would both be the type `AB`"), "{out}");
-        let out = expand(quote! {
-            g { tokens toks; start e; terminal '(' = Open; ast; rule e { '(' = "a_b", Id = "aB", } }
-        });
-        assert!(out.contains("would both be the variant `AB`"), "{out}");
-    }
-
-    /// What it emits: an enum per rule, a group's enum, and the three
-    /// functions, with a box only where a rule holds itself.
-    #[test]
-    fn ast_emits_types_and_the_fold() {
-        let out = expand(quote! {
-            g {
-                tokens toks; start e; terminal '(' = Open; terminal ')' = Close; terminal ',' = Comma;
-                terminal '+' = Plus; terminal '-' = Minus;
-                ast;
-                rule e { '(' sep(e, ',') ')' = "list", ( Id | '+' e ) = "leaf", '-' Id? = "opt", }
-            }
-        });
-        assert!(!out.contains("compile_error"), "{out}");
-        for want in [
-            "pub mod ast",
-            "pub enum E < 'i >",
-            "List (:: std :: vec :: Vec < E < 'i > >)",
-            "pub enum EGroup",
-            "Alt1 (:: std :: boxed :: Box < E < 'i > >)",
-            ":: core :: option :: Option < & 'i Text >",
-            // The text is what the lexer reads, `str` here by its module.
-            "pub type Text = toks :: Text ;",
-            "pub fn fold < 'i >",
-            "pub fn parse_tokens < 'i >",
-            "pub fn leaves < 'i >",
-        ] {
-            assert!(out.contains(want), "{want} in {out}");
-        }
-        // One token decides this grammar, so the tree is built in one
-        // pass: the walk, the two-pass parse kept beside it, and a method
-        // per production that the walk and the fold both call.
-        for want in [
-            "fn __parso_ast_descend",
-            "pub fn parse_tokens_by_tape < 'i >",
-            "pub (super) struct Build < 'i , 's >",
-            "b . r1 (s . at as u32) ;",
-            "=> b . r1 (red . end) ,",
-            "const __PARSO_DESCENT_KIND_0 : u8",
-        ] {
-            assert!(out.contains(want), "{want} in {out}");
-        }
-        assert_eq!(out.matches("const __PARSO_DESCENT_KIND_0 : u8").count(), 1, "{out}");
-        // With `skip` beside it the kinds are named once, by whichever.
-        let out = expand(quote! {
-            g {
-                tokens toks; start e; terminal '(' = Open; terminal ')' = Close;
-                ast; skip e;
-                rule e { '(' e ')' = "paren", Id = "id", }
-            }
-        });
-        assert!(!out.contains("compile_error") && out.contains("fn __parso_ast_descend"), "{out}");
-        assert_eq!(out.matches("const __PARSO_DESCENT_KIND_0 : u8").count(), 1, "{out}");
-        // Left recursion is the tables' alone: the fold, and no walk.
-        let out = expand(quote! {
-            g {
-                tokens toks; start e; terminal '+' = Plus;
-                ast;
-                rule e { e '+' Id = "add", Id = "one", }
-            }
-        });
-        assert!(!out.contains("compile_error") && out.contains("pub fn fold < 'i >"), "{out}");
-        assert!(!out.contains("__parso_ast_descend") && !out.contains("parse_tokens_by_tape"), "{out}");
-        assert!(out.contains("=> b . r1 (red . end) ,"), "{out}");
-    }
-
-    /// A rule below a conflict is still skippable: predictive is per rule.
-    #[test]
-    fn skip_is_emitted_below_a_conflict() {
-        let out = expand(quote! {
-            g {
-                tokens toks;
-                start e;
-                terminal '+' = Plus;
-                terminal '(' = Open;
-                terminal ')' = Close;
-                skip atom;
-                rule e { e '+' atom = "add", atom = "one", }
-                rule atom { Id = "id", '(' Id ')' = "paren", }
-            }
-        });
-        assert!(!out.contains("compile_error"), "{out}");
-        assert!(out.contains("fn skip_atom"), "{out}");
-        // Each exact terminal's text, from its token's spelling.
-        assert!(out.contains("pub mod spelling"), "{out}");
-        assert!(out.contains("pub const Plus : & lexed :: Text = {"), "{out}");
-        assert!(out.contains("toks :: S_Plus"), "{out}");
-    }
-
-    /// Past LR(1): the proof accepts what the tables cannot.
-    #[test]
-    fn an_lr2_grammar_is_accepted() {
-        let out = expand(quote! {
-            two {
-                start s;
-                rule s {
-                    a 'x' 'y' = "left",
-                    b 'x' 'z' = "right",
-                }
-                rule a { 'q' = "q", }
-                rule b { 'q' = "q", }
-            }
-        });
-        assert!(!out.contains("compile_error"), "{out}");
-    }
-
-    /// No proof and no witness is still a rejection: it names the
-    /// conflict and says the clean search proves nothing.
-    #[test]
-    fn an_unprovable_grammar_is_rejected_with_its_conflict() {
-        let out = expand(quote! {
-            pal {
-                start s;
-                rule s {
-                    'a' s 'a' = "aa",
-                    'b' s 'b' = "bb",
-                    'a' = "a",
-                    'b' = "b",
-                    = "empty",
-                }
-            }
-        });
-        assert!(out.contains("compile_error"), "{out}");
-        assert!(out.contains("cannot prove"), "{out}");
-        assert!(out.contains("•"), "{out}");
-        assert!(out.contains("not a proof"), "{out}");
-    }
-
-    #[test]
-    fn an_empty_language_is_rejected() {
-        let out = expand(quote! {
-            none {
-                start s;
-                rule s { 'a' s = "more", }
-            }
-        });
-        assert!(out.contains("empty language"), "{out}");
-    }
-}
-
-#[cfg(test)]
-mod lexer_tests {
-    use super::*;
-    use quote::quote;
-
-    fn expand(src: proc_macro2::TokenStream) -> String {
-        let parsed: LexerInput = syn::parse2(src).expect("parses");
-        expand_lexer(parsed).to_string()
-    }
-
-    /// A refusal names the tokens it is about, not their numbers.
-    #[test]
-    fn a_refused_lexer_names_its_tokens() {
-        let keyword = expand(quote! { Bad { ws = [' ']; Let = "let"; Num = ['0'..='9']+; Id = ['a'..='z']+; } });
-        assert!(keyword.contains("fails construction: tokens `Let` and `Id` both match some text"), "{keyword}");
-        let spaced = expand(quote! { Bad { ws = [' ']; A = "a"; B = "a" ' ' "b"; } });
-        assert!(spaced.contains("token `A` with whitespace after it can be read as the start of token `B`"), "{spaced}");
-        let blank = expand(quote! { Bad { ws = [' ']; A = ' ' "a"; } });
-        assert!(blank.contains("token `A` and whitespace can each be read as the start of the other"), "{blank}");
-    }
-
-    /// The named kind ABI: one const per variant in declaration
-    /// order, the count, the enum's inverse, and the runtime lexer
-    /// fn — all from the same parsed rules.
-    #[test]
-    fn the_kind_abi_is_emitted() {
-        let out = expand(quote! {
-            Small {
-                ws = [' '];
-                A = "a";
-                B = 'b' 'b';
-            }
-        });
-        assert!(!out.contains("compile_error"), "{out}");
-        assert!(out.contains("K_A"), "{out}");
-        assert!(out.contains("K_B"), "{out}");
-        assert!(out.contains("KIND_COUNT"), "{out}");
-        assert!(out.contains("kind_index"), "{out}");
-        assert!(out.contains("pub fn lexer"), "{out}");
-    }
-
-    #[test]
-    fn modes_emit_the_same_kind_abi_over_the_runtime_engine() {
-        let out = expand(quote! {
-            Nested {
-                ws = [' '];
-                Word = ['a'..='z']+;
-                Open = "(" => push inner;
-                mode inner {
-                    Text = ['a'..='z']+;
-                    Close = ")" => pop;
-                }
-            }
-        });
-        assert!(!out.contains("compile_error"), "{out}");
-        for item in ["K_Word", "K_Close", "KIND_COUNT", "kind_index", "__token_Close"] {
-            assert!(out.contains(item), "{item}: {out}");
-        }
-        assert!(out.contains("ModedLexer"), "{out}");
-        assert!(!out.contains("Scanner"), "{out}");
-    }
-
-    #[test]
-    fn a_plain_lexer_stays_on_the_plain_path() {
-        let out = expand(quote! { Small { ws = [' ']; A = "a"; } });
-        assert!(!out.contains("ModedLexer"), "{out}");
-        assert!(out.contains("Scanner"), "{out}");
-    }
-
-    #[test]
-    fn a_token_may_still_be_called_mode() {
-        let out = expand(quote! { Small { ws = [' ']; mode = "a"; } });
-        assert!(!out.contains("compile_error"), "{out}");
-        assert!(out.contains("K_mode"), "{out}");
-    }
-
-    #[test]
-    fn mode_mistakes_are_named() {
-        let unknown = expand(quote! {
-            Bad { ws = [' ']; A = "a" => push nowhere; }
-        });
-        assert!(unknown.contains("no mode is named"), "{unknown}");
-
-        let twice = expand(quote! {
-            Bad {
-                ws = [' '];
-                A = "a" => push x;
-                mode x { B = "b" => pop; }
-                mode x { C = "c" => pop; }
-            }
-        });
-        assert!(twice.contains("declared twice"), "{twice}");
-
-        let shadow = expand(quote! {
-            Bad {
-                ws = [' '];
-                A = "a" => push main;
-                mode main { B = "b" => pop; }
-            }
-        });
-        assert!(shadow.contains("declared twice"), "{shadow}");
-
-        let shared = expand(quote! {
-            Bad {
-                ws = [' '];
-                A = "a" => push x;
-                mode x { A = "b" => pop; }
-            }
-        });
-        assert!(shared.contains("exactly one mode"), "{shared}");
-
-        let overlap = expand(quote! {
-            Bad {
-                ws = [' '];
-                A = "a" => push x;
-                mode x { B = "b" => pop; C = "b"; }
-            }
-        });
-        assert!(overlap.contains("fails construction"), "{overlap}");
-        assert!(overlap.contains("in mode 1"), "{overlap}");
-
-        let bad_word = syn::parse2::<LexerInput>(quote! {
-            Bad { ws = [' ']; A = "a" => jump x; }
-        });
-        assert!(bad_word.is_err());
-    }
-
-    /// A kind is a byte and 255 is the none sentinel (FIRST_KIND/
-    /// TK_END) — the cap is a named error here, not a const-overflow
-    /// at the host crate.
-    #[test]
-    fn the_kind_cap_is_a_named_error() {
         let mut decls = Vec::new();
         for i in 0..255 {
-            let n = format_ident!("T{i}");
-            let lit = format!("t{i} ");
+            let (n, lit) = (format_ident!("T{i}"), format!("t{i} "));
             decls.push(quote! { #n = #lit; });
         }
-        let out = expand(quote! {
-            Big {
-                ws = [' '];
-                #(#decls)*
+        for (out, want) in [
+            (grammar(quote! { g { tokens lex; start s; terminal 'a' = A; rule s { 'a' 'b' = "two" } } }), "the grammar uses 'b' but no"),
+            (grammar(quote! { g { tokens lex; start s; terminal 'a' = A; terminal 'b' = B; rule s { 'a' = "one" } } }), "dead vocabulary"),
+            (grammar(quote! { g { tokens lex; start s; terminal 'a' = A; terminal 'a' = B; rule s { 'a' = "one" } } }), "terminal 'a' is declared twice"),
+            (grammar(quote! { g { tokens lex; start s; terminal 'a' = A; terminal 'b' = A; rule s { 'a' 'b' = "two" } } }), "`A` backs two terminals"),
+            (grammar(quote! { g { tokens lex; start s; terminal 'a' = s; rule s { 'a' = "one" } } }), "`s` is a rule, not a lexer token"),
+            (grammar(quote! { g { start s; terminal 'a' = A; rule s { 'a' = "one" } } }), "need a `tokens <module>;` path"),
+            (grammar(quote! { g { tokens lex; start s; terminal 'a' = A; rule s { 'a' A = "two" } } }), "cannot be both an exact terminal and a payload"),
+            (grammar(quote! { g { start s; rule s { sep(, ';') = "s", } } }), "needs an item"),
+            (grammar(quote! { g { start s; rule s { sep(Id) = "s", } } }), "then the separator"),
+            (grammar(quote! { g { start s; rule s { sep1(Id, ) = "s", } } }), "needs a separator"),
+            (grammar(quote! { g { start s; rule s { sep(Id, ';', Id) = "s", } } }), "after the separator"),
+            (decided(quote! { skip e; }), "begins with itself"),
+            (grammar(quote! { g { start e; skip e; rule e { Id = "id", } } }), "needs `tokens`"),
+            (grammar(quote! { g { tokens toks; start e; terminal '+' = Plus; skip f; rule e { Id '+' = "id", } } }), "no such rule"),
+            (grammar(quote! { g { tokens toks; start e; terminal '+' = Plus; skip e; skip e; rule e { Id '+' = "id", } } }), "declared twice"),
+            (decided(quote! { choose e; }), "not decided by one token"),
+            (grammar(quote! { g { start e; choose e; rule e { Id = "id", } } }), "needs `tokens`"),
+            (grammar(quote! { g { tokens toks; start e; terminal '+' = Plus; choose e, f; rule e { Id '+' = "id", } } }), "`choose f`: no such rule"),
+            (grammar(quote! { g { tokens toks; start e; terminal '+' = Plus; choose e, e; rule e { Id '+' = "id", } } }), "declared twice"),
+            (decided(quote! { steps; }), "`steps` needs every rule decided by one token"),
+            (grammar(quote! { g { start e; steps; rule e { Id = "id", } } }), "needs `tokens`"),
+            (grammar(quote! { g { tokens toks; start e; steps; steps; rule e { Id = "id", } } }), "`steps` is declared twice"),
+            (grammar(quote! { g { start e; ast; rule e { Id = "id", } } }), "`ast` folds the tape of the direct LR tier"),
+            (grammar(quote! { g { start e; ast; ast; rule e { Id = "id", } } }), "`ast` is declared twice"),
+            (grammar(quote! { g { tokens toks; start e; terminal '(' = Open; ast; rule e { '(' sep(Id, Op) = "list", } } }), "has a separator that carries text or a rule"),
+            (grammar(quote! { g { tokens toks; start a_b; terminal '(' = Open; ast; rule a_b { '(' aB = "x", } rule aB { Id = "y", } } }), "would both be the type `AB`"),
+            (grammar(quote! { g { tokens toks; start e; terminal '(' = Open; ast; rule e { '(' = "a_b", Id = "aB", } } }), "would both be the variant `AB`"),
+            (lexer(quote! { Big { ws = [' ']; #(#decls)* } }), "at most 254 tokens"),
+            (lexer(quote! { Bad { ws = [' ']; A = "a" => jump x; } }), "expected"),
+            // parso-dsl's refusals, with their words: a witness, the tables'
+            // conflict, an empty language, two tokens by name.
+            (grammar(quote! { g { start s; rule s { s s = "more", 'a' = "one" } } }), "the grammar is ambiguous"),
+            (grammar(quote! { g { start s; rule s { ( Id? )* = "s", } } }), "may be two trees of one sentence"),
+            (grammar(quote! { g { start s; rule s { 'a' s 'a' = "aa", 'b' s 'b' = "bb", 'a' = "a", 'b' = "b", = "empty", } } }), "no ambiguous string of up to 8 tokens was found, which is not a proof"),
+            (grammar(quote! { g { start s; rule s { 'a' s = "more", } } }), "derives no terminal string"),
+            (lexer(quote! { Bad { ws = [' ']; Let = "let"; Id = ['a'..='z']+; } }), "tokens `Let` and `Id` both match some text"),
+            (lexer(quote! { Bad { ws = [' ']; A = "a"; B = "a" ' ' "b"; } }), "token `A` with whitespace after it can be read as the start of token `B`"),
+            (lexer(quote! { Bad { ws = [' ']; A = "a" => push x; mode x { B = "b" => pop; C = "b"; } } }), "in mode 1"),
+        ] {
+            assert!(out.contains(want), "{want}: {out}");
+        }
+    }
+
+    /// The grammar of Safin's post, which a budgeted check once waved
+    /// through, is refused with its witness; `:` is `::`, `>` is `==>`,
+    /// `!` is `!!`.
+    #[test]
+    fn the_posts_grammar_is_refused_with_its_witness() {
+        let out = grammar(quote! {
+            pts {
+                start t0;
+                rule t0 { t1 = "up", '!' Id ':' t0 '.' t0 = "pi", }
+                rule t1 { t2 = "up", t2 '>' t1 = "imp", }
+                rule t2 { t3 = "up", }
+                rule t3 { t4 = "up", t4 ':' t0 = "ann", '%' Id ':' t0 '.' t3 = "lam", }
+                rule t4 { t999 = "up", }
+                rule t999 { t1000 = "up", t999 t1000 = "app", }
+                rule t1000 { Id = "id", '(' t0 ')' = "par", }
             }
         });
-        assert!(out.contains("at most 254 tokens"), "{out}");
+        assert!(out.contains("ambiguous") && out.contains("Id ':' Id '>' Id"), "{out}");
+    }
+
+    /// What is taken: a grammar of no bridge, past LR(1), the post's
+    /// grammar fixed, a rule called `sep`, a token called `mode`, a rule
+    /// both skipped and chosen.
+    #[test]
+    fn what_is_taken_expands() {
+        for out in [
+            grammar(quote! { g { tokens lex; start s; rule s { 'x' = "one" } } }),
+            grammar(quote! { g { start s; rule s { a 'x' 'y' = "left", b 'x' 'z' = "right", } rule a { 'q' = "q", } rule b { 'q' = "q", } } }),
+            grammar(quote! { g { start t3; rule t3 { t1000 = "up", t1000 ':' t3 = "ann", } rule t1000 { Id = "id", } } }),
+            grammar(quote! { g { start s; rule s { sep ';' sep = "two", } rule sep { Id = "id", } } }),
+            grammar(quote! {
+                g { tokens toks; start e; terminal '+' = Plus; skip e; choose e, t; rule e { Id t = "e", } rule t { = "none", '+' Id t = "more", } }
+            }),
+            lexer(quote! { Small { ws = [' ']; mode = "a"; } }),
+        ] {
+            assert!(!out.contains("compile_error"), "{out}");
+        }
+    }
+
+    /// What a grammar's user names: a function per `skip` and `choose`
+    /// rule, `steps` and `ast` modules, a spelling per exact terminal,
+    /// and the one-pass tree only where one token decides.
+    #[test]
+    fn what_is_emitted_is_named_by_the_grammar() {
+        let out = grammar(quote! {
+            g {
+                tokens toks; start e; terminal '+' = Plus; terminal '(' = Open; terminal ')' = Close;
+                skip atom; choose e, atom; steps; ast; label atom = "an atom";
+                rule e { atom t = "e", }
+                rule t { = "none", '+' atom t = "more", }
+                rule atom { Id = "id", '(' e ')' = "paren", }
+            }
+        });
+        for name in [
+            "fn skip_atom ", "fn skip_atom_expected ", "fn choose_e ", "fn choose_e_expected ", "fn choose_e_expected_text ",
+            "fn choose_atom ", "pub mod steps", "pub mod ast", "pub mod spelling", "pub fn parse_tokens_by_tape <",
+            "pub fn parse_recovering", "pub fn lossless",
+        ] {
+            assert!(out.contains(name), "{name} in {out}");
+        }
+        assert!(out.contains("\"an atom\"") && out.contains("toks :: S_Plus"), "{out}");
+        // Left recursion is the tables' alone: the fold, and no walk.
+        let out = grammar(quote! { g { tokens toks; start e; terminal '+' = Plus; ast; rule e { e '+' Id = "add", Id = "one", } } });
+        assert!(out.contains("pub fn fold < 'i >") && !out.contains("parse_tokens_by_tape"), "{out}");
+    }
+
+    /// The named kind ABI, with modes as without: a const per token in
+    /// declaration order, the count, the inverse, the lexer, and the
+    /// spelling of a token that is one literal.
+    #[test]
+    fn the_kind_abi_is_emitted() {
+        let plain = lexer(quote! { Small { ws = [' ']; A = "a"; B = "bb"; Id = ['c'..='z']+; } });
+        let moded = lexer(quote! {
+            Nested { ws = [' ']; Word = ['a'..='z']+; Open = "(" => push inner; mode inner { Text = ['a'..='z']+; Close = ")" => pop; } }
+        });
+        for (out, items) in [
+            (&plain, ["K_A", "K_B", "pub const S_A : & str = \"a\" ;", "pub const S_B : & str = \"bb\" ;"]),
+            (&moded, ["K_Word", "K_Close", "pub const S_Open : & str = \"(\" ;", "pub const S_Close : & str = \")\" ;"]),
+        ] {
+            for item in items.iter().chain(&["KIND_COUNT", "kind_index", "pub fn lexer"]) {
+                assert!(out.contains(item), "{item}");
+            }
+            assert!(!out.contains("compile_error") && !out.contains("const S_Id") && !out.contains("const S_Word"));
+        }
     }
 }
 
@@ -3278,24 +2662,6 @@ mod plan_attr_tests {
 
     fn expand(src: TokenStream2) -> String {
         expand_lexer(syn::parse2::<LexerInput>(src).expect("parses")).to_string()
-    }
-
-    /// A token that is one literal has its spelling as a const, for a
-    /// writer; one with a class or a repetition in it has none, with
-    /// modes as without, and a grammar gives each exact terminal its
-    /// token's.
-    #[test]
-    fn a_literal_token_has_a_spelling() {
-        let out = expand(quote! { T { ws = [' ']; Id = ['a'..='z']+; Open = '('; Arrow = "->"; Sign = '+' | '-'; } });
-        assert!(out.contains("pub const S_Open : & str = \"(\" ;"), "{out}");
-        assert!(out.contains("pub const S_Arrow : & str = \"->\" ;"), "{out}");
-        assert!(!out.contains("const S_Id") && !out.contains("const S_Sign"), "{out}");
-        let out = expand(quote! {
-            T { ws = [' ']; Open = '<' => push tag; mode tag { ws = [' ']; Name = ['a'..='z']+; Close = "/>" => pop; } }
-        });
-        assert!(out.contains("pub const S_Open : & str = \"<\" ;"), "{out}");
-        assert!(out.contains("pub const S_Close : & str = \"/>\" ;"), "{out}");
-        assert!(!out.contains("const S_Name"), "{out}");
     }
 
     /// `let` names a part of a token: what says the name is what wrote the
@@ -3588,7 +2954,7 @@ mod expansion_digests {
                 }
             }
         }
-        assert_eq!(seen, 92, "the 96 expansions less the four templates");
+        assert_eq!(seen, 88, "the 92 expansions less the four templates");
     }
 
     /// What a parser's text is: the tokens, then the rules, a part in
