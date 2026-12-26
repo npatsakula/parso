@@ -39,44 +39,64 @@ enum Choice {
 #[derive(Clone, PartialEq, Message, ReadProto, WriteProto)]
 struct Shared {
     #[prost(int32, tag = "1")]
+    #[tag = 1]
     a: i32,
     #[prost(int64, tag = "2")]
+    #[tag = 2]
     b: i64,
     #[prost(uint32, tag = "3")]
+    #[tag = 3]
     c: u32,
     #[prost(uint64, tag = "4")]
+    #[tag = 4]
     d: u64,
     #[prost(bool, tag = "5")]
+    #[tag = 5]
     e: bool,
     #[prost(float, tag = "6")]
+    #[tag = 6]
     f: f32,
     #[prost(double, tag = "7")]
+    #[tag = 7]
     g: f64,
     #[prost(string, tag = "8")]
+    #[tag = 8]
     s: String,
     #[prost(bytes = "vec", tag = "9")]
+    #[tag = 9]
     blob: Vec<u8>,
     #[prost(int32, optional, tag = "10")]
+    #[tag = 10]
     maybe: Option<i32>,
     #[prost(string, optional, tag = "11")]
+    #[tag = 11]
     maybe_text: Option<String>,
     #[prost(int64, repeated, tag = "12")]
+    #[tag = 12]
     longs: Vec<i64>,
     #[prost(string, repeated, tag = "13")]
+    #[tag = 13]
     names: Vec<String>,
     #[prost(float, repeated, tag = "14")]
+    #[tag = 14]
     floats: Vec<f32>,
     #[prost(bool, repeated, tag = "15")]
+    #[tag = 15]
     bools: Vec<bool>,
     #[prost(bytes = "vec", repeated, tag = "16")]
+    #[tag = 16]
     blobs: Vec<Vec<u8>>,
     #[prost(message, optional, tag = "17")]
+    #[tag = 17]
     inner: Option<Inner>,
     #[prost(message, repeated, tag = "18")]
+    #[tag = 18]
     inners: Vec<Inner>,
     #[prost(btree_map = "string, int32", tag = "19")]
+    #[tag = 19]
     counts: BTreeMap<String, i32>,
     #[prost(btree_map = "uint32, message", tag = "20")]
+    #[tag = 20]
     by_id: BTreeMap<u32, Inner>,
     #[prost(oneof = "Choice", tags = "30, 31, 2000")]
     #[oneof]
@@ -85,6 +105,7 @@ struct Shared {
     #[tag = 70000]
     next: Option<Box<Shared>>,
     #[prost(uint32, repeated, tag = "70001")]
+    #[tag = 70001]
     last: Vec<u32>,
 }
 
@@ -179,7 +200,7 @@ fn shared() -> impl Strategy<Value = Shared> {
 /// The numbers a Rust type doesn't say the writing of, and an enum:
 /// two structs, `prost` having its attributes where this crate has
 /// types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ReadProto, WriteProto, prost::Enumeration)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ReadProto, WriteProto)]
 #[repr(i32)]
 enum Color {
     Red = 0,
@@ -188,21 +209,47 @@ enum Color {
     Dark = -2,
 }
 
+/// What `prost`'s getters of `TheirOdd` ask; `Default` is the derive's.
+impl TryFrom<i32> for Color {
+    type Error = i32;
+    fn try_from(n: i32) -> Result<Color, i32> {
+        match n {
+            0 => Ok(Color::Red),
+            1 => Ok(Color::Green),
+            5 => Ok(Color::Blue),
+            -2 => Ok(Color::Dark),
+            _ => Err(n),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, ReadProto, WriteProto)]
 struct Odd {
+    #[tag = 1]
     a: Sint<i32>,
+    #[tag = 2]
     b: Sint<i64>,
+    #[tag = 3]
     c: Fixed<u32>,
+    #[tag = 4]
     d: Fixed<u64>,
+    #[tag = 5]
     e: Fixed<i32>,
+    #[tag = 6]
     f: Fixed<i64>,
+    #[tag = 7]
     color: Color,
+    #[tag = 8]
     colors: Vec<Color>,
+    #[tag = 9]
     zigzags: Vec<Sint<i64>>,
+    #[tag = 10]
     fours: Vec<Fixed<u32>>,
+    #[tag = 11]
     maybe: Option<Color>,
     #[tag = 20]
     small: Vec<Sint<i32>>,
+    #[tag = 21]
     eights: Vec<Fixed<i64>>,
 }
 
@@ -289,17 +336,22 @@ fn theirs(odd: &Odd) -> TheirOdd {
 /// borrowed key.
 #[derive(Clone, Debug, Default, PartialEq, ReadProto, WriteProto)]
 struct Borrowed<'a> {
+    #[tag = 1]
     name: &'a str,
+    #[tag = 2]
     blob: &'a [u8],
     #[tag = 5]
     note: Cow<'a, str>,
+    #[tag = 6]
     names: Vec<&'a str>,
+    #[tag = 7]
     by_name: HashMap<&'a str, Sint<i64>>,
+    #[tag = 8]
     pair: Option<Pair>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, ReadProto, WriteProto)]
-struct Pair(u32, #[tag = 4] String);
+struct Pair(#[tag = 1] u32, #[tag = 4] String);
 
 #[test]
 fn fields_borrow_the_input_and_a_tuple_is_a_message() {
@@ -418,4 +470,57 @@ proptest! {
             _ => prop_assert!(false, "{:?} and {:?} of {:02x?}", ours, theirs, bytes),
         }
     }
+}
+
+/// An enum is a field of a message by the derive alone: it is `Default`
+/// as its variant of 0, and was not, so a struct holding one did not
+/// compile without `prost`'s derive beside.
+#[test]
+fn an_enum_is_default_as_its_zero_and_may_be_open() {
+    #[derive(Clone, Copy, Debug, PartialEq, ReadProto, WriteProto)]
+    enum Level {
+        High = 2,
+        Low = 0,
+    }
+    #[derive(Debug, PartialEq, ReadProto, WriteProto)]
+    struct Job {
+        level: Level,
+        levels: Vec<Level>,
+    }
+    assert_eq!(Level::default(), Level::Low);
+    let job = Job { level: Level::High, levels: vec![Level::Low, Level::High] };
+    assert_eq!(read::<Job>(&write(&job)).unwrap(), job);
+    assert_eq!(read::<Job>(&[]).unwrap(), Job { level: Level::Low, levels: vec![] });
+    // With no variant of 0 the first is the default, as in proto2.
+    #[derive(Debug, PartialEq, ReadProto, WriteProto)]
+    enum Odd {
+        Three = 3,
+        Four,
+    }
+    assert_eq!(Odd::default(), Odd::Three);
+    // A closed enum refuses a number it has no variant for; an open one
+    // keeps it and writes it back.
+    #[derive(Debug, PartialEq, ReadProto, WriteProto)]
+    #[repr(i32)]
+    enum Open {
+        Low,
+        High = 2,
+        Unknown(i32),
+    }
+    #[derive(Debug, PartialEq, ReadProto, WriteProto)]
+    struct Closed {
+        level: Level,
+    }
+    #[derive(Debug, PartialEq, ReadProto, WriteProto)]
+    struct Opened {
+        level: Open,
+        packed: Vec<Open>,
+    }
+    let seven = [0x08, 0x07, 0x12, 0x02, 0x07, 0x02];
+    assert!(read::<Closed>(&seven[..2]).is_err());
+    let opened = read::<Opened>(&seven).unwrap();
+    assert_eq!(opened, Opened { level: Open::Unknown(7), packed: vec![Open::Unknown(7), Open::High] });
+    assert_eq!(write(&opened), seven);
+    assert_eq!(Open::default(), Open::Low);
+    assert_eq!(write(&Opened { level: Open::Unknown(0), packed: vec![] }), []);
 }

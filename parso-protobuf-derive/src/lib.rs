@@ -2,15 +2,19 @@
 //! `parso_protobuf` re-exports beside its traits: depend on that crate
 //! and not on this.
 //!
-//! A struct is a message. A field's number is `#[tag = 3]`, or one
-//! more than the field's before it, the first 1; what the field is
+//! A struct is a message. A field's number is `#[tag = 3]` on every
+//! field, or on none and then its place, the first 1; what the field is
 //! written as is its type's to say. A field under `#[oneof]` is an
 //! `Option` of an enum whose variants are fields of the message, one
-//! of which at most is there.
+//! of which at most is there, and has no number of its own.
 //!
 //! An enum whose variants hold nothing is a number, each variant its
-//! discriminant, the first 0; one whose variants hold a value each is
-//! such a `oneof`, every variant under its `#[tag = n]`.
+//! discriminant, the first 0, and is `Default` as the variant of 0, or
+//! where none is the first, as protobuf has it. One variant may hold an
+//! `i32`, `Unknown(i32)`: the enum is then open, a number no other
+//! variant has read into that one and written back as it was. An enum
+//! whose variants hold a value each is a `oneof`, every variant under
+//! its `#[tag = n]`.
 
 use parso_derive::model::{echoed_params, trait_lifetime};
 use proc_macro::TokenStream;
@@ -47,6 +51,18 @@ enum Place {
 
 fn places(fields: &Fields) -> syn::Result<Vec<Place>> {
     let (mut out, mut next, mut taken) = (Vec::new(), 1u32, Vec::new());
+    // Numbers said on some fields and counted on others would make a
+    // field's number hang on the one before it: every field or none.
+    let numbered = |field: &syn::Field| field.attrs.iter().any(|attr| attr.path().is_ident("tag"));
+    let plain = |field: &&syn::Field| !field.attrs.iter().any(|attr| attr.path().is_ident("oneof"));
+    if fields.iter().filter(plain).any(numbered)
+        && let Some(unsaid) = fields.iter().filter(plain).find(|field| !numbered(field))
+    {
+        return Err(syn::Error::new_spanned(
+            unsaid,
+            "this field has no number where another field says its own: say every field's, `#[tag = n]`, or none",
+        ));
+    }
     for field in fields {
         let oneof = field.attrs.iter().find(|attr| attr.path().is_ident("oneof"));
         let said = tag(&field.attrs)?;
@@ -68,27 +84,46 @@ fn places(fields: &Fields) -> syn::Result<Vec<Place>> {
     Ok(out)
 }
 
-/// What an enum is: numbers by name, or the fields of a `oneof`.
+/// What an enum is: numbers by name, with the variant that holds any
+/// other number where it is open, or the fields of a `oneof`.
 enum Shape<'a> {
-    Numbers(Vec<(&'a syn::Ident, i32)>),
+    Numbers(Vec<(&'a syn::Ident, i32)>, Option<&'a syn::Ident>),
     Oneof(Vec<(&'a syn::Ident, &'a syn::Type, u32)>),
 }
 
+/// The variant `Name(i32)` of an open enum, if `variant` is one.
+fn holds_number(variant: &syn::Variant) -> bool {
+    match &variant.fields {
+        Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+            matches!(&fields.unnamed[0].ty, syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("i32"))
+        }
+        _ => false,
+    }
+}
+
 fn shape(data: &syn::DataEnum) -> syn::Result<Shape<'_>> {
-    let unit = data.variants.iter().all(|variant| matches!(variant.fields, Fields::Unit));
-    if unit {
+    let unit = |variant: &&syn::Variant| matches!(variant.fields, Fields::Unit);
+    let open: Vec<_> = data.variants.iter().filter(|variant| holds_number(variant)).collect();
+    let units = data.variants.iter().filter(unit).count();
+    if units > 0 && units + open.len() == data.variants.len() {
+        if let [_, second, ..] = open.as_slice() {
+            return Err(syn::Error::new_spanned(second, "one variant holds the numbers no other variant has"));
+        }
         let (mut out, mut next) = (Vec::new(), 0i32);
-        for variant in &data.variants {
+        for variant in data.variants.iter().filter(unit) {
             if let Some((_, said)) = &variant.discriminant {
                 next = match syn::parse2::<syn::LitInt>(quote! { #said }) {
                     Ok(n) => n.base10_parse()?,
                     Err(_) => return Err(syn::Error::new_spanned(said, "a variant's number written out, `= 2`")),
                 };
             }
+            if out.iter().any(|(_, taken)| *taken == next) {
+                return Err(syn::Error::new_spanned(variant, format!("two variants under the number {next}")));
+            }
             out.push((&variant.ident, next));
             next = next.wrapping_add(1);
         }
-        return Ok(Shape::Numbers(out));
+        return Ok(Shape::Numbers(out, open.first().map(|variant| &variant.ident)));
     }
     let mut out: Vec<(&syn::Ident, &syn::Type, u32)> = Vec::new();
     for variant in &data.variants {
@@ -123,6 +158,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
     let header = quote! { impl<#life #(, #echoed)*> };
     let this = quote! { #name #ty_generics #where_clause };
+    let impl_generics = input.generics.split_for_impl().0;
     let krate = KRATE;
     let result = quote! { ::core::result::Result };
     let impls = match &input.data {
@@ -183,10 +219,34 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
         }
         Data::Enum(data) => match shape(data) {
             Err(e) => return e.to_compile_error(),
-            Ok(Shape::Numbers(variants)) => {
+            Ok(Shape::Numbers(variants, open)) => {
+                // The default is the variant of 0, or where none is the
+                // first; an open enum without one holds 0 itself.
+                let zero = variants.iter().find(|(_, number)| *number == 0);
+                let default = match (zero, open) {
+                    (Some((ident, _)), _) => quote! { #name::#ident },
+                    (None, Some(open)) => quote! { #name::#open(0) },
+                    (None, None) => {
+                        let first = variants[0].0;
+                        quote! { #name::#first }
+                    }
+                };
                 let (idents, numbers): (Vec<_>, Vec<_>) = variants.into_iter().unzip();
                 let refusal = format!("a number that is no `{name}`");
+                let (other, other_unpacked) = match open {
+                    Some(open) => (quote! { _ => #result::Ok(#name::#open(said)), }, quote! { said => #result::Ok(#name::#open(said)), }),
+                    None => (
+                        quote! { _ => #result::Err(#krate::Error::at(at, ::std::format!("{said} is no `{}`", ::core::stringify!(#name)))), },
+                        quote! { _ => #result::Err(#refusal), },
+                    ),
+                };
                 quote! {
+                    impl #impl_generics ::core::default::Default for #this {
+                        fn default() -> Self {
+                            #default
+                        }
+                    }
+
                     #header #krate::ReadValue<#life> for #this {
                         const PACKED: bool = true;
 
@@ -194,9 +254,10 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                         fn read(cur: &mut #krate::Reader<#life>) -> #result<Self, #krate::Error> {
                             let at = cur.pos();
                             let said = <i32 as #krate::ReadValue>::read(cur)?;
+                            let _ = at;
                             match said {
                                 #(#numbers => #result::Ok(#name::#idents),)*
-                                _ => #result::Err(#krate::Error::at(at, ::std::format!("{said} is no `{}`", ::core::stringify!(#name)))),
+                                #other
                             }
                         }
 
@@ -204,7 +265,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                         fn unpack(packed: &mut &#life [u8]) -> #result<Self, &'static str> {
                             match <i32 as #krate::ReadValue>::unpack(packed)? {
                                 #(#numbers => #result::Ok(#name::#idents),)*
-                                _ => #result::Err(#refusal),
+                                #other_unpacked
                             }
                         }
                     }
@@ -293,8 +354,9 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
         }
         Data::Enum(data) => match shape(data) {
             Err(e) => return e.to_compile_error(),
-            Ok(Shape::Numbers(variants)) => {
+            Ok(Shape::Numbers(variants, open)) => {
                 let (idents, numbers): (Vec<_>, Vec<_>) = variants.into_iter().unzip();
+                let other = open.map(|open| quote! { #name::#open(said) => *said, });
                 quote! {
                     impl #impl_generics #krate::WriteValue for #this {
                         const KIND: u8 = #krate::grammar::wire::VARINT;
@@ -303,6 +365,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                         fn is_default(&self) -> bool {
                             let said: i32 = match self {
                                 #(#name::#idents => #numbers,)*
+                                #other
                             };
                             said == 0
                         }
@@ -311,6 +374,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                         fn write(&self, #out) {
                             let said: i32 = match self {
                                 #(#name::#idents => #numbers,)*
+                                #other
                             };
                             #krate::WriteValue::write(&said, out)
                         }
@@ -414,7 +478,10 @@ mod tests {
                 assert!(out.contains("compile_error") && out.contains(said), "{said}: {out}");
             }
         };
-        refused(quote! { struct M { a: u32, #[tag = 1] b: u32 } }, "two fields under the number 1");
+        refused(quote! { struct M { #[tag = 1] a: u32, #[tag = 1] b: u32 } }, "two fields under the number 1");
+        refused(quote! { struct M { a: u32, #[tag = 5] b: u32 } }, "this field has no number where another field says its own");
+        refused(quote! { struct M { #[tag = 5] a: u32, b: u32 } }, "this field has no number where another field says its own");
+        refused(quote! { enum E { A, B(i32), C(i32) } }, "one variant holds the numbers no other variant has");
         refused(quote! { struct M { #[tag = 0] a: u32 } }, "a field's number is from 1 to 536870911");
         refused(quote! { struct M { #[tag = 536870912] a: u32 } }, "a field's number is from 1 to 536870911");
         refused(quote! { struct M { #[tag = "1"] a: u32 } }, "a field's number, `#[tag = 1]`");
@@ -429,19 +496,26 @@ mod tests {
         refused(quote! { union U { a: u32, b: f32 } }, "a union is no message");
     }
 
-    /// Fields are numbered in order from 1, from a `#[tag]` on, and a
-    /// `oneof` takes no number; an enum's variants from 0, from a
+    /// Fields are numbered in order from 1, or each by its `#[tag]`, and
+    /// a `oneof` takes no number; an enum's variants from 0, from a
     /// discriminant on.
     #[test]
     fn numbers_are_the_order_or_the_tag() {
         let out = expand_read(quote! {
-            struct M { a: u32, #[oneof] c: Option<E>, b: u32, #[tag = 9] d: u32, e: u32 }
+            struct M { a: u32, #[oneof] c: Option<E>, b: u32, d: u32 }
         })
         .to_string();
-        for arm in ["1u32 =>", "2u32 =>", "9u32 =>", "10u32 =>"] {
+        for arm in ["1u32 =>", "2u32 =>", "3u32 =>"] {
             assert!(out.contains(arm), "{arm}: {out}");
         }
-        assert!(!out.contains("3u32 =>") && out.contains("read_oneof (& mut self . c"), "{out}");
+        assert!(!out.contains("4u32 =>") && out.contains("read_oneof (& mut self . c"), "{out}");
+        let out = expand_read(quote! {
+            struct M { #[tag = 4] a: u32, #[oneof] c: Option<E>, #[tag = 9] d: u32 }
+        })
+        .to_string();
+        for arm in ["4u32 =>", "9u32 =>"] {
+            assert!(out.contains(arm), "{arm}: {out}");
+        }
         let out = expand_write(quote! { enum E { A, B = 5, C, D = -2, E } }).to_string();
         for arm in ["E :: A => 0i32", "E :: B => 5i32", "E :: C => 6i32", "E :: D => - 2i32", "E :: E => - 1i32"] {
             assert!(out.contains(arm), "{arm}: {out}");

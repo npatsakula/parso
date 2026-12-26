@@ -12,9 +12,13 @@
 //! // }
 //! #[derive(ReadProto, WriteProto, Debug, PartialEq)]
 //! struct Person<'a> {
+//!     #[tag = 1]
 //!     name: &'a str,
+//!     #[tag = 2]
 //!     age: i32,
+//!     #[tag = 3]
 //!     emails: Vec<&'a str>,
+//!     #[tag = 4]
 //!     home: Option<Address<'a>>,
 //!     #[tag = 7]
 //!     visits: BTreeMap<&'a str, u64>,
@@ -39,9 +43,9 @@
 //! # Ok::<(), parso_protobuf::Error>(())
 //! ```
 //!
-//! A field's number is `#[tag = 7]`, or one more than that of the
-//! field before it, the first 1. What a field is written as is its
-//! type's to say:
+//! A field's number is `#[tag = 7]` on every field, or on none and
+//! then its place, the first 1, as `Address`'s are. What a field is
+//! written as is its type's to say:
 //!
 //! | a field of | is |
 //! |---|---|
@@ -52,7 +56,7 @@
 //! | `String`, `&str`, `Cow<str>` | `string` |
 //! | `Vec<u8>`, `&[u8]` | `bytes` |
 //! | a struct that derives, in an `Option` or a `Box` in one | a message |
-//! | an enum of names that derives | an `enum`, each variant its discriminant |
+//! | an enum of names that derives | an `enum`, each variant its discriminant; open with a variant `Unknown(i32)` |
 //! | `Option<T>` | `optional`: written where it is `Some`, a zero too |
 //! | `Vec<T>` | `repeated`, numbers packed |
 //! | `HashMap<K, V>`, `BTreeMap<K, V>` | `map<K, V>` |
@@ -67,7 +71,8 @@
 //!
 //! * [`Field`] and [`Value`] are a message read with no schema, a
 //!   `Vec<Field>`: each field's number and what its bytes say it is.
-//! * [`Reader`] is the cursor a [`ReadProto`] written by hand reads
+//! * [`Reader`] is the cursor a [`Read<'_, Proto>`](Read) and a
+//!   [`Merge`] written by hand read
 //!   from, and [`ReadField`], [`ReadValue`], [`WriteField`] and
 //!   [`WriteValue`] what a type of your own is a field by.
 //! * [`grammar`] is the format's definition, the tokens and the rule
