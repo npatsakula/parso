@@ -124,6 +124,40 @@ pub struct Person {
 #[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadBson, WriteBson, ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Friend { id: u64, name: String, phone: String }
 
+/// `random.json` with its persons flattened: who someone is and how to reach
+/// them are structs of their own, flattened into the person — their keys the
+/// person's, each offered to both in turn — and `field` is the tag of an enum
+/// flattened too, its variant reading `admin` beside it: the tag taken where it
+/// stands, every other key the variant reads noted there and read again from
+/// there at the end. The same keys as `Person`, through the `Fields` and
+/// `WriteFields` a flattened field is read and written by, which `Person`
+/// never touches.
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadBson, WriteBson, Serialize, Deserialize, Debug, PartialEq)]
+pub struct FlatRandom { id: u64, total: u64, result: Vec<FlatPerson> }
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadBson, WriteBson, Serialize, Deserialize, Debug, PartialEq)]
+pub struct FlatPerson {
+    #[parso(flatten)] #[serde(flatten)] who: Who,
+    #[parso(flatten)] #[serde(flatten)] reach: Reach,
+    #[parso(flatten)] #[serde(flatten)] note: Note,
+    friends: Vec<Friend>,
+}
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadBson, WriteBson, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Who {
+    id: u64, name: String, avatar: String, age: u64,
+    #[parso(name = "birthDate")] #[serde(rename = "birthDate")] birth_date: String,
+}
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadBson, WriteBson, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Reach { phone: String, email: String, company: String }
+/// The document's one tag value is the first variant's whole name; the second
+/// is a variant this corpus never has.
+#[derive(ReadJson, ReadMsgpack, WriteMsgpack, ReadCbor, WriteCbor, ReadBson, WriteBson, Serialize, Deserialize, Debug, PartialEq)]
+#[parso(tag = "field")] #[serde(tag = "field")]
+pub enum Note {
+    #[parso(name = "field value")] #[serde(rename = "field value")]
+    Stated { admin: bool },
+    Unstated,
+}
+
 /// A `Cargo.lock`: a file of the format as it is written by a tool and read
 /// by one, an array of small tables.
 #[derive(ReadToml, WriteToml, Serialize, Deserialize, Debug, PartialEq)]

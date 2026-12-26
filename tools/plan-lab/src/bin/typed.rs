@@ -668,6 +668,12 @@ fn main() {
     json!(Mesh, "mesh.pretty.json");
     json!(Vec<GithubEvent>, "github_events.json");
     json!(RandomDoc, "random.json");
+    // The same document, its persons flattened (`FlatRandom`, docs.rs): two structs
+    // and a tagged enum whose keys are the person's own, so every key is offered to
+    // all three and the enum's are noted where they stand and read again at the end.
+    let flat = read("json", "random.json");
+    agree_json::<FlatRandom>("random.flat.json", &flat);
+    json_rows::<FlatRandom>(&b, "random.flat.json", &flat);
     // Documents nothing was tuned on: five more of simdjson's examples, and four
     // made here from ones above, an indent of tabs, line ends of `\r\n`, and two with
     // every gap taken out. No struct is written for them: the scan, the DOM, and
@@ -695,6 +701,8 @@ fn main() {
     msgpack!(Mesh, "mesh");
     msgpack!(Vec<GithubEvent>, "github_events");
     msgpack!(RandomDoc, "random");
+    let flat = parso_plan_lab::msgpack_of(&read("json", "random.json"));
+    msgpack_rows::<FlatRandom>(&b, "random.flat.msgpack", &flat);
     for name in ["apache_builds", "gsoc-2018", "instruments", "marine_ik", "update-center"] {
         let bytes = parso_plan_lab::msgpack_of(&read("json", &format!("{name}.json")));
         msgpack_held_out_rows(&b, &format!("{name}.msgpack"), &bytes);
