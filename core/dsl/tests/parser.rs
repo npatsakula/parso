@@ -31,7 +31,9 @@ fn text_is_a_token_a_terminal_and_a_label() {
     }"#;
     let halves = split(&text::parser(src).unwrap()).unwrap();
     let Tokens::Text(lexer) = &halves.tokens else { panic!("a text lexer") };
-    assert_eq!((lexer.name.as_str(), lexer.keywords), ("Token", true));
+    assert_eq!((lexer.name.as_str(), lexer.keywords), ("Token", false));
+    // `"1"`, written in a rule, is taken out of the token that matches it.
+    assert!(matches!(&lexer.tokens[3].expr.kind, ExprKind::Diff(terms) if terms[1].kind == ExprKind::Str("1".to_string())));
     // Made tokens first, in the order the rules say them, each once.
     let names: Vec<(&str, u32)> = lexer.tokens.iter().map(|t| (t.name.as_str(), t.pos.0)).collect();
     let (plus, truth, one) = (at(src, r#""+" e"#), at(src, r#""true""#), at(src, r#""1""#));
@@ -73,4 +75,19 @@ fn what_a_split_decides() {
     let e = taken.grammar.lower().unwrap_err();
     assert_eq!(e.at.0, at(src, r#""true""#));
     assert!(e.message.starts_with("text in a rule is a parser's"), "{e}");
+}
+
+/// Text a rule writes is taken out of a declared token that matches it;
+/// a declared token said only by its name is not, and where it overlaps
+/// another declared token the parser is refused as a lexer is, unless
+/// `keywords;` is written — before, every token of one piece of text was
+/// taken out of the others.
+#[test]
+fn only_the_text_rules_write_is_taken_out_of_other_tokens() {
+    let parser = |head: &str, rule: &str| format!("p {{ {head} ws = [' ']; Id = ['a'..='z']+; Kw = \"if\"; start s; rule s {{ {rule} Id = \"s\", }} }}");
+    let built = |src: &str| parso_dsl::handle::Handle::build(&text::parser(src).unwrap()).map(drop).map_err(|e| e.message);
+    assert_eq!(built(&parser("", "\"if\"")), Ok(()));
+    let refused = built(&parser("", "Kw")).unwrap_err();
+    assert!(refused.contains("tokens `Id` and `Kw` both match `if`"), "{refused}");
+    assert_eq!(built(&parser("keywords;", "Kw")), Ok(()));
 }

@@ -18,6 +18,7 @@ parso::lexer! {
 
 parso::parser! {
     pub sql {
+        keywords;
         ws = [' ' '\n'];
         Select = "select"i;
         From = "from"i;

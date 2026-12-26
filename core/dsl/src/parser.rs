@@ -144,6 +144,9 @@ struct Lit {
     /// made for it.
     token: Named,
     made: bool,
+    /// Whether a rule writes it as its text, which takes it out of the
+    /// other tokens that match it; a token said only by its name is not.
+    written: bool,
     /// The grammar's exact terminal for it: the text itself when it is
     /// one character, a private-use character otherwise.
     ch: char,
@@ -253,10 +256,11 @@ impl<'a> Rewrite<'a> {
                     self.made.insert(text.to_string(), at);
                 }
                 self.chars.insert(ch);
-                self.lits.push(Lit { text: text.to_string(), token, made, ch });
+                self.lits.push(Lit { text: text.to_string(), token, made, written: false, ch });
                 at
             }
         };
+        self.lits[at].written |= named.is_none();
         Item::Char(self.lits[at].ch)
     }
 
@@ -304,8 +308,9 @@ pub const GRAMMAR: &str = "grammar";
 /// and is an exact terminal of the grammar: by its text where a rule
 /// says the text, and by its name. Text no token is declared as gets a
 /// token made for it, named after the text, before every declared one:
-/// where a keyword is also a word a named token matches, `keywords;`
-/// takes it out of that token. A byte lexer's tokens have no text to be
+/// where text a rule writes is also a word a named token matches, it is
+/// taken out of that token; `keywords;` takes every token that is one
+/// piece of text out of the others, as a lexer's does. A byte lexer's tokens have no text to be
 /// named by, so one that is a literal is known by its name, and so is
 /// its end token.
 pub fn split(parser: &Parser) -> Result<Split, Error> {
@@ -392,7 +397,15 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
                 })
                 .collect();
             tokens.extend(lexer.tokens.iter().cloned());
-            Tokens::Text(crate::lexer::Lexer { name: TOKENS.to_string(), keywords: true, tokens, ..lexer.clone() })
+            let mut lexer = crate::lexer::Lexer { name: TOKENS.to_string(), tokens, ..lexer.clone() };
+            // Without `keywords;`, the text a rule writes is taken out of
+            // the tokens that match it, and no other token: two declared
+            // tokens that both match some text are refused as a lexer's.
+            if !lexer.keywords {
+                let written: HashSet<&str> = lits.iter().filter(|l| l.written).map(|l| l.token.name.as_str()).collect();
+                crate::lexer::take_out(&mut lexer, &|token| written.contains(token.name.as_str()))?;
+            }
+            Tokens::Text(lexer)
         }
         Tokens::Bytes(lexer) => {
             if let Some(text) = made.clone().next() {

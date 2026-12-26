@@ -426,25 +426,58 @@ pub fn expand_ranges(ranges: &[(char, char)]) -> Vec<char> {
 /// `Let = "let"` being `['a'..='z']+ - "let"`. The tokens are then
 /// disjoint as the checks want them, and no order decides anything.
 fn without_keywords(tokens: &mut [Token]) {
-    // A word in any case, `"select"i`, is taken out where the token
-    // matches it in one case or another.
+    let taken = taken_out(tokens, &|_| true);
+    subtract(tokens, taken);
+}
+
+/// For each of `tokens`, whose names stand for nothing, the words it is
+/// to have taken out: those of the tokens that are one piece of text and
+/// `word`, which it matches. A word in any case, `"select"i`, is taken
+/// out where the token matches it in one case or another.
+fn taken_out(tokens: &[Token], word: &dyn Fn(&Token) -> bool) -> Vec<Vec<Expr>> {
     let spellings = |expr: &Expr| -> Option<Vec<String>> {
         match &expr.kind {
             ExprKind::Fold(s) => Some(vec![s.clone(), s.to_ascii_lowercase(), s.to_ascii_uppercase()]),
             _ => expr.text().map(|text| vec![text]),
         }
     };
-    let words: Vec<(Vec<String>, Expr)> = tokens.iter().filter_map(|t| Some((spellings(&t.expr)?, t.expr.clone()))).collect();
-    for token in tokens.iter_mut().filter(|t| spellings(&t.expr).is_none()) {
-        let re = token.expr.re();
-        let taken: Vec<Expr> =
-            words.iter().filter(|(word, _)| word.iter().any(|word| re.matches(word.chars()))).map(|(_, e)| e.clone()).collect();
+    let words: Vec<(Vec<String>, Expr)> =
+        tokens.iter().filter(|t| word(t)).filter_map(|t| Some((spellings(&t.expr)?, t.expr.clone()))).collect();
+    tokens
+        .iter()
+        .map(|token| match spellings(&token.expr) {
+            Some(_) => Vec::new(),
+            None => {
+                let re = token.expr.re();
+                words.iter().filter(|(word, _)| word.iter().any(|word| re.matches(word.chars()))).map(|(_, e)| e.clone()).collect()
+            }
+        })
+        .collect()
+}
+
+fn subtract(tokens: &mut [Token], taken: Vec<Vec<Expr>>) {
+    for (token, taken) in tokens.iter_mut().zip(taken) {
         if !taken.is_empty() {
             let mut terms = vec![token.expr.clone()];
             terms.extend(taken);
             token.expr = Expr { pos: token.expr.pos, kind: ExprKind::Diff(terms) };
         }
     }
+}
+
+/// Takes the tokens that are one piece of text and `word` out of the
+/// other tokens of their mode that match them, in `lexer` as written:
+/// what each matches is known of the lexer lowered, and what is taken
+/// out is text, which the lexer printed says as `Id - "if"`.
+pub(crate) fn take_out(lexer: &mut Lexer, word: &dyn Fn(&Token) -> bool) -> Result<(), Error> {
+    let lowered = Lexer { keywords: false, ..lexer.clone() }.lower()?;
+    let main = taken_out(&lowered.modes[0].tokens, word);
+    let comments = lowered.modes[0].tokens.len() - lexer.tokens.len();
+    subtract(&mut lexer.tokens, main[..main.len() - comments].to_vec());
+    for (mode, low) in lexer.modes.iter_mut().zip(&lowered.modes[1..]) {
+        subtract(&mut mode.tokens, taken_out(&low.tokens, word));
+    }
+    Ok(())
 }
 
 /// A mode of a lowered lexer: no name stands for anything any more, and

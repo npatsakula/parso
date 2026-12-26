@@ -137,6 +137,12 @@ With `keywords;`, a token that is a single text, such as `Let = "let"`, is
 taken out of every other token that matches it, so `Ident` above means
 `['a'..='z'] ['a'..='z' '0'..='9']* - "let"`. `"let1"` is still an `Ident`.
 
+In `parser!`, text a rule writes, `"if"`, is taken out of every token that
+matches it without `keywords;`: a rule that says `"if" expr` makes `if` a
+keyword and no longer a name. A token declared as text and said only by its
+name, `Kw` beside `Id = ['a'..='z']+`, is not, and the two are refused as a
+lexer's are, the text they share shown, unless `keywords;` is written.
+
 `comment "#";` is a line comment: the token `Comment`, which opens a mode
 with the comment's text up to the end of the line. `comment "/*" "*/";` is a
 block comment, one token. `parser!` ignores both kinds; with `lexer!` they
