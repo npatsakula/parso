@@ -21,7 +21,9 @@ impl Write<Cbor> for i128 {
 
 impl Write<Cbor> for u128 {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
-        // What does not fit `i128` is refused as what does and is too large is.
-        put::integer(out, i128::try_from(*self).unwrap_or(i128::MAX))
+        match u64::try_from(*self) {
+            Ok(n) => Ok(put::uint(out, n)),
+            Err(_) => Err(Error::custom(format!("{self} is outside what a CBOR integer holds, -2^64 to 2^64 - 1"))),
+        }
     }
 }

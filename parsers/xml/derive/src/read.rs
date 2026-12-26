@@ -329,8 +329,8 @@ fn expand_struct(name: &Ident, fields: &[model::Field], deny: bool, ns: &Option<
                     #head_check
                     Ok(#state_name { #( #head_reads )* })
                 }
-                fn body<S: #KRATE::EventSource>(
-                    cur: &mut #KRATE::Typed<S>,
+                fn body<__S: #KRATE::EventSource>(
+                    cur: &mut #KRATE::Typed<__S>,
                     state: #state_name,
                     closed: bool,
                 ) -> Result<#name, #KRATE::Error> {
@@ -483,8 +483,8 @@ fn expand_enum(c: &Container, vars: &[Var]) -> syn::Result<TokenStream2> {
                         },
                     }
                 }
-                fn body<S: #KRATE::EventSource>(
-                    cur: &mut #KRATE::Typed<S>,
+                fn body<__S: #KRATE::EventSource>(
+                    cur: &mut #KRATE::Typed<__S>,
                     state: #state_name,
                     closed: bool,
                 ) -> Result<#name, #KRATE::Error> {

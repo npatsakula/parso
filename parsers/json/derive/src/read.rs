@@ -32,7 +32,7 @@ use parso_derive::model::{
 };
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, ToTokens as _};
 use syn::{DeriveInput, Ident};
 
 /// Key-signature arms: dispatch by (first content byte, quoted
@@ -203,10 +203,8 @@ fn object_walk(
     } else {
         rich_fallback(life, &entries, skip_keys, deny_unknown, &field_names, &flats, rest.is_some())
     };
-    let d = container_default.map(|e| quote! { let __d: Self = #e; });
-    let assemble: Vec<_> = all
-        .iter()
-        .map(|f| {
+    let assemble = |default: bool| {
+        let members = all.iter().map(|f| {
             let member = &f.member;
             if f.rest() {
                 return quote! { #member: __parso_rest, };
@@ -215,7 +213,7 @@ fn object_walk(
                 let (i, of) = (flat_ident(&f.ident), fields_of(life, &f.ty));
                 return quote! { #member: #of::finish(#i, cur, 0, #prefix)?, };
             }
-            let absent = absent(f, container_default.is_some(), None);
+            let absent = absent(f, default, None);
             if f.skip() {
                 return quote! { #member: #absent, };
             }
@@ -226,9 +224,12 @@ fn object_walk(
                     ::core::option::Option::None => #absent,
                 },
             }
-        })
-        .collect();
-    let assemble_ctor = quote! {{ #d #ctor { #( #assemble )* } }};
+        });
+        quote! { #ctor { #( #members )* } }
+    };
+    let accs: Vec<TokenStream2> = all.iter().filter(|f| f.read_alone()).map(|f| acc_ident(&f.ident).into_token_stream()).collect();
+    let assemble = model::with_default(container_default, all, &accs, assemble);
+    let assemble_ctor = quote! {{ #assemble }};
     let st = steps();
     let open = accept(quote! { open }, quote! { t });
     let key = accept_key(quote! { before.enter().only() }, quote! { held });
@@ -563,9 +564,20 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
                 let one = c.newtype();
                 match (one, shape) {
                     (Some(only), _) => model::newtype_read(c, only, |f| field_read(&life, f)),
+                    // Written as an array, and read from either form, as the
+                    // formats with a derive of their own read every struct.
                     (None, MShape::Named(fields)) if c.array.is_some() => {
+                        let held;
+                        (fields_impl, held) = fields_impl_of(c, &life, fields, &header, &ty_generics, &where_clause);
                         let read = tuple_read(&life, quote! { Self }, fields, &format!("`{name}`"));
-                        quote! { ::core::result::Result::Ok(#read) }
+                        let object = object_walk(&life, quote! { Self }, fields, c.deny_unknown, &[], c.default.as_ref());
+                        quote! {
+                            #held
+                            if ::core::matches!(#KRATE::__private::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::object)) {
+                                return { #object };
+                            }
+                            ::core::result::Result::Ok(#read)
+                        }
                     }
                     (None, MShape::Named(fields)) => {
                         let held;
@@ -577,8 +589,12 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
                         let read = tuple_read(&life, quote! { Self }, fields, &format!("`{name}`"));
                         quote! { ::core::result::Result::Ok(#read) }
                     }
+                    // As it is written: `null`.
                     (None, MShape::Unit) => quote! {
-                        <() as #read_trait>::read(cur)?;
+                        let v = cur.pull_raw();
+                        if !::core::matches!(#KRATE::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::null)) {
+                            return ::core::result::Result::Err(cur.type_err(v, "null"));
+                        }
                         ::core::result::Result::Ok(Self)
                     },
                 }
@@ -628,7 +644,8 @@ fn container_kinds(c: &Container, read_trait: &TokenStream2) -> TokenStream2 {
             match (one, shape) {
                 (Some(only), _) => field_kinds(only, read_trait),
                 (None, MShape::Named(_)) if !c.array.is_some() => quote! { #kind::MAP },
-                (None, MShape::Unit) => quote! { <() as #read_trait>::KINDS },
+                (None, MShape::Named(_)) => quote! { #kind::MAP | #kind::ARRAY },
+                (None, MShape::Unit) => quote! { #kind::NULL },
                 (None, _) => quote! { #kind::ARRAY },
             }
         }
@@ -748,31 +765,36 @@ fn fields_impl_of(
         });
         names.push(quote! { __names.push(::std::format!("{}{}", __prefix, #n)); });
     }
-    let mut k = 0usize;
-    let members = fields.iter().map(|f| {
-        let member = &f.member;
-        if f.rest() {
-            return quote! { #member: #KRATE::__private::Rest::new() };
-        }
-        if f.skip() {
-            let a = absent(f, c.default.is_some(), Some(quote! { __prefix }));
-            return quote! { #member: #a };
-        }
-        let s = &slots[k];
-        k += 1;
-        if let Some(prefix) = f.flatten() {
-            let of = fields_of(life, &f.ty);
-            return quote! { #member: #of::finish(#s, cur, __at, &[__prefix, #prefix].concat())? };
-        }
-        let a = absent(f, c.default.is_some(), Some(quote! { __prefix }));
-        quote! {
-            #member: match #s {
-                ::core::option::Option::Some(__v) => __v,
-                ::core::option::Option::None => #a,
+    let members = |default: bool| {
+        let mut k = 0usize;
+        let members = fields.iter().map(|f| {
+            let member = &f.member;
+            if f.rest() {
+                return quote! { #member: #KRATE::__private::Rest::new() };
             }
-        }
-    });
-    let d = c.default.as_ref().map(|e| quote! { let __d: Self = #e; });
+            if f.skip() {
+                let a = absent(f, default, Some(quote! { __prefix }));
+                return quote! { #member: #a };
+            }
+            let s = &slots[k];
+            k += 1;
+            if let Some(prefix) = f.flatten() {
+                let of = fields_of(life, &f.ty);
+                return quote! { #member: #of::finish(#s, cur, __at, &[__prefix, #prefix].concat())? };
+            }
+            let a = absent(f, default, Some(quote! { __prefix }));
+            quote! {
+                #member: match #s {
+                    ::core::option::Option::Some(__v) => __v,
+                    ::core::option::Option::None => #a,
+                }
+            }
+        });
+        quote! { Self { #(#members),* } }
+    };
+    let alone: Vec<TokenStream2> =
+        fields.iter().filter(|f| f.slotted()).zip(&slots).filter(|(f, _)| f.read_alone()).map(|(_, s)| s.into_token_stream()).collect();
+    let built = model::with_default(c.default.as_ref(), fields, &alone, members);
     let (keys, checks, held) = model::keys(c, fields, &quote! { #KRATE::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #KRATE::__private::Fields<#life, #KRATE::Json>> }, false);
     let fields_impl = quote! {
         #checks
@@ -809,8 +831,7 @@ fn fields_impl_of(
                 __prefix: &str,
             ) -> ::core::result::Result<Self, #KRATE::Error> {
                 let ( #(#slots,)* ) = __slots;
-                #d
-                ::core::result::Result::Ok(Self { #(#members),* })
+                ::core::result::Result::Ok(#built)
             }
             #[cold]
             fn names(__prefix: &str, __out: &mut ::std::vec::Vec<::std::string::String>) {

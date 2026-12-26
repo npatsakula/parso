@@ -1504,3 +1504,57 @@ fn an_item_refused_is_said_at_its_own_index_and_byte() {
     let e = read::<Vec<u32>>("[1, 2: 3]").unwrap_err();
     assert_eq!((e.path_text(), e.offset()), ("[1]".into(), Some(5)));
 }
+
+// ---------------------------------------------------------------------
+// Derived types read back what they write
+
+#[derive(ReadJson, parso_json::WriteJson, Debug, PartialEq)]
+struct Marker;
+
+#[derive(ReadJson, parso_json::WriteJson, Debug, PartialEq)]
+#[parso(array)]
+struct Pt {
+    x: i32,
+    y: i32,
+}
+
+/// A unit struct is written `null` and read from it, where it was read
+/// from `[]`; an `array` struct is read from either form, as it is in
+/// CBOR, where it was read only from an array.
+#[test]
+fn a_derived_struct_reads_what_it_writes() {
+    assert_eq!(parso_json::write(&Marker).unwrap(), "null");
+    assert_eq!(read::<Marker>("null").unwrap(), Marker);
+    assert_eq!(read::<(u8, Marker)>("[1, null]").unwrap(), (1, Marker));
+    assert!(read::<Marker>("[]").is_err());
+    assert_eq!(parso_json::write(&Pt { x: 1, y: 2 }).unwrap(), "[1,2]");
+    for doc in ["[1,2]", r#"{"x":1,"y":2}"#] {
+        assert_eq!(read::<Pt>(doc).unwrap(), Pt { x: 1, y: 2 });
+    }
+}
+
+static DEFAULTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[derive(ReadJson, Debug, PartialEq)]
+#[parso(default)]
+struct Defaulted {
+    a: u32,
+    b: u32,
+}
+
+impl Default for Defaulted {
+    fn default() -> Self {
+        DEFAULTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Defaulted { a: 1, b: 2 }
+    }
+}
+
+/// A container's default is made only when a field takes from it.
+#[test]
+fn a_container_default_is_made_only_for_a_missing_field() {
+    use std::sync::atomic::Ordering::SeqCst;
+    assert_eq!(read::<Defaulted>(r#"{"a":5,"b":6}"#).unwrap(), Defaulted { a: 5, b: 6 });
+    assert_eq!(DEFAULTS.load(SeqCst), 0);
+    assert_eq!(read::<Defaulted>(r#"{"a":5}"#).unwrap(), Defaulted { a: 5, b: 2 });
+    assert_eq!(DEFAULTS.load(SeqCst), 1);
+}

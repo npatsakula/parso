@@ -52,7 +52,7 @@
 
 use crate::model::{self, trait_lifetime, Body, Container, Field, Fmt, Shape, Tagging, Var};
 use proc_macro2::{Literal, TokenStream as TokenStream2};
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, ToTokens as _};
 use syn::{DeriveInput, Ident};
 
 /// The format a derive is for.
@@ -218,9 +218,11 @@ impl Gen<'_> {
     }
 
     /// What a field absent from the input is, where nothing named it.
-    fn absent(&self, f: &Field) -> TokenStream2 {
+    /// What an absent field is, `default` saying whether the container's
+    /// default `__d` is at hand.
+    fn absent(&self, f: &Field, default: bool) -> TokenStream2 {
         let krate = self.krate();
-        if let Some(absent) = f.absent(self.c.default.is_some() && matches!(self.c.body, Body::Struct(_))) {
+        if let Some(absent) = f.absent(default) {
             return absent;
         }
         let name = &f.name;
@@ -338,36 +340,39 @@ impl Gen<'_> {
     /// The value built from the slots, each a local by value: `path {
     /// member: value, … }`. `__at` and `__prefix` are in scope.
     fn build(&self, path: TokenStream2, fields: &[Field]) -> TokenStream2 {
-        let mut k = 0usize;
         let krate = self.krate();
-        let members = fields.iter().map(|f| {
-            let member = &f.member;
-            if f.rest() {
-                return quote! { #member: #krate::__private::Rest::new() };
-            }
-            if f.skip() {
-                let absent = self.absent(f);
-                return quote! { #member: #absent };
-            }
-            let s = slot(k);
-            k += 1;
-            if let Some(prefix) = f.flatten() {
-                let of = self.fields_of(&f.ty);
-                return quote! { #member: #of::finish(#s, cur, __at, &[__prefix, #prefix].concat())? };
-            }
-            let absent = self.absent(f);
-            quote! {
-                #member: match #s {
-                    ::core::option::Option::Some(__v) => __v,
-                    ::core::option::Option::None => #absent,
+        let members = |default: bool| {
+            let mut k = 0usize;
+            let members = fields.iter().map(|f| {
+                let member = &f.member;
+                if f.rest() {
+                    return quote! { #member: #krate::__private::Rest::new() };
                 }
-            }
-        });
-        let d = self.c.default.as_ref().filter(|_| matches!(self.c.body, Body::Struct(_))).map(|e| quote! { let __d: Self = #e; });
-        quote! {{
-            #d
-            #path { #(#members),* }
-        }}
+                if f.skip() {
+                    let absent = self.absent(f, default);
+                    return quote! { #member: #absent };
+                }
+                let s = slot(k);
+                k += 1;
+                if let Some(prefix) = f.flatten() {
+                    let of = self.fields_of(&f.ty);
+                    return quote! { #member: #of::finish(#s, cur, __at, &[__prefix, #prefix].concat())? };
+                }
+                let absent = self.absent(f, default);
+                quote! {
+                    #member: match #s {
+                        ::core::option::Option::Some(__v) => __v,
+                        ::core::option::Option::None => #absent,
+                    }
+                }
+            });
+            quote! { #path { #(#members),* } }
+        };
+        let default = self.c.default.as_ref().filter(|_| matches!(self.c.body, Body::Struct(_)));
+        let slots: Vec<TokenStream2> =
+            fields.iter().filter(|f| f.slotted()).enumerate().filter(|(_, f)| f.read_alone()).map(|(k, _)| slot(k).into_token_stream()).collect();
+        let built = model::with_default(default, fields, &slots, members);
+        quote! {{ #built }}
     }
 
     /// What is done with a key no field took: kept, refused or skipped.
@@ -824,6 +829,9 @@ impl Gen<'_> {
                 }
             }
         };
+        if self.f.fmt.int_keys() && vars.iter().any(|v| v.index.is_some()) {
+            return self.read_internal_by_index(vars, tag);
+        }
         quote! {{
             let __mark = ::core::clone::Clone::clone(&*cur);
             let __at = cur.pos();
@@ -856,6 +864,74 @@ impl Gen<'_> {
             match __name.as_bytes() {
                 #(#arms)*
                 #unknown
+            }
+        }}
+    }
+
+    /// [`Self::read_internal`] where a variant's tag may be its `index`:
+    /// the tag's value read as a key is, text or an integer, and the
+    /// variant chosen as it is read.
+    fn read_internal_by_index(&self, vars: &[Var], tag: &str) -> TokenStream2 {
+        let krate = self.krate();
+        let name = &self.c.ident;
+        let tag_bytes = Literal::byte_string(tag.as_bytes());
+        let which = vars.iter().enumerate().filter(|(_, v)| !v.other).map(|(k, v)| {
+            let pats = self.var_pats(v);
+            quote! { #(#pats)|* => #k, }
+        });
+        let unknown = match vars.iter().position(|v| v.other) {
+            Some(k) => quote! { _ => #k, },
+            None => {
+                let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
+                quote! {
+                    __other => return ::core::result::Result::Err(
+                        #krate::Error::unknown_among(__value_at, "variant", &__other.shown(), &[#(#names),*]),
+                    ),
+                }
+            }
+        };
+        let arms = vars.iter().enumerate().map(|(k, v)| {
+            let vident = &v.ident;
+            let value = match v.other {
+                true => quote! {{ cur.skip_value()?; #name::#vident }},
+                false => self.record_inline(quote! { #name::#vident }, v.shape.fields(), &format!("{name}::{vident}"), &[tag.to_owned()]),
+            };
+            quote! { #k => #value, }
+        });
+        quote! {{
+            let __mark = ::core::clone::Clone::clone(&*cur);
+            let __at = cur.pos();
+            let mut __which: ::core::option::Option<usize> = ::core::option::Option::None;
+            match cur.begin_record()? {
+                (#krate::Record::Map, mut __items) => {
+                    while cur.more(&mut __items)? {
+                        let __key_at = cur.pos();
+                        match cur.key()? {
+                            #krate::Key::Text(#tag_bytes) => {
+                                if __which.is_some() {
+                                    return ::core::result::Result::Err(#krate::Error::duplicate(__key_at, "field", #tag));
+                                }
+                                let __value_at = cur.pos();
+                                __which = ::core::option::Option::Some(match cur.key()? {
+                                    #(#which)*
+                                    #unknown
+                                });
+                            }
+                            _ => cur.skip_value()?,
+                        }
+                    }
+                }
+                (#krate::Record::Array, _) => {
+                    return ::core::result::Result::Err(#krate::Error::mismatch(__at, "a map with the tag `", "an array"));
+                }
+            }
+            let ::core::option::Option::Some(__which) = __which else {
+                return ::core::result::Result::Err(#krate::Error::missing(__at, #tag));
+            };
+            *cur = __mark;
+            match __which {
+                #(#arms)*
+                _ => ::core::unreachable!("a variant was chosen"),
             }
         }}
     }
@@ -897,19 +973,19 @@ impl Gen<'_> {
         }}
     }
 
-    fn write_map(&self, fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2, tag: Option<(&str, &str)>) -> (TokenStream2, TokenStream2) {
+    fn write_map(&self, fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2, tag: Option<(&str, &TokenStream2)>) -> (TokenStream2, TokenStream2) {
         let krate = self.krate();
         let marker = self.f.marker();
         let mut count = vec![quote! { 0usize }];
         // Each pair's statements, by its key's bytes where known.
         let mut stmts: Vec<(Option<Vec<u8>>, TokenStream2)> = Vec::new();
-        if let Some((tag, vname)) = tag {
+        if let Some((tag, named)) = tag {
             count.push(quote! { 1usize });
             stmts.push((
                 Some(text_key(tag)),
                 quote! {
                     #krate::grammar::put::str(out, #tag)?;
-                    #krate::grammar::put::str(out, #vname)?;
+                    #named
                 },
             ));
         }
@@ -982,7 +1058,7 @@ impl Gen<'_> {
     }
 
     /// A record written whole: as a map, or under `array` an array.
-    fn write_record(&self, fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2, tag: Option<(&str, &str)>) -> TokenStream2 {
+    fn write_record(&self, fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2, tag: Option<(&str, &TokenStream2)>) -> TokenStream2 {
         let krate = self.krate();
         if self.c.array.is_some() && tag.is_none() {
             return self.write_array(fields, access);
@@ -1126,7 +1202,7 @@ impl Gen<'_> {
                         }
                     }
                 },
-                Tagging::Internal(tag) => self.write_record(v.shape.fields(), by_bind, Some((tag, vname))),
+                Tagging::Internal(tag) => self.write_record(v.shape.fields(), by_bind, Some((tag, &named))),
                 Tagging::Untagged => self.write_shape(&v.shape, by_bind),
             };
             quote! { #name::#vident #pat => { #body } }

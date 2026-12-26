@@ -238,3 +238,27 @@ fn an_internal_tag_in_chunks_is_read() {
     let bytes = b"\xa2\x61t\x7f\x62Pi\x62ng\xff\x62id\x01";
     assert_eq!(read::<Msg>(bytes).unwrap(), Msg::Ping { id: 1 });
 }
+
+#[derive(ReadCbor, WriteCbor, Debug, PartialEq)]
+#[parso(tag = "v")]
+enum Versioned {
+    #[cbor(index = 1)]
+    V1 { text: String },
+}
+
+/// Under `tag`, a variant's `index` is its tag's value.
+#[test]
+fn an_index_is_the_tag_under_tag() {
+    let one = Versioned::V1 { text: "t".into() };
+    let bytes = write(&one).unwrap();
+    assert_eq!(&bytes[..4], [0xa2, 0x61, b'v', 0x01]);
+    assert_eq!(read::<Versioned>(&bytes).unwrap(), one);
+}
+
+/// A `u128` past what CBOR holds is said as itself; it was said as
+/// `i128::MAX`.
+#[test]
+fn a_u128_too_large_is_said_as_itself() {
+    assert_eq!(write(&u128::MAX).unwrap_err().to_string(), format!("{} is outside what a CBOR integer holds, -2^64 to 2^64 - 1", u128::MAX));
+    assert_eq!(read::<u128>(&write(&(u64::MAX as u128)).unwrap()).unwrap(), u64::MAX as u128);
+}

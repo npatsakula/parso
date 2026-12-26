@@ -804,3 +804,14 @@ fn elements_nest_as_deep_as_the_limits_say() {
     assert!(parso_xml::read::<Any>(&nested(128), "a").is_ok());
     assert!(parso_xml::read::<Any>(&nested(129), "a").is_err());
 }
+
+/// A type may be named `S`, the name the derive gave its source.
+#[test]
+fn a_type_named_s_derives() {
+    #[derive(ReadXml, Debug, PartialEq)]
+    struct S {
+        #[xml(attr)]
+        a: u32,
+    }
+    assert_eq!(parso_xml::read::<S>("<S a='1'/>", "S").unwrap(), S { a: 1 });
+}

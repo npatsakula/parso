@@ -261,6 +261,12 @@ impl Field {
         self.default.as_ref().map_or(quote! { ::core::default::Default::default() }, |e| quote! { #e })
     }
 
+    /// Where it is read into an `Option`, of which a `None` is the field
+    /// missing: not a `skip`ped field, a flattened one or the rest.
+    pub fn read_alone(&self) -> bool {
+        !self.skip() && !self.rest() && self.flatten().is_none()
+    }
+
     /// What an absent field is, as an expression, where it has one: its
     /// default, the container's (`__d`, where `container_default`), `None`
     /// for an `Option`, or a `skip`ped field's `Default`. `None` is the
@@ -1513,4 +1519,43 @@ pub fn keys(
         quote::quote_spanned! { f.member.span()=> const _: () = #check; }
     });
     (konst, quote! { #(#checks)* }, quote! {})
+}
+
+/// The struct put together by `build`, given whether the container's
+/// default `__d` is at hand, which is made only when a field that takes
+/// from it is missing: a `skip`ped one, or one whose slot of those
+/// [`Field::read_alone`] in order, `slots`, is `None`. The default runs
+/// no code a document does not ask for.
+pub fn with_default(
+    default: Option<&syn::Expr>,
+    fields: &[Field],
+    slots: &[TokenStream2],
+    build: impl Fn(bool) -> TokenStream2,
+) -> TokenStream2 {
+    let Some(e) = default else { return build(false) };
+    let mut slots = slots.iter();
+    let mut missing = Vec::new();
+    for f in fields {
+        let slot = f.read_alone().then(|| slots.next().expect("a slot of each field read alone"));
+        match (f.default.is_some() || f.rest() || f.flatten().is_some(), slot) {
+            (true, _) => {}
+            (false, Some(s)) => missing.push(quote! { #s.is_none() }),
+            (false, None) => {
+                let with = build(true);
+                return quote! {{ let __d: Self = #e; #with }};
+            }
+        }
+    }
+    if missing.is_empty() {
+        return build(false);
+    }
+    let (with, without) = (build(true), build(false));
+    quote! {
+        if #(#missing)||* {
+            let __d: Self = #e;
+            #with
+        } else {
+            #without
+        }
+    }
 }

@@ -52,8 +52,8 @@ fn stand_in(input: &syn::DeriveInput) -> proc_macro2::TokenStream {
             fn head(_: &#KRATE::ElementHead<'_>) -> ::core::result::Result<(), #KRATE::Error> {
                 ::core::unimplemented!()
             }
-            fn body<S: #KRATE::EventSource>(
-                _: &mut #KRATE::Typed<S>,
+            fn body<__S: #KRATE::EventSource>(
+                _: &mut #KRATE::Typed<__S>,
                 _: (),
                 _: bool,
             ) -> ::core::result::Result<Self, #KRATE::Error> {

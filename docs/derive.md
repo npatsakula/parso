@@ -183,7 +183,7 @@ In MessagePack, CBOR and protobuf `key = n` makes a field's key the
 integer `n`, as in COSE and CWT; `index = n` does the same for a
 variant's name. Say it in the format's own namespace when other formats
 should keep the name. `array` writes a struct as an array of its field
-values in order; a struct is read from either form.
+values in order, and such a struct is read from either form.
 
 ```rust
 use parso::cbor::{ReadCbor, WriteCbor};

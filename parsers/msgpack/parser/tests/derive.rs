@@ -188,3 +188,25 @@ fn an_integer_key_flattened_under_a_prefix_reads_back() {
     assert_eq!(bytes, [0x82, 0xA1, b'b', 0x01, 0x01, 0x02]);
     assert_eq!(read::<UnderPrefix>(&bytes).unwrap(), v);
 }
+
+#[derive(ReadMsgpack, WriteMsgpack, Debug, PartialEq)]
+#[parso(tag = "v")]
+enum Versioned {
+    #[msgpack(index = 1)]
+    V1 { text: String },
+    V2 { n: u8 },
+}
+
+/// Under `tag`, a variant's `index` is its tag's value, written and
+/// read, as it is with the variant outside; the name was written.
+#[test]
+fn an_index_is_the_tag_under_tag() {
+    let one = Versioned::V1 { text: "t".into() };
+    let bytes = write(&one).unwrap();
+    assert_eq!(bytes, [0x82, 0xa1, b'v', 0x01, 0xa4, b't', b'e', b'x', b't', 0xa1, b't']);
+    assert_eq!(read::<Versioned>(&bytes).unwrap(), one);
+    let two = Versioned::V2 { n: 3 };
+    assert_eq!(read::<Versioned>(&write(&two).unwrap()).unwrap(), two);
+    let unknown = [0x81, 0xa1, b'v', 0x07];
+    assert!(read::<Versioned>(&unknown).unwrap_err().to_string().contains("7"));
+}
