@@ -1,0 +1,380 @@
+//! Writing XML: [`Writer`], which escapes what it is given, and
+//! [`WriteXml`], what `#[derive(WriteXml)]` implements, the twin of
+//! [`ReadXml`](crate::ReadXml): what one writes the other reads back.
+//!
+//! ```
+//! use parso_xml::{ReadXml, WriteXml};
+//!
+//! #[derive(ReadXml, WriteXml, Debug, PartialEq)]
+//! struct Book {
+//!     #[xml(attr)]
+//!     id: u64,
+//!     title: String,
+//!     tags: Vec<String>,
+//!     note: Option<String>,
+//! }
+//!
+//! let book = Book { id: 7, title: "Dune & sons <1>".into(), tags: vec!["sf".into(), "a\"b".into()], note: None };
+//! let text = parso_xml::write(&book, "book")?;
+//! assert_eq!(text, "<book id=\"7\"><title>Dune &amp; sons &lt;1&gt;</title><tags>sf</tags><tags>a\"b</tags></book>");
+//! assert_eq!(parso_xml::read::<Book>(&text, "book")?, book);
+//! # Ok::<(), parso_xml::Error>(())
+//! ```
+//!
+//! A struct is an element of its place's name: its `#[xml(attr)]` fields
+//! the attributes, in their order, an `Option` one left out where it is
+//! `None`; its `#[xml(text)]` field its text; each other field a child
+//! element of the field's name, a `Vec` one a child each, an `Option`
+//! one none where it is `None`. An enum is the element of its variant's
+//! name. An element with nothing in it is written `<a/>`.
+//!
+//! What is escaped: in text `&`, `<` and `>`, and a carriage return as
+//! `&#13;`, which a reader would otherwise make a line feed; in an
+//! attribute also `"`, and a tab, a line feed and a carriage return as
+//! references, which a reader would otherwise make spaces. Text that is
+//! only whitespace is written as references, which a typed reader keeps
+//! and passes over no longer. [`Cdata`](crate::Cdata) is written as a
+//! CDATA section, a `]]>` in it split across two. A character XML 1.0 has
+//! no place for (a control character other than a tab, a line feed and a
+//! carriage return, U+FFFE, U+FFFF) is an error, as a name that is no
+//! name is.
+
+use crate::{Any, Cdata, Error};
+use std::borrow::Cow;
+
+/// What an XML document is written into: the text so far, and whether a
+/// start tag is still open for attributes.
+#[derive(Default, Debug)]
+pub struct Writer {
+    out: String,
+    /// A start tag written up to its attributes, its `>` or `/>` still to come.
+    open: bool,
+    /// The default namespace of each element open, innermost last, and
+    /// of the one whose start tag is being written.
+    defaults: Vec<Option<String>>,
+    pending_default: Option<Option<String>>,
+}
+
+impl Writer {
+    pub fn new() -> Writer {
+        Writer::default()
+    }
+
+    /// The text written so far.
+    pub fn as_str(&self) -> &str {
+        &self.out
+    }
+
+    pub fn into_string(self) -> String {
+        self.out
+    }
+
+    /// `<tag`, its attributes to come: the element is written `<tag/>` if
+    /// [`Writer::end`] comes before any content.
+    pub fn start(&mut self, tag: &str) -> Result<(), Error> {
+        name(tag)?;
+        self.content();
+        self.out.push('<');
+        self.out.push_str(tag);
+        self.open = true;
+        self.pending_default = None;
+        Ok(())
+    }
+
+    /// The element just started is in the namespace `uri`: unprefixed, as
+    /// its default namespace, declared where the element it is in has
+    /// another.
+    pub fn namespace(&mut self, uri: &str) -> Result<(), Error> {
+        let inherited = self.defaults.last().and_then(|d| d.as_deref());
+        if inherited != Some(uri) {
+            self.attr("xmlns", uri)?;
+        }
+        self.pending_default = Some(Some(uri.to_string()));
+        Ok(())
+    }
+
+    /// An attribute of the element just started, its value escaped.
+    pub fn attr(&mut self, name_: &str, value: &str) -> Result<(), Error> {
+        if !self.open {
+            return Err(Error::custom(format!("the attribute `{name_}` is written where no start tag is open")));
+        }
+        name(name_)?;
+        self.out.push(' ');
+        self.out.push_str(name_);
+        self.out.push_str("=\"");
+        escape(&mut self.out, value, true)?;
+        self.out.push('"');
+        Ok(())
+    }
+
+    /// Text in the open element, escaped.
+    pub fn text(&mut self, text: &str) -> Result<(), Error> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.content();
+        match crate::typed::is_blank(text) {
+            // A run of whitespace alone a typed reader passes over; a
+            // reference it keeps.
+            true => {
+                for c in text.chars() {
+                    self.out.push_str(&format!("&#{};", c as u32));
+                }
+                Ok(())
+            }
+            false => escape(&mut self.out, text, false),
+        }
+    }
+
+    /// A CDATA section in the open element: `text` as it is, a `]]>` in
+    /// it split between two sections.
+    pub fn cdata(&mut self, text: &str) -> Result<(), Error> {
+        allowed(text)?;
+        self.content();
+        self.out.push_str("<![CDATA[");
+        self.out.push_str(&text.replace("]]>", "]]]]><![CDATA[>"));
+        self.out.push_str("]]>");
+        Ok(())
+    }
+
+    /// A comment; `--` has no place in one, nor a `-` at its end.
+    pub fn comment(&mut self, text: &str) -> Result<(), Error> {
+        allowed(text)?;
+        if text.contains("--") || text.ends_with('-') {
+            return Err(Error::custom("a comment can't hold `--` or end in `-`"));
+        }
+        self.content();
+        self.out.push_str("<!--");
+        self.out.push_str(text);
+        self.out.push_str("-->");
+        Ok(())
+    }
+
+    /// The end of the element `tag`: `/>` where nothing was written in
+    /// it since its start, `</tag>` else.
+    pub fn end(&mut self, tag: &str) -> Result<(), Error> {
+        match std::mem::take(&mut self.open) {
+            true => self.out.push_str("/>"),
+            false => {
+                self.defaults.pop();
+                self.out.push_str("</");
+                self.out.push_str(tag);
+                self.out.push('>');
+            }
+        }
+        Ok(())
+    }
+
+    /// An element of `tag` with `text` in it and nothing else.
+    pub fn text_element(&mut self, tag: &str, text: &str) -> Result<(), Error> {
+        self.start(tag)?;
+        self.text(text)?;
+        self.end(tag)
+    }
+
+    /// Content is to be written: the open start tag is closed first.
+    fn content(&mut self) {
+        if std::mem::take(&mut self.open) {
+            self.out.push('>');
+            let inherited = self.defaults.last().cloned().flatten();
+            let default = self.pending_default.take().unwrap_or(inherited);
+            self.defaults.push(default);
+        }
+    }
+}
+
+/// `name` as an element or an attribute is named: not empty, and nothing
+/// in it that ends a name or begins markup.
+fn name(name: &str) -> Result<(), Error> {
+    let bad = |c: char| c.is_whitespace() || matches!(c, '<' | '>' | '&' | '"' | '\'' | '=' | '/' | '?' | '!') || c.is_control();
+    match name.is_empty() || name.contains(bad) || name.starts_with(['-', '.', ':']) || name.starts_with(|c: char| c.is_ascii_digit()) {
+        true => Err(Error::custom(format!("`{name}` is no XML name"))),
+        false => Ok(()),
+    }
+}
+
+/// A character XML 1.0 has no place for, in any escaping.
+fn forbidden(c: char) -> bool {
+    matches!(c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}')
+}
+
+fn allowed(text: &str) -> Result<(), Error> {
+    match text.chars().find(|&c| forbidden(c)) {
+        Some(c) => Err(Error::custom(format!("XML 1.0 has no place for the character U+{:04X}", c as u32))),
+        None => Ok(()),
+    }
+}
+
+/// `text` into `out` with what can't stand as it is escaped: in an
+/// attribute's value or in text.
+fn escape(out: &mut String, text: &str, attribute: bool) -> Result<(), Error> {
+    let mut from = 0;
+    for (at, c) in text.char_indices() {
+        let with = match c {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '\r' => "&#13;",
+            '"' if attribute => "&quot;",
+            '\t' if attribute => "&#9;",
+            '\n' if attribute => "&#10;",
+            c if forbidden(c) => return allowed(&text[at..]),
+            _ => continue,
+        };
+        out.push_str(&text[from..at]);
+        out.push_str(with);
+        from = at + c.len_utf8();
+    }
+    out.push_str(&text[from..]);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// The traits.
+
+/// A value written as an attribute's value or as text, the twin of
+/// [`HeadValue`](crate::HeadValue): what it writes, that reads.
+pub trait WriteValue {
+    fn value_text(&self) -> Cow<'_, str>;
+}
+
+macro_rules! write_value_display {
+    ($($t:ty),*) => {$(
+        impl WriteValue for $t {
+            fn value_text(&self) -> Cow<'_, str> {
+                Cow::Owned(self.to_string())
+            }
+        }
+    )*};
+}
+write_value_display!(u8, u16, u32, u64, usize, i8, i16, i32, i64, bool);
+
+/// A float as XML Schema spells a double: `INF`, `-INF`, `NaN`, and the
+/// shortest digits that read back as the same number.
+macro_rules! write_value_float {
+    ($($t:ty),*) => {$(
+        impl WriteValue for $t {
+            fn value_text(&self) -> Cow<'_, str> {
+                Cow::Owned(match *self {
+                    v if v.is_nan() => "NaN".to_string(),
+                    v if v == <$t>::INFINITY => "INF".to_string(),
+                    v if v == <$t>::NEG_INFINITY => "-INF".to_string(),
+                    v => format!("{v:?}"),
+                })
+            }
+        }
+    )*};
+}
+write_value_float!(f32, f64);
+
+impl WriteValue for String {
+    fn value_text(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl WriteValue for str {
+    fn value_text(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl WriteValue for Cow<'_, str> {
+    fn value_text(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl<T: WriteValue + ?Sized> WriteValue for &T {
+    fn value_text(&self) -> Cow<'_, str> {
+        (**self).value_text()
+    }
+}
+
+/// A type that writes itself as one element, the twin of
+/// [`ReadXml`](crate::ReadXml). `tag` is its place's name, which an enum
+/// passes over for its variant's.
+pub trait WriteXml {
+    fn write(&self, tag: &str, out: &mut Writer) -> Result<(), Error>;
+}
+
+macro_rules! write_xml_text {
+    ($($t:ty),*) => {$(
+        impl WriteXml for $t {
+            fn write(&self, tag: &str, out: &mut Writer) -> Result<(), Error> {
+                out.text_element(tag, &self.value_text())
+            }
+        }
+    )*};
+}
+write_xml_text!(u8, u16, u32, u64, usize, i8, i16, i32, i64, f32, f64, bool, String, str);
+
+impl<T: WriteXml + ?Sized> WriteXml for &T {
+    fn write(&self, tag: &str, out: &mut Writer) -> Result<(), Error> {
+        (**self).write(tag, out)
+    }
+}
+
+impl<T: WriteXml + ?Sized> WriteXml for Box<T> {
+    fn write(&self, tag: &str, out: &mut Writer) -> Result<(), Error> {
+        (**self).write(tag, out)
+    }
+}
+
+/// `None` is no element.
+impl<T: WriteXml> WriteXml for Option<T> {
+    fn write(&self, tag: &str, out: &mut Writer) -> Result<(), Error> {
+        match self {
+            Some(v) => v.write(tag, out),
+            None => Ok(()),
+        }
+    }
+}
+
+/// An element each, of the one name.
+impl<T: WriteXml> WriteXml for Vec<T> {
+    fn write(&self, tag: &str, out: &mut Writer) -> Result<(), Error> {
+        self.iter().try_for_each(|v| v.write(tag, out))
+    }
+}
+
+impl WriteXml for Cdata {
+    fn write(&self, tag: &str, out: &mut Writer) -> Result<(), Error> {
+        out.start(tag)?;
+        out.cdata(&self.0)?;
+        out.end(tag)
+    }
+}
+
+/// What [`Any`] captured, written back: its elements under their own
+/// names (`tag` is the one an `Any` read as an element has), its text,
+/// CDATA and comments. The places are not written.
+impl WriteXml for Any {
+    fn write(&self, _tag: &str, out: &mut Writer) -> Result<(), Error> {
+        match self {
+            Any::Text { text, .. } => out.text(text),
+            Any::Cdata { text, .. } => out.cdata(text),
+            Any::Comment { text, .. } => out.comment(text),
+            Any::Element { name, children, .. } => {
+                out.start(name)?;
+                for child in children {
+                    child.write("", out)?;
+                }
+                out.end(name)
+            }
+        }
+    }
+}
+
+/// `value` as the document element `root`.
+pub fn write<T: WriteXml + ?Sized>(value: &T, root: &str) -> Result<String, Error> {
+    let mut out = Writer::new();
+    value.write(root, &mut out)?;
+    Ok(out.into_string())
+}
+
+/// [`write`] appended to `text`; where it fails, `text` is as it was.
+pub fn write_into<T: WriteXml + ?Sized>(value: &T, root: &str, text: &mut String) -> Result<(), Error> {
+    text.push_str(&write(value, root)?);
+    Ok(())
+}

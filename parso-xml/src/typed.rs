@@ -704,10 +704,10 @@ impl<T: ReadXml> ReadXml for Box<T> {
 }
 
 
-/// An element whose body is one verbatim block — CDATA (or plain
-/// text). The escape hatch as a type: the lending ceremony (owned
-/// outcome per pull) lives here, once, instead of in every reader
-/// that meets a CDATA section.
+/// An element whose body is verbatim — CDATA (or plain text), its
+/// sections joined, as a `]]>` in it is written across two. The escape
+/// hatch as a type: the lending ceremony (owned outcome per pull) lives
+/// here, once, instead of in every reader that meets a CDATA section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cdata(pub String);
 
@@ -724,23 +724,31 @@ impl ReadXml for Cdata {
         if closed {
             return Err(cur.error_here(ErrorKind::Type { expected: "a verbatim body".into(), found: "a self-closing element".into() }));
         }
-        cur.src.skip_blank()?;
-        let content: Result<String, Found> =
-            match cur.next_raw_at()? {
-            Some((Event::Cdata(t), _)) => Ok(t.to_string()),
-            Some((Event::Text(t), _)) => Ok(t.into_owned()),
-            Some((Event::EndTag { .. }, _)) => Ok(String::new()),
-            Some((other, _)) => Err(Found::Named(format!("{other:?}").into())),
-            None => Err(Found::End),
-        };
-        let content = match content {
-            Ok(c) => c,
-            Err(found) => return Err(cur.error_here(Error::syntax(0, "verbatim content", found).kind().clone())),
-        };
-        // The element's own end tag belongs to the `element` wrapper
-        // (body_and_end consumes it) — a body never eats its own
-        // close. The parity differential caught the double consume.
-        Ok(Cdata(content))
+        // Its sections and text runs joined, a `]]>` in what was written
+        // being two sections, the first ending before its `>`; whitespace
+        // between them that is only indentation passed over.
+        let mut out = String::new();
+        loop {
+            cur.src.skip_blank()?;
+            let found = match cur.next_raw_at()? {
+                Some((Event::Cdata(t), _)) => {
+                    out.push_str(t);
+                    continue;
+                }
+                Some((Event::Text(t), _)) => {
+                    out.push_str(&t);
+                    continue;
+                }
+                Some((Event::Comment(_) | Event::PI { .. }, _)) => continue,
+                Some((Event::EndTag { .. }, _)) => {
+                    cur.end_consumed = true;
+                    return Ok(Cdata(out));
+                }
+                Some((other, _)) => Found::Named(format!("{other:?}").into()),
+                None => Found::End,
+            };
+            return Err(cur.error_here(Error::syntax(0, "verbatim content", found).kind().clone()));
+        }
     }
 }
 

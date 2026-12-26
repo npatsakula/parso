@@ -135,6 +135,20 @@ not have it.)
    matches local names, and ours matches the name as written, prefix
    included, so `itunes:author` and `author` are two children here and
    one field there.)
+6. **`#[derive(WriteXml)]`** (`parso-xml-derive/src/write.rs`), the
+   read derive's twin over the same attributes: a struct the element
+   of its place's name, `#[xml(attr)]` fields its attributes in their
+   order, `#[xml(text)]` its text, the rest children by name, a `Vec` a
+   child each and an `Option` none where `None`; an enum its variant's
+   element. `Writer` escapes: `&`, `<`, `>` and a carriage return in
+   text, and in an attribute also `"`, tab, line feed and carriage
+   return as references, which attribute-value normalization would
+   otherwise make spaces (XML 1.0 §3.3.3); text of whitespace alone as
+   references, which a typed reader keeps; `Cdata` as a section, `]]>`
+   split across two, which its reader now joins; an element with
+   nothing in it `<a/>`. A character XML 1.0 has no place for is an
+   error. Held to quick-xml: generated trees written by both writers
+   and read by both readers to the same tree (tests/write.rs).
 
 ## Non-goals (recorded, not forever)
 

@@ -13,6 +13,7 @@ criterion = { version = "0.5", default-features = false }
 cpuprofiler = "0.0.4"
 mimalloc = "0.1"
 quick-xml = "0.37"
+proptest = "1"
 
 [[bench]]
 name = "xml"

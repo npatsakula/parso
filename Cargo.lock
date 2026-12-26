@@ -1487,6 +1487,7 @@ dependencies = [
  "parso-core",
  "parso-macros",
  "parso-xml-derive",
+ "proptest",
  "quick-xml",
 ]
 

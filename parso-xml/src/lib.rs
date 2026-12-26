@@ -20,6 +20,9 @@
 //! # Ok::<(), parso_xml::Error>(())
 //! ```
 //!
+//! [`write`] is the other way, from a type that derives [`WriteXml`],
+//! which reads the same attributes, so that what it writes reads back.
+//!
 //! What else is here:
 //!
 //! * [`events`] walks a document as [`Event`]s, borrowing from the input.
@@ -97,6 +100,7 @@ pub mod grammar;
 mod stream;
 mod syntax;
 mod typed;
+mod write;
 
 pub use dom::{Document, Element, Node, dom};
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
@@ -106,7 +110,8 @@ pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed,
 pub use parso_core::format::Limits;
 // The derive and the trait share the name (serde's pattern: they
 // live in different namespaces and resolve by use site).
-pub use parso_xml_derive::ReadXml;
+pub use parso_xml_derive::{ReadXml, WriteXml};
+pub use write::{write, write_into, WriteValue, WriteXml, Writer};
 
 use grammar::{print_tokens, xmllex};
 

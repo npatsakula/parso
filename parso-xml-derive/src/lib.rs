@@ -5,6 +5,7 @@ use proc_macro::TokenStream;
 use quote::quote;
 
 mod read;
+mod write;
 
 /// `#[derive(ReadXml)]` — docs/typed.md rung 4: the ceremony-hider,
 /// generating straight-line monomorphized reads on the `Typed`
@@ -12,6 +13,26 @@ mod read;
 #[proc_macro_derive(ReadXml, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_read_xml(input: TokenStream) -> TokenStream {
     parso_derive::with_stand_in(input.into(), |input| read::expand(input.into()).into(), stand_in).into()
+}
+
+/// `#[derive(WriteXml)]`, the twin of `ReadXml`'s: the same attributes,
+/// and what it writes the read derive reads back (`write.rs`).
+#[proc_macro_derive(WriteXml, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
+pub fn derive_write_xml(input: TokenStream) -> TokenStream {
+    parso_derive::with_stand_in(input.into(), |input| write::expand(input), write_stand_in).into()
+}
+
+/// What a refused `WriteXml` still implements, by a body never reached.
+fn write_stand_in(input: &syn::DeriveInput) -> proc_macro2::TokenStream {
+    let name = &input.ident;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    quote! {
+        impl #impl_generics ::parso_xml::WriteXml for #name #ty_generics #where_clause {
+            fn write(&self, _: &str, _: &mut ::parso_xml::Writer) -> ::core::result::Result<(), ::parso_xml::Error> {
+                ::core::unimplemented!()
+            }
+        }
+    }
 }
 
 /// What a refused `ReadXml` still implements, by bodies never reached.

@@ -66,10 +66,10 @@ fn expand_input(input: &DeriveInput) -> syn::Result<TokenStream2> {
 }
 
 /// What the attributes on a field or a variant say.
-struct Marks {
-    attr: bool,
-    text: bool,
-    tag: Option<String>,
+pub(crate) struct Marks {
+    pub(crate) attr: bool,
+    pub(crate) text: bool,
+    pub(crate) tag: Option<String>,
 }
 
 /// The keys of `#[xml(...)]` that are XML's alone.
@@ -78,7 +78,7 @@ const OWN: &[OwnKey] = &[
     OwnKey { key: "text", places: &[Place::Field], valued: false },
 ];
 
-fn marks(attrs: &[syn::Attribute], place: Place) -> syn::Result<Marks> {
+pub(crate) fn marks(attrs: &[syn::Attribute], place: Place) -> syn::Result<Marks> {
     let mut m = Marks { attr: false, text: false, tag: None };
     for s in model::said(attrs, Fmt::Xml, place, OWN)? {
         match (s.key.as_str(), s.value) {
@@ -94,7 +94,7 @@ fn marks(attrs: &[syn::Attribute], place: Place) -> syn::Result<Marks> {
 }
 
 /// `deny_unknown` on the container, where it is said.
-fn deny_unknown(attrs: &[syn::Attribute]) -> syn::Result<Option<proc_macro2::Span>> {
+pub(crate) fn deny_unknown(attrs: &[syn::Attribute]) -> syn::Result<Option<proc_macro2::Span>> {
     for s in model::said(attrs, Fmt::Xml, Place::Container, OWN)? {
         match s.key.as_str() {
             "deny_unknown" => return Ok(Some(s.span)),
@@ -105,7 +105,7 @@ fn deny_unknown(attrs: &[syn::Attribute]) -> syn::Result<Option<proc_macro2::Spa
 }
 
 /// `Wrapper<Inner>` for the named wrapper, as the field's type spells it.
-fn inside<'t>(ty: &'t syn::Type, wrapper: &str) -> Option<&'t syn::Type> {
+pub(crate) fn inside<'t>(ty: &'t syn::Type, wrapper: &str) -> Option<&'t syn::Type> {
     if let syn::Type::Path(p) = ty
         && let Some(seg) = p.path.segments.last()
         && seg.ident == wrapper
