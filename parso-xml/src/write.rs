@@ -41,6 +41,8 @@
 
 use crate::{Any, Cdata, Error};
 use std::borrow::Cow;
+use std::fmt::Write as _;
+use std::sync::Arc;
 
 /// What an XML document is written into: the text so far, and whether a
 /// start tag is still open for attributes.
@@ -50,9 +52,10 @@ pub struct Writer {
     /// A start tag written up to its attributes, its `>` or `/>` still to come.
     open: bool,
     /// The default namespace of each element open, innermost last, and
-    /// of the one whose start tag is being written.
-    defaults: Vec<Option<String>>,
-    pending_default: Option<Option<String>>,
+    /// of the one whose start tag is being written: one text for an
+    /// element and those in it, made where it is declared.
+    defaults: Vec<Option<Arc<str>>>,
+    pending_default: Option<Option<Arc<str>>>,
     /// The namespace the next element started is in, said before it.
     next_ns: Option<&'static str>,
 }
@@ -98,11 +101,15 @@ impl Writer {
     /// its default namespace, declared where the element it is in has
     /// another.
     pub fn namespace(&mut self, uri: &str) -> Result<(), Error> {
-        let inherited = self.defaults.last().and_then(|d| d.as_deref());
-        if inherited != Some(uri) {
-            self.attr("xmlns", uri)?;
-        }
-        self.pending_default = Some(Some(uri.to_string()));
+        let inherited = self.defaults.last().cloned().flatten();
+        let uri = match inherited {
+            Some(same) if *same == *uri => same,
+            _ => {
+                self.attr("xmlns", uri)?;
+                Arc::from(uri)
+            }
+        };
+        self.pending_default = Some(Some(uri));
         Ok(())
     }
 
@@ -131,7 +138,7 @@ impl Writer {
             // reference it keeps.
             true => {
                 for c in text.chars() {
-                    self.out.push_str(&format!("&#{};", c as u32));
+                    write!(self.out, "&#{};", c as u32).expect("a String takes it");
                 }
                 Ok(())
             }

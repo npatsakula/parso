@@ -89,10 +89,13 @@ pub struct StreamEvents {
     event_modes: ModeStack,
     /// One-token pushback (run lookahead).
     pending: Option<Tok>,
-    /// Open elements (name, the `<` offset) — names owned: a start
-    /// tag and its end tag may live in different windows; the offset
-    /// is where an unclosed-element error points.
-    stack: Vec<(String, u64)>,
+    /// The names of the open elements, one after another: a start tag
+    /// and its end tag may live in different windows, so they are kept,
+    /// in one buffer so that a copy of the walk is two.
+    names: String,
+    /// Open elements: where each's name starts in `names`, and the `<`
+    /// offset, where an unclosed-element error points.
+    stack: Vec<(usize, u64)>,
     seen_root: bool,
     seen_doctype: bool,
     /// The handle's nesting limit, as the resident walk keeps it.
@@ -110,6 +113,7 @@ impl Xml {
             modes: ModeStack::new(),
             event_modes: ModeStack::new(),
             pending: None,
+            names: String::new(),
             stack: Vec::new(),
             seen_root: false,
             seen_doctype: false,
@@ -185,8 +189,8 @@ impl StreamEvents {
                 if !self.seen_root {
                     return Err(Halt::Err(Error::unexpected(self.pos as usize, ["an element"], None)));
                 }
-                if let Some((name, at)) = self.stack.last() {
-                    let at = *at as usize;
+                if let Some(&(from, at)) = self.stack.last() {
+                    let (name, at) = (&self.names[from..], at as usize);
                     return Err(Halt::Err(Error::unclosed(self.pos as usize, format!("element `{name}`"), Some(at..at + 1 + name.len()))));
                 }
                 return Err(Halt::Done);
@@ -376,7 +380,8 @@ impl StreamEvents {
             if self.stack.len() >= self.max_depth as usize {
                 return Err(Halt::Err(Error::at(lt.start as usize, checks::too_deep(self.max_depth))));
             }
-            self.stack.push((name.to_string(), lt.start));
+            self.stack.push((self.names.len(), lt.start));
+            self.names.push_str(name);
         }
         Ok(EventStep::Event(Event::StartTag { name, attrs, self_closing }))
     }
@@ -396,10 +401,11 @@ impl StreamEvents {
         let (name_tok, (_, at)) = accept!(self, at, self.fetch(window, base, last)?, window, base);
         let name = wstr(window, base, name_tok.start, name_tok.end);
         let _whole: st::Root = accept!(self, at, self.fetch(window, base, last)?, window, base).1;
-        let (open, _open_at) = self.stack.pop().expect("an end tag is content, so an element is open");
-        if open != name {
-            return Err(Halt::Err(Error::at(ltslash.start as usize, checks::mismatched(&open, name))));
+        let (from, _open_at) = self.stack.pop().expect("an end tag is content, so an element is open");
+        if self.names[from..] != *name {
+            return Err(Halt::Err(Error::at(ltslash.start as usize, checks::mismatched(&self.names[from..], name))));
         }
+        self.names.truncate(from);
         Ok(EventStep::Event(Event::EndTag { name }))
     }
 

@@ -43,6 +43,23 @@ pub(crate) fn mismatched(open: &str, found: &str) -> ErrorKind {
     }
 }
 
+/// The names of one tag's attributes read so far, kept as a set once
+/// there are more of them than a walk of them is quick for, and made
+/// only then.
+#[derive(Default)]
+pub(crate) struct Seen<'a>(Option<std::collections::HashSet<&'a str>>);
+
+impl<'a> Seen<'a> {
+    /// Whether `name` is one of `before`, the `count` names before it
+    /// in its tag.
+    pub(crate) fn repeats(&mut self, mut before: impl Iterator<Item = &'a str>, count: usize, name: &'a str) -> bool {
+        if count < 16 {
+            return before.any(|b| b == name);
+        }
+        !self.0.get_or_insert_with(|| before.collect()).insert(name)
+    }
+}
+
 /// An attribute named twice in one tag.
 pub(crate) fn duplicate(name: &str) -> ErrorKind {
     ErrorKind::Duplicate { what: "attribute", name: name.to_string(), first: None }
@@ -106,7 +123,13 @@ pub(crate) fn check_names(
             let [Ast::Terminal(XmlTok::Name(a)), attrs, close] = &children[..] else {
                 return Err(Error::custom("malformed element"));
             };
-            check_names(attrs)?;
+            // The walk's own finding: the first name that was seen before.
+            let mut seen = Seen::default();
+            for (i, name) in attr_names(attrs).enumerate() {
+                if seen.repeats(attr_names(attrs).take(i), i, name) {
+                    return Err(Error::new(duplicate(name)));
+                }
+            }
             if let Ast::NonTerminal { prod: Prod::pair, children, .. } = close {
                 let [content, Ast::Terminal(XmlTok::EndName(b))] = &children[..] else {
                     return Err(Error::custom("malformed element"));
@@ -115,17 +138,6 @@ pub(crate) fn check_names(
                     return Err(Error::new(mismatched(a, b)));
                 }
                 check_names(content)?;
-            }
-        }
-        Ast::NonTerminal { node: Node::attrs, prod: Prod::cons, children } => {
-            let mut names = Vec::new();
-            collect_attr_names(ast, &mut names);
-            // The walk's own finding: the first name that was seen before.
-            if let Some(i) = (1..names.len()).find(|&i| names[..i].contains(&names[i])) {
-                return Err(Error::new(duplicate(names[i])));
-            }
-            for child in children {
-                check_names(child)?;
             }
         }
         Ast::NonTerminal { children, .. } => {
@@ -138,20 +150,16 @@ pub(crate) fn check_names(
     Ok(())
 }
 
-/// Walks an `attrs` nil/cons chain collecting attribute-name texts.
-fn collect_attr_names<'x, 'i>(
-    ast: &'x Ast<XmlTok<'i>, Node, Prod>,
-    out: &mut Vec<&'x str>,
-) {
-    let Ast::NonTerminal { node: Node::attrs, prod: Prod::cons, children } = ast else {
-        return;
-    };
-    if let Some(Ast::NonTerminal { node: Node::attr, children: attr_children, .. }) = children.first() {
-        if let Some(Ast::Terminal(XmlTok::Name(n))) = attr_children.first() {
-            out.push(n);
+/// The names of the attributes of an `attrs` nil/cons chain, in order.
+fn attr_names<'x>(ast: &'x Ast<XmlTok<'_>, Node, Prod>) -> impl Iterator<Item = &'x str> {
+    let mut ast = Some(ast);
+    std::iter::from_fn(move || loop {
+        let Some(Ast::NonTerminal { node: Node::attrs, prod: Prod::cons, children }) = ast else { return None };
+        ast = children.get(1);
+        if let Some(Ast::NonTerminal { node: Node::attr, children: attr, .. }) = children.first() {
+            if let Some(Ast::Terminal(XmlTok::Name(n))) = attr.first() {
+                return Some(&**n);
+            }
         }
-    }
-    if let Some(rest) = children.get(1) {
-        collect_attr_names(rest, out);
-    }
+    })
 }

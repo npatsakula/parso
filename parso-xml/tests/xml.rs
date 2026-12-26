@@ -1305,6 +1305,26 @@ fn the_streaming_walk_holds_to_the_nesting_limit() {
     assert_eq!(err.to_string(), "nesting past the limit of 2 at byte 6");
 }
 
+/// A tag of many attributes is held to one of each name by the three
+/// paths alike, the duplicate found wherever it stands among them.
+#[test]
+fn many_attributes_are_one_of_each_name() {
+    let xml = xml();
+    let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
+    let attrs = |n: usize| (0..n).map(|i| format!(" a{i}=\"{i}\"")).collect::<String>();
+    for n in [3, 15, 16, 17, 400] {
+        let fine = format!("<r{}/>", attrs(n));
+        for (k, dup) in [(0, 0), (n - 1, 0), (n / 2, n - 1)] {
+            let doc = format!("<r{} a{dup}=\"x\"{}/>", attrs(k + 1), &attrs(n)[attrs(k + 1).len()..]);
+            let walked = walk_all(&xml, &doc).unwrap_err().to_string();
+            assert!(walked.contains(&format!("a{dup}")), "{n} {k}: {walked}");
+            assert_eq!(read_all(xml.events_reader(doc.as_bytes())).unwrap_err().to_string(), walked);
+            assert!(by_grammar.validate(&doc).is_err());
+        }
+        assert!(walk_all(&xml, &fine).is_ok() && read_all(xml.events_reader(fine.as_bytes())).is_ok() && by_grammar.validate(&fine).is_ok());
+    }
+}
+
 /// The reader driver's window grows only to its limit, and an event
 /// longer than that is refused; it grew without end.
 #[test]
