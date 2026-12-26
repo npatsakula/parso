@@ -248,6 +248,12 @@ more small functions for the inliner to weigh, and what it does with the
 cursor under them is worth looking at in the binary before blaming the
 types.
 
+Tried for `skip` and not kept, in `BENCHMARKS.md`, "Skipping faster":
+reading three or four kinds in a state where it reads two, and a table
+tier, one load per token for the next state. Neither gained on six
+documents of nine with none slower, and the table, written by hand for
+JSON in the lab, is slower on seven.
+
 Not emitted yet: a whole-input `validate`, and a recognizer for a rule
 that isn't predictive, which would be the LR automaton entered at that
 rule. Lists written with `sep` lower to fresh nonterminals that `choose`

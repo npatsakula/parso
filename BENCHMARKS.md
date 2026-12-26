@@ -2174,3 +2174,79 @@ four in the actions the walk and the fold share (a value starting where it ends,
 list left back to front, a counted list an item short, a payload from the token
 after), and the choice of path forced each way. Nine are caught by the tree tests and
 four stop the tests' own grammars from building. All one M4 Max.
+
+## Skipping faster: two candidates, neither kept (2026-11-12, M4 Max, parso-plan-lab)
+
+Skipping by the grammar cost speed when it replaced counting brackets, and this rung
+tried to win some back. The rule set before anything was tried: a candidate is kept
+only if `walk`, a document read with every value skipped, gains more than the base's
+layout spread on at least six of the nine documents and is slower on none.
+
+Where it stands, from `ab.py 75f2aad . --docs 'json$'`, MB/s at the median of four
+layouts: `scan`, finding the tokens, and `walk`, the scan and the skip.
+
+| document | scan | walk | walk / scan |
+|---|---:|---:|---:|
+| `twitter` | 3255 | 2501 | 0.77 |
+| `twitterescaped` | 1990 | 1656 | 0.83 |
+| `citm_catalog` | 2816 | 2288 | 0.81 |
+| `canada` | 2892 | 2030 | 0.70 |
+| `numbers` | 2358 | 1935 | 0.82 |
+| `mesh` | 2073 | 1560 | 0.75 |
+| `mesh.pretty` | 2414 | 2054 | 0.85 |
+| `github_events` | 3622 | 2801 | 0.77 |
+| `random` | 2396 | 1685 | 0.70 |
+
+**More reads in a state.** The emitted recognizer reads up to `INLINE_READS` kinds past
+a state's own before it goes back to its dispatch loop, and it was 2. `walk` against
+the same commit with 3 and with 4, four layouts each, the base's spread after:
+
+| document | 3 reads | 4 reads | spread (3) | spread (4) |
+|---|---:|---:|---:|---:|
+| `twitter` | +2.7% | +5.8% | 2.8% | 3.1% |
+| `twitterescaped` | +2.3% | +4.1% | 2.3% | 2.4% |
+| `citm_catalog` | +0.2% | −1.4% | 1.5% | 2.7% |
+| `canada` | −0.1% | −1.6% | 1.3% | 0.6% |
+| `numbers` | +1.4% | +2.2% | 0.7% | 0.3% |
+| `mesh` | +1.9% | −0.7% | 5.1% | 1.1% |
+| `mesh.pretty` | +3.0% | +0.6% | 6.2% | 3.1% |
+| `github_events` | +4.1% | +4.2% | 1.3% | 3.9% |
+| `random` | −1.5% | +6.8% | 2.4% | 5.5% |
+
+With 3, two documents gain past their spread. With 4, five do, and `canada` is 1.6%
+slower at a spread of 0.6%, for a binary 95 KB larger. Neither is six with none slower,
+so the constant stays 2.
+
+**A table tier.** One indexed load per token, `T[state][kind]`, giving the next state
+and whether to push or pop, in place of a `match` on the state with a `match` on the
+kind inside. It wasn't emitted. `parso-plan-lab/src/bin/skiptier.rs` has JSON's table
+written by hand, ten states and no entry doing more than one thing, which is the best
+a tier could emit for it, and times it against `skip_value` over the same kinds,
+already scanned. Nanoseconds a token, one layout, the second of two runs:
+
+| document | emitted | table | table / emitted |
+|---|---:|---:|---:|
+| `twitter` | 0.981 | 1.414 | 1.44 |
+| `twitterescaped` | 0.956 | 1.414 | 1.48 |
+| `citm_catalog` | 0.997 | 0.874 | 0.88 |
+| `canada` | 0.960 | 0.843 | 0.88 |
+| `numbers` | 0.833 | 1.562 | 1.87 |
+| `mesh` | 0.849 | 1.451 | 1.71 |
+| `mesh.pretty` | 0.877 | 1.451 | 1.65 |
+| `github_events` | 1.620 | 2.067 | 1.28 |
+| `random` | 0.939 | 1.076 | 1.15 |
+
+The table is 12% faster on two documents and 15% to 87% slower on seven, and the first
+run agreed to within a few hundredths on all but `github_events`, 1.835 and 2.201.
+These are one layout a side, and no layout moves a row by half. The reading that fits:
+in the table loop the next state is loaded from an address the state before it made, a
+chain a token long through a load, where the emitted code's state is in its branches
+and a predictor carries it; on `numbers`, where one token in two is a comma and the
+pattern never varies, the emitted code runs at 0.83 ns a token and the table at 1.56.
+Where the table wins, `canada` and `citm_catalog`, wasn't looked into.
+
+So strict skipping stays where it is: `walk` is 0.70 to 0.85 of `scan`, about a
+nanosecond a token, and neither a wider state nor a table changes that by the measure
+set for it. Both skips were held to one verdict and one stopping place on each of the
+14 JSON documents and on 300 damaged copies of each one's kinds before timing. No
+library code changes with this.
