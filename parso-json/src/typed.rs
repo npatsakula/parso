@@ -1,0 +1,796 @@
+//! The native typed json reader (docs/readjson.md). Two tiers:
+//!
+//! * the **driver** (`JsonTyped`) — pull-based object/array machinery
+//!   for hand readers, adapters, `Any`-style capture, and the derive's
+//!   slow path;
+//! * the **lowering target** — `JsonSource`'s raw protocol (the token
+//!   array, the kind array, the input, the index): `#[derive(ReadJson)]`
+//!   generates the WALK itself over these, index arithmetic in the
+//!   user's crate — the same move `lexer!` made for scanning. rustc
+//!   gets the field list, the types, the dispatch; nothing generic
+//!   remains in the hot path.
+//!
+//! House rules carried from the xml round: key-dispatch (objects are
+//! unordered), absent ≠ null at field positions, duplicates rejected,
+//! depth as a layer, path+offset errors with the path reconstructed
+//! on the error path only (the hot path carries no path state).
+
+use crate::{Error, Spanned};
+use std::borrow::Cow;
+
+// ---------------------------------------------------------------------
+// The source: raw protocol + pulls.
+
+/// The end-of-input kind: `kind_at` past the last token — every
+/// generated kind check fails against it; errors say "end of input".
+pub const EOF_KIND: u8 = 11;
+
+/// One value at a time, and — for the derived lowering — everything
+/// the generated walk needs to be the parser.
+pub trait JsonSource {
+    fn next_token(&mut self) -> Result<Option<Spanned>, Error>;
+    fn offset(&self) -> usize;
+    fn text(&self, span: Spanned) -> &str;
+    /// The raw protocol the lowering targets.
+    fn pairs(&self) -> &[(u32, u32)];
+    fn kinds(&self) -> &[u8];
+    fn input(&self) -> &str;
+    fn index(&self) -> usize;
+    fn set_index(&mut self, i: usize);
+    /// The path at `at`, reconstructed by walking the spans up to it
+    /// — the cold side of the lazy-path rule.
+    fn path_here(&self, at: usize) -> Vec<(String, Option<usize>)> {
+        let _ = at;
+        Vec::new()
+    }
+}
+
+/// The structural source: the simdjson-style stage 1 — spans and
+/// kinds (`read_entries`' substrate).
+pub struct StructuralSource<'a> {
+    input: &'a str,
+    spans: Vec<(u32, u32)>,
+    kinds: Vec<u8>,
+    i: usize,
+}
+
+impl<'a> StructuralSource<'a> {
+    pub fn new(input: &'a str) -> Result<Self, Error> {
+        let s = crate::scan_structural(input).map_err(Error::from_lex)?;
+        Ok(StructuralSource {
+            input,
+            spans: s.spans,
+            kinds: s.kinds,
+            i: 0,
+        })
+    }
+}
+
+impl JsonSource for StructuralSource<'_> {
+    #[inline]
+    fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
+        match self.spans.get(self.i) {
+            Some(&(start, end)) => {
+                let s = Spanned {
+                    kind: self.kinds[self.i] as usize,
+                    start: start as usize,
+                    len: (end - start) as usize,
+                };
+                self.i += 1;
+                Ok(Some(s))
+            }
+            None => Ok(None),
+        }
+    }
+    #[inline]
+    fn offset(&self) -> usize {
+        self.spans
+            .get(self.i)
+            .map_or(self.input.len(), |&(s, _)| s as usize)
+    }
+    #[inline]
+    fn text(&self, span: Spanned) -> &str {
+        &self.input[span.start..span.start + span.len]
+    }
+    #[inline]
+    fn pairs(&self) -> &[(u32, u32)] {
+        &self.spans
+    }
+    #[inline]
+    fn kinds(&self) -> &[u8] {
+        &self.kinds
+    }
+    #[inline]
+    fn input(&self) -> &str {
+        self.input
+    }
+    #[inline]
+    fn index(&self) -> usize {
+        self.i
+    }
+    #[inline]
+    fn set_index(&mut self, i: usize) {
+        self.i = i;
+    }
+    fn path_here(&self, at: usize) -> Vec<(String, Option<usize>)> {
+        reconstruct_path(&self.spans, &self.kinds, at, self.input)
+    }
+}
+
+/// Path reconstruction: walk the spans up to `at`, tracking open
+/// containers — objects set key segments from their key tokens,
+/// arrays count elements (rendered as `[i]` on the segment before
+/// them, the field the array is the value of).
+fn reconstruct_path(
+    spans: &[(u32, u32)],
+    kinds: &[u8],
+    at: usize,
+    input: &str,
+) -> Vec<(String, Option<usize>)> {
+    #[derive(PartialEq, Eq)]
+    enum Frame {
+        Object,
+        Array,
+    }
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut segs: Vec<(String, Option<usize>)> = Vec::new();
+    let mut expect_key = false;
+    for i in 0..at.min(spans.len()) {
+        let (s, e) = spans[i];
+        match kinds[i] {
+            2 => {
+                // '{'
+                frames.push(Frame::Object);
+                segs.push((String::new(), None));
+                expect_key = true;
+            }
+            4 => {
+                // '['
+                frames.push(Frame::Array);
+                segs.push((String::new(), Some(0)));
+            }
+            3 | 5 => {
+                frames.pop();
+                segs.pop();
+            }
+            0 => {
+                if frames.last() == Some(&Frame::Object) && expect_key {
+                    let key = &input[s as usize + 1..e as usize - 1];
+                    if let Some(last) = segs.last_mut() {
+                        last.0 = key.to_string();
+                    }
+                    expect_key = false;
+                }
+            }
+            6 => {
+                // ','
+                if frames.last() == Some(&Frame::Array) {
+                    if let Some(last) = segs.last_mut() {
+                        last.1 = Some(last.1.map_or(0, |i| i + 1));
+                    }
+                } else {
+                    expect_key = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    segs
+}
+
+/// The lex-batch source (the escape hatch when a reader wants the
+/// full validated batch).
+pub struct BatchSource<'a> {
+    input: &'a str,
+    pairs: Vec<(u32, u32)>,
+    kinds: Vec<u8>,
+    i: usize,
+}
+
+impl<'a> BatchSource<'a> {
+    pub fn new(input: &'a str) -> Result<Self, Error> {
+        let spans = crate::scan(input).map_err(Error::from_lex)?;
+        let mut pairs = Vec::with_capacity(spans.len());
+        let mut kinds = Vec::with_capacity(spans.len());
+        for s in spans {
+            pairs.push((s.start as u32, (s.start + s.len) as u32));
+            kinds.push(s.kind as u8);
+        }
+        Ok(BatchSource { input, pairs, kinds, i: 0 })
+    }
+}
+
+impl JsonSource for BatchSource<'_> {
+    fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
+        match self.pairs.get(self.i) {
+            Some(&(s, e)) => {
+                let sp = Spanned {
+                    kind: self.kinds[self.i] as usize,
+                    start: s as usize,
+                    len: (e - s) as usize,
+                };
+                self.i += 1;
+                Ok(Some(sp))
+            }
+            None => Ok(None),
+        }
+    }
+    fn offset(&self) -> usize {
+        self.pairs.get(self.i).map_or(self.input.len(), |&(s, _)| s as usize)
+    }
+    fn text(&self, span: Spanned) -> &str {
+        &self.input[span.start..span.start + span.len]
+    }
+    fn pairs(&self) -> &[(u32, u32)] {
+        &self.pairs
+    }
+    fn kinds(&self) -> &[u8] {
+        &self.kinds
+    }
+    fn input(&self) -> &str {
+        self.input
+    }
+    fn index(&self) -> usize {
+        self.i
+    }
+    fn set_index(&mut self, i: usize) {
+        self.i = i;
+    }
+    fn path_here(&self, at: usize) -> Vec<(String, Option<usize>)> {
+        reconstruct_path(&self.pairs, &self.kinds, at, self.input)
+    }
+}
+
+// ---------------------------------------------------------------------
+// The reader trait.
+
+/// A type that reads itself from one value position — hand readers
+/// use the driver machinery; the derive generates the walk itself.
+pub trait ReadJson: Sized {
+    fn read<S: JsonSource>(cur: &mut JsonTyped<S>) -> Result<Self, Error>;
+}
+
+// ---------------------------------------------------------------------
+// The driver: pulls for hand readers + raw accessors for the lowering.
+
+pub(crate) const K_STRING: usize = 0;
+pub(crate) const K_NUMBER: usize = 1;
+pub(crate) const K_LBRACE: usize = 2;
+pub(crate) const K_RBRACE: usize = 3;
+pub(crate) const K_LBRACKET: usize = 4;
+pub(crate) const K_RBRACKET: usize = 5;
+pub(crate) const K_COMMA: usize = 6;
+pub(crate) const K_COLON: usize = 7;
+pub(crate) const K_TRUE: usize = 8;
+pub(crate) const K_FALSE: usize = 9;
+pub(crate) const K_NULL: usize = 10;
+
+/// The depth-error sentinel: err_at's path reconstruction runs at the
+/// ERROR index — the driver never mutates the source for errors (all
+/// error construction is `&self`; the index used for the path is the
+/// one passed in).
+pub struct JsonTyped<S> {
+    src: S,
+    pending: Option<Spanned>,
+    depth: u32,
+    max_depth: u32,
+}
+
+impl<S: JsonSource> JsonTyped<S> {
+    pub fn new(src: S) -> Self {
+        JsonTyped { src, pending: None, depth: 0, max_depth: 128 }
+    }
+
+    pub fn with_max_depth(mut self, max: u32) -> Self {
+        self.max_depth = max;
+        self
+    }
+
+    // --- errors (all &self: coexist with text borrows) -----------
+
+    /// The error renderer: the path is reconstructed here (cold) —
+    /// from the source's CURRENT index (driver flows) — the lowering
+    /// passes its own index through [`Self::err_at`].
+    fn render_err(
+        &self,
+        index_for_path: usize,
+        offset: usize,
+        what: impl std::fmt::Display,
+    ) -> Error {
+        let segs = self.src.path_here(index_for_path);
+        let mut p = String::new();
+        for (key, idx) in &segs {
+            if key.is_empty() {
+                if let Some(i) = idx {
+                    p.push_str(&format!("[{i}]"));
+                }
+                continue;
+            }
+            if !p.is_empty() {
+                p.push('.');
+            }
+            p.push_str(key);
+        }
+        if p.is_empty() {
+            Error::syntax(offset, what)
+        } else {
+            Error::syntax(offset, format!("{what} (path: .{p})"))
+        }
+    }
+
+    pub fn error_here(&self, what: impl std::fmt::Display) -> Error {
+        let offset = self.src.offset();
+        self.render_err(self.src.index(), offset, what)
+    }
+
+    /// An error at token index `p` (the lowering's channel): the
+    /// offset is the token's start, the path reconstructed at `p`.
+    pub fn err_at(&self, p: usize, what: impl std::fmt::Display) -> Error {
+        let offset = self
+            .src
+            .pairs()
+            .get(p)
+            .map_or(self.src.input().len(), |&(s, _)| s as usize);
+        self.render_err(p, offset, what)
+    }
+
+    /// `what, found <token at p>` — the value-read error shape.
+    pub fn value_err(&self, p: usize, what: &str) -> Error {
+        match self.src.pairs().get(p) {
+            Some(&(s, e)) => {
+                let found = &self.src.input()[s as usize..e as usize];
+                self.err_at(
+                    p,
+                    format!("{what}, found `{}`", found.escape_debug()),
+                )
+            }
+            None => {
+                self.err_at(p, format!("{what}, found end of input"))
+            }
+        }
+    }
+
+    // --- the raw protocol (the lowering's data) -------------------
+
+    #[inline]
+    pub fn pos(&self) -> usize {
+        // A pushed-back token occupies the index space one before
+        // the source's — the lowering's arithmetic stays true.
+        self.src.index() - usize::from(self.pending.is_some())
+    }
+
+    #[inline]
+    pub fn set_pos(&mut self, p: usize) {
+        self.pending = None;
+        self.src.set_index(p);
+    }
+
+    #[inline]
+    pub fn kind_at(&self, p: usize) -> u8 {
+        self.src.kinds().get(p).copied().unwrap_or(EOF_KIND)
+    }
+
+    #[inline]
+    pub fn pair_at(&self, p: usize) -> (u32, u32) {
+        self.src.pairs().get(p).copied().unwrap_or((0, 0))
+    }
+
+    #[inline]
+    pub fn text_range(&self, s: u32, e: u32) -> &str {
+        &self.src.input()[s as usize..e as usize]
+    }
+
+    #[inline]
+    pub fn byte_at(&self, s: u32) -> u8 {
+        self.src.input().as_bytes()[s as usize]
+    }
+
+    /// Container depth bookkeeping for generated loops (a driver call
+    /// per CONTAINER, not per token).
+    #[inline]
+    pub fn enter(&mut self) -> Result<(), Error> {
+        self.depth += 1;
+        if self.depth > self.max_depth {
+            return Err(self.error_here("nesting limit exceeded"));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn exit(&mut self) {
+        self.depth -= 1;
+    }
+
+    /// Raw-key comparison against a literal (the guard for signature
+    /// collisions).
+    #[inline]
+    pub fn key_matches(&self, ks: u32, ke: u32, lit: &str) -> bool {
+        self.text_range(ks + 1, ke - 1) == lit
+    }
+
+    /// Whether the raw key carries escapes (the slow-path trigger).
+    #[inline]
+    pub fn key_is_escaped(&self, ks: u32, ke: u32) -> bool {
+        self.text_range(ks, ke).as_bytes().contains(&b'\\')
+    }
+
+    /// Skips one value starting at token index `p`; the index after.
+    pub fn skip_from(&self, mut p: usize) -> Result<usize, Error> {
+        let mut depth = 0i64;
+        loop {
+            match self.kind_at(p) {
+                2 | 4 => depth += 1,
+                3 | 5 => {
+                    depth -= 1;
+                    if depth <= 0 {
+                        if depth < 0 {
+                            return Err(self.value_err(
+                                p,
+                                "unexpected closing brace",
+                            ));
+                        }
+                        return Ok(p + 1);
+                    }
+                }
+                0 | 1 | 8 | 9 | 10 => {
+                    if depth == 0 {
+                        return Ok(p + 1);
+                    }
+                }
+                7 | 6 => {}
+                _ => return Err(self.value_err(p, "expected a value")),
+            }
+            p += 1;
+        }
+    }
+
+    // --- pulls (hand readers, adapters, the derive's slow path) ---
+
+    #[inline]
+    fn pull(&mut self) -> Result<Option<Spanned>, Error> {
+        match self.pending.take() {
+            Some(t) => Ok(Some(t)),
+            None => self.src.next_token(),
+        }
+    }
+
+    pub fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
+        self.pull()
+    }
+
+    fn expect(&mut self, want: usize, what: &str) -> Result<Spanned, Error> {
+        let t = match self.pull()? {
+            Some(t) => t,
+            None => {
+                return Err(self.error_here(format!(
+                    "expected {what}, found end of input"
+                )))
+            }
+        };
+        if t.kind != want {
+            let found = self.src.text(t);
+            return Err(self.error_here(format!(
+                "expected {what}, found `{}`",
+                found.escape_debug()
+            )));
+        }
+        Ok(t)
+    }
+
+    /// Consumes `{`; `false` when the object is empty (`}` consumed,
+    /// depth released). A non-`}` lookahead token is pushed back.
+    pub fn begin_object(&mut self) -> Result<bool, Error> {
+        self.enter()?;
+        self.expect(K_LBRACE, "'{'")?;
+        match self.pull()? {
+            Some(t) if t.kind == K_RBRACE => {
+                self.depth -= 1;
+                Ok(false)
+            }
+            Some(t) => {
+                self.pending = Some(t);
+                Ok(true)
+            }
+            None => Err(self.error_here("expected '}' or a key")),
+        }
+    }
+
+    /// The next key's raw token (the `:` consumed), or `None` at `}`.
+    pub fn next_key(&mut self) -> Result<Option<Spanned>, Error> {
+        let t = match self.pull()? {
+            Some(t) => t,
+            None => {
+                return Err(
+                    self.error_here("expected a key, found end of input")
+                )
+            }
+        };
+        let t = match t.kind {
+            K_RBRACE => {
+                self.depth -= 1;
+                return Ok(None);
+            }
+            K_STRING => t,
+            K_COMMA => self.expect(K_STRING, "a string key")?,
+            _ => {
+                let found = self.src.text(t);
+                return Err(self.error_here(format!(
+                    "expected a string key, found `{}`",
+                    found.escape_debug()
+                )));
+            }
+        };
+        self.expect(K_COLON, "':'")?;
+        Ok(Some(t))
+    }
+
+    pub fn key_is(&self, span: Spanned, lit: &str) -> bool {
+        let raw = self.src.text(span);
+        raw.len() >= 2
+            && !raw.as_bytes().contains(&b'\\')
+            && &raw[1..raw.len() - 1] == lit
+    }
+
+    pub fn key_has_escape(&self, span: Spanned) -> bool {
+        self.src.text(span).as_bytes().contains(&b'\\')
+    }
+
+    pub fn decode_key(&self, span: Spanned) -> Result<String, Error> {
+        let raw = self.src.text(span);
+        crate::unescape(&raw[1..raw.len() - 1])
+            .map(|k| k.into_owned())
+            .map_err(|e| Error::syntax(span.start + 1, e.to_string()))
+    }
+
+    /// Consumes `[`; `false` when the array is empty.
+    pub fn begin_array(&mut self) -> Result<bool, Error> {
+        self.enter()?;
+        self.expect(K_LBRACKET, "'['")?;
+        match self.pull()? {
+            Some(t) if t.kind == K_RBRACKET => {
+                self.depth -= 1;
+                Ok(false)
+            }
+            Some(t) => {
+                self.pending = Some(t);
+                Ok(true)
+            }
+            None => Err(self.error_here("expected ']' or a value")),
+        }
+    }
+
+    /// `true` when another element follows (the `,` consumed).
+    pub fn next_element(&mut self) -> Result<bool, Error> {
+        let t = match self.pull()? {
+            Some(t) => t,
+            None => {
+                return Err(self.error_here(
+                    "expected ']' or a value, found end of input",
+                ))
+            }
+        };
+        match t.kind {
+            K_RBRACKET => {
+                self.depth -= 1;
+                Ok(false)
+            }
+            K_COMMA => Ok(true),
+            _ => {
+                let found = self.src.text(t);
+                Err(self.error_here(format!(
+                    "expected ',' or ']', found `{}`",
+                    found.escape_debug()
+                )))
+            }
+        }
+    }
+
+    pub fn value<T: ReadJson>(&mut self) -> Result<T, Error> {
+        T::read(self)
+    }
+
+    /// Pulls one token for a scalar read — consumed on success.
+    pub fn pull_value(&mut self) -> Result<Spanned, Error> {
+        match self.pull()? {
+            Some(t) => Ok(t),
+            None => Err(
+                self.error_here("expected a value, found end of input")
+            ),
+        }
+    }
+
+    /// Peeks the next token's kind and span WITHOUT consuming it.
+    pub fn peek_kind(&mut self) -> Result<(usize, Spanned), Error> {
+        match self.pull()? {
+            Some(t) => {
+                self.pending = Some(t);
+                Ok((t.kind, t))
+            }
+            None => Err(
+                self.error_here("expected a value, found end of input")
+            ),
+        }
+    }
+
+    pub fn consume_peeked(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn span_text(&mut self, span: Spanned) -> &str {
+        self.src.text(span)
+    }
+
+    /// Skips one value (the driver-based readers' unknown-field walk).
+    pub fn skip_value(&mut self) -> Result<(), Error> {
+        let mut depth = 0i64;
+        loop {
+            let t = match self.pull()? {
+                Some(t) => t,
+                None => {
+                    return Err(self.error_here(
+                        "expected a value, found end of input",
+                    ))
+                }
+            };
+            match t.kind {
+                K_LBRACE | K_LBRACKET => depth += 1,
+                K_RBRACE | K_RBRACKET => {
+                    depth -= 1;
+                    if depth <= 0 {
+                        if depth < 0 {
+                            return Err(self.error_here(
+                                "unexpected closing brace",
+                            ));
+                        }
+                        return Ok(());
+                    }
+                }
+                K_STRING | K_NUMBER | K_TRUE | K_FALSE | K_NULL => {
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                K_COLON | K_COMMA => {}
+                _ => {
+                    let found = self.src.text(t);
+                    return Err(self.error_here(format!(
+                        "expected a value, found `{}`",
+                        found.escape_debug()
+                    )));
+                }
+            }
+        }
+    }
+}
+
+/// String unescape for generated reads (the crate fn, published for
+/// the lowering).
+pub fn unescape_value(raw: &str) -> Result<Cow<'_, str>, Error> {
+    crate::unescape(raw)
+}
+
+// ---------------------------------------------------------------------
+// Primitives and adapters (the driver tier — the derive inlines these
+// shapes directly; hand readers and containers compose through them).
+
+macro_rules! number_via_parse {
+    ($($t:ty),*) => {$(
+        impl ReadJson for $t {
+            fn read<S: JsonSource>(cur: &mut JsonTyped<S>) -> Result<Self, Error> {
+                let t = cur.pull_value()?;
+                if t.kind != K_NUMBER {
+                    let found = cur.span_text(t);
+                    let msg = format!(
+                        "expected a number, found `{}`",
+                        found.escape_debug()
+                    );
+                    return Err(cur.error_here(msg));
+                }
+                match cur.span_text(t).parse::<$t>() {
+                    Ok(v) => Ok(v),
+                    Err(_) => {
+                        let msg = format!(
+                            "invalid number `{}`",
+                            cur.span_text(t)
+                        );
+                        Err(cur.error_here(msg))
+                    }
+                }
+            }
+        }
+    )*};
+}
+number_via_parse!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+
+impl ReadJson for f64 {
+    fn read<S: JsonSource>(cur: &mut JsonTyped<S>) -> Result<Self, Error> {
+        let t = cur.pull_value()?;
+        if t.kind != K_NUMBER {
+            let found = cur.span_text(t);
+            let msg = format!(
+                "expected a number, found `{}`",
+                found.escape_debug()
+            );
+            return Err(cur.error_here(msg));
+        }
+        match cur.span_text(t).parse::<f64>() {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                let msg = format!("invalid number `{}`", cur.span_text(t));
+                Err(cur.error_here(msg))
+            }
+        }
+    }
+}
+
+impl ReadJson for bool {
+    fn read<S: JsonSource>(cur: &mut JsonTyped<S>) -> Result<Self, Error> {
+        let t = cur.pull_value()?;
+        match t.kind {
+            K_TRUE => Ok(true),
+            K_FALSE => Ok(false),
+            _ => Err(cur.error_here("expected a boolean")),
+        }
+    }
+}
+
+impl ReadJson for String {
+    fn read<S: JsonSource>(cur: &mut JsonTyped<S>) -> Result<Self, Error> {
+        let t = cur.pull_value()?;
+        if t.kind != K_STRING {
+            let found = cur.span_text(t);
+            let msg = format!(
+                "expected a string, found `{}`",
+                found.escape_debug()
+            );
+            return Err(cur.error_here(msg));
+        }
+        let raw = cur.span_text(t);
+        let decoded = match crate::unescape(&raw[1..raw.len() - 1]) {
+            Ok(d) => d.into_owned(),
+            Err(e) => return Err(Error::syntax(t.start + 1, e.to_string())),
+        };
+        Ok(decoded)
+    }
+}
+
+/// `null` reads `None` at value positions (inside arrays); object
+/// fields are absent-tolerant and null-rejecting through the derive.
+impl<T: ReadJson> ReadJson for Option<T> {
+    fn read<S: JsonSource>(cur: &mut JsonTyped<S>) -> Result<Self, Error> {
+        if cur.peek_kind()?.0 == K_NULL {
+            cur.consume_peeked();
+            return Ok(None);
+        }
+        T::read(cur).map(Some)
+    }
+}
+
+/// Repeated elements.
+impl<T: ReadJson> ReadJson for Vec<T> {
+    fn read<S: JsonSource>(cur: &mut JsonTyped<S>) -> Result<Self, Error> {
+        if !cur.begin_array()? {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        loop {
+            out.push(cur.value::<T>()?);
+            if !cur.next_element()? {
+                return Ok(out);
+            }
+        }
+    }
+}
+
+/// Reads one json value of `T` and requires the input to end there.
+pub fn read<T: ReadJson>(input: &str) -> Result<T, Error> {
+    let mut cur = JsonTyped::new(StructuralSource::new(input)?);
+    let v = cur.value::<T>()?;
+    if let Some(t) = cur.next_token()? {
+        return Err(Error::syntax(
+            t.start,
+            "trailing characters after the value",
+        ));
+    }
+    Ok(v)
+}

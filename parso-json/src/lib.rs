@@ -86,6 +86,14 @@ pub fn scan_structural(
 }
 
 use parso_macros::grammar;
+
+mod typed;
+pub use typed::{
+    read, unescape_value, BatchSource, JsonSource, JsonTyped, ReadJson,
+    StructuralSource, EOF_KIND,
+};
+pub use parso_macros::ReadJson;
+
 use parso_macros::lexer;
 #[allow(unused_imports)]
 use parso_core::cfg::Ast;
@@ -838,7 +846,7 @@ fn skip_value(
     }
 }
 
-fn unescape(raw: &str) -> Result<std::borrow::Cow<'_, str>> {
+pub(crate) fn unescape(raw: &str) -> Result<std::borrow::Cow<'_, str>> {
     if !raw.contains('\\') {
         return Ok(std::borrow::Cow::Borrowed(raw));
     }

@@ -39,6 +39,7 @@ mod arms;
 
 use arms::{byte_set_expr, emit_group_member, structural_arm_code};
 
+mod derive_read_json;
 mod derive_read_xml;
 
 /// `#[derive(ReadXml)]` — docs/typed.md rung 4: the ceremony-hider,
@@ -47,6 +48,14 @@ mod derive_read_xml;
 #[proc_macro_derive(ReadXml, attributes(attr, tag))]
 pub fn derive_read_xml(input: TokenStream) -> TokenStream {
     derive_read_xml::expand(input)
+}
+
+/// `#[derive(ReadJson)]` — docs/readjson.md: key-dispatch, token-level
+/// skips, duplicates rejected, absent ≠ null (attribute syntax in
+/// `derive_read_json.rs`).
+#[proc_macro_derive(ReadJson, attributes(field))]
+pub fn derive_read_json(input: TokenStream) -> TokenStream {
+    derive_read_json::expand(input)
 }
 
 // ---------------------------------------------------------------------

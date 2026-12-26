@@ -269,6 +269,27 @@ fn bench_json(c: &mut Criterion) {
     g.bench_function("parso-reader", |b| {
         b.iter(|| parso_json::read_entries(black_box(&big)).unwrap())
     });
+    // The native typed tier (docs/readjson.md): the same shape, no
+    // serde visitors anywhere in the read path.
+    {
+        use parso_json::ReadJson;
+        #[derive(ReadJson)]
+        #[allow(non_camel_case_types, dead_code)]
+        struct NativeEntry {
+            id: u64,
+            name: String,
+            tags: Vec<String>,
+            active: bool,
+            score: f64,
+        }
+        g.bench_function("parso-native", |b| {
+            b.iter(|| {
+                parso_json::read::<Vec<NativeEntry>>(black_box(&big))
+                    .unwrap()
+                    .len()
+            })
+        });
+    }
     g.bench_function("parso-parse", |b| {
         b.iter(|| json.parse::<Vec<Entry>>(black_box(&big)).unwrap())
     });
