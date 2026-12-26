@@ -30,7 +30,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
-/// One measurement at a time: the counters are the process's.
+/// One measurement at a time: the counters are the process's, so a test
+/// holds this through `linear` (which takes it) or around its own `cost`
+/// and any set-up beside it.
 static ONE: Mutex<()> = Mutex::new(());
 
 fn instructions() -> u64 {
@@ -43,7 +45,6 @@ fn instructions() -> u64 {
 /// What `run` costs, the least of three: instructions, bytes allocated,
 /// and the most held at once past what was held before.
 fn cost(run: &mut dyn FnMut()) -> (u64, usize, usize) {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut least = (u64::MAX, usize::MAX, usize::MAX);
     for _ in 0..3 {
         let held = HELD.load(Relaxed);
@@ -63,6 +64,7 @@ fn cost(run: &mut dyn FnMut()) -> (u64, usize, usize) {
 /// (each floored at 1 KiB's worth, below which noise rules); a quadratic
 /// cost is sixteen.
 fn linear(name: &str, n: usize, mut run: impl FnMut(usize)) {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let costs = [n, 4 * n, 16 * n].map(|k| cost(&mut || run(k)));
     eprintln!("{name}: (instructions, bytes, peak) at n, 4n, 16n: {costs:?}");
     let within = |a: u64, b: u64| b <= 5 * a.max(1 << 10);
@@ -93,13 +95,17 @@ fn xml_streaming_deep_names() {
         }
         seen
     };
-    let doc = nested(1000);
-    let mut resident = Xml::with_limits(Limits::depth(1000)).events(&doc);
-    let mut want = Vec::new();
-    while let Some(ev) = resident.next_event().unwrap() {
-        want.push(format!("{ev:?}"));
+    {
+        // Under the lock, so its work is not counted to another test's run.
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let doc = nested(1000);
+        let mut resident = Xml::with_limits(Limits::depth(1000)).events(&doc);
+        let mut want = Vec::new();
+        while let Some(ev) = resident.next_event().unwrap() {
+            want.push(format!("{ev:?}"));
+        }
+        assert_eq!(events(&doc, 1000), want);
     }
-    assert_eq!(events(&doc, 1000), want);
     linear("xml streaming deep names", 1000, |n| {
         let doc = nested(n);
         let mut r = Xml::with_limits(Limits::depth(n)).events_reader(doc.as_bytes());
@@ -119,5 +125,32 @@ fn xml_namespace_prefixes() {
         let decls: String = (0..n).map(|i| format!(" xmlns:p{i}='urn:p{i}'")).collect();
         let doc = format!("<a:f xmlns:a='urn:a'{decls}>{}</a:f>", "<a:e>1</a:e>".repeat(n));
         assert_eq!(parso_xml::read::<F>(&doc, "f").unwrap().e.len(), n);
+    });
+}
+
+/// `{"s": code_w_scope("", {"s": …})}` `n` deep, the innermost scope `{}`.
+fn bson_scoped(n: usize) -> Vec<u8> {
+    let size = |k: usize| 5 + 17 * k;
+    let mut out = Vec::with_capacity(size(n));
+    for k in (1..=n).rev() {
+        out.extend((size(k) as u32).to_le_bytes());
+        out.extend([0x0F, b's', 0]);
+        out.extend(((4 + 5 + size(k - 1)) as u32).to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.push(0);
+    }
+    out.extend(5u32.to_le_bytes());
+    out.extend(std::iter::repeat_n(0, n + 1));
+    out
+}
+
+/// Scopes in scopes are each read once, and their text moved, not copied
+/// at every level around it.
+#[test]
+fn bson_extjson_scope() {
+    linear("bson extjson scope", 30, |n| {
+        let doc = &bson_scoped(n);
+        let v: parso_bson::Value = parso_bson::read(doc).unwrap();
+        v.to_extjson_string(parso_bson::extjson::Mode::Relaxed).unwrap();
     });
 }

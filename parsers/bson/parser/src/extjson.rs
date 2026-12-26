@@ -32,7 +32,7 @@
 //! `1.0E+300`, where `bson` writes all of its digits; both read back to
 //! the same float.
 
-use crate::{Binary, DateTime, Decimal128, Error, ObjectId, Regex, Timestamp, Uuid, Value};
+use crate::{Binary, DateTime, Decimal128, Error, Limits, ObjectId, Regex, Timestamp, Uuid, Value};
 use parso_json::{NumText, Value as Json};
 use std::borrow::Cow;
 
@@ -79,17 +79,66 @@ fn double_text(v: f64) -> String {
 
 impl Value<'_> {
     /// The value as Extended JSON, a `parso_json::Value` borrowing its
-    /// names and strings.
+    /// names and strings. Documents and arrays, a scope's among them,
+    /// nest as deep as a read lets them, [`Limits::COUNTED`]; deeper is
+    /// an error of kind `Limit`.
     pub fn to_extjson(&self, mode: Mode) -> Result<Json<'_>, Error> {
-        let relaxed = mode == Mode::Relaxed;
+        self.extjson(mode, Limits::COUNTED.depth)
+    }
+
+    /// [`Value::to_extjson`] with `left` documents and arrays still to
+    /// go into.
+    fn extjson(&self, mode: Mode, left: usize) -> Result<Json<'_>, Error> {
         Ok(match self {
+            Value::String(text) => s(text.as_ref()),
+            Value::Document(elements) => {
+                let left = deeper(left)?;
+                Json::Object(elements.iter().map(|(k, v)| Ok((Cow::Borrowed(k.as_ref()), v.extjson(mode, left)?))).collect::<Result<_, Error>>()?)
+            }
+            Value::Array(values) => {
+                let left = deeper(left)?;
+                Json::Array(values.iter().map(|v| v.extjson(mode, left)).collect::<Result<_, Error>>()?)
+            }
+            // The scope is read here, and what it says moved into its place.
+            Value::JavaScriptWithScope(code, scope) => {
+                obj([("$code", s(code.as_ref())), ("$scope", crate::read::<Value<'_>>(scope)?.into_extjson(mode, left)?)])
+            }
+            leaf => leaf.leaf(mode),
+        })
+    }
+}
+
+impl<'i> Value<'i> {
+    /// [`Value::extjson`] of a value given up: its names and strings
+    /// moved into the JSON, a scope's read from the bytes it borrows.
+    fn into_extjson(self, mode: Mode, left: usize) -> Result<Json<'i>, Error> {
+        Ok(match self {
+            Value::String(text) => Json::String(text),
+            Value::Document(elements) => {
+                let left = deeper(left)?;
+                Json::Object(elements.into_iter().map(|(k, v)| Ok((k, v.into_extjson(mode, left)?))).collect::<Result<_, Error>>()?)
+            }
+            Value::Array(values) => {
+                let left = deeper(left)?;
+                Json::Array(values.into_iter().map(|v| v.into_extjson(mode, left)).collect::<Result<_, Error>>()?)
+            }
+            Value::JavaScriptWithScope(code, scope) => {
+                let scope = match scope {
+                    Cow::Borrowed(bytes) => crate::read::<Value<'i>>(bytes)?.into_extjson(mode, left)?,
+                    Cow::Owned(bytes) => crate::read::<Value<'_>>(&bytes)?.into_extjson(mode, left)?.into_owned(),
+                };
+                obj([("$code", s(code)), ("$scope", scope)])
+            }
+            leaf => leaf.leaf(mode).into_owned(),
+        })
+    }
+
+    /// A value that holds no other, the same in both walks.
+    fn leaf(&self, mode: Mode) -> Json<'_> {
+        let relaxed = mode == Mode::Relaxed;
+        match self {
             Value::Double(v) if relaxed && v.is_finite() && !(*v == 0.0 && v.is_sign_negative()) => num(format!("{v:?}")),
             Value::Double(v) => obj([("$numberDouble", s(double_text(*v)))]),
-            Value::String(text) => s(text.as_ref()),
-            Value::Document(elements) => Json::Object(
-                elements.iter().map(|(k, v)| Ok((Cow::Borrowed(k.as_ref()), v.to_extjson(mode)?))).collect::<Result<_, Error>>()?,
-            ),
-            Value::Array(values) => Json::Array(values.iter().map(|v| v.to_extjson(mode)).collect::<Result<_, Error>>()?),
             Value::Binary(b) => obj([("$binary", obj([("base64", s(parso_core::base64::encode(&b.bytes))), ("subType", s(format!("{:02x}", b.subtype)))]))]),
             Value::Undefined => obj([("$undefined", Json::Bool(true))]),
             Value::ObjectId(id) => obj([("$oid", s(id.to_hex()))]),
@@ -108,10 +157,6 @@ impl Value<'_> {
             Value::DbPointer(ns, id) => obj([("$dbPointer", obj([("$ref", s(ns.as_ref())), ("$id", obj([("$oid", s(id.to_hex()))]))]))]),
             Value::JavaScript(code) => obj([("$code", s(code.as_ref()))]),
             Value::Symbol(text) => obj([("$symbol", s(text.as_ref()))]),
-            Value::JavaScriptWithScope(code, scope) => {
-                let scope: Value<'_> = crate::read(scope)?;
-                obj([("$code", s(code.as_ref())), ("$scope", scope.to_extjson(mode)?.into_owned())])
-            }
             Value::Int32(n) if relaxed => num(n.to_string()),
             Value::Int32(n) => obj([("$numberInt", s(n.to_string()))]),
             Value::Timestamp(t) => obj([("$timestamp", obj([("t", num(t.time.to_string())), ("i", num(t.increment.to_string()))]))]),
@@ -120,9 +165,20 @@ impl Value<'_> {
             Value::Decimal128(d) => obj([("$numberDecimal", s(d.to_string()))]),
             Value::MaxKey => obj([("$maxKey", num("1".into()))]),
             Value::MinKey => obj([("$minKey", num("1".into()))]),
-        })
+            Value::String(_) | Value::Document(_) | Value::Array(_) | Value::JavaScriptWithScope(..) => {
+                unreachable!("the walks take what holds others")
+            }
+        }
     }
+}
 
+/// The depth left inside one more document or array, or the error past
+/// the last.
+fn deeper(left: usize) -> Result<usize, Error> {
+    left.checked_sub(1).ok_or_else(|| Error::limit(0, "nesting", Limits::COUNTED.depth))
+}
+
+impl Value<'_> {
     /// The value as Extended JSON text, with no white space.
     pub fn to_extjson_string(&self, mode: Mode) -> Result<String, Error> {
         parso_json::write(&self.to_extjson(mode)?).map_err(|e| Error::custom(e.to_string()))
