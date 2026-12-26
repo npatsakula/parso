@@ -66,6 +66,15 @@ the key, with the nearest valid key suggested.
 In MessagePack, CBOR and BSON, `Vec<u8>`, `[u8; N]`, `&[u8]`,
 `Cow<[u8]>` and `Box<[u8]>` are byte strings without `bytes`.
 
+In JSON, TOML, MessagePack, CBOR and BSON, the standard library's types
+are read and written as another type the format has: `Box`, `Rc` and
+`Arc` as what they hold; `VecDeque`, `BTreeSet`, `HashSet` and `[T; N]`
+as an array; `char` as a string of one character; `NonZeroU32` and the
+other `NonZero` integers as their integer; `PhantomData` as `()`;
+`Duration` as the array `[secs, nanos]`; `IpAddr`, `SocketAddr` and the
+other `std::net` addresses, and `PathBuf`, as text. A value that is not
+one, an array of the wrong length or a `0`, is an error at its span.
+
 **A key that does not apply to a format.** `ext` only affects
 MessagePack's encoding, so the other derives ignore it in
 `#[parso(...)]` and refuse it in their own namespace (`#[json(ext = 7)]`

@@ -153,6 +153,17 @@ impl<'t> Read<'t, Toml> for Cow<'t, str> {
     }
 }
 
+/// A value and where it begins: a TOML document is read from its tree,
+/// which keeps where each value starts, so the span is empty there.
+impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for parso_core::format::Spanned<T> {
+    const KINDS: u16 = T::KINDS;
+    fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
+        let at = cur.pos();
+        let value = T::read(cur)?;
+        Ok(parso_core::format::Spanned { value, span: at..at })
+    }
+}
+
 /// The format has no value for nothing: a field that is an `Option` is
 /// `None` where its key is absent, and what is there is `Some`.
 impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for Option<T> {
