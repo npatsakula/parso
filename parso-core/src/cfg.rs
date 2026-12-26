@@ -59,7 +59,7 @@ pub enum Ast<Pl, Nd, Pr> {
 
 /// Grammar validation and construction errors
 /// (`ContextFreeCtorError` in `Lex.hs`; ambiguity is reported apart,
-/// by [`Grammar::check_ambiguity`]).
+/// by [`Grammar::check_ambiguity`] and [`Grammar::certify`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CfgError<Nt, Pr, Nd> {
     /// `ContextFreeCtorNTsAreNotUnique` — the same nonterminal name
@@ -684,7 +684,8 @@ where
     /// when it *finds* ambiguity, [`Ambiguity::SeemsUnambiguous`] when
     /// the walk completes clean, and [`Ambiguity::Inconclusive`] when
     /// the cap stops it first — running out of budget never looks like
-    /// a clean result.
+    /// a clean result. For a proof rather than a search, see
+    /// [`Grammar::certify`].
     ///
     /// Consistency guarantee: this reports ambiguity exactly where
     /// [`Grammar::parse`] would return two or more ASTs. One deliberate

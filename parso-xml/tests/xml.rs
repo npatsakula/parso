@@ -166,6 +166,11 @@ fn construction_checks_pass() {
     // Mixed content as an eight-way item list is LR(1)-clean: the
     // grammar rides the promoted engine, not the span forest.
     assert!(grammar.compile(&parso_xml::xml_grammar::START).unwrap().uses_lr());
+    // Theorem 5 on a real grammar: LR(1) ⟹ NU(item_1).
+    assert_eq!(
+        grammar.noncanonically_unambiguous(&parso_xml::xml_grammar::START, 1),
+        parso_core::nu::NuVerdict::Proven
+    );
     let _ = lexer.compile_bytes().unwrap();
 }
 

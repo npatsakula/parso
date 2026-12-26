@@ -109,6 +109,148 @@ impl<Ex: std::fmt::Debug, Pn: std::fmt::Debug> std::fmt::Display for ParseError<
 
 impl<Ex: std::fmt::Debug, Pn: std::fmt::Debug> std::error::Error for ParseError<Ex, Pn> {}
 
+/// A grammar lowered to dense indices, with its nullable and FIRST
+/// facts — what both the LR(1) tables and the noncanonical unambiguity
+/// test ([`crate::nu`]) walk.
+pub(crate) struct Lowered<Ex, Pn, Pr> {
+    pub terms: Vec<LrTerm<Ex, Pn>>,
+    /// Rule 0 is the augmented start rule.
+    pub rules: Vec<LrRule<Pr>>,
+    pub n_nts: usize,
+    /// The end-of-input column, one past the last terminal.
+    pub eof_col: u32,
+    pub nullable: Vec<bool>,
+    pub first: Vec<BTreeSet<u32>>,
+}
+
+pub(crate) fn lower<Ex, Pn, Nt, Pr, Nd>(
+    grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
+    start: &Nt,
+) -> Lowered<Ex, Pn, Pr>
+where
+    Ex: Ord + Clone,
+    Pn: Ord + Clone,
+    Nt: Ord + Clone,
+    Pr: Ord + Clone,
+    Nd: Ord + Clone,
+{
+    // Nonterminal indices, sorted for determinism.
+    let nts: Vec<Nt> = grammar.all_nts().into_iter().cloned().collect();
+    let nt_idx: BTreeMap<&Nt, u32> = nts
+        .iter()
+        .enumerate()
+        .map(|(i, nt)| (nt, i as u32))
+        .collect();
+    let n_nts = nts.len();
+
+    // Terminal classes occurring in the grammar.
+    let mut term_set: BTreeSet<LrTerm<Ex, Pn>> = BTreeSet::new();
+    for syms in grammar
+        .nodes
+        .values()
+        .flat_map(|nts_of_node| nts_of_node.values())
+        .flat_map(|prods| prods.values())
+    {
+        for sym in syms {
+            match sym {
+                Sym::Exact(e) => {
+                    term_set.insert(LrTerm::Exact(e.clone()));
+                }
+                Sym::Payload(p) => {
+                    term_set.insert(LrTerm::Payload(p.clone()));
+                }
+                Sym::NonTerm(_) => {}
+            }
+        }
+    }
+    let terms: Vec<LrTerm<Ex, Pn>> = term_set.into_iter().collect();
+    let term_idx: BTreeMap<&LrTerm<Ex, Pn>, u32> = terms
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t, i as u32))
+        .collect();
+    let eof_col = terms.len() as u32;
+
+    // Rules. Rule 0 is the augmented start rule; its reduction is
+    // reported as `Accept`, never taken as a normal reduce.
+    let mut rules: Vec<LrRule<Pr>> = vec![LrRule {
+        lhs: n_nts as u32,
+        key: None,
+        syms: vec![LrSym::Nt(nt_idx[start])],
+    }];
+    for (nt, prods) in grammar
+        .nodes
+        .values()
+        .flat_map(|nts_of_node| nts_of_node.iter())
+    {
+        for (key, syms) in prods {
+            let mapped = syms
+                .iter()
+                .map(|sym| match sym {
+                    Sym::Exact(e) => LrSym::Term(term_idx[&LrTerm::Exact(e.clone())]),
+                    Sym::Payload(p) => LrSym::Term(term_idx[&LrTerm::Payload(p.clone())]),
+                    Sym::NonTerm(n) => LrSym::Nt(nt_idx[n]),
+                })
+                .collect();
+            rules.push(LrRule {
+                lhs: nt_idx[nt],
+                key: key.clone(),
+                syms: mapped,
+            });
+        }
+    }
+
+    // Nullable and FIRST over the real nonterminals.
+    let mut nullable = vec![false; n_nts];
+    let mut first: Vec<BTreeSet<u32>> = (0..n_nts).map(|_| BTreeSet::new()).collect();
+    loop {
+        let mut changed = false;
+        for rule in &rules[1..] {
+            let lhs = rule.lhs as usize;
+            let mut all_nullable = true;
+            for sym in &rule.syms {
+                match sym {
+                    LrSym::Term(t) => {
+                        if first[lhs].insert(*t) {
+                            changed = true;
+                        }
+                        all_nullable = false;
+                        break;
+                    }
+                    LrSym::Nt(n) => {
+                        let n = *n as usize;
+                        for t in first[n].iter().copied().collect::<Vec<_>>() {
+                            if first[lhs].insert(t) {
+                                changed = true;
+                            }
+                        }
+                        if !nullable[n] {
+                            all_nullable = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if all_nullable && !nullable[lhs] {
+                nullable[lhs] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    Lowered {
+        terms,
+        rules,
+        n_nts,
+        eof_col,
+        nullable,
+        first,
+    }
+}
+
 impl<Ex, Pn, Pr, Nd> Lr<Ex, Pn, Pr, Nd>
 where
     Ex: Ord + Clone,
@@ -122,117 +264,20 @@ where
         grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
         start: &Nt,
     ) -> Option<Lr<Ex, Pn, Pr, Nd>> {
-        // Nonterminal indices, sorted for determinism.
-        let nts: Vec<Nt> = grammar.all_nts().into_iter().cloned().collect();
-        let nt_idx: BTreeMap<&Nt, u32> = nts
-            .iter()
-            .enumerate()
-            .map(|(i, nt)| (nt, i as u32))
-            .collect();
-        let node_of: Vec<Nd> = nts
-            .iter()
+        let Lowered {
+            terms,
+            rules,
+            n_nts,
+            eof_col,
+            nullable,
+            first,
+        } = lower(grammar, start);
+        let node_of: Vec<Nd> = grammar
+            .all_nts()
+            .into_iter()
             .map(|nt| grammar.node_and_prods_of(nt).0.clone())
             .collect();
-        let n_nts = nts.len();
-
-        // Terminal classes occurring in the grammar.
-        let mut term_set: BTreeSet<LrTerm<Ex, Pn>> = BTreeSet::new();
-        for syms in grammar
-            .nodes
-            .values()
-            .flat_map(|nts_of_node| nts_of_node.values())
-            .flat_map(|prods| prods.values())
-        {
-            for sym in syms {
-                match sym {
-                    Sym::Exact(e) => {
-                        term_set.insert(LrTerm::Exact(e.clone()));
-                    }
-                    Sym::Payload(p) => {
-                        term_set.insert(LrTerm::Payload(p.clone()));
-                    }
-                    Sym::NonTerm(_) => {}
-                }
-            }
-        }
-        let terms: Vec<LrTerm<Ex, Pn>> = term_set.into_iter().collect();
-        let term_idx: BTreeMap<&LrTerm<Ex, Pn>, u32> = terms
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (t, i as u32))
-            .collect();
-        let eof_col = terms.len() as u32;
         let cols = terms.len() + 1;
-
-        // Rules. Rule 0 is the augmented start rule; its reduction is
-        // reported as `Accept`, never taken as a normal reduce.
-        let mut rules: Vec<LrRule<Pr>> = vec![LrRule {
-            lhs: n_nts as u32,
-            key: None,
-            syms: vec![LrSym::Nt(nt_idx[start])],
-        }];
-        for (nt, prods) in grammar
-            .nodes
-            .values()
-            .flat_map(|nts_of_node| nts_of_node.iter())
-        {
-            for (key, syms) in prods {
-                let mapped = syms
-                    .iter()
-                    .map(|sym| match sym {
-                        Sym::Exact(e) => LrSym::Term(term_idx[&LrTerm::Exact(e.clone())]),
-                        Sym::Payload(p) => LrSym::Term(term_idx[&LrTerm::Payload(p.clone())]),
-                        Sym::NonTerm(n) => LrSym::Nt(nt_idx[n]),
-                    })
-                    .collect();
-                rules.push(LrRule {
-                    lhs: nt_idx[nt],
-                    key: key.clone(),
-                    syms: mapped,
-                });
-            }
-        }
-
-        // Nullable and FIRST over the real nonterminals.
-        let mut nullable = vec![false; n_nts];
-        let mut first: Vec<BTreeSet<u32>> = (0..n_nts).map(|_| BTreeSet::new()).collect();
-        loop {
-            let mut changed = false;
-            for rule in &rules[1..] {
-                let lhs = rule.lhs as usize;
-                let mut all_nullable = true;
-                for sym in &rule.syms {
-                    match sym {
-                        LrSym::Term(t) => {
-                            if first[lhs].insert(*t) {
-                                changed = true;
-                            }
-                            all_nullable = false;
-                            break;
-                        }
-                        LrSym::Nt(n) => {
-                            let n = *n as usize;
-                            for t in first[n].iter().copied().collect::<Vec<_>>() {
-                                if first[lhs].insert(t) {
-                                    changed = true;
-                                }
-                            }
-                            if !nullable[n] {
-                                all_nullable = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if all_nullable && !nullable[lhs] {
-                    nullable[lhs] = true;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
 
         // States via BFS over item sets.
         let initial = closure(

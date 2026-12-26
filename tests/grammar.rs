@@ -135,6 +135,11 @@ fn parses_and_prints_like_the_twin() {
     let hand_grammar = hand_calc();
     let hand = hand_grammar.compile(&"expr").unwrap();
     assert!(dsl.uses_lr() && hand.uses_lr());
+    // Theorem 5 on a real grammar: LR(1) ⟹ NU(item_1).
+    assert_eq!(
+        calc::grammar().noncanonically_unambiguous(&calc::START, 1),
+        parso::nu::NuVerdict::Proven
+    );
     for text in ["a + b * c", "a", "( a + b ) * c", "1 + ( 2 * x ) + y"] {
         let toks = tokens(text);
         let a = dsl.parse(convert, &toks);

@@ -35,6 +35,11 @@ fn construction_checks_pass() {
         Ok(parso_core::cfg::Ambiguity::SeemsUnambiguous)
     );
     assert!(grammar.compile(&parso_json::json_grammar::START).unwrap().uses_lr());
+    // Theorem 5 on a real grammar: LR(1) ⟹ NU(item_1).
+    assert_eq!(
+        grammar.noncanonically_unambiguous(&parso_json::json_grammar::START, 1),
+        parso_core::nu::NuVerdict::Proven
+    );
     let _ = lexer; // constructed and checked
 }
 
