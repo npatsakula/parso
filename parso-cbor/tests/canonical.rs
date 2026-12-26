@@ -215,11 +215,11 @@ proptest! {
     /// `Required` is `ciborium::tag::Required`, both ways.
     #[test]
     fn required_is_ciborium_s(n in any::<u64>(), v in any::<i64>(), s in ".{0,20}") {
-        let ours = write(&Required::<i64, 1>(v)).expect("writes");
+        let ours = write(&Required::<1, i64>(v)).expect("writes");
         prop_assert_eq!(&ours, &theirs_written(&ciborium::tag::Required::<i64, 1>(v)));
-        prop_assert_eq!(read::<Required<i64, 1>>(&ours).expect("reads"), Required(v));
+        prop_assert_eq!(read::<Required<1, i64>>(&ours).expect("reads"), Required(v));
         let theirs = theirs_written(&Theirs::Tag(n, Box::new(Theirs::Text(s.clone()))));
-        prop_assert_eq!(read::<Required<String, 0x1_0000_0000>>(&theirs).is_ok(), n == 0x1_0000_0000);
+        prop_assert_eq!(read::<Required<0x1_0000_0000, String>>(&theirs).is_ok(), n == 0x1_0000_0000);
         // An embedded item is a byte string of its bytes under tag 24.
         let ours = write(&Embedded((s.as_str(), v))).expect("writes");
         let inner = theirs_written(&(s.as_str(), v));
@@ -299,12 +299,12 @@ fn what_is_not_deterministic_is_refused_where_it_is() {
 /// embedded item's error is at its byte in the outer input.
 #[test]
 fn a_tag_required_and_an_item_embedded() {
-    let e = read::<Required<u8, 1>>(b"\x01").unwrap_err();
+    let e = read::<Required<1, u8>>(b"\x01").unwrap_err();
     assert_eq!(e.to_string(), "expected tag 1, found no tag at byte 0");
-    let e = read::<Required<u8, 1>>(b"\xc2\x01").unwrap_err();
+    let e = read::<Required<1, u8>>(b"\xc2\x01").unwrap_err();
     assert_eq!(e.to_string(), "expected tag 1, found tag 2 at byte 0");
     // A tag after the one required is passed over, as any is.
-    assert_eq!(read::<Required<u8, 1>>(b"\xc1\xc2\x07").unwrap(), Required(7));
+    assert_eq!(read::<Required<1, u8>>(b"\xc1\xc2\x07").unwrap(), Required(7));
     // `[1, "x"]` where `[1, 2]` is wanted: the `"x"` is byte 5 of the whole.
     let e = read::<Embedded<(u8, u8)>>(b"\xd8\x18\x43\x82\x01\x61x").unwrap_err();
     assert_eq!(e.offset(), Some(5), "{e}");
@@ -318,6 +318,6 @@ fn a_tag_required_and_an_item_embedded() {
     assert_eq!(read::<Embedded<Embedded<u8>>>(&twice).unwrap(), Embedded(Embedded(7)));
     // Written deterministically, the embedded bytes are the item's as written.
     let m = HashMap::from([("b", 1u8), ("a", 2)]);
-    assert_eq!(write_canonical(&Required::<_, 55799>(m)).unwrap(), b"\xd9\xd9\xf7\xa2\x61a\x02\x61b\x01");
+    assert_eq!(write_canonical(&Required::<55799, _>(m)).unwrap(), b"\xd9\xd9\xf7\xa2\x61a\x02\x61b\x01");
     let _ = (half(0), put::null);
 }

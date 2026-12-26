@@ -130,7 +130,7 @@ impl<T: Write<Cbor>> Write<Cbor> for Tagged<T> {
 }
 
 /// A value that must stand under the tag `N`, which it is written with:
-/// `Required<u64, 1>` is a time in seconds as RFC 8949 §3.4.2 has it,
+/// `Required<1, u64>` is a time in seconds as RFC 8949 §3.4.2 has it,
 /// and nothing else is. Read where another tag or none stands is an
 /// error that names both; a tag after `N` is passed over by `T`'s read,
 /// as any is.
@@ -139,16 +139,16 @@ impl<T: Write<Cbor>> Write<Cbor> for Tagged<T> {
 /// use parso_cbor::Required;
 ///
 /// let time = b"\xc1\x1a\x51\x4b\x67\xb0";
-/// assert_eq!(parso_cbor::read::<Required<u32, 1>>(time)?, Required(1_363_896_240));
-/// assert_eq!(parso_cbor::write(&Required::<u32, 1>(1_363_896_240))?, time);
-/// let e = parso_cbor::read::<Required<u32, 0>>(time).unwrap_err();
+/// assert_eq!(parso_cbor::read::<Required<1, u32>>(time)?, Required(1_363_896_240));
+/// assert_eq!(parso_cbor::write(&Required::<1, u32>(1_363_896_240))?, time);
+/// let e = parso_cbor::read::<Required<0, u32>>(time).unwrap_err();
 /// assert_eq!(e.to_string(), "expected tag 0, found tag 1 at byte 0");
 /// # Ok::<(), parso_cbor::Error>(())
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Required<T, const N: u64>(pub T);
+pub struct Required<const N: u64, T>(pub T);
 
-impl<'i, T: Read<'i, Cbor>, const N: u64> Read<'i, Cbor> for Required<T, N> {
+impl<'i, const N: u64, T: Read<'i, Cbor>> Read<'i, Cbor> for Required<N, T> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
         match cur.tag() {
@@ -167,7 +167,7 @@ fn wrong_tag(at: usize, want: u64, found: Option<u64>) -> Error {
     Error::mismatch(at, format!("tag {want}"), found)
 }
 
-impl<T: Write<Cbor>, const N: u64> Write<Cbor> for Required<T, N> {
+impl<const N: u64, T: Write<Cbor>> Write<Cbor> for Required<N, T> {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         put::tag(out, N);
         self.0.write(out)
