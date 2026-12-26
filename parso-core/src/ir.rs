@@ -692,7 +692,38 @@ impl LexIr {
         }
     }
 
-    /// One step over a piece of a stream the caller holds
+    /// The next token of a lexer of one mode: past the whitespace at
+    /// `pos`, the token there, `pos` after it; `None` at the end.
+    pub fn next_span(&self, input: &str, pos: &mut usize) -> Result<Option<Spanned>, LexError> {
+        let (mode, bytes) = (&self.modes[0], input.as_bytes());
+        *pos = mode.skip(bytes, *pos);
+        if *pos == bytes.len() {
+            return Ok(None);
+        }
+        let start = *pos;
+        match mode.automaton.token(bytes, start, true) {
+            (_, Some((kind, end))) => {
+                *pos = end;
+                Ok(Some(Spanned { kind, start, len: end - start }))
+            }
+            _ => Err(mode.automaton.stuck(bytes, start)),
+        }
+    }
+
+    /// The token of a lexer of one mode that starts at `at`, its kind
+    /// and its length, no whitespace passed; `None` at the end.
+    pub fn next_span_at(&self, bytes: &[u8], at: usize) -> Result<Option<(usize, usize)>, LexError> {
+        if at >= bytes.len() {
+            return Ok(None);
+        }
+        let mode = &self.modes[0];
+        match mode.automaton.token(bytes, at, self.alphabet == Alphabet::Raw) {
+            (_, Some((kind, end))) => Ok(Some((kind, end - at))),
+            _ => Err(mode.automaton.stuck(bytes, at)),
+        }
+    }
+
+
     /// (docs/streaming.md), in `mode`, which is the caller's to keep:
     /// on [`Step::Token`] it applies [`LexIr::then`] of the kind to its
     /// own stack, and at [`Step::Done`] sees that the stack is at its

@@ -839,33 +839,14 @@ fn group_arms_code(
 /// The fallback after the groups miss: inline const tables when the
 /// merged automaton fit the cap (same algorithm as
 /// `MergedByteDfa::scan_at`, the run-state SWAR chunk skip included) —
-/// else the runtime engine behind a OnceLock. The tail picks the
-/// completion; the walk and the stuck error are shared verbatim.
+/// else the lexer's `IR`, an automaton a token, by the interpreter.
+/// The tail picks the completion; the walk and the stuck error are
+/// shared verbatim.
 pub(crate) fn fallback_code(
     merged: &Option<parso_core::lex::MergedAutomatonData>,
     tail: Tail,
-    lexers_ident: &Ident,
     runtime: &TokenStream2,
-    ws_out: char,
-    runtime_ws: &TokenStream2,
-    runtime_regexes: &[TokenStream2],
 ) -> TokenStream2 {
-    // The OnceLock initializer — shared by both tails (the static
-    // itself is emitted once at module level).
-    let once_init = quote! {
-        || {
-            let lexer = #runtime::lex::Lexer::new(
-                #ws_out,
-                #runtime_ws,
-                ::std::vec![#(#runtime_regexes),*],
-            )
-            .expect("grammar validated at compile time");
-            let bytes = lexer
-                .compile_bytes()
-                .expect("automata compiled at compile time");
-            (lexer, bytes)
-        }
-    };
     match merged {
         Some(m) => {
             let n_states = m.accepting.len();
@@ -1073,8 +1054,7 @@ pub(crate) fn fallback_code(
         }
         None => match tail {
             Tail::Batch => quote! {
-                let (_, engine) = #lexers_ident.get_or_init(#once_init);
-                match engine.next_span(input, &mut pos) {
+                match IR.next_span(input, &mut pos) {
                     ::core::result::Result::Ok(Some(s)) => {
                         out.push((s.start as u32, (s.start + s.len) as u32));
                         kinds.push(s.kind as u8);
@@ -1091,8 +1071,7 @@ pub(crate) fn fallback_code(
                 }
             },
             Tail::Pull => quote! {
-                let (_, engine) = #lexers_ident.get_or_init(#once_init);
-                match engine.next_span_at(bytes, start) {
+                match IR.next_span_at(bytes, start) {
                     ::core::result::Result::Ok(Some((kind, len))) => {
                         return ::core::result::Result::Ok(
                             ::core::option::Option::Some((
@@ -1240,7 +1219,6 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     let runtime_regexes: Vec<TokenStream2> =
         parsed.tokens.iter().map(|(_, e)| to_tokens(e, &runtime)).collect();
     let runtime_ws = to_tokens(&parsed.ws, &runtime);
-    let lexers_ident = format_ident!("__PARSO_LEXERS_{}", name);
     let kind_arms: Vec<TokenStream2> = variants
         .iter()
         .enumerate()
@@ -1607,37 +1585,9 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     // The fallback: inline const tables when the merged automaton fit
     // the cap — same algorithm as `MergedByteDfa::scan_at`, with the
     // run-state SWAR chunk skip emitted when the automaton has run
-    // states — else the runtime engine behind a OnceLock.
-    let once_lock = if merged_tables.is_none() {
-        quote! {
-            #[allow(non_upper_case_globals)]
-            static #lexers_ident: ::std::sync::OnceLock<(
-                #runtime::lex::Lexer<char>,
-                #runtime::lex::ByteLexer,
-            )> = ::std::sync::OnceLock::new();
-        }
-    } else {
-        quote! {}
-    };
-
-    let batch_fallback = fallback_code(
-        &merged_tables,
-        Tail::Batch,
-        &lexers_ident,
-        &runtime,
-        ws_out,
-        &runtime_ws,
-        &runtime_regexes,
-    );
-    let pull_fallback = fallback_code(
-        &merged_tables,
-        Tail::Pull,
-        &lexers_ident,
-        &runtime,
-        ws_out,
-        &runtime_ws,
-        &runtime_regexes,
-    );
+    // states — else the lexer's `IR`.
+    let batch_fallback = fallback_code(&merged_tables, Tail::Batch, &runtime);
+    let pull_fallback = fallback_code(&merged_tables, Tail::Pull, &runtime);
 
     let need_inline_swar = any_delimited
         || merged_tables.as_ref().is_some_and(|m| m.any_runs);
@@ -1721,7 +1671,6 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             #(#escape_needle_decls)*
             #(#scanner_decls)*
 
-            #once_lock
 
             #swar_helper
 
@@ -2088,15 +2037,7 @@ fn moded_structural_code(
                 }
                 let merged = parso_core::modes::mode_automaton(ws.as_deref(), lowered);
                 merged.as_ref()?;
-                let walk = fallback_code(
-                    &merged,
-                    Tail::Pull,
-                    &format_ident!("__unused"),
-                    runtime,
-                    ' ',
-                    &TokenStream2::new(),
-                    &[],
-                );
+                let walk = fallback_code(&merged, Tail::Pull, runtime);
                 quote! {
                     #[inline]
                     fn token(

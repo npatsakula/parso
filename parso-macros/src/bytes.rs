@@ -618,15 +618,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
     // written out here and walked a byte at a time; and past the state
     // limit only, the engine, built on first use.
     let walk = |automaton: parso_core::lex::MergedAutomatonData| {
-        crate::fallback_code(
-            &Some(automaton),
-            crate::arms::Tail::Pull,
-            &format_ident!("__unused"),
-            runtime,
-            ' ',
-            &TokenStream2::new(),
-            &[],
-        )
+        crate::fallback_code(&Some(automaton), crate::arms::Tail::Pull, runtime)
     };
     // The same walk for an automaton with no run in it, which is what
     // headers are but for a name up to its closing byte: the headers

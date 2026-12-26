@@ -748,10 +748,10 @@ fn pull_matches_lex_data() {
 
 // The tier-2 grammar: eight ~600-byte literals with distinct first
 // bytes blow the merged-state cap (~4800 > 4096), so the fallback is
-// the OnceLock runtime engine in BOTH tails — the only grammar in the
-// tree whose pull path exercises `next_span_at` (and whose literals
-// exercise the compiled group arms beside it). Num is staged, so its
-// successes go through the runtime engine too, not just its errors.
+// the lexer's `IR`, an automaton a token, in BOTH tails — the only
+// grammar in the tree whose pull path exercises `next_span_at` (and
+// whose literals exercise the compiled group arms beside it). Num is
+// staged, so its successes go through the IR too, not just its errors.
 parso::lexer! {
     Big {
         ws    = [' '];

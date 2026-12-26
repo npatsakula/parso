@@ -58,7 +58,7 @@ tests/macros.rs 2 lexer! 60650 bytes c4a49d36d2a5ce24
 tests/macros.rs 3 lexer! 191256 bytes 679449f40ab687db
 tests/macros.rs 4 lexer! 210954 bytes 3d8d3c95ea34bc36
 tests/macros.rs 5 lexer! 513340 bytes 31178423b853fd0d
-tests/macros.rs 6 lexer! 4620207 bytes 012856358354a76a
+tests/macros.rs 6 lexer! 4607623 bytes b7dd277494d377f7
 tests/macros.rs 7 lexer! 94966 bytes d57d75495b39314c
 tests/macros.rs 8 lexer! 105955 bytes 60cb0da83f87e9d6
 tests/modes.rs 0 lexer! 43393 bytes 2b5e239eb669d38a
