@@ -247,7 +247,7 @@ pub(super) fn direct_lr(
     });
     let (n_actions, n_gotos) = (actions.len(), gotos.len());
     let initial_rows = both(plan.initial());
-    if std::env::var_os("PARSO_DUMP").is_some() {
+    if crate::dumping() {
         eprintln!(
             "lr: {states} states, {}: {} rows of actions, {} of gotos, {} bytes",
             if tabled { "walked from tables" } else { "a `match` each" },

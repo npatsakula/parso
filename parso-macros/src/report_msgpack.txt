@@ -1,0 +1,7 @@
+byte lexer Token
+  22 tokens in 36 forms: 20 a header alone, 10 with counted bytes, 6 containers
+grammar grammar
+  4 nonterminals, 26 productions
+  LR(1): 83 states canonical, 33 merged, 33 walked; 23 columns, 891 cells
+  one token decides from the top: the tree is built as the tokens are read
+  unambiguous, being LR(1); parsed in one pass

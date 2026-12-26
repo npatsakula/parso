@@ -57,6 +57,37 @@ pub(crate) struct LrRule<Pr> {
     pub syms: Vec<LrSym>,
 }
 
+/// Why a grammar has no LR(1) tables.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal<Ex, Pn, Nt> {
+    /// More states than the cap: this many were made.
+    States(usize),
+    /// One token does not decide.
+    Conflict(Conflict<Ex, Pn, Nt>),
+}
+
+/// A place where the canonical construction has two things to do on
+/// one token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conflict<Ex, Pn, Nt> {
+    /// What is read from the start to where the two part.
+    pub prefix: Vec<Sym<Ex, Pn, Nt>>,
+    /// The token that does not decide.
+    pub lookahead: ExpectedTerm<Ex, Pn>,
+    pub moves: [Move<Ex, Pn, Nt>; 2],
+}
+
+/// One side of a [`Conflict`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Move<Ex, Pn, Nt> {
+    /// Reading the token.
+    Shift,
+    /// Ending this production.
+    Reduce { lhs: Nt, rhs: Vec<Sym<Ex, Pn, Nt>> },
+    /// Ending the input.
+    Accept,
+}
+
 /// One action-table cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -562,9 +593,19 @@ where
         grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
         start: &Nt,
     ) -> Option<Lr<Ex, Pn, Pr, Nd>> {
-        let (mut lr, cores) = Self::canonical(grammar, start)?;
+        let (mut lr, cores) = Self::canonical(grammar, start).ok()?;
         lr.merge(&cores);
         Some(lr)
+    }
+
+    /// Why [`Lr::try_compile`] gives no tables, where it gives none:
+    /// the conflict the construction stops at first, with what is read
+    /// to reach it.
+    pub fn diagnose<Nt: Ord + Clone>(
+        grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
+        start: &Nt,
+    ) -> Option<Refusal<Ex, Pn, Nt>> {
+        Self::canonical(grammar, start).err()
     }
 
     /// The canonical tables, a state an item set: what [`Lr::try_compile`]
@@ -573,7 +614,7 @@ where
         grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
         start: &Nt,
     ) -> Option<Lr<Ex, Pn, Pr, Nd>> {
-        Self::canonical(grammar, start).map(|(lr, _)| lr)
+        Self::canonical(grammar, start).ok().map(|(lr, _)| lr)
     }
 
     /// The canonical tables and each state's core, its items without
@@ -582,7 +623,7 @@ where
     fn canonical<Nt: Ord + Clone>(
         grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
         start: &Nt,
-    ) -> Option<(Lr<Ex, Pn, Pr, Nd>, Vec<Vec<(u32, u32)>>)> {
+    ) -> Result<(Lr<Ex, Pn, Pr, Nd>, Vec<Vec<(u32, u32)>>), Refusal<Ex, Pn, Nt>> {
         let Lowered {
             terms,
             rules,
@@ -644,6 +685,42 @@ where
         let mut eof = vec![0u64; words];
         eof[eof_col as usize / 64] |= 1 << (eof_col % 64);
         let mut states: Vec<Kernel> = vec![vec![((0, 0), eof)]];
+        // The state each was first reached from, and by which symbol.
+        let mut reached: Vec<(u32, LrSym)> = vec![(0, LrSym::Nt(0))];
+        // Said only where the construction stops: the two moves of
+        // `state` on `la`, and the symbols read to it.
+        let conflict = |reached: &[(u32, LrSym)], state: usize, la: usize, moves: [Action; 2]| {
+            let nts: Vec<Nt> = grammar.all_nts().into_iter().cloned().collect();
+            let sym = |sym: &LrSym| match sym {
+                LrSym::Term(t) => match &terms[*t as usize] {
+                    LrTerm::Exact(e) => Sym::Exact(e.clone()),
+                    LrTerm::Payload(p) => Sym::Payload(p.clone()),
+                },
+                LrSym::Nt(n) => Sym::NonTerm(nts[*n as usize].clone()),
+            };
+            let mut prefix = Vec::new();
+            let mut at = state;
+            while at != 0 {
+                let (from, by) = &reached[at];
+                prefix.push(sym(by));
+                at = *from as usize;
+            }
+            prefix.reverse();
+            let lookahead = match terms.get(la) {
+                Some(LrTerm::Exact(e)) => ExpectedTerm::Exact(e.clone()),
+                Some(LrTerm::Payload(p)) => ExpectedTerm::Payload(p.clone()),
+                None => ExpectedTerm::Eof,
+            };
+            let moves = moves.map(|action| match action {
+                Action::Reduce(r) => {
+                    let rule = &rules[r as usize];
+                    Move::Reduce { lhs: nts[rule.lhs as usize].clone(), rhs: rule.syms.iter().map(sym).collect() }
+                }
+                Action::Accept => Move::Accept,
+                _ => Move::Shift,
+            });
+            Refusal::Conflict(Conflict { prefix, lookahead, moves })
+        };
         let mut state_idx: BTreeMap<Kernel, u32> = BTreeMap::from_iter([(states[0].clone(), 0u32)]);
         let mut action_rows: Vec<Vec<Action>> = Vec::new();
         let mut goto_rows: Vec<Vec<Option<u32>>> = Vec::new();
@@ -653,7 +730,7 @@ where
         let mut is_begun = vec![false; rules.len()];
         while cursor < states.len() {
             if states.len() > STATE_LIMIT {
-                return None;
+                return Err(Refusal::States(states.len()));
             }
             let mut touched: Vec<u32> = Vec::new();
             // An item before a nonterminal gives that one's rules what
@@ -698,7 +775,7 @@ where
                         for la in (0..cols).filter(|la| set[la / 64] >> (la % 64) & 1 == 1) {
                             let cell = &mut row[la];
                             if *cell != Action::Error && *cell != action {
-                                return None; // conflict
+                                return Err(conflict(&reached, cursor, la, [*cell, action]));
                             }
                             *cell = action;
                         }
@@ -718,6 +795,7 @@ where
                     Some(&t) => t,
                     None => {
                         let t = states.len() as u32;
+                        reached.push((cursor as u32, sym.clone()));
                         states.push(advanced.clone());
                         state_idx.insert(advanced, t);
                         t
@@ -729,7 +807,7 @@ where
                         if matches!(cell, Action::Error) {
                             *cell = Action::Shift(target);
                         } else if *cell != Action::Shift(target) {
-                            return None; // conflict
+                            return Err(conflict(&reached, cursor, t as usize, [*cell, Action::Shift(target)]));
                         }
                     }
                     LrSym::Nt(n) => {
@@ -755,7 +833,7 @@ where
             gotos: goto_rows.into_iter().flatten().collect(),
             initial: 0,
         };
-        Some((lr, cores))
+        Ok((lr, cores))
     }
 
     /// Makes states of one core one state wherever no conflict comes of

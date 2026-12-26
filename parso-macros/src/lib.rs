@@ -113,6 +113,18 @@ struct LexerInput {
     model: parso_dsl::lexer::Lexer,
 }
 
+/// `PARSO_DUMP` set, to anything but `explain`: what was planned and
+/// what is emitted, in full, to stderr.
+fn dumping() -> bool {
+    std::env::var_os("PARSO_DUMP").is_some_and(|what| what != "explain")
+}
+
+/// `PARSO_DUMP=explain`: what the description costs, `parso::dsl::report`'s
+/// account of it, and nothing else.
+fn explaining() -> bool {
+    std::env::var_os("PARSO_DUMP").is_some_and(|what| what == "explain")
+}
+
 /// `DSL`, the item every expansion has: its own description, as text
 /// `parso::dsl::text` reads back.
 fn dsl_const(what: &str, text: &str) -> TokenStream2 {
@@ -1111,6 +1123,11 @@ fn lexer_tokens(raw: TokenStream2) -> TokenStream2 {
 /// entry is bridge-locked outside an invocation, so the emission is
 /// unit-testable through this fn).
 fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
+    if explaining()
+        && let Ok(report) = parso_dsl::report::lexer(&parsed.model)
+    {
+        eprint!("{report}");
+    }
     let runtime = match resolve_runtime() {
         Ok(r) => r,
         Err(e) => return e.to_compile_error(),
@@ -1177,7 +1194,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             )
         })
         .expect("the lex mode always plans");
-    if std::env::var_os("PARSO_DUMP").is_some() {
+    if dumping() {
         eprintln!("{}", lex_plan.dump());
     }
     let parso_core::planner::Planned::Groups(plan) = lex_plan else {
@@ -1286,13 +1303,13 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             return syn::Error::new(parsed.name.span(), e).to_compile_error();
         }
     };
-    if std::env::var_os("PARSO_DUMP").is_some() {
+    if dumping() {
         eprintln!("{}", decisions.dump());
     }
     let structural_code = {
         structural_planned
         .map(|planned| {
-            if std::env::var_os("PARSO_DUMP").is_some() {
+            if dumping() {
                 eprintln!("{}", planned.dump());
             }
             let parso_core::planner::Planned::Structural { arms, dispatch } =
@@ -1963,7 +1980,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             }
         }
     };
-    if std::env::var_os("PARSO_DUMP").is_some() {
+    if dumping() {
         eprintln!("{expanded}");
     }
     expanded
@@ -2060,7 +2077,7 @@ fn moded_structural_code(
             // is every mode's tokens by definition, so a mode that plans no
             // scan costs the lexer its speed there and nothing else.
             None => {
-                if std::env::var_os("PARSO_DUMP").is_some() {
+                if dumping() {
                     eprintln!("mode {m} doesn't plan a structural scan and is read from its automaton's tables");
                 }
                 let merged = parso_core::modes::mode_automaton(ws.as_deref(), lowered);
@@ -2386,7 +2403,7 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
             }
         }
     };
-    if std::env::var_os("PARSO_DUMP").is_some() {
+    if dumping() {
         eprintln!("{expanded}");
     }
     expanded
@@ -3055,7 +3072,12 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     let start_str = start.to_string();
     // The ambiguity stance: what no proof clears is a COMPILE ERROR,
     // in `parso-dsl`'s words (`Lowered::refusal`).
-    let dump = std::env::var_os("PARSO_DUMP").is_some();
+    let dump = dumping();
+    if explaining()
+        && let Ok(report) = parso_dsl::report::grammar(&parsed.model, &parsed.spelling)
+    {
+        eprint!("{report}");
+    }
     let start_nt = start_str.as_str();
     if dump {
         // What one token decides top-down, beside the verdict below.
@@ -5119,6 +5141,39 @@ Chars  ::= [^"]+
 End    ::= "\""
 "#
         );
+    }
+
+    /// What each description of a crate costs, held to a file beside
+    /// this one: every lexer, grammar and parser of the file in turn.
+    #[test]
+    fn reports_are_what_they_were() {
+        use parso_dsl::report;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        for (golden, file) in [
+            ("report_json.txt", "parso-json/src/grammar.rs"),
+            ("report_xml.txt", "parso-xml/src/grammar.rs"),
+            ("report_toml.txt", "parso-toml/src/grammar.rs"),
+            ("report_msgpack.txt", "parso-msgpack/src/grammar.rs"),
+            ("report_nix.txt", "parso-nix/src/grammar.rs"),
+        ] {
+            let source = std::fs::read_to_string(root.join(file)).unwrap();
+            let mut found = Vec::new();
+            calls(source.parse().unwrap(), &mut found);
+            let mut text = String::new();
+            for (name, input) in found {
+                text += &match described(&name, input) {
+                    Described::Lexer(lexer) => report::lexer(&lexer).unwrap().to_string(),
+                    Described::Bytes(lexer) => report::bytes(&lexer).unwrap().to_string(),
+                    Described::Grammar(grammar) => report::grammar(&grammar, &[]).unwrap().to_string(),
+                    Described::Parser(parser) => report::parser(&parser).unwrap().to_string(),
+                };
+            }
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(golden);
+            if std::env::var_os("PARSO_BLESS").is_some() {
+                std::fs::write(&path, &text).unwrap();
+            }
+            assert_eq!(text, std::fs::read_to_string(&path).unwrap_or_default(), "{golden}");
+        }
     }
 
     /// The EBNF of a grammar and of a parser a crate has, each held to

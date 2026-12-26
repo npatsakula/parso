@@ -15,6 +15,7 @@ pub mod grammar;
 pub mod lexer;
 pub mod parser;
 pub mod print;
+pub mod report;
 pub mod text;
 mod tree;
 

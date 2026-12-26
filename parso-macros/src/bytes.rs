@@ -549,6 +549,11 @@ fn then_tokens(then: Then, counted: &TokenStream2) -> TokenStream2 {
 }
 
 pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStream2 {
+    if crate::explaining()
+        && let Ok(report) = parso_dsl::report::bytes(&parsed.model)
+    {
+        eprint!("{report}");
+    }
     let ByteLexerInput { vis, name, tokens, end, top, .. } = &parsed;
     let listed = forms(&parsed);
     let lexer = match parsed.lowered.checked() {

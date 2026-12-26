@@ -106,6 +106,11 @@ impl TokenFacts {
         Self::from_engine(engine)
     }
 
+    /// Facts over the tokens of a mode that skips nothing between them.
+    pub fn of_tokens(tokens: &[Re<char>]) -> Option<TokenFacts> {
+        Self::from_engine(crate::bytes::compile_without_ws(tokens)?)
+    }
+
     pub fn analyze(lexer: &Lexer<char>) -> Option<TokenFacts> {
         Self::from_engine(crate::bytes::compile(lexer)?)
     }

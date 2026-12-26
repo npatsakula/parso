@@ -1,0 +1,53 @@
+lexer XmlLex
+  mode main: 4 tokens; at run time one automaton of 77 states
+    emitted: a shape a token, by its first byte
+    Open        family                  at run time a byte a step, 9 states
+    TopComment  family                  at run time a run passed over by words, 37 states
+    TopPI       family                  at run time a run passed over by words, 21 states
+    DocOpen     family                  at run time a byte a step, 41 states
+  mode tag: 6 tokens; at run time one automaton of 145 states
+    emitted: a shape a token, by its first byte
+    Name    run                     at run time a byte a step, 9 states
+    Eq      literal                 at run time a byte a step, 9 states
+    AttrDq  delimited, body walked  at run time a byte a step, 65 states
+    AttrSq  delimited, body walked  at run time a byte a step, 65 states
+    Enter   literal                 at run time a byte a step, 9 states
+    Empty   literal                 at run time a byte a step, 13 states
+  mode content: 7 tokens; at run time one automaton of 153 states
+    emitted: a shape a token, by its first byte
+    Text     run                     at run time a run passed over by words, 9 states
+    Entity   delimited, body walked  at run time a byte a step, 61 states
+    Comment  family                  at run time a run passed over by words, 37 states
+    Cdata    family                  at run time a run passed over by words, 53 states
+    PI       family                  at run time a run passed over by words, 21 states
+    Child    family                  at run time a byte a step, 9 states
+    Closing  family                  at run time a byte a step, 13 states
+  mode close: 2 tokens; at run time one automaton of 13 states
+    emitted: a shape a token, by its first byte
+    EndName  run                     at run time a byte a step, 9 states
+    End      literal                 at run time a byte a step, 9 states
+  mode doc: 5 tokens; at run time one automaton of 33 states
+    emitted: a shape a token, by its first byte
+    DocText  run                     at run time a byte a step, 9 states
+    DocDq    delimited               at run time a run passed over by words, 13 states
+    DocSq    delimited               at run time a run passed over by words, 13 states
+    Subset   literal                 at run time a byte a step, 9 states
+    DocEnd   literal                 at run time a byte a step, 9 states
+  mode subset: 11 tokens; at run time one automaton of 185 states
+    emitted: a shape a token, by its first byte
+    SubText      run                     at run time a byte a step, 9 states
+    SubGt        literal                 at run time a byte a step, 9 states
+    SubDq        delimited               at run time a run passed over by words, 13 states
+    SubSq        delimited               at run time a run passed over by words, 13 states
+    SubComment   family                  at run time a run passed over by words, 37 states
+    SubPI        family                  at run time a run passed over by words, 21 states
+    SubEntity    family                  at run time a byte a step, 37 states
+    SubElement   family                  at run time a byte a step, 41 states
+    SubAttlist   family                  at run time a byte a step, 41 states
+    SubNotation  family                  at run time a byte a step, 45 states
+    SubEnd       literal                 at run time a byte a step, 9 states
+grammar xml_grammar
+  20 nonterminals, 49 productions
+  LR(1): 90 states canonical, 73 merged, 73 walked; 36 columns, 4088 cells
+  one token decides from the top: the tree is built as the tokens are read
+  unambiguous, being LR(1); parsed in one pass

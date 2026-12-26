@@ -1107,11 +1107,40 @@ pub fn structural_arms_with_firsts(
     ws: &[u8],
     firsts: &[[bool; 128]],
 ) -> Option<(Vec<StructuralArm>, [u8; 256])> {
-    if regexes.len() > 254 || ws.iter().any(|&b| b >= 0x80) {
-        return None;
+    structural_arms_explained(regexes, ws, firsts).ok()
+}
+
+/// Why a lexer's tokens are not each scanned by a shape of their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decline {
+    /// More tokens than a byte of dispatch names: this many.
+    Tokens(usize),
+    /// Whitespace that is not ASCII.
+    Whitespace,
+    /// The token of this kind is no literal, run, delimited or staged shape.
+    Shape(usize),
+    /// The shape of this kind's token has a character past ASCII in it.
+    NotAscii(usize),
+    /// More than one token goes on over bytes past ASCII: these kinds.
+    High(Vec<usize>),
+    /// These kinds begin with this byte and share no prefix a family is made of.
+    Shared { byte: u8, kinds: Vec<usize> },
+}
+
+/// [`structural_arms_with_firsts`], with why where there are none.
+pub fn structural_arms_explained(
+    regexes: &[Re<char>],
+    ws: &[u8],
+    firsts: &[[bool; 128]],
+) -> Result<(Vec<StructuralArm>, [u8; 256]), Decline> {
+    if regexes.len() > 254 {
+        return Err(Decline::Tokens(regexes.len()));
+    }
+    if ws.iter().any(|&b| b >= 0x80) {
+        return Err(Decline::Whitespace);
     }
     let mut arms: Vec<StructuralArm> = Vec::with_capacity(regexes.len());
-    for re in regexes {
+    for (kind, re) in regexes.iter().enumerate() {
         let arm = if let Some(lit) = literal(re) {
             StructuralArm::Lit(lit)
         } else if let Some(d) = delimited(re) {
@@ -1121,10 +1150,10 @@ pub fn structural_arms_with_firsts(
         } else if let Some(run) = run(re) {
             StructuralArm::Run(run)
         } else {
-            return None;
+            return Err(Decline::Shape(kind));
         };
         if !arm_ascii(&arm) {
-            return None;
+            return Err(Decline::NotAscii(kind));
         }
         arms.push(arm);
     }
@@ -1141,7 +1170,7 @@ pub fn structural_arms_with_firsts(
         .map(|(k, _)| k)
         .collect();
     if high_kinds.len() > 1 {
-        return None;
+        return Err(Decline::High(high_kinds));
     }
     for b in 0xc2..=0xf4usize {
         dispatch[b] = high_kinds.first().map(|&k| (k + 1) as u8).unwrap_or(0);
@@ -1160,20 +1189,18 @@ pub fn structural_arms_with_firsts(
                     .iter()
                     .map(|&k| (k, regexes[k].clone()))
                     .collect();
-                let Some(c) = char::from_u32(b as u32) else {
-                    return None;
-                };
-                let fam = family(&[c], &members)?;
+                let shared = || Decline::Shared { byte: b as u8, kinds: owners.clone() };
+                let fam = family(&[b as u8 as char], &members).ok_or_else(shared)?;
                 let arm = StructuralArm::Family(fam);
                 if !arm_ascii(&arm) {
-                    return None;
+                    return Err(shared());
                 }
                 arms.push(arm);
                 dispatch[b] = arms.len() as u8; // arm index + 1
             }
         }
     }
-    Some((arms, dispatch))
+    Ok((arms, dispatch))
 }
 
 /// The reference scan of one structural arm: the arm's shape decides
