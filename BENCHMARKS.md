@@ -1874,47 +1874,52 @@ asks the `choose_*` functions `grammar!` emits. For that the grammar was left-fa
 in two places and says a text run in so many words (docs/parser-plan.md, "XML's walks
 on the choices").
 
-`typed` in `parso-plan-lab`, MB/s, two binaries alternating, 5 rounds of 15 passes,
-medians. `before` is the last commit with the `grammar` row added to its lab binary and
-nothing else. `spread` is how far `before` moved between its own five rounds.
+`typed` in `parso-plan-lab`, MB/s, measured again with `parso-plan-lab/ab.py`: each
+side built in four link layouts, the eight binaries alternating over 3 rounds of 15
+passes, a side's figure the median over its layouts. `before` is the last commit with
+this commit's lab, for the `grammar` row. `spread` is how far `before`'s own four
+layouts stand apart, which is what a change has to exceed. The first table here was
+one layout a side and five rounds; it is replaced, and what it claimed is below.
 
 | document | stage | before | after | change | spread |
 |---|---|---:|---:|---:|---:|
-| `rpm_primary.xml` | events | 541 | 565 | +4.4% | 2.4% |
-| | grammar | 103 | 110 | +6.8% | 5.1% |
-| | typed | 529 | 551 | +4.2% | 0.4% |
-| `rpm_other.xml` | events | 780 | 807 | +3.5% | 2.3% |
-| | grammar | 208 | 215 | +3.4% | 5.6% |
-| | typed | 557 | 571 | +2.5% | 2.0% |
-| `huge.xml` | events | 796 | 860 | +8.0% | 3.7% |
-| | grammar | 172 | 176 | +2.3% | 0.6% |
-| | any | 443 | 457 | +3.2% | 1.1% |
-| `medium.svg` | events | 1,187 | 1,184 | −0.3% | 1.4% |
-| | grammar | 218 | 252 | +15.6% | 2.3% |
-| | any | 1,009 | 1,003 | −0.6% | 1.6% |
-| `gigantic.svg` | events | 4,870 | 4,873 | +0.1% | 1.1% |
-| | grammar | 2,394 | 2,560 | +6.9% | 1.4% |
-| | any | 4,632 | 4,612 | −0.4% | 1.2% |
-| `libreoffice_document.fodt` | events | 735 | 762 | +3.7% | 2.1% |
-| | grammar | 144 | 154 | +6.9% | 2.1% |
-| | any | 513 | 525 | +2.3% | 1.6% |
-| `large.plist` | events | 507 | 546 | +7.7% | 2.4% |
-| | grammar | 109 | 113 | +3.7% | 3.8% |
-| | any | 249 | 252 | +1.2% | 7.8% |
-| `sample_rss.xml` | events | 1,313 | 1,435 | +9.3% | 1.5% |
-| | grammar | 292 | 300 | +2.7% | 4.6% |
-| | any | 762 | 790 | +3.7% | 6.1% |
+| `rpm_primary.xml` | events | 534 | 564 | +5.6% | 1.9% |
+| | grammar | 102 | 110 | +6.8% | 2.0% |
+| | typed | 534 | 558 | +4.6% | 3.5% |
+| `rpm_other.xml` | events | 778 | 802 | +3.1% | 2.2% |
+| | grammar | 204 | 216 | +6.4% | 2.0% |
+| | typed | 559 | 574 | +2.8% | 5.3% |
+| `huge.xml` | events | 808 | 858 | +6.2% | 2.3% |
+| | grammar | 174 | 178 | +2.0% | 0.6% |
+| | any | 440 | 463 | +5.1% | 1.4% |
+| `medium.svg` | events | 1,194 | 1,180 | −1.2% | 2.6% |
+| | grammar | 220 | 254 | +15.5% | 0.5% |
+| | any | 1,006 | 999 | −0.7% | 4.9% |
+| `gigantic.svg` | events | 4,910 | 4,919 | +0.2% | 1.3% |
+| | grammar | 2,424 | 2,592 | +6.9% | 0.2% |
+| | any | 4,635 | 4,669 | +0.7% | 1.5% |
+| `libreoffice_document.fodt` | events | 736 | 761 | +3.5% | 1.0% |
+| | grammar | 144 | 153 | +6.2% | 0.0% |
+| | any | 511 | 526 | +2.9% | 2.0% |
+| `large.plist` | events | 512 | 548 | +7.1% | 2.2% |
+| | grammar | 110 | 114 | +3.6% | 1.8% |
+| | any | 248 | 254 | +2.2% | 2.5% |
+| `sample_rss.xml` | events | 1,317 | 1,440 | +9.3% | 2.1% |
+| | grammar | 295 | 301 | +2.0% | 1.4% |
+| | any | 766 | 780 | +1.8% | 4.3% |
 
-The scan, which nothing here touches, moved between −1.4% and +1.5%.
+The scan, which nothing here touches, moved between −1.8% and +1.2%, with its own
+layouts 0.6% to 5.9% apart.
 
 **How to read it.** Events are not slower on any of the eight documents, which was the
-gate. The gains are another matter: each side is one link layout, and on the JSON
-readers four layouts of one source spread up to 6.6% ("Readers on the grammar's
-choices"). So +8.0% on `huge.xml`, +7.7% on `large.plist` and +9.3% on `sample_rss.xml`
-are past that and the rest are not, and no layouts were built here to say more. Where a
-gain would come from: the walk no longer tests whether an element is open inside each
+gate, and with the layout taken out six of the eight are faster by more than the spread:
+`rpm_primary.xml`, `rpm_other.xml`, `huge.xml`, the office document, `large.plist` and
+`sample_rss.xml`, +3.1% to +9.3%. The two drawings didn't move. The first table read
+the same three largest gains as real and left the rest open; the rest are real too.
+Where it comes from: the walk no longer tests whether an element is open inside each
 of the start tag, end tag, text and CDATA arms after dispatching on the kind; it finds
-the place once and dispatches on what the grammar says.
+the place once and dispatches on what the grammar says. A drawing is nearly all
+attributes, which that doesn't touch.
 
 **The grammar path.** `grammar` is `Xml::validate`: scan, LR tape, `Tree`, `Ast`, then
 the checks. It reads the reshaped grammar, so its work changed. The first reshaping
@@ -1922,7 +1927,7 @@ gave a text run rules of its own (`run`, `piece`) and cost it 5% to 23% on the d
 that are mostly text, 110 → 85 on `large.plist` and 171 → 140 on `huge.xml`, a reduction
 per rule per piece. Writing the pieces into the productions of `content` and `more`
 took the count back to what it was, and the table above is that grammar. `medium.svg`'s
-+15.6% is attributes: a tag is one production now where an empty one and a pair each
++15.5% is attributes: a tag is one production now where an empty one and a pair each
 had their own.
 
 **Receipts:** `xmlagree` clean on 8 documents and 1,600 damages, events against
@@ -1974,20 +1979,29 @@ ahead of parso's events, as it was.
 
 **The readers that were there.** The derive is rewritten, so the two rpm structs now
 go through the by-name loop, and `RpmChange`, text beside two attributes, is derived
-where it was written by hand. Against the last commit, two binaries alternating, 5
-rounds of 15 passes: `rpm_primary.xml` typed 543 → 557 and `rpm_other.xml` 568 → 560,
-with the last commit's own rounds spreading 15.0% and 13.1% in that run and 1.3% and
-1.6% in the one before, where the changes were +1.5% and −1.4%. The first build of
-this lost 5.8% on `rpm_other.xml`: `#[text]` gathered the text in a `String` and then
-parsed it through `HeadValue::parse_attr`, which for a `String` field is a copy;
-`from_text` hands the buffer over.
+where it was written by hand. Against the last commit by `parso-plan-lab/ab.py`, four
+link layouts a side, 3 rounds of 15 passes: `rpm_primary.xml` typed 555 → 558 (+0.5%,
+the last commit's layouts 1.1% apart) and `rpm_other.xml` 569 → 577 (+1.4%, 0.9%), so
+the by-name loop costs them nothing. Events and the grammar path, which this commit
+doesn't touch, are within −0.5% to +2.7% on all eight. The first build of this lost
+5.8% on `rpm_other.xml`: `#[text]` gathered the text in a `String` and then parsed it
+through `HeadValue::parse_attr`, which for a `String` field is a copy; `from_text` hands
+the buffer over.
 
-`any` on `libreoffice_document.fodt` read 526 → 496 (−5.7%) and on `medium.svg`
-1,010 → 963 (−4.7%) in these runs, and within ±1.6% on the other four. Nothing on that
-path was edited: `mixed` and `next_raw_at` are as they were, and what changed around
-them is one field in the path segment and one in the driver. A link layout moves a row
-that far (up to 6.6% on the JSON readers), and no layouts were built here to tell the
-two apart, so it is recorded and not explained.
+**`any` did get slower on two documents.** The first measurement, one layout a side,
+had `libreoffice_document.fodt` at −5.7% and `medium.svg` at −4.7% and couldn't tell
+that from a link layout. Four layouts can: 526 → 502 (−4.6%, spread 1.0%) and
+1,008 → 972 (−3.6%, spread 1.8%), in the best layout as in the median, with the other
+four within ±0.4%. The cause is in the binaries: before, `Typed::element::<Any>` was 992
+bytes and called `body_and_end::<Any>`, 3,500 bytes with the capture loop `mixed` in
+it; after, the inliner folds all of it into `element`, 3,548 bytes. No line of that path
+changed; the driver gained a field and the lab three more readers of the same source.
+It is not the lab's order of work either: with the three new documents taken out of
+the run the two rows stay where they are. Forcing `mixed` out of line was tried and is
+a trade, not a fix, against this commit with four layouts: `medium.svg` +2.9% and the
+office document +3.8%, `large.plist` −2.6% at a spread of 1.6%, `huge.xml` −1.8% and
+`sample_rss.xml` −2.5% inside theirs. So it is left as the inliner has it, and what
+`any` reads on a document is good to about ±4% across commits that don't touch it.
 
 **What it doesn't do.** A name is matched as written, prefix included, where quick-xml
 matches the local name; so the lab's feed types name no child whose local name two
