@@ -1,0 +1,132 @@
+# Streaming — design note
+
+How parso parses when the input is not resident memory. Anchored
+2026-10-31, after the middle-end round; the reader rung for msgpack
+and the walker round's borrowing tiers both build on this contract.
+
+## The problem
+
+`Event<'a>` borrows from `&'a str` — the whole document must be
+resident. A stream (file, socket) has no `'a` to borrow from, a token
+can straddle any chunk boundary, and the six construction checks put
+no bound on token length (a 2 GB CDATA block is one token). The
+design question is what borrows mean over a sliding window — and who
+owns the sliding.
+
+## The decision: no hidden memory management
+
+**The type-level interface is the design** (the maintainer's
+directive, recorded): streaming vs resident is a difference in the
+*caller's* data source and consumption strategy, which the programmer
+knows and controls explicitly. The parser owns no buffer, no growth
+policy, no invalidation bookkeeping. Borrowing is per-call and in the
+signature; the borrow checker enforces validity; every convenience
+(driver loops, adapters) sits *above* the primitive, never inside it.
+
+## The two signatures
+
+Stage 1 — pure offsets, no borrowing at all:
+
+```rust
+enum Step {
+    /// One maximal-munch token; positions are stream-absolute.
+    Token { kind: u8, start: u64, end: u64 },
+    /// A token was still live at the chunk edge: keep the bytes from
+    /// `carry_from` (the token's start), obtain more, call again with
+    /// the same `base`. The caller's only obligation.
+    NeedInput { carry_from: u64 },
+    /// Everything consumed (`last` chunks only).
+    Done,
+    /// No token starts here; the same error the resident engine
+    /// reports, with a stream-absolute offset.
+    Stuck(LexError),
+}
+
+/// One step over one chunk. `base` is the stream offset of
+/// `chunk[0]`; `last` says no more input will ever arrive (EOF
+/// semantics — unterminated tokens degrade exactly as the resident
+/// engine degrades them at end of input).
+fn scan_step(&mut self, chunk: &[u8], base: u64, last: bool) -> Step;
+```
+
+Stage 2 — events borrow the window, per call:
+
+```rust
+fn next_event<'b>(
+    &mut self,
+    window: &'b [u8],
+    base: u64,
+    last: bool,
+) -> Option<Result<Event<'b>, Error>>;
+```
+
+Because the window is a *parameter*, not parser state: the returned
+`Event<'b>` borrows the caller's own buffer, and the next call needs
+`&mut self` — so an old event must be dropped or copied before the
+next pull. Invalidation is the borrow checker, not a documented
+contract. A text run that would cross the window edge returns
+`NeedInput` one level up (the same protocol, reused).
+
+## The one rule the engine owns
+
+Not memory management — protocol semantics: **a token live at the
+chunk edge means "retry from `carry_from` once more bytes exist."**
+Maximal munch is a pure function of (bytes, start), so re-scanning a
+straddling token from its start with a longer slice is exactly
+correct, costs at most 2× on boundary-adjacent bytes, and needs no
+resumable-state machinery inside the scanner. Whitespace at a chunk
+edge needs no carry: ws produces no tokens, and a token beginning in
+the next chunk starts there regardless.
+
+Unbounded tokens are the caller's policy, not the engine's: grow the
+window (sane documents fit KBs), or fragment at the event layer
+(`CdataChunk`-style) for pathological ones. The engine guarantees
+progress: `carry_from` is the earliest open token's start.
+
+## What each consumer does
+
+- **Resident** (`&str`, today's API): unchanged — one window, `base
+  = 0`, the batch, DOM. The degenerate case of the same contract.
+- **Streaming**: own a buffer, call `scan_step`/`next_event`, on
+  `NeedInput` keep the tail from `carry_from`, refill, re-call.
+  Window size, reuse, growth — all caller choices.
+- **Owned / arena consumption**: a caller-side conversion
+  (`ev.to_owned()`, a bump arena) or an adapter we *provide* above
+  the primitive. Never a parser mode.
+- **Async**: a driver trait away — the primitive is pull-based and
+  allocation-free; a `Read`/async adapter is sugar.
+
+## Composition
+
+- The walker round's borrowing tiers carry over verbatim: the
+  entity-free text rejoin borrows `window[first..last]` — `'b`
+  instead of `'a`.
+- msgpack's reader rung (value-dependent lengths: `str16`, `array16`)
+  consumes the same `Step` protocol over the raw alphabet — read the
+  length field from a token, then drive the window until the counted
+  body is co-resident.
+- Print∘lex round-trips unchanged: the printer copies token bytes out
+  as it walks; offsets are irrelevant to it.
+
+## Memory
+
+Resident today: the input plus the span batch (~9 bytes/token — the
+bench document is 2.25 MB in, ~4.5 MB of spans). Streaming: a window
+bounded by the largest open token plus run lookahead — KB-scale for
+real documents, and zero parser-side allocation by construction.
+
+## The rung plan
+
+1. `scan_step` on the byte engine (a re-shaping of `next_span`'s
+   loop: stop-at-chunk-edge instead of stop-at-EOF, the `NeedInput`
+   rule) with the acceptance differential: chunked at adversarial
+   sizes (1, 7, 8, 9, 64, 4096, …) vs `lex_str` — spans, kinds, and
+   errors byte-equal modulo stream-absolute offsets.
+2. The event-layer adapter (`next_event<'b>`), Tier-2 borrowed text
+   included, over `scan_step`.
+3. Convenience drivers as adapters (a `Read` loop, an owned-event
+   collector) — provided, optional, above the primitive.
+
+The emitted batch path stays resident-only; streaming rides the
+runtime tables tier first, and an emitted streaming variant is a
+later measured question, not an assumption.
