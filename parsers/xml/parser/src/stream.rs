@@ -121,11 +121,18 @@ impl Xml {
     }
 }
 
-fn wstr(window: &[u8], base: u64, start: u64, end: u64) -> &str {
+/// A token's text. The lexer's classes take any byte past ASCII as
+/// part of a name or a text, so a token's bytes are UTF-8 only once
+/// they are checked here.
+fn wstr(window: &[u8], base: u64, start: u64, end: u64) -> PResult<&str> {
     let s = (start - base) as usize;
     let e = (end - base) as usize;
-    std::str::from_utf8(&window[s..e])
-        .expect("completed tokens are char-aligned")
+    std::str::from_utf8(&window[s..e]).map_err(|e| Halt::Err(not_utf8(start as usize + e.valid_up_to())))
+}
+
+#[cold]
+fn not_utf8(at: usize) -> Error {
+    Error::syntax(at, "UTF-8 text", "bytes that are not UTF-8")
 }
 
 impl StreamEvents {
@@ -202,20 +209,20 @@ impl StreamEvents {
             Some(Next::End) => self.end_tag(first, window, base, last),
             Some(Next::Run) => self.text_run(first, window, base, last),
             Some(Next::Comment) => {
-                let body = wstr(window, base, first.start + 4, first.end - 3);
+                let body = wstr(window, base, first.start + 4, first.end - 3)?;
                 Ok(EventStep::Event(Event::Comment(body)))
             }
             Some(Next::Cdata) => {
-                let body = wstr(window, base, first.start + 9, first.end - 3);
+                let body = wstr(window, base, first.start + 9, first.end - 3)?;
                 Ok(EventStep::Event(Event::Cdata(body)))
             }
-            Some(Next::Pi) => match checks::pi_parts(wstr(window, base, first.start + 2, first.end - 2)) {
+            Some(Next::Pi) => match checks::pi_parts(wstr(window, base, first.start + 2, first.end - 2)?) {
                 Some((target, data)) => Ok(EventStep::Event(Event::PI { target, data })),
                 None => Err(Halt::Err(Error::at(first.start as usize, checks::no_pi_target()))),
             },
             Some(Next::Doctype) => self.doctype(first, window, base, last),
             None => {
-                let text = wstr(window, base, first.start, first.end);
+                let text = wstr(window, base, first.start, first.end)?;
                 Err(Halt::Err(Error::at(first.start as usize, syntax::refused(place, first.kind as u8, text))))
             }
         }
@@ -314,7 +321,11 @@ impl StreamEvents {
     fn refused(&self, words: &str, found: Option<Tok>, window: &[u8], base: u64) -> Halt {
         Halt::Err(match found {
             Some(t) => {
-                let found = crate::Found::Text(wstr(window, base, t.start, t.end).escape_debug().to_string());
+                let text = match wstr(window, base, t.start, t.end) {
+                    Ok(text) => text,
+                    Err(halt) => return halt,
+                };
+                let found = crate::Found::Text(text.escape_debug().to_string());
                 Error::unexpected(t.start as usize, [words.to_string()], Some(found))
             }
             None => Error::unexpected(self.pos as usize, [words.to_string()], None),
@@ -336,7 +347,7 @@ impl StreamEvents {
     ) -> PResult<EventStep<'b>> {
         let (name_tok, (_, after_name)) =
             accept!(self, st::begin_tag().only(), self.fetch(window, base, last)?, window, base);
-        let name = wstr(window, base, name_tok.start, name_tok.end);
+        let name = wstr(window, base, name_tok.start, name_tok.end)?;
         let mut attrs: Vec<Attr<'b>> = Vec::new();
         let mut before = after_name.enter();
         let open = loop {
@@ -344,7 +355,7 @@ impl StreamEvents {
             match before.choose(kind(t)) {
                 Ok(st::Choice_attrs::cons(attr)) => {
                     let (t, (_, eq)) = accept!(self, attr.enter().only(), t, window, base);
-                    let aname = wstr(window, base, t.start, t.end);
+                    let aname = wstr(window, base, t.start, t.end)?;
                     if attrs.iter().any(|a| a.name == aname) {
                         return Err(Halt::Err(Error::at(t.start as usize, checks::duplicate(aname))));
                     }
@@ -355,7 +366,7 @@ impl StreamEvents {
                         Ok(st::Choice_value::sq(quoted)) => accept!(self, quoted, q, window, base),
                         Err(refused) => return Err(self.refused(refused.words, q, window, base)),
                     };
-                    let quoted = wstr(window, base, q.start, q.end);
+                    let quoted = wstr(window, base, q.start, q.end)?;
                     let value = crate::events::attr_value(quoted, q.start as usize).map_err(Halt::Err)?;
                     attrs.push(Attr { name: aname, value });
                     before = rest.enter();
@@ -398,7 +409,7 @@ impl StreamEvents {
     ) -> PResult<EventStep<'b>> {
         let (_, at) = accept!(self, syntax::Closing::resumed(), Some(ltslash), window, base);
         let (name_tok, (_, at)) = accept!(self, at, self.fetch(window, base, last)?, window, base);
-        let name = wstr(window, base, name_tok.start, name_tok.end);
+        let name = wstr(window, base, name_tok.start, name_tok.end)?;
         let _whole: st::Root = accept!(self, at, self.fetch(window, base, last)?, window, base).1;
         let (from, _open_at) = self.stack.pop().expect("an end tag is content, so an element is open");
         if self.names[from..] != *name {
@@ -429,11 +440,11 @@ impl StreamEvents {
                 Err(h) => return Err(h),
             };
             if out.is_none() && !syntax::is_entity(first.kind as u8) && !is_run(&next) {
-                let text = wstr(window, base, first.start, first.end);
+                let text = wstr(window, base, first.start, first.end)?;
                 return Ok(EventStep::Event(Event::Text(Cow::Borrowed(text))));
             }
             let s = out.get_or_insert_with(String::new);
-            let tok = wstr(window, base, cur.start, cur.end);
+            let tok = wstr(window, base, cur.start, cur.end)?;
             if syntax::is_entity(cur.kind as u8) {
                 s.push(
                     crate::events::expand_entity(tok, cur.start as usize).map_err(Halt::Err)?,

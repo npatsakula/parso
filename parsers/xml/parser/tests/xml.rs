@@ -1219,6 +1219,36 @@ fn the_reader_window_grows_to_its_limit_and_no_further() {
     assert_eq!(err.to_string(), "bytes of an event past the limit of 512 at byte 3");
 }
 
+/// Bytes that are not UTF-8 are refused by the reader driver wherever a
+/// token holds them: a surrogate, an overlong form, a code point past
+/// U+10FFFF, a lone continuation byte. The lexer's classes take any byte
+/// past ASCII, and the token's text was taken as UTF-8 with a panic.
+#[test]
+fn the_reader_refuses_bytes_that_are_not_utf8() {
+    let xml = xml();
+    let bad: [&[u8]; 4] = [b"\xed\xb4\xa9", b"\xe0\x93\xba", b"\xf4\xad\xa8\x91", b"\x80"];
+    let places: [(&[u8], &[u8]); 8] = [
+        (b"<", b"/>"),
+        (b"<a>", b"</a>"),
+        (b"<a x='", b"'/>"),
+        (b"<a ", b"='1'/>"),
+        (b"<a><!--", b"--></a>"),
+        (b"<a><![CDATA[", b"]]></a>"),
+        (b"<a><?p ", b"?></a>"),
+        (b"<a></a", b">"),
+    ];
+    for bytes in bad {
+        for (before, after) in places {
+            let doc = [before, bytes, after].concat();
+            for window in [64, 8192] {
+                assert!(read_all(xml.events_reader(&doc[..]).with_window(window)).is_err(), "{doc:?}");
+            }
+        }
+    }
+    let said = read_all(xml.events_reader(&b"<a>\xed\xb4\xa9</a>"[..])).unwrap_err().to_string();
+    assert_eq!(said, "syntax error at byte 3: expected UTF-8 text, found bytes that are not UTF-8");
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::prelude::ProptestConfig { cases: 2048, ..proptest::prelude::ProptestConfig::default() })]
 
