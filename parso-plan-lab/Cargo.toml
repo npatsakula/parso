@@ -9,8 +9,8 @@ publish = false
 # `unsafe` that kperf needs stays here so the library crates keep
 # `forbid(unsafe_code)`.
 [dependencies]
-parso-json = { path = "../parso-json", default-features = false }
-parso-xml = { path = "../parso-xml", default-features = false }
+parso-json = { path = "../parso-json" }
+parso-xml = { path = "../parso-xml" }
 parso-msgpack = { path = "../parso-msgpack" }
 # What MessagePack is held to and timed beside. The documents are the JSON
 # corpus transcoded in memory, so nothing new is fetched.
@@ -61,9 +61,3 @@ csv = "1"
 fast-float2 = "0.2.4"
 lexical-core = "1.0.6"
 
-# Forwarded rather than inherited, so `--workspace --no-default-features`
-# still builds the formats without their mask tier: a plain dependency here
-# would switch `simd` on for the whole workspace and hide that combination.
-[features]
-default = ["simd"]
-simd = ["parso-json/simd", "parso-xml/simd"]

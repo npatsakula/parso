@@ -133,7 +133,7 @@ impl Tree {
     }
 
     /// The root.
-    pub fn root(&self) -> Child {
+    pub(crate) fn root(&self) -> Child {
         unpack(self.root)
     }
 
@@ -142,19 +142,13 @@ impl Tree {
         self.nodes.len()
     }
 
-    /// Whether the tree has no nodes (its root is then a lone token, or
-    /// it hasn't been folded yet).
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
-
     /// The rule that built `node`.
-    pub fn rule(&self, node: u32) -> u16 {
+    pub(crate) fn rule(&self, node: u32) -> u16 {
         self.nodes[node as usize].0
     }
 
     /// The children of `node`, left to right.
-    pub fn children(&self, node: u32) -> impl ExactSizeIterator<Item = Child> + '_ {
+    pub(crate) fn children(&self, node: u32) -> impl ExactSizeIterator<Item = Child> + '_ {
         let i = node as usize;
         let start = self.nodes[i].1 as usize;
         let end = self

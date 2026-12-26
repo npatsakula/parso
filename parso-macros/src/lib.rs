@@ -156,7 +156,7 @@ fn ir_static(lowered: &parso_dsl::lexer::Lowered, runtime: &TokenStream2) -> Tok
 /// token's language is, where it is one.
 fn literals_static(lowered: &parso_dsl::lexer::Lowered) -> TokenStream2 {
     let literals = lowered.modes.iter().flat_map(|mode| &mode.tokens).map(|token| {
-        match parso_core::shape::literal(&token.expr.re()) {
+        match token.expr.re().literal() {
             Some(chars) => {
                 let text: String = chars.into_iter().collect();
                 quote! { ::core::option::Option::Some(#text) }
@@ -1158,21 +1158,6 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             pub fn lexer() -> #runtime::lex::Lexer<char> {
                 #runtime::lex::Lexer::new(#ws_out, #runtime_ws, ::std::vec![#(#runtime_regexes),*])
                     .expect("the checks validated this at expansion")
-            }
-
-            /// The grammar-data channel: the facts snapshot (exact
-            /// first-kind table, per-token byte DFAs) from the same
-            /// description the emission and the checks consumed —
-            /// the simd bridge's substrate, and the grammar is never
-            /// re-described by hand anywhere downstream.
-            pub fn __parso_facts()
-            -> ::core::option::Option<
-                #runtime::simd_bridge::BridgeFacts,
-            > {
-                #runtime::simd_bridge::bridge_facts(
-                    &#runtime_ws,
-                    &::std::vec![#(#runtime_regexes),*],
-                )
             }
 
             /// One token, as [`structural`] scans it, returned and not

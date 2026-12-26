@@ -928,12 +928,6 @@ pub(crate) fn compile_raw(lexer: &Lexer<u8>) -> Option<ByteLexer> {
 }
 
 impl MergedByteDfa {
-    /// Whether the bytes from `from` to the end lead to a state that is
-    /// not the dead one. Cold.
-    fn alive_at_edge(&self, bytes: &[u8], from: usize) -> bool {
-        bytes[from..].iter().try_fold(self.start, |state, b| Some(self.transitions[state as usize * 256 + *b as usize]).filter(|to| *to != 0)).is_some()
-    }
-
     /// The emission view of these tables (single-sourced here: the
     /// engine accessor and the facts accessor both delegate, so the
     /// `lexer!` fallback and the analysis can never drift).
@@ -1022,7 +1016,7 @@ impl ByteLexer {
     /// advances `pos` past the token, and returns `None` at end of
     /// input. Nothing is materialized — the lazy cursor underneath
     /// streaming deserializers.
-    pub fn next_span(
+    pub(crate) fn next_span(
         &self,
         input: &str,
         pos: &mut usize,
@@ -1066,7 +1060,7 @@ impl ByteLexer {
     /// `at >= bytes.len()`; the caller owns ws and the end check.
     /// Deliberately not folded into `next_span` — that loop's codegen
     /// is measured (the −25%/+23.4% notes above).
-    pub fn next_span_at(
+    pub(crate) fn next_span_at(
         &self,
         bytes: &[u8],
         at: usize,
@@ -1078,91 +1072,6 @@ impl ByteLexer {
         match matched {
             Some((kind, len)) => Ok(Some((kind, len))),
             None => Err(stuck_error_lex(&self.merged, &self.tokens, bytes, at)),
-        }
-    }
-
-    /// One streaming step over a caller-owned chunk
-    /// (docs/streaming.md — the type-level contract: this engine owns
-    /// no buffer). `base` is the stream offset of `chunk[0]`; `pos`
-    /// is the stream-absolute cursor and must lie within
-    /// `base..=base + chunk.len()`; `last` declares that no more
-    /// input will ever arrive past this chunk (EOF semantics —
-    /// unterminated tokens take the same degraded maximal munch the
-    /// resident engine takes at end of input).
-    ///
-    /// The caller's only obligation is on
-    /// [`Step::NeedInput`]: keep the bytes from `carry_from` (an
-    /// empty keep when the cursor already sits at the chunk edge),
-    /// obtain more, and call again — retrying a straddling token from
-    /// its start is exact because maximal munch is a pure function of
-    /// (bytes, start).
-    pub fn scan_step(
-        &self,
-        chunk: &[u8],
-        base: u64,
-        pos: &mut u64,
-        last: bool,
-    ) -> Step {
-        debug_assert!(
-            *pos >= base && (*pos - base) as usize <= chunk.len(),
-            "the cursor must sit inside the chunk"
-        );
-        // Whitespace is consumed as seen: a ws run cut at the chunk
-        // edge needs no carry — ws is no token, and the next chunk
-        // resumes skipping wherever it starts.
-        let mut i = (*pos - base) as usize;
-        i = match &self.ws_bytes {
-            Some(ws) => skip_ws_run(chunk, i, ws, &self.skips),
-            None => {
-                let mut p = i;
-                while let Some(n) = self.ws.longest_prefix_at(chunk, p)
-                    && n > 0
-                {
-                    p += n;
-                }
-                p
-            }
-        };
-        *pos = base + i as u64;
-        if i == chunk.len() {
-            return if last {
-                Step::Done
-            } else {
-                Step::NeedInput { carry_from: *pos }
-            };
-        }
-        let token_start = *pos;
-        let (live, best) = self.token(chunk, i, false, &mut Vec::new());
-        // The automaton that scans is trimmed, and is dead where no
-        // token can be come to. A token it has is the token; where it
-        // has none, the error says the bytes that could have gone on by
-        // the tables that are not trimmed, which may ask for more.
-        let live = live || best.is_none() && self.merged.as_ref().is_some_and(|merged| merged.alive_at_edge(chunk, i));
-        if live && !last {
-            // The automaton was still alive at the edge: a longer
-            // token may exist beyond it, so the resident answer
-            // (best-so-far) is not yet final.
-            return Step::NeedInput {
-                carry_from: token_start,
-            };
-        }
-        match best {
-            Some((kind, len)) => {
-                *pos = token_start + len as u64;
-                Step::Token {
-                    kind,
-                    start: token_start,
-                    end: token_start + len as u64,
-                }
-            }
-            None => {
-                let mut err =
-                    stuck_error_lex(&self.merged, &self.tokens, chunk, i);
-                // The error paths report chunk-relative offsets; the
-                // streaming contract is stream-absolute.
-                err.offset = token_start as usize;
-                Step::Stuck(err)
-            }
         }
     }
 

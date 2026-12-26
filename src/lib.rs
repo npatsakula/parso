@@ -168,8 +168,6 @@ pub use parso_core::read;
 pub mod record;
 pub use parso_core::scan;
 pub use parso_core::scanner;
-pub use parso_core::shape;
-pub use parso_core::simd_bridge;
 pub use parso_core::source;
 pub use parso_stream as stream;
 pub use parso_core::syntax;

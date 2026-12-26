@@ -22,7 +22,7 @@ use std::fmt;
 
 use crate::bytes::compile_without_ws;
 use crate::lex::{
-    Advance, ByteLexer, LexCtorError, LexError, Lexed, Lexer, Scanner, Spanned, Step, advance,
+    Advance, ByteLexer, LexCtorError, LexError, Lexed, Lexer, Scanner, Spanned, advance,
     disjoint, lang_empty,
 };
 use crate::re::{Probe, Re};
@@ -410,11 +410,6 @@ impl<T: Probe> ModedLexer<T> {
         &self.rules
     }
 
-    /// The transition of a flat kind.
-    pub fn transition(&self, kind: usize) -> Transition {
-        self.then[kind]
-    }
-
     /// Each mode's separator, none for a raw mode.
     pub(crate) fn separators(&self) -> impl Iterator<Item = Option<T>> + '_ {
         self.modes.iter().map(|mode| mode.sep.clone())
@@ -548,10 +543,6 @@ pub struct ModedByteLexer {
 }
 
 impl ModedByteLexer {
-    /// The transition of a flat kind.
-    pub fn transition(&self, kind: usize) -> Transition {
-        self.then[kind]
-    }
 
     /// Each mode's engine with the flat kind of its first token, and
     /// the transitions by flat kind: what the IR is made of.
@@ -589,26 +580,4 @@ impl ModedByteLexer {
         Ok((out, stack.depth()))
     }
 
-    /// One streaming step in `mode`, the [`ByteLexer::scan_step`]
-    /// contract with flat kinds. Pure: on [`Step::Token`] the caller
-    /// applies [`Self::transition`] to its own [`ModeStack`], and at
-    /// [`Step::Done`] checks that stack is back at the base.
-    pub fn scan_step(
-        &self,
-        mode: usize,
-        chunk: &[u8],
-        base: u64,
-        pos: &mut u64,
-        last: bool,
-    ) -> Step {
-        let (bytes, first_kind) = &self.modes[mode];
-        match bytes.scan_step(chunk, base, pos, last) {
-            Step::Token { kind, start, end } => Step::Token {
-                kind: first_kind + kind,
-                start,
-                end,
-            },
-            other => other,
-        }
-    }
 }

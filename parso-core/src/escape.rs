@@ -40,14 +40,14 @@
 /// pins enforce is **superset**: [`EscapeSpec::chunk_hits`]'s mask
 /// must contain every lane [`EscapeSpec::needs`] flags.
 #[inline]
-pub fn has_less_than(v: u64, n: u8) -> u64 {
+pub(crate) fn has_less_than(v: u64, n: u8) -> u64 {
     let n = (n as u64).wrapping_mul(0x0101_0101_0101_0101);
     (v.wrapping_sub(n)) & !v & 0x8080_8080_8080_8080
 }
 
 /// The SWAR zero test: which lanes hold exactly `needle`.
 #[inline]
-pub fn swar_zero_at(v: u64, needle: u8) -> u64 {
+pub(crate) fn swar_zero_at(v: u64, needle: u8) -> u64 {
     let n = (needle as u64).wrapping_mul(0x0101_0101_0101_0101);
     (v ^ n).wrapping_sub(0x0101_0101_0101_0101)
         & !(v ^ n)
@@ -91,7 +91,7 @@ impl<const N: usize> EscapeSpec<N> {
     /// the needles are compile-time constants, so this unrolls to the
     /// same immediates a hand-written chain produces.
     #[inline]
-    pub fn chunk_hits(&self, v: u64) -> u64 {
+    pub(crate) fn chunk_hits(&self, v: u64) -> u64 {
         let mut m = has_less_than(v, self.ceiling);
         let mut k = 0;
         while k < N {

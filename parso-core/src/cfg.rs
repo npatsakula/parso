@@ -190,9 +190,9 @@ impl std::error::Error for AmbiguityError {}
 
 /// Productions of one nonterminal: named productions and at most one
 /// link (`None`) production.
-pub type Prods<Ex, Pn, Nt, Pr> = BTreeMap<Option<Pr>, Vec<Sym<Ex, Pn, Nt>>>;
+pub(crate) type Prods<Ex, Pn, Nt, Pr> = BTreeMap<Option<Pr>, Vec<Sym<Ex, Pn, Nt>>>;
 /// The nonterminals of one node.
-pub type NodeNts<Ex, Pn, Nt, Pr> = BTreeMap<Nt, Prods<Ex, Pn, Nt, Pr>>;
+pub(crate) type NodeNts<Ex, Pn, Nt, Pr> = BTreeMap<Nt, Prods<Ex, Pn, Nt, Pr>>;
 
 /// A context-free grammar: `node → nonterminal → production → symbols`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,7 +210,7 @@ where
 {
     /// Adds a production, rejecting duplicate nonterminal names across
     /// nodes and duplicate production names within a node.
-    pub fn with_prod(
+    pub(crate) fn with_prod(
         mut self,
         node: Nd,
         nt: Nt,
@@ -254,7 +254,7 @@ where
     }
 
     /// All nonterminal names, across nodes.
-    pub fn all_nts(&self) -> BTreeSet<&Nt> {
+    pub(crate) fn all_nts(&self) -> BTreeSet<&Nt> {
         self.nodes.values().flat_map(|nts| nts.keys()).collect()
     }
 

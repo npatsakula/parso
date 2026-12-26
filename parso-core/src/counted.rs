@@ -130,7 +130,7 @@ impl Count {
     /// `times` and `plus` can't overflow it; a count that `plus` takes
     /// below nothing is more than [`COUNTED_MOST`], which no input holds.
     #[inline]
-    pub fn read(&self, header: &[u8]) -> u64 {
+    pub(crate) fn read(&self, header: &[u8]) -> u64 {
         let written = match self.from.written() {
             Written::Tag(_) | Written::Big(_) => return self.read_plain(header),
             Written::Little(width) => {
@@ -149,7 +149,7 @@ impl Count {
     /// big-endian field, [`Headers::RICH`] not said: the two cases, and
     /// the code a token is read by is no longer for the rest.
     #[inline]
-    pub fn read_plain(&self, header: &[u8]) -> u64 {
+    pub(crate) fn read_plain(&self, header: &[u8]) -> u64 {
         let written = match self.from {
             CountFrom::Tag(mask) => u64::from(header[0] & mask),
             CountFrom::Field(width) => {
@@ -334,7 +334,7 @@ impl CountedError {
 
 impl CountedError {
     /// The message without its `syntax error at byte N: `.
-    pub fn detail(&self) -> String {
+    pub(crate) fn detail(&self) -> String {
         match self {
             Self::Stuck(error) => error.detail(),
             Self::TruncatedBytes { missing, .. } => {
@@ -462,11 +462,6 @@ impl CountedLexer {
         Ok(self)
     }
 
-    /// The top form, if the lexer has one.
-    pub fn top(&self) -> Option<&Form> {
-        self.top.as_ref()
-    }
-
     /// The forms, in order.
     pub fn forms(&self) -> &[Form] {
         &self.forms
@@ -485,7 +480,7 @@ impl CountedLexer {
     }
 
     /// [`CountedLexer::lex`] with its own limit on nesting.
-    pub fn lex_within(
+    pub(crate) fn lex_within(
         &self,
         input: &[u8],
         max_depth: usize,
@@ -533,7 +528,7 @@ impl CountedLexer {
     }
 
     /// Kind and what follows, by form: the forms without their headers.
-    pub fn thens(&self) -> Vec<(usize, Then)> {
+    pub(crate) fn thens(&self) -> Vec<(usize, Then)> {
         self.forms.iter().map(|form| (form.kind, form.then)).collect()
     }
 
@@ -616,7 +611,7 @@ pub struct FirstByte {
 
 impl FirstByte {
     /// A byte no token starts with.
-    pub const NONE: FirstByte = FirstByte { kind: 0, header: 0, then: Then::Plain };
+    pub(crate) const NONE: FirstByte = FirstByte { kind: 0, header: 0, then: Then::Plain };
 }
 
 /// [`CountedLexer::first_bytes`]: a row a byte.
@@ -670,7 +665,7 @@ impl<const RICH: bool> Tabled<RICH> {
     }
 
     /// The tokens one at a time.
-    pub fn cursor<'a>(&'a self, input: &'a [u8]) -> Cursor<'a, Self> {
+    pub(crate) fn cursor<'a>(&'a self, input: &'a [u8]) -> Cursor<'a, Self> {
         Cursor::new(self, input, CountedLexer::DEFAULT_MAX_DEPTH)
     }
 }
@@ -703,15 +698,7 @@ pub struct ByIr {
 }
 
 impl ByIr {
-    /// Lexes the whole input, as [`CountedLexer::lex`] does.
-    pub fn lex(&self, input: &[u8]) -> Result<Vec<Spanned>, CountedError> {
-        self.cursor(input).collect()
-    }
 
-    /// The tokens one at a time.
-    pub fn cursor<'a>(&'a self, input: &'a [u8]) -> Cursor<'a, Self> {
-        Cursor::new(self, input, CountedLexer::DEFAULT_MAX_DEPTH)
-    }
 }
 
 impl Headers for ByIr {
@@ -743,11 +730,6 @@ impl CountedEngine {
     pub fn by_automaton(mut self) -> Self {
         self.first = None;
         self
-    }
-
-    /// The kind of the end token.
-    pub fn end_kind(&self) -> usize {
-        self.end
     }
 
     /// Lexes the whole input, as [`CountedLexer::lex`] does.
@@ -924,7 +906,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
     /// The length of the last token's header: what stands before the
     /// bytes it counted. Zero for an end.
     #[inline]
-    pub fn header(&self) -> usize {
+    pub(crate) fn header(&self) -> usize {
         self.header
     }
 
@@ -994,7 +976,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
     /// in them open: where [`Cursor::next_token`] gives `None` and
     /// [`Cursor::leave`] leaves.
     #[inline]
-    pub fn at_entered_end(&self) -> bool {
+    pub(crate) fn at_entered_end(&self) -> bool {
         self.opened & (EXTENT | WAIVED) == EXTENT | WAIVED && self.pos == self.input.len() && self.ends == 0
     }
 

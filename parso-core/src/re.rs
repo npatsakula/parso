@@ -56,7 +56,7 @@ pub enum Re<T> {
 
 impl<T: Clone + Ord> Re<T> {
     /// The universe `Σ*` — everything, i.e. `¬∅`.
-    pub fn everything() -> Self {
+    pub(crate) fn everything() -> Self {
         Re::Complement(Box::new(Re::Empty))
     }
 
@@ -129,7 +129,7 @@ impl<T: Clone + Ord> Re<T> {
     }
 
     /// Smart `&` — intersection of any number of expressions (ACId canonical).
-    pub fn inter_all(items: impl IntoIterator<Item = Re<T>>) -> Self {
+    pub(crate) fn inter_all(items: impl IntoIterator<Item = Re<T>>) -> Self {
         let mut set: BTreeSet<Re<T>> = BTreeSet::new();
         for item in items {
             match item {
@@ -223,47 +223,6 @@ impl<T: Clone + Ord> Re<T> {
             parts.push(self.clone().opt());
         }
         Re::concat_all(parts)
-    }
-
-    /// Fixed-width length-prefixed repetition: `base`, then exactly
-    /// `width` digits from `digit` (which must be a [`Re::Set`]),
-    /// encoding `n` in base `|digit|`, then `n` copies of `body` —
-    /// `#03xxx` under `counted('#', 0-9, 2, x)`. Lowers to the union
-    /// over **all** `n < |digit|^width`; panics past
-    /// `COUNTED_LIMIT` unions — a capped union would accept `#03x` but
-    /// reject a longer count the field can still encode, which is a
-    /// correctness lie, not a cap. (Variable-width length prefixes are
-    /// context-sensitive and out of reach for any regex frontend by
-    /// design; they belong to a consumer that reads the count and
-    /// drives the loop itself.)
-    pub fn counted(base: Self, digit: Self, width: usize, body: Self) -> Self {
-        let digits: Vec<T> = match &digit {
-            Re::Set(items) => items.iter().cloned().collect(),
-            _ => panic!("counted: the digit argument must be Re::Set"),
-        };
-        let radix = digits.len();
-        assert!(radix >= 2, "counted: the digit set needs at least two digits");
-        let combos = radix.pow(width as u32);
-        assert!(
-            combos <= COUNTED_LIMIT,
-            "counted: {radix}^{width} = {combos} exceeds COUNTED_LIMIT ({COUNTED_LIMIT})"
-        );
-        let mut arms: Vec<Re<T>> = Vec::with_capacity(combos);
-        for n in 0..combos {
-            // n in base `radix`, zero-padded to `width` digits.
-            let mut word = vec![digits[0].clone(); width];
-            let mut rest = n;
-            for slot in word.iter_mut().rev() {
-                *slot = digits[rest % radix].clone();
-                rest /= radix;
-            }
-            let mut arm = Re::string(word);
-            for _ in 0..n {
-                arm = arm.concat(body.clone());
-            }
-            arms.push(arm);
-        }
-        base.concat(Re::union_all(arms))
     }
 
     /// Does the expression match the empty string?
@@ -387,13 +346,13 @@ impl<T: Clone + Ord> Re<T> {
     }
 
     /// Is the language of this expression empty? (`L(self) = ∅`.)
-    pub fn denotes_empty_language_over(&self, fresh: Option<&T>) -> bool {
+    pub(crate) fn denotes_empty_language_over(&self, fresh: Option<&T>) -> bool {
         self.equivalent_over(&Re::Empty, fresh)
     }
 
     /// The set of symbols occurring in this expression. Derivatives never
     /// introduce new symbols, so this set only shrinks as matching proceeds.
-    pub fn leaves(&self) -> BTreeSet<T> {
+    pub(crate) fn leaves(&self) -> BTreeSet<T> {
         let mut out = BTreeSet::new();
         collect_leaves(self, &mut out);
         out
@@ -401,6 +360,16 @@ impl<T: Clone + Ord> Re<T> {
 }
 
 impl Re<char> {
+    /// The one text the expression is, where it is a fixed literal: a
+    /// character, or characters one after another.
+    pub fn literal(&self) -> Option<Vec<char>> {
+        match self {
+            Re::Sym(c) => Some(vec![*c]),
+            Re::Concat(parts) => parts.iter().map(|p| match p { Re::Sym(c) => Some(*c), _ => None }).collect(),
+            _ => None,
+        }
+    }
+
     /// Are the languages of `self` and `other` equal (over all of `char`)?
     pub fn equivalent(&self, other: &Self) -> bool {
         let fresh = fresh_char(&leaves_of_both(self, other));
@@ -412,22 +381,6 @@ impl Re<char> {
         self.equivalent(&Re::Empty)
     }
 
-    /// Case-insensitive ASCII string: each ASCII letter becomes the
-    /// two-letter class, every other char stays exact (no multi-char
-    /// case folding — `ß`, `ﬁ` and friends are not folded).
-    pub fn string_ci(items: impl IntoIterator<Item = char>) -> Self {
-        let parts: Vec<Re<char>> = items
-            .into_iter()
-            .map(|c| {
-                if c.is_ascii_alphabetic() {
-                    Re::set([c.to_ascii_lowercase(), c.to_ascii_uppercase()])
-                } else {
-                    Re::sym(c)
-                }
-            })
-            .collect();
-        Re::concat_all(parts)
-    }
 }
 
 /// Knows how to find a symbol outside a given finite set — needed to
@@ -463,7 +416,7 @@ impl Probe for u8 {
 /// State `0` is always the dead state (the `∅` derivative); it is a
 /// sink, so hot loops can break on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Dfa<T> {
+pub(crate) struct Dfa<T> {
     /// Sorted by symbol; contiguous for cache-friendly binary search.
     class_of_leaf: Vec<(T, u32)>,
     n_leaf_classes: u32,
@@ -477,18 +430,14 @@ pub struct Dfa<T> {
 
 /// Upper bound on compiled automaton size; pathological expressions
 /// (intersection-heavy) can be exponential.
-pub const DFA_STATE_LIMIT: usize = 1 << 16;
+pub(crate) const DFA_STATE_LIMIT: usize = 1 << 16;
 
 /// Cap for [`Re::repeat`] bounds — construction-time misuse.
-pub const REPEAT_LIMIT: usize = 1024;
-
-/// Cap for [`Re::counted`] unions — past this the unroll would not
-/// compile in reasonable time or space for a token regex.
-pub const COUNTED_LIMIT: usize = 4096;
+pub(crate) const REPEAT_LIMIT: usize = 1024;
 
 /// [`Re::compile_dfa`] failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DfaCompileError {
+pub(crate) enum DfaCompileError {
     /// The derivative closure exceeded [`DFA_STATE_LIMIT`] states.
     LimitExceeded(usize),
 }
@@ -526,7 +475,7 @@ impl<T: Probe> Re<T> {
     /// Eagerly compiles the derivative closure into a [`Dfa`]. All
     /// transitions are precomputed; matching afterwards is a table
     /// lookup per symbol, with no allocation.
-    pub fn compile_dfa(&self) -> Result<Dfa<T>, DfaCompileError> {
+    pub(crate) fn compile_dfa(&self) -> Result<Dfa<T>, DfaCompileError> {
         let leaves = self.leaves();
         let other = T::fresh_not_in(&leaves);
         let other_class_exists = other.is_some();
@@ -575,25 +524,56 @@ impl<T: Probe> Re<T> {
     }
 }
 
+#[cfg(test)]
+impl<T: Clone + Ord> Dfa<T> {
+    /// Number of symbol classes.
+    fn class_count(&self) -> usize {
+        self.n_classes
+    }
+
+    /// Does the automaton match the whole input?
+    fn matches(&self, input: &[T]) -> bool {
+        let mut state = self.start;
+        for t in input {
+            state = self.step_sym(state, t);
+            if state == self.dead() {
+                return false;
+            }
+        }
+        self.is_accepting(state)
+    }
+
+    /// Length of the longest prefix of `input` matched, or `None`.
+    fn longest_prefix(&self, input: &[T]) -> Option<usize> {
+        let mut state = self.start;
+        let mut best = if self.is_accepting(state) { Some(0) } else { None };
+        for (i, t) in input.iter().enumerate() {
+            state = self.step_sym(state, t);
+            if state == self.dead() {
+                break;
+            }
+            if self.is_accepting(state) {
+                best = Some(i + 1);
+            }
+        }
+        best
+    }
+}
+
 impl<T: Clone + Ord> Dfa<T> {
     /// The start state.
-    pub fn start(&self) -> u32 {
+    pub(crate) fn start(&self) -> u32 {
         self.start
     }
 
     /// The dead state (a sink); `0` by construction.
-    pub fn dead(&self) -> u32 {
+    pub(crate) fn dead(&self) -> u32 {
         0
     }
 
     /// Number of states in the compiled table.
-    pub fn state_count(&self) -> usize {
+    pub(crate) fn state_count(&self) -> usize {
         self.accepting.len()
-    }
-
-    /// Number of symbol classes.
-    pub fn class_count(&self) -> usize {
-        self.n_classes
     }
 
     fn class_of(&self, t: &T) -> Option<u32> {
@@ -610,7 +590,7 @@ impl<T: Clone + Ord> Dfa<T> {
 
     /// One table lookup: transition from `state` on symbol `t`.
     /// Symbols outside the compiled alphabet go to the dead state.
-    pub fn step_sym(&self, state: u32, t: &T) -> u32 {
+    pub(crate) fn step_sym(&self, state: u32, t: &T) -> u32 {
         match self.class_of(t) {
             Some(class) => self.transitions[state as usize * self.n_classes + class as usize],
             None => self.dead(),
@@ -619,37 +599,10 @@ impl<T: Clone + Ord> Dfa<T> {
 
     /// Is `state` accepting (i.e. does the corresponding derivative
     /// match the empty string)?
-    pub fn is_accepting(&self, state: u32) -> bool {
+    pub(crate) fn is_accepting(&self, state: u32) -> bool {
         self.accepting[state as usize]
     }
 
-    /// Does the automaton match the whole input?
-    pub fn matches(&self, input: &[T]) -> bool {
-        let mut state = self.start;
-        for t in input {
-            state = self.step_sym(state, t);
-            if state == self.dead() {
-                return false;
-            }
-        }
-        self.is_accepting(state)
-    }
-
-    /// Length of the longest prefix of `input` matched, or `None`.
-    pub fn longest_prefix(&self, input: &[T]) -> Option<usize> {
-        let mut state = self.start;
-        let mut best = if self.is_accepting(state) { Some(0) } else { None };
-        for (i, t) in input.iter().enumerate() {
-            state = self.step_sym(state, t);
-            if state == self.dead() {
-                break;
-            }
-            if self.is_accepting(state) {
-                best = Some(i + 1);
-            }
-        }
-        best
-    }
 }
 
 fn derive_concat<T: Clone + Ord>(parts: &[Re<T>], c: &T) -> Re<T> {
@@ -1054,63 +1007,8 @@ mod tests {
         assert!(r.repeat(3, 3).equivalent(&Re::string("aaa".chars())));
     }
 
-    #[test]
-    fn counted_is_the_exact_length_language() {
-        use super::*;
-        let digit = Re::set('0'..='9');
-        let re = Re::counted(Re::sym('#'), digit, 2, Re::sym('x'));
-        // Enumerate both directions up to the encoding bound.
-        for n in 0..100usize {
-            let text = format!("#{n:02}{}", "x".repeat(n));
-            assert!(re.matches(text.chars()), "must accept {text:?}");
-            let short = format!("#{n:02}{}", "x".repeat(n.saturating_sub(1)));
-            if n > 0 {
-                assert!(!re.matches(short.chars()), "must reject {short:?}");
-            }
-            let long = format!("#{n:02}{}", "x".repeat(n + 1));
-            assert!(!re.matches(long.chars()), "must reject {long:?}");
-        }
-        // The zero count: `#00` with nothing after it.
-        assert!(re.matches("#00".chars()));
-        // Wrong prefix or width: rejected.
-        assert!(!re.matches("00".chars()));
-        assert!(!re.matches("#0x".chars()));
-    }
 
-    #[test]
-    fn counted_and_repeat_survive_the_construction_checks() {
-        use crate::lex::Lexer;
-        let digit = Re::set('0'..='9');
-        let hex = Re::counted(Re::sym('#'), digit, 1, Re::set(['a'..='f'].into_iter().flatten()));
-        let lexer =
-            Lexer::new(' ', Re::set([' ']), vec![hex]).expect("counted token passes the checks");
-        let engine = lexer.compile_bytes().expect("byte tables compile");
-        assert_eq!(
-            engine
-                .lex_str("#3abc")
-                .unwrap()
-                .iter()
-                .map(|t| (t.kind, t.start, t.len))
-                .collect::<Vec<_>>(),
-            vec![(0, 0, 5)]
-        );
-        assert!(engine.lex_str("#3abcd").is_err(), "past the count: error");
-    }
 
-    #[test]
-    fn string_ci_folds_ascii_only() {
-        use super::*;
-        let re = Re::string_ci("let".chars());
-        for text in ["let", "Let", "lEt", "LEt", "leT", "LeT", "lET", "LET"] {
-            assert!(re.matches(text.chars()), "{text}");
-        }
-        assert!(!re.matches("lett".chars()));
-        assert!(!re.matches("le".chars()));
-        // Non-ASCII stays exact: é has no single-char fold here.
-        let re = Re::string_ci("é".chars());
-        assert!(re.matches("é".chars()));
-        assert!(!re.matches("É".chars()));
-    }
 
     #[test]
     #[should_panic(expected = "REPEAT_LIMIT")]
@@ -1119,15 +1017,4 @@ mod tests {
         Re::sym('a').repeat(0, 5000);
     }
 
-    #[test]
-    #[should_panic(expected = "COUNTED_LIMIT")]
-    fn counted_past_the_limit_panics() {
-        use super::*;
-        Re::counted(
-            Re::sym('#'),
-            Re::set('0'..='9'),
-            5,
-            Re::sym('x'),
-        );
-    }
 }

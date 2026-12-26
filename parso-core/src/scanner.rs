@@ -55,33 +55,3 @@ pub trait Scanner {
     /// error rather than a panic).
     fn scan_one(b: &[u8], from: usize) -> Result<(u8, usize), LexError>;
 }
-
-/// The default table walk shared by hand-written implementations: a
-/// flat `[state][byte]` u32 table with state 0 as the dead sink. The
-/// macro-emitted impls are compiled (dispatch + SWAR bodies from the
-/// same plan `lex` walks); this helper remains the documented default
-/// for hand-written `Scanner`s over baked tables.
-#[inline]
-pub fn scan_flat(
-    transitions: &[u32],
-    accepting: &[bool],
-    start: u32,
-    b: &[u8],
-    from: usize,
-) -> Option<usize> {
-    let mut state = start;
-    let mut best = usize::from(accepting[state as usize]);
-    let mut i = from;
-    while i < b.len() {
-        let next = transitions[state as usize * 256 + b[i] as usize];
-        if next == 0 {
-            break;
-        }
-        state = next;
-        i += 1;
-        if accepting[state as usize] {
-            best = i - from;
-        }
-    }
-    (best > 0).then_some(best)
-}

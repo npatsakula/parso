@@ -1152,7 +1152,6 @@ dependencies = [
 name = "parso-core"
 version = "0.1.0"
 dependencies = [
- "criterion",
  "fearless_simd",
  "proptest",
 ]

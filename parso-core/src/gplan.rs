@@ -68,7 +68,6 @@ pub struct ParsePlan<Ex, Pn, Nt, Pr> {
     lowered: Lowered<Ex, Pn, Pr>,
     nts: Vec<Nt>,
     start: u32,
-    follow: Vec<BTreeSet<u32>>,
     /// `predict[nt * cols + col]`: the production to take, or [`NONE`].
     /// On a conflict the lower-numbered rule stays, and the nonterminal is
     /// not predictive, so nothing reads the entry.
@@ -205,7 +204,7 @@ where
             .map(|a| clean[a] && reach[a].iter().all(|&b| clean[b as usize]))
             .collect();
 
-        ParsePlan { lowered, nts, start, follow, predict, cols, conflicts, predictive }
+        ParsePlan { lowered, nts, start, predict, cols, conflicts, predictive }
     }
 
     /// Whether the whole grammar is decided by one token of lookahead,
@@ -233,12 +232,6 @@ where
     pub fn predicted(&self, nt: u32, col: u32) -> Option<u32> {
         let r = self.predict[nt as usize * self.cols + col as usize];
         (r != NONE).then_some(r)
-    }
-
-    /// The terminals that may follow `nt`; the end of input is
-    /// [`ParsePlan::eof_col`].
-    pub fn follow(&self, nt: u32) -> &BTreeSet<u32> {
-        &self.follow[nt as usize]
     }
 
     /// The column that stands for the end of input.

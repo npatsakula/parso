@@ -1,14 +1,15 @@
 //! The scan primitives — the byte-loop shapes every emitted scanner
-//! walks (skip a whitespace run, scan a class run, skip to a needle),
-//! as one stratum with two tiers.
+//! walks (skip a whitespace run, scan a range or a span, skip to a
+//! needle), as one stratum with two tiers.
 //!
-//! * the **fearless tier** (feature `simd`, off by default): one
+//! * the **fearless tier**: one
 //!   `dispatch!`-multiversioned kernel per primitive, one vector
 //!   compare per needle byte, masks folded to one bitmask, the first
 //!   relevant bit extracted (`trailing_zeros`/`trailing_ones`).
 //!   Everything here is safe — that is the point of the dependency
 //!   choice (`fearless_simd`, v1.x, stable, `#![forbid(unsafe_code)]`
-//!   holds on our side of it);
+//!   holds on our side of it). The level is `Level::new()` at each
+//!   call, which is a constant off x86 and cached by the crate on it;
 //! * the **sub-width layers**: exactly the loops the emission inlined
 //!   before this module existed (the class-table walk, the SWAR-8
 //!   body skip, the scalar member walk) close every kernel's tail —
@@ -33,21 +34,9 @@
 //! to pay), then a ≤7-byte scalar tail. A plain vector-then-scalar
 //! kernel would be SLOWER than the old inline SWAR-8 for bodies of
 //! 8..width bytes (every json string, every xml attribute) — the
-//! width cliff — and `class_run_end`'s old 16-deep `exits.contains`
-//! scalar tail had the same disease (the R7 note).
+//! width cliff (the R7 note).
 
 use fearless_simd::{dispatch, Level, Simd, SimdBase, SimdMask};
-use std::sync::OnceLock;
-
-/// The most exit bytes one `class_run_end` call handles — the
-/// compare-OR shape costs one vector compare per exit, so the cap is
-/// a cost bound, not a correctness cliff (callers keep the table walk
-/// for the residue).
-pub const MAX_EXITS: usize = 16;
-
-/// The detected level, resolved once — `Level::new()` is a cpuid
-/// consultation, and the emitted code calls here once per run.
-static LEVEL: OnceLock<Level> = OnceLock::new();
 
 // ---------------------------------------------------------------------
 // The SWAR helpers (the 8-byte middle layer; dependency-free).
@@ -79,77 +68,6 @@ fn member_marks(v: u64, members: &[u8]) -> u64 {
         marks |= !(((x & LOW).wrapping_add(LOW)) | x | LOW);
     }
     marks
-}
-
-// ---------------------------------------------------------------------
-// class_run_end
-
-/// Index of the first byte at/after `from` that ends the run: one of
-/// `exits`, or any byte ≥ 0x80 when `!high_continues`. Returns
-/// `bytes.len()` when the run reaches the end of input. `class` is
-/// the run's baked 256-entry continuation table (high bytes already
-/// folded in, exactly the table the group arms bake) — the floor and
-/// the vector tier's tail walk it one load per byte; `exits` (≤
-/// [`MAX_EXITS`], ASCII) drives the vector compares.
-#[inline]
-pub fn class_run_end(
-    bytes: &[u8],
-    from: usize,
-    class: &[bool; 256],
-    exits: &[u8],
-    high_continues: bool,
-) -> usize {
-    debug_assert!(exits.len() <= MAX_EXITS);
-    let level = *LEVEL.get_or_init(Level::new);
-    dispatch!(level, simd =>
-        class_run_end_vec(simd, bytes, from, class, exits, high_continues)
-    )
-}
-
-/// The class-table walk — the floor, and the vector tier's tail (≤
-/// width-1 bytes at one load per byte; SWAR over a wide exit set
-/// would cost more than it saves).
-#[inline(always)]
-fn class_walk(bytes: &[u8], from: usize, class: &[bool; 256]) -> usize {
-    let mut i = from;
-    while i < bytes.len() && class[bytes[i] as usize] {
-        i += 1;
-    }
-    i
-}
-
-/// The vector tier: width chunks of compare-OR over the exits, then
-/// the class walk for the tail. (One `pcmpeqb`-class compare per exit
-/// per chunk — the shape the R7 microbench put at 15.2 GiB/s against
-/// the table walk's 4.0 on the ideal single-run input.)
-#[inline(always)]
-fn class_run_end_vec<S: Simd>(
-    simd: S,
-    bytes: &[u8],
-    from: usize,
-    class: &[bool; 256],
-    exits: &[u8],
-    high_continues: bool,
-) -> usize {
-    let width = S::u8s::LEN;
-    let mut i = from;
-    while i + width <= bytes.len() {
-        let chunk = S::u8s::from_slice(simd, &bytes[i..i + width]);
-        let mut hit = 0u64;
-        for &e in exits {
-            hit |= chunk.simd_eq(S::u8s::splat(simd, e)).to_bitmask();
-        }
-        if !high_continues {
-            hit |= chunk
-                .simd_ge(S::u8s::splat(simd, 0x80))
-                .to_bitmask();
-        }
-        if hit != 0 {
-            return i + hit.trailing_zeros() as usize;
-        }
-        i += width;
-    }
-    class_walk(bytes, i, class)
 }
 
 // ---------------------------------------------------------------------
@@ -280,7 +198,7 @@ pub fn find_any_of<const HEAD: usize>(
         }
         i += 8;
     }
-    let level = *LEVEL.get_or_init(Level::new);
+    let level = Level::new();
     dispatch!(level, simd =>
         find_any_of_vec(simd, bytes, i, needles)
     )
@@ -340,9 +258,9 @@ fn find_any_of_vec<S: Simd>(
 /// cost before calling, so this only sees runs long enough for the
 /// branchless SWAR floor to beat a mispredicting byte loop.
 #[inline]
-pub fn first_not_in_set(bytes: &[u8], from: usize, members: &[u8]) -> usize {
+pub(crate) fn first_not_in_set(bytes: &[u8], from: usize, members: &[u8]) -> usize {
     debug_assert!(!members.is_empty());
-    let level = *LEVEL.get_or_init(Level::new);
+    let level = Level::new();
     dispatch!(level, simd =>
         first_not_in_set_vec(simd, bytes, from, members)
     )
@@ -432,17 +350,6 @@ mod tests {
         }
     }
 
-    const EXITS: &[u8] = b"<>&/='\"\t\n\r ";
-
-    fn class_of(exits: &[u8], high_continues: bool) -> [bool; 256] {
-        let mut t = [false; 256];
-        for b in 0..256usize {
-            t[b] = (b < 128 && !exits.contains(&(b as u8)))
-                || (high_continues && b >= 128);
-        }
-        t
-    }
-
     /// Every byte value, in every position of a word, against every range
     /// shape that matters, with bytes above the stop that could carry.
     #[test]
@@ -472,41 +379,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn class_run_finds_every_edge() {
-        let class = class_of(EXITS, true);
-        for pos in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 63, 64]
-        {
-            let mut v = vec![b'x'; pos];
-            v.push(b'<');
-            v.extend(std::iter::repeat(b'y').take(70));
-            assert_eq!(
-                class_run_end(&v, 0, &class, EXITS, true),
-                pos,
-                "exit at {pos}"
-            );
-        }
-    }
-
-    #[test]
-    fn class_run_high_follows_the_flag() {
-        // é mid-run: 0xC3 0xA9 continue only under high_continues.
-        let v: Vec<u8> = vec![b'a', 0xC3, 0xA9, b'b'];
-        let hi = class_of(EXITS, true);
-        let lo = class_of(EXITS, false);
-        assert_eq!(class_run_end(&v, 0, &hi, EXITS, true), 4);
-        assert_eq!(class_run_end(&v, 0, &lo, EXITS, false), 1);
-    }
-
-    #[test]
-    fn class_run_empty_and_full() {
-        let class = class_of(EXITS, true);
-        assert_eq!(class_run_end(&[], 0, &class, EXITS, true), 0);
-        let v = vec![b'z'; 100];
-        assert_eq!(class_run_end(&v, 0, &class, EXITS, true), 100);
-        assert_eq!(class_run_end(&v, 37, &class, EXITS, true), 100);
     }
 
     const WS: &[u8] = b" \t\n\r";
@@ -557,18 +429,6 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use super::*;
-
-    fn ref_class_run(
-        bytes: &[u8],
-        from: usize,
-        class: &[bool; 256],
-    ) -> usize {
-        let mut i = from;
-        while i < bytes.len() && class[bytes[i] as usize] {
-            i += 1;
-        }
-        i
-    }
 
     fn ref_find_any_of(bytes: &[u8], from: usize, needles: &[u8]) -> usize {
         let mut i = from;
@@ -627,31 +487,6 @@ mod proptests {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
 
         #[test]
-        fn class_run_matches_reference(
-            bytes in proptest::collection::vec(0u8..=255, 0..200),
-            from in 0usize..40,
-            exit_count in 1usize..=8,
-        ) {
-            // A random small ASCII exit set (the kernel's contract:
-            // exits are ASCII — high bytes answer to `high_continues`
-            // alone, exactly how the emission bakes them).
-            let exits: Vec<u8> = (0..exit_count)
-                .map(|k| ((k * 37 + 5) % 128) as u8)
-                .collect();
-            let high = k_hash(&bytes) % 2 == 0;
-            let mut class = [false; 256];
-            for b in 0..256usize {
-                class[b] = (b < 128 && !exits.contains(&(b as u8)))
-                    || (high && b >= 128);
-            }
-            let from = from % (bytes.len() + 1);
-            prop_assert_eq!(
-                class_run_end(&bytes, from, &class, &exits, high),
-                ref_class_run(&bytes, from, &class),
-            );
-        }
-
-        #[test]
         fn find_any_of_matches_reference(
             bytes in proptest::collection::vec(
                 proptest::arbitrary::any::<u8>().prop_map(|b| b % 8),
@@ -688,9 +523,5 @@ mod proptests {
                 ref_first_not_in_set(&bytes, from, &[0, 1, 2]),
             );
         }
-    }
-
-    fn k_hash(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0u64, |a, &b| a.wrapping_mul(31) + b as u64)
     }
 }

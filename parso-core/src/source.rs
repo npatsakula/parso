@@ -6,7 +6,7 @@
 //! for whoever asks why. What a reader stands on is in
 //! [`crate::read`].
 
-use crate::lex::{LexError, Spanned};
+use crate::lex::LexError;
 use crate::scanner::Scanner;
 use std::marker::PhantomData;
 
@@ -39,7 +39,7 @@ impl Tok {
 /// the sticky protocol. Nothing here knows a grammar; `Sc` supplies
 /// the tables (the `lexer!` emission implements the trait). The
 /// format's wrapper binds the error and owns its path state.
-pub struct ScanSource<'a, Sc: Scanner> {
+pub(crate) struct ScanSource<'a, Sc: Scanner> {
     input: &'a str,
     pos: usize,
     /// The recorded scanner failure: set when a pull hits a stuck
@@ -50,7 +50,7 @@ pub struct ScanSource<'a, Sc: Scanner> {
 }
 
 impl<'a, Sc: Scanner> ScanSource<'a, Sc> {
-    pub fn new(input: &'a str) -> Self {
+    pub(crate) fn new(input: &'a str) -> Self {
         ScanSource {
             input,
             pos: 0,
@@ -64,7 +64,7 @@ impl<'a, Sc: Scanner> ScanSource<'a, Sc> {
     /// returns [`TK_END`] and records the error for
     /// [`Self::take_sticky`].
     #[inline]
-    pub fn next_tok(&mut self) -> Tok {
+    pub(crate) fn next_tok(&mut self) -> Tok {
         let b = self.input.as_bytes();
         let mut p = self.pos;
         // The same hoisted-countdown shape the emission rides: near
@@ -115,47 +115,15 @@ impl<'a, Sc: Scanner> ScanSource<'a, Sc> {
         }
     }
 
-    /// The recorded scanner failure, when the last pull stuck
-    /// (idempotent — a clone).
-    pub fn take_sticky(&mut self) -> Option<LexError> {
-        self.sticky.clone()
-    }
-
     /// The recorded scanner failure, in place.
-    pub fn sticky(&self) -> Option<&LexError> {
+    pub(crate) fn sticky(&self) -> Option<&LexError> {
         self.sticky.as_ref()
     }
 
-    /// Takes the recorded failure outright (the skip paths consume
-    /// it).
-    pub fn drain_sticky(&mut self) -> Option<LexError> {
-        self.sticky.take()
-    }
-
-    pub fn clear_sticky(&mut self) {
-        self.sticky = None;
-    }
-
-    /// The next pull's byte offset (errors).
-    pub fn offset(&self) -> usize {
-        self.pos
-    }
-
-    pub fn index(&self) -> usize {
-        self.pos
-    }
-
-    pub fn set_index(&mut self, i: usize) {
-        self.pos = i;
-    }
-
-    pub fn input(&self) -> &'a str {
+    pub(crate) fn input(&self) -> &'a str {
         self.input
     }
 
-    pub fn text(&self, span: Spanned) -> &str {
-        &self.input[span.start..span.start + span.len]
-    }
 }
 
 #[cfg(test)]

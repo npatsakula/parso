@@ -874,7 +874,7 @@ fn the_baked_ir_is_the_ir_of_the_lexer() {
         let of_rules: Vec<Option<String>> = lexer
             .regexes()
             .iter()
-            .map(|re| parso::shape::literal(re).map(|chars| chars.into_iter().collect()))
+            .map(|re| re.literal().map(|chars| chars.into_iter().collect()))
             .collect();
         assert_eq!(literals.iter().map(|l| l.map(str::to_string)).collect::<Vec<_>>(), of_rules);
         assert!(literals.iter().any(Option::is_some) && literals.iter().any(Option::is_none));

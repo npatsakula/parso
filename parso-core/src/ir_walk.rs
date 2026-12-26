@@ -257,10 +257,6 @@ impl ParseIr {
         self.nts
     }
 
-    pub fn rules(&self) -> usize {
-        self.rules
-    }
-
     pub fn initial(&self) -> usize {
         self.initial as usize
     }
@@ -375,7 +371,7 @@ impl ParseIr {
     }
 
     /// [`CompiledWalk::stack`] of the interpreter.
-    pub fn stack(&self, kinds: &[u32], col_of: &[u32]) -> Option<Vec<u32>> {
+    pub(crate) fn stack(&self, kinds: &[u32], col_of: &[u32]) -> Option<Vec<u32>> {
         let mut stack: Vec<u32> = vec![self.initial];
         let (mut state, mut tape) = (self.initial as usize, Vec::new());
         for (pos, kind) in kinds.iter().enumerate() {
@@ -531,8 +527,8 @@ mod tests {
         for state in 0..ir.states() {
             for col in 0..ir.cols() {
                 match ir.cell(state, col) {
-                    Cell::Shift(to) => assert!(to.state < ir.states() && to.rules.iter().all(|rule| (*rule as usize) < ir.rules())),
-                    Cell::Reduce { rule, nt, .. } => assert!((rule as usize) < ir.rules() && ir.nonterminals() > nt),
+                    Cell::Shift(to) => assert!(to.state < ir.states() && to.rules.iter().all(|rule| (*rule as usize) < ir.rules)),
+                    Cell::Reduce { rule, nt, .. } => assert!((rule as usize) < ir.rules && ir.nonterminals() > nt),
                     Cell::Accept | Cell::Refuse => {}
                 }
             }

@@ -1,6 +1,6 @@
 //! The streaming acceptance differential (docs/streaming.md, rung 1):
-//! driving `scan_step` over adversarial chunk sizes must reproduce
-//! `lex_str` exactly — spans (stream-absolute == byte offsets), kinds,
+//! driving the IR's `scan_step` over adversarial chunk sizes must
+//! reproduce the byte engine's resident `lex_str` exactly — spans (stream-absolute == byte offsets), kinds,
 //! verdicts, and full error equality — for every grammar. The driver
 //! below is the caller side of the contract: it owns the window,
 //! keeps from `carry_from` on `NeedInput`, and grows the window when
@@ -9,13 +9,14 @@
 
 mod plan_common;
 
-use parso::lex::{ByteLexer, Step};
+use parso::ir::LexIr;
+use parso::lex::Step;
 use plan_common::{checked, json, sql, xml};
 
 /// Drives `scan_step` over `input` in a window of `chunk_size`,
 /// returning the token stream or the stuck error.
 fn drive_chunked(
-    engine: &ByteLexer,
+    engine: &LexIr,
     input: &str,
     chunk_size: usize,
 ) -> Result<Vec<(usize, u64, u64)>, parso::lex::LexError> {
@@ -28,6 +29,7 @@ fn drive_chunked(
     loop {
         let last = win_end == len;
         match engine.scan_step(
+            0,
             &bytes[win_start..win_end],
             win_start as u64,
             &mut pos,
@@ -98,13 +100,13 @@ fn documents() -> Vec<String> {
 fn chunked_scan_matches_resident_lex_str() {
     let sizes = [1usize, 2, 3, 7, 8, 9, 15, 16, 17, 63, 64, 65, 4096];
     for (name, regexes, ws_chars) in grammars() {
-        let engine = checked(&regexes, &ws_chars)
-            .compile_bytes()
-            .expect("the transcriptions compile");
+        let lexer = checked(&regexes, &ws_chars);
+        let engine = lexer.compile_bytes().expect("the transcriptions compile");
+        let ir = LexIr::of_text(&lexer).expect("the transcriptions have an IR");
         for doc in documents() {
             let resident = engine.lex_str(&doc);
             for &cs in &sizes {
-                let streamed = drive_chunked(&engine, &doc, cs);
+                let streamed = drive_chunked(&ir, &doc, cs);
                 match (&resident, &streamed) {
                     (Ok(a), Ok(b)) => {
                         let want: Vec<(usize, u64, u64)> = a
@@ -150,16 +152,16 @@ fn stuck_errors_match_including_expected_sets() {
             .iter()
             .find(|(n, _, _)| *n == want)
             .unwrap_or_else(|| panic!("{want} grammar"));
-        let engine = checked(regexes, ws_chars)
-            .compile_bytes()
-            .expect("compiles");
+        let lexer = checked(regexes, ws_chars);
+        let engine = lexer.compile_bytes().expect("compiles");
+        let ir = LexIr::of_text(&lexer).expect("has an IR");
         assert!(
             engine.lex_str(trap).is_err(),
             "{want} {trap:?} must stick for the branch to fire"
         );
         for cs in [1usize, 2, 3, 4096] {
             assert_eq!(
-                drive_chunked(&engine, trap, cs),
+                drive_chunked(&ir, trap, cs),
                 engine.lex_str(trap).map(|v| v
                     .iter()
                     .map(|s| (s.kind, s.start as u64, (s.start + s.len) as u64))
@@ -174,12 +176,12 @@ fn stuck_errors_match_including_expected_sets() {
 #[test]
 fn whole_input_single_chunk_is_resident() {
     for (name, regexes, ws_chars) in grammars() {
-        let engine = checked(&regexes, &ws_chars)
-            .compile_bytes()
-            .expect("compiles");
+        let lexer = checked(&regexes, &ws_chars);
+        let engine = lexer.compile_bytes().expect("compiles");
+        let ir = LexIr::of_text(&lexer).expect("has an IR");
         for doc in documents() {
             let want = engine.lex_str(&doc);
-            let got = drive_chunked(&engine, &doc, doc.len().max(1));
+            let got = drive_chunked(&ir, &doc, doc.len().max(1));
             let norm = |r: &Result<Vec<parso::lex::Spanned>, _>| r.clone();
             assert_eq!(
                 norm(&want).map(|v| v.len()),

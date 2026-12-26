@@ -413,11 +413,11 @@ pub struct Rows<'a> {
 }
 
 impl Rows<'_> {
-    pub const ROW: u32 = 0x3FFF;
+    pub(crate) const ROW: u32 = 0x3FFF;
 
     /// A shift's cell or a state, as the two rows.
     #[inline(always)]
-    pub fn state(cell: u32) -> u32 {
+    pub(crate) fn state(cell: u32) -> u32 {
         (cell >> 2) & Self::ROW | (cell >> 16) << 16
     }
 }

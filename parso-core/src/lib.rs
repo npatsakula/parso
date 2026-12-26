@@ -16,16 +16,10 @@ pub mod gplan;
 pub mod ir;
 pub mod ir_walk;
 pub mod re;
-pub mod shape;
 
 mod bytes;
 pub mod scan;
-#[cfg(feature = "simd")]
-pub mod simd;
 pub mod scanner;
-pub mod simd_bridge;
-#[cfg(feature = "simd")]
-pub mod mask_source;
 pub mod source;
 pub mod lr;
 pub mod tape;
@@ -35,7 +29,3 @@ pub mod modes;
 pub mod counted;
 pub mod read;
 pub mod syntax;
-#[doc(hidden)]
-pub mod shape_dbg {
-    pub use crate::shape::{delimited, literal, run};
-}

@@ -77,21 +77,6 @@ impl TokenFacts {
         Some(self.merged.as_ref()?.automaton_data())
     }
 
-    /// The exact firsts projected to the ASCII view the dispatch
-    /// tables are built over.
-    pub fn ascii_firsts(&self) -> Vec<[bool; 128]> {
-        self.firsts
-            .iter()
-            .map(|s| {
-                let mut t = [false; 128];
-                for b in 0..128u8 {
-                    t[b as usize] = s.contains(b);
-                }
-                t
-            })
-            .collect()
-    }
-
     /// Analyzes a constructed lexer. `None` exactly when byte
     /// compilation fails (per-token or ws DFA over the state cap) —
     /// the same `None` [`Lexer::compile_bytes`] returns.
@@ -113,12 +98,6 @@ impl TokenFacts {
 
     pub fn analyze(lexer: &Lexer<char>) -> Option<TokenFacts> {
         Self::from_engine(crate::bytes::compile(lexer)?)
-    }
-
-    /// The raw-alphabet twin (`Re<u8>` token sets): the same facts,
-    /// the same planner, no UTF-8 dimension.
-    pub fn analyze_raw(lexer: &Lexer<u8>) -> Option<TokenFacts> {
-        Self::from_engine(crate::bytes::compile_raw(lexer)?)
     }
 
     fn from_engine(engine: ByteLexer) -> Option<TokenFacts> {

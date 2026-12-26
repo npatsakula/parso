@@ -14,7 +14,7 @@
 //!   agree in BOTH directions — no orphan kinds, no unproducible
 //!   terminals;
 //! * every `Exact` terminal's rule is a fixed literal
-//!   ([`crate::shape::literal`]) — the print spelling is DERIVED
+//!   ([`crate::re::Re::literal`]) — the print spelling is DERIVED
 //!   from the rule itself, so the section law cannot drift through a
 //!   hand-maintained spelling table.
 //!
@@ -27,7 +27,6 @@ use std::fmt;
 
 use crate::cfg::{Grammar, Sym};
 use crate::re::Re;
-use crate::shape;
 
 /// A grammar terminal: [`crate::cfg::Sym`] minus `NonTerm` — the
 /// closed vocabulary both sides of the bridge speak.
@@ -168,7 +167,7 @@ where
         kinds: &[u8],
     ) -> Result<Self, CompatError<char, Pn>> {
         let literals: Vec<Option<String>> =
-            regexes.iter().map(|re| shape::literal(re).map(|chars| chars.into_iter().collect())).collect();
+            regexes.iter().map(|re| re.literal().map(|chars| chars.into_iter().collect())).collect();
         let literals: Vec<Option<&str>> = literals.iter().map(Option::as_deref).collect();
         Self::of_literals(grammar, &literals, terminals, kinds)
     }

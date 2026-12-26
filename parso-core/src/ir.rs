@@ -564,7 +564,7 @@ impl LexIr {
     }
 
     /// The IR of a lexer of bytes.
-    pub fn of_raw(lexer: &Lexer<u8>) -> Result<LexIr, NoIr> {
+    pub(crate) fn of_raw(lexer: &Lexer<u8>) -> Result<LexIr, NoIr> {
         let bytes = lexer.compile_bytes().ok_or(NoIr::States)?;
         let sep = vec![*lexer.separator()];
         Ok(LexIr { alphabet: Alphabet::Raw, modes: vec![ModeIr::of(&bytes, Some(sep), 0)?].into(), then: vec![Transition::Stay; lexer.regexes().len()].into() })
@@ -583,10 +583,6 @@ impl LexIr {
             })
             .collect::<Result<Vec<ModeIr>, NoIr>>()?;
         Ok(LexIr { alphabet: Alphabet::Utf8, modes: modes.into(), then: then.to_vec().into() })
-    }
-
-    pub fn alphabet(&self) -> Alphabet {
-        self.alphabet
     }
 
     /// How many modes, and how many kinds across them.
@@ -659,18 +655,6 @@ impl LexIr {
     #[inline]
     pub fn lex_str(&self, input: &str, sink: impl FnMut(usize, usize, usize)) -> Result<usize, ModedLexError> {
         self.lex(input.as_bytes(), sink)
-    }
-
-    /// [`LexIr::lex_str`] of bytes. An IR of text holds them to UTF-8
-    /// first, its ways being true of whole characters.
-    #[inline]
-    pub fn lex_bytes(&self, input: &[u8], sink: impl FnMut(usize, usize, usize)) -> Result<usize, ModedLexError> {
-        if self.alphabet == Alphabet::Utf8
-            && let Err(e) = std::str::from_utf8(input)
-        {
-            return Err(ModedLexError::Stuck(LexError::at(e.valid_up_to())));
-        }
-        self.lex(input, sink)
     }
 
     #[inline(always)]
@@ -1330,11 +1314,8 @@ mod tests {
         ir.verify().unwrap();
         let input = b"\"a\xff\xfe\"\xc112\xc1\"\"";
         let mut out = Vec::new();
-        assert_eq!(ir.lex_bytes(input, |kind, from, to| out.push((kind, from, to))), Ok(0));
+        assert_eq!(ir.lex(input, |kind, from, to| out.push((kind, from, to))), Ok(0));
         let engine: Vec<_> = lexer.compile_bytes().unwrap().lex_bytes(input).unwrap().iter().map(|t| (t.kind, t.start, t.start + t.len)).collect();
         assert_eq!(out, engine);
-        // An IR of text does not read bytes that are no text.
-        let text = LexIr::of_text(&self::lexer()).unwrap();
-        assert!(matches!(text.lex_bytes(b"x \xff", |_, _, _| {}), Err(ModedLexError::Stuck(e)) if e.offset == 2));
     }
 }

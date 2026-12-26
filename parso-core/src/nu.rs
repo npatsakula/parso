@@ -55,7 +55,7 @@ const PAIR_CAP: usize = 2_000_000;
 
 /// How long a counterexample [`Grammar::certify`] searches for once the
 /// proofs decline, in terminals.
-pub const CERTIFY_SEARCH_LIMIT: usize = 8;
+pub(crate) const CERTIFY_SEARCH_LIMIT: usize = 8;
 
 /// A grammar position: `lhs → before • after`. `lhs` is `None` for the
 /// augmented start rule.

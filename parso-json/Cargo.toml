@@ -10,11 +10,6 @@ parso-macros = { path = "../parso-macros", version = "0.1.0" }
 parso-json-derive = { path = "../parso-json-derive", version = "0.1.0" }
 serde = "1"
 
-[features]
-# Forwards parso-core's `simd`; nothing in this crate reads it.
-default = ["simd"]
-simd = ["parso-core/simd"]
-
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false }
 # Dev-only: the gperftools hook behind `--profile-time` in benches/json.rs.

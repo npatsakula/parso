@@ -12,7 +12,8 @@ its merged automaton a state a block (`parso-macros/src/ir_arms.rs`,
 docs/runtime.md), and reads a delimited token's `ESCAPE_NEEDLES` off the
 same IR, the needles of the state its first byte leads to. The planner
 below, `planner.rs`, is deleted with its golden tests, nothing reading
-it; the shapes stay in `parso-core`, read by `compat` and `simd_bridge`.
+it; the shapes, `simd_bridge`, the mask source and the `simd` feature
+went after it, a literal token's text being `Re::literal`.
 What replaced the planner and the arms is docs/ir.md. The rest is as it
 was written.
 
