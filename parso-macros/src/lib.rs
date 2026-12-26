@@ -1515,9 +1515,9 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             /// re-described by hand anywhere downstream.
             pub fn __parso_facts()
             -> ::core::option::Option<
-                ::parso_core::simd_bridge::BridgeFacts,
+                #runtime::simd_bridge::BridgeFacts,
             > {
-                ::parso_core::simd_bridge::bridge_facts(
+                #runtime::simd_bridge::bridge_facts(
                     &#runtime_ws,
                     &::std::vec![#(#runtime_regexes),*],
                 )
@@ -1591,7 +1591,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             /// maximal munch with grammar validation in the single
             /// scan, the engine's own error data (expected set, found
             /// byte) riding the trait.
-            impl ::parso_core::scanner::Scanner for #name {
+            impl #runtime::scanner::Scanner for #name {
                 fn first_kind(b: u8) -> ::core::option::Option<u8> {
                     match FIRST_KIND[b as usize] {
                         255 => ::core::option::Option::None,

@@ -26,7 +26,9 @@ pub use parso_core::lr;
 pub use parso_core::planner;
 pub use parso_core::re;
 pub use parso_core::scan;
+pub use parso_core::scanner;
 pub use parso_core::shape;
+pub use parso_core::simd_bridge;
 
 #[cfg(feature = "json")]
 pub use parso_json as json;

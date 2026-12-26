@@ -508,6 +508,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "parso-facade-check"
+version = "0.0.0"
+dependencies = [
+ "parso",
+]
+
+[[package]]
 name = "parso-json"
 version = "0.1.0"
 dependencies = [

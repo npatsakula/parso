@@ -1,0 +1,12 @@
+[package]
+name = "parso-facade-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Depends on the facade ONLY: this crate building is the proof that
+# what `lexer!`/`grammar!` emit resolves for a downstream user who never
+# names `parso-core`. The root crate's own tests cannot see this — they
+# depend on `parso-core` directly.
+[dependencies]
+parso = { path = "..", features = ["macros"] }
