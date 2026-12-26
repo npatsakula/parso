@@ -43,6 +43,10 @@ def spans():
             continue
         for span in message.get("spans", []):
             if span.get("is_primary"):
+                # A span inside a macro of the standard library's, as a
+                # constant's `panic!`, is said where that macro was called.
+                while "/library/" in span["file_name"] and span.get("expansion"):
+                    span = span["expansion"]["span"]
                 name = os.path.basename(span["file_name"])
                 text = " ".join(message["message"].split())
                 seen.add(f'{name}:{span["line_start"]}:{span["column_start"]}-{span["line_end"]}:{span["column_end"]} {text}')

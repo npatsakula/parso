@@ -15,6 +15,11 @@ refuse_derive_shared.rs:30:13-30:16 `ext` goes on a struct or an enum, not on a 
 refuse_derive_shared.rs:35:9-35:20 `transparent` is said of a struct of one field (others `skip`ped)
 refuse_derive_shared.rs:43:8-43:12 a type is read `from` one type or `try_from` one, not both
 refuse_derive_shared.rs:49:5-49:6 one variant is `other`, what an unknown name reads as
+refuse_flatten.rs:19:5-19:9 evaluation panicked: a flattened struct keeps no `rest`: the keys no field takes are the outer struct's, so put `rest` there
+refuse_flatten.rs:32:5-32:6 evaluation panicked: a key of this flattened field is read by another field too
+refuse_flatten.rs:40:5-40:6 evaluation panicked: a key of this flattened field is read by another flattened field too
+refuse_flatten.rs:54:5-54:11 evaluation panicked: a key of this flattened field is read by another field too
+refuse_flatten.rs:69:5-69:8 evaluation panicked: a key of this flattened field is read by another field too
 refuse_grammar_ambiguous.rs:16:23-16:28 the grammar is ambiguous: `Id '+' Id '+' Id` parses to two or more trees note: it is read as Id '+' (Id '+' Id) and as (Id '+' Id) '+' Id note: one token of lookahead does not decide: after `e '+' e`, with '+' next, the LR(1) tables can end `e → e '+' e` ("add") or read '+', going on in `e → e • '+' e` ("add") note: the DSL takes only grammars it proves unambiguous; `parso_core::cfg::Grammar` with the forest engine is the permissive tier help: say how "add" groups by a tier at the head of `rule e { … }`: `left { e '+' e = "add" }` groups it to the left, `right { … }` to the right, and `none { … }` not at all
 refuse_grammar_no_start.rs:12:15-12:22 start names no rule
 refuse_grammar_palindrome.rs:11:19-11:22 another production the same token does not decide: `s → 'a'` ("a")

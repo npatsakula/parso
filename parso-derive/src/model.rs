@@ -1301,3 +1301,53 @@ mod tests {
         assert_eq!(where_clause(&c, |_| quote! { X }).to_string(), "where T : Z , T : Y ,");
     }
 }
+
+/// A struct's `Fields::KEYS`, and for each field it flattens a check at
+/// compile time that the field keeps no `rest` and reads no key another
+/// field before it reads (`Keys::refused`). `private` is the format
+/// crate's `__private`, `of` names a type's `Fields` impl over `life`;
+/// `ints` says the format's keys may be integers. A struct with type
+/// parameters is not checked: the check is a constant of its own.
+pub fn keys(
+    c: &Container,
+    fields: &[Field],
+    private: &TokenStream2,
+    life: &TokenStream2,
+    of: impl Fn(&syn::Type, &TokenStream2) -> TokenStream2,
+    ints: bool,
+) -> (TokenStream2, TokenStream2) {
+    let read = fields.iter().filter(|f| f.is_keyed());
+    let own: Vec<String> = read
+        .flat_map(|f| {
+            let first = match (ints, f.key) {
+                (true, Some(n)) => format!("\0{n}"),
+                _ => f.name.clone(),
+            };
+            std::iter::once(first).chain(f.aliases.iter().cloned())
+        })
+        .collect();
+    let flat: Vec<&Field> = fields.iter().filter(|f| f.flatten && !f.skip).collect();
+    let pairs = flat.iter().map(|f| {
+        let (prefix, of) = (&f.prefix, of(&f.ty, life));
+        quote! { (#prefix, &#of::KEYS) }
+    });
+    let rest = fields.iter().any(|f| f.rest);
+    let konst = quote! {
+        const KEYS: #private::Keys = #private::Keys { own: &[#(#own),*], flat: &[#(#pairs),*], rest: #rest };
+    };
+    let generics = &c.input.generics;
+    if flat.is_empty() || generics.type_params().next().is_some() || generics.const_params().next().is_some() {
+        return (konst, quote! {});
+    }
+    let name = &c.ident;
+    let statics = generics.lifetimes().map(|_| quote! { 'static });
+    let outer = of(&syn::parse_quote! { #name<#(#statics),*> }, &quote! { 'static });
+    let checks = flat.iter().enumerate().map(|(i, f)| {
+        quote::quote_spanned! { f.member.span()=>
+            const _: () = if let ::core::option::Option::Some(__m) = #private::Keys::refused(&#outer::KEYS, #i) {
+                ::core::panic!("{}", __m)
+            };
+        }
+    });
+    (konst, quote! { #(#checks)* })
+}

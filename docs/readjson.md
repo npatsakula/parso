@@ -337,7 +337,11 @@ reads `{"db_port": 5432, "name": "api", "db_host": "pg"}` in any
 order, borrowing `host` from the input, nothing held aside; a key
 neither takes is refused as `unknown field \`db_prot\``, the nearest
 being `db_port`, and the write is the pairs flat. `rest` keeps the
-pairs no field took as their bytes, written back as they stood.
+pairs no field took as their bytes, written back as they stood; it is
+the outermost struct's, and a flattened struct with a `rest` of its own
+is refused at compile time, as is a flattened field that reads a key
+another field reads too (`Fields::KEYS`, checked in a constant). An
+integer `key` is written with no prefix and read so.
 
 `Raw<'i>`, `Spanned<T>` and `WithRaw<'i, T>` read a value's bytes, its
 place, or both (JSON, MessagePack and CBOR; `Spanned` in BSON too).

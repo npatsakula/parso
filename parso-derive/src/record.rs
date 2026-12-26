@@ -654,8 +654,12 @@ impl Gen<'_> {
         let offer = self.offer_block(fields);
         let build = self.build(quote! { Self }, fields);
         let all = self.names(fields);
+        let ints = matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor);
+        let (keys, checks) = model::keys(self.c, fields, &quote! { #krate::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #marker>> }, ints);
         quote! {
+            #checks
             #header #krate::__private::Fields<#life, #marker> for #name #ty_generics #where_clause {
+                #keys
                 type Slots = ( #(#tys,)* );
                 #[inline(always)]
                 fn slots() -> Self::Slots {

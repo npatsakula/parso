@@ -819,8 +819,11 @@ fn fields_impl_of(
         }
     });
     let d = c.default.as_ref().map(|e| quote! { let __d: Self = #e; });
+    let (keys, checks) = model::keys(c, fields, &quote! { #KRATE::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #KRATE::__private::Fields<#life, #KRATE::Json>> }, false);
     quote! {
+        #checks
         #header #KRATE::__private::Fields<#life, #KRATE::Json> for #name #ty_generics #where_clause {
+            #keys
             type Slots = ( #(#tys,)* );
             #[inline]
             fn slots() -> Self::Slots {

@@ -310,3 +310,26 @@ fn write_alone_takes_the_read_attributes() {
     let bytes = write(&OnlyWritten { name: "a".into() }).unwrap();
     assert_eq!(read::<Back>(&bytes).unwrap(), Back { name: "a".into() });
 }
+
+#[derive(Debug, Clone, PartialEq, ReadMsgpack, WriteMsgpack)]
+struct IntKeyed {
+    #[parso(key = 1)]
+    a: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, ReadMsgpack, WriteMsgpack)]
+struct UnderPrefix {
+    b: u8,
+    #[parso(flatten, prefix = "p_")]
+    keyed: IntKeyed,
+}
+
+/// An integer key is written with no prefix, and read so: before, the
+/// prefix refused it, and the field was missing.
+#[test]
+fn an_integer_key_flattened_under_a_prefix_reads_back() {
+    let v = UnderPrefix { b: 1, keyed: IntKeyed { a: 2 } };
+    let bytes = write(&v).unwrap();
+    assert_eq!(bytes, [0x82, 0xA1, b'b', 0x01, 0x01, 0x02]);
+    assert_eq!(read::<UnderPrefix>(&bytes).unwrap(), v);
+}

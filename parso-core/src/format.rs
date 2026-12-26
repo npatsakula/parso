@@ -40,14 +40,16 @@ pub enum Key<'i> {
 }
 
 impl<'i> Key<'i> {
-    /// The key past `prefix`, where it is text that begins with it: what
-    /// a field flattened under a prefix is offered.
+    /// The key past `prefix`, where it is text that begins with it, and
+    /// an integer key whatever the prefix: what a field flattened under
+    /// a prefix is offered.
     #[inline]
     pub fn strip(self, prefix: &str) -> Option<Key<'i>> {
         match self {
             Key::Text(t) => t.strip_prefix(prefix.as_bytes()).map(Key::Text),
-            other if prefix.is_empty() => Some(other),
-            _ => None,
+            // An integer key is written with no prefix, and read so.
+            Key::Int(_) => Some(self),
+            Key::Other => prefix.is_empty().then_some(self),
         }
     }
 
@@ -80,6 +82,120 @@ pub trait Fields<'i, F: Format>: Sized {
     fn finish(slots: Self::Slots, cur: &mut F::Reader<'i>, at: usize, prefix: &str) -> Result<Self, F::Error>;
     /// The names of the fields, after `prefix`: for "did you mean".
     fn names(prefix: &str, out: &mut Vec<String>);
+    /// The keys it reads, by which the struct it is flattened into
+    /// refuses at compile time a key two fields would read.
+    const KEYS: Keys;
+}
+
+/// The keys a derived struct's map is read by: its own fields' names and
+/// aliases (an integer key as a NUL and its digits, which no prefix
+/// goes before), each flattened field's after its prefix, and whether
+/// it keeps a `rest`. A struct that flattens another checks, at compile
+/// time, [`Keys::refused`] of each.
+#[doc(hidden)]
+pub struct Keys {
+    pub own: &'static [&'static str],
+    pub flat: &'static [(&'static str, &'static Keys)],
+    pub rest: bool,
+}
+
+/// A key as the pieces it is written in, prefixes first.
+type Pieces = ([&'static str; 16], usize);
+
+impl Keys {
+    /// What is wrong with the flattened field `at`, if anything: a
+    /// `rest` of its own, which would never see a key (the keys none
+    /// takes are the outer struct's), or a key that one of the fields
+    /// before it reads too, which the writer would write twice.
+    pub const fn refused(&self, at: usize) -> Option<&'static str> {
+        let (prefix, flat) = self.flat[at];
+        if flat.rest {
+            return Some("a flattened struct keeps no `rest`: the keys no field takes are the outer struct's, so put `rest` there");
+        }
+        let mut i = 0;
+        while i < flat.count() {
+            let key = flat.key(i, push(([""; 16], 0), prefix));
+            // The keys before it: the struct's own, then the flattened ones before `at`.
+            let mut j = 0;
+            while j < self.own.len() {
+                if same(&key, &push(([""; 16], 0), self.own[j])) {
+                    return Some("a key of this flattened field is read by another field too");
+                }
+                j += 1;
+            }
+            let mut f = 0;
+            while f < at {
+                let (before_prefix, before) = self.flat[f];
+                let mut k = 0;
+                while k < before.count() {
+                    if same(&key, &before.key(k, push(([""; 16], 0), before_prefix))) {
+                        return Some("a key of this flattened field is read by another flattened field too");
+                    }
+                    k += 1;
+                }
+                f += 1;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    const fn count(&self) -> usize {
+        let (mut n, mut f) = (self.own.len(), 0);
+        while f < self.flat.len() {
+            n += self.flat[f].1.count();
+            f += 1;
+        }
+        n
+    }
+
+    /// The `i`th key, after the pieces `before`.
+    const fn key(&self, mut i: usize, before: Pieces) -> Pieces {
+        if i < self.own.len() {
+            let own = self.own[i];
+            return match own.as_bytes() {
+                [0, ..] => push(([""; 16], 0), own),
+                _ => push(before, own),
+            };
+        }
+        i -= self.own.len();
+        let mut f = 0;
+        while f < self.flat.len() {
+            let (prefix, flat) = self.flat[f];
+            if i < flat.count() {
+                return flat.key(i, push(before, prefix));
+            }
+            i -= flat.count();
+            f += 1;
+        }
+        before
+    }
+}
+
+const fn push(mut pieces: Pieces, piece: &'static str) -> Pieces {
+    if pieces.1 < pieces.0.len() && !piece.is_empty() {
+        pieces.0[pieces.1] = piece;
+        pieces.1 += 1;
+    }
+    pieces
+}
+
+/// Whether two keys in pieces are the same text.
+const fn same(a: &Pieces, b: &Pieces) -> bool {
+    let (mut ap, mut ab, mut bp, mut bb) = (0, 0, 0, 0);
+    loop {
+        while ap < a.1 && ab == a.0[ap].len() {
+            (ap, ab) = (ap + 1, 0);
+        }
+        while bp < b.1 && bb == b.0[bp].len() {
+            (bp, bb) = (bp + 1, 0);
+        }
+        match (ap < a.1, bp < b.1) {
+            (false, false) => return true,
+            (true, true) if a.0[ap].as_bytes()[ab] == b.0[bp].as_bytes()[bb] => (ab, bb) = (ab + 1, bb + 1),
+            _ => return false,
+        }
+    }
 }
 
 /// The fields of a derived struct written into a map that is another
