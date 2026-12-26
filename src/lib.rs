@@ -25,4 +25,4 @@ pub use parso_core::shape;
 pub mod json;
 
 #[cfg(feature = "macros")]
-pub use parso_macros::lexer;
+pub use parso_macros::{grammar, lexer};

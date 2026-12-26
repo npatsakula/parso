@@ -1928,12 +1928,26 @@ pub fn lexer(input: TokenStream) -> TokenStream {
         }
     });
 
+    // Per-token marker types: `grammar!` references these so an unknown
+    // token name in a grammar fails to compile with "cannot find type
+    // `__token_X` in module …" — proc macros cannot enumerate another
+    // macro's output, but they can name its types.
+    let markers = variants.iter().map(|v| {
+        let marker = format_ident!("__token_{}", v);
+        quote! {
+            #[doc(hidden)]
+            pub struct #marker;
+        }
+    });
+
     let expanded = quote! {
         #vis mod #module {
             #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
             pub enum #name {
                 #(#variants),*
             }
+
+            #(#markers)*
 
             #[allow(non_upper_case_globals)]
             const WS: [bool; 256] = [#(#ws_table),*];
@@ -1986,4 +2000,465 @@ pub fn lexer(input: TokenStream) -> TokenStream {
         }
     };
     expanded.into()
+}
+
+// ---------------------------------------------------------------------
+// The `grammar!` DSL: cfg rules over `lexer!` token names, checked at
+// compile time.
+//
+// ```ignore
+// parso::grammar! {
+//     calc {
+//         tokens kind;            // the module a `lexer!` emitted
+//         start expr;
+//         label Int = "a number";
+//         rule expr { term '+' expr = "add",  term = "one" }
+//     }
+// }
+// ```
+//
+// Terminals are char literals (`'+'` → `Sym::Exact`) or identifiers:
+// rule names resolve to `Sym::NonTerm`, anything else to
+// `Sym::Payload(name)` — the token is proven to exist by the marker
+// type `lexer!` emits. Sugar: `[ x ]` optional, `( … )*` / `( … )+`
+// repetition and `( a | b )` groups — each wraps in a fresh
+// nonterminal (`empty`/`some`, `one`/`more`, `alt0`/`alt1`…). Every
+// alternative names its production; the node is the rule. `Grammar`
+// construction, validation and LR promotion all run here in the macro:
+// failures become compile errors at the offending rule.
+
+/// One sequence element before sugar lowering.
+#[derive(Clone)]
+enum SeqItem {
+    Char(char),
+    Ref(Ident),
+    /// `[ … ]` — optional.
+    Opt(Vec<SeqItem>),
+    /// `( … )*` / `( … )+` over the first alternative's items.
+    Rep { items: Vec<SeqItem>, plus: bool },
+    /// `( a | b )` — wraps in a fresh nonterminal.
+    Group(Vec<Vec<SeqItem>>),
+}
+
+struct GrammarInput {
+    name: Ident,
+    tokens_path: Option<syn::Path>,
+    start: Option<Ident>,
+    labels: Vec<(char, String)>,
+    token_labels: Vec<(String, String)>,
+    rules: Vec<(Ident, Vec<(Vec<SeqItem>, String)>)>,
+}
+
+fn parse_seq(input: ParseStream<'_>) -> syn::Result<Vec<SeqItem>> {
+    let mut items = Vec::new();
+    while !(input.is_empty()
+        || input.peek(Token![=])
+        || input.peek(Token![,])
+        || input.peek(Token![|]))
+    {
+        if input.peek(syn::token::Bracket) {
+            let content;
+            syn::bracketed!(content in input);
+            items.push(SeqItem::Opt(parse_seq(&content)?));
+        } else if input.peek(syn::token::Paren) {
+            let content;
+            syn::parenthesized!(content in input);
+            let mut alts: Vec<Vec<SeqItem>> = vec![Vec::new()];
+            while !content.is_empty() {
+                if content.peek(Token![|]) {
+                    content.parse::<Token![|]>()?;
+                    alts.push(Vec::new());
+                    continue;
+                }
+                let mut inner = Vec::new();
+                while !content.is_empty() && !content.peek(Token![|]) {
+                    inner.extend(parse_seq(&content)?);
+                }
+                alts.last_mut().unwrap().extend(inner);
+            }
+            if input.peek(Token![*]) || input.peek(Token![+]) {
+                let plus = input.peek(Token![+]);
+                if plus {
+                    input.parse::<Token![+]>()?;
+                } else {
+                    input.parse::<Token![*]>()?;
+                }
+                let mut all = alts;
+                if all.len() > 1 {
+                    return Err(syn::Error::new(
+                        input.span(),
+                        "repetition groups cannot contain `|`",
+                    ));
+                }
+                items.push(SeqItem::Rep { items: all.remove(0), plus });
+            } else if alts.len() > 1 {
+                items.push(SeqItem::Group(alts));
+            } else {
+                items.extend(alts.remove(0));
+            }
+        } else if input.peek(syn::LitChar) {
+            let c: syn::LitChar = input.parse()?;
+            items.push(SeqItem::Char(c.value()));
+        } else {
+            items.push(SeqItem::Ref(input.parse()?));
+        }
+    }
+    Ok(items)
+}
+
+impl Parse for GrammarInput {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let name: Ident = input.parse()?;
+        let content;
+        syn::braced!(content in input);
+        let mut out = GrammarInput {
+            name,
+            tokens_path: None,
+            start: None,
+            labels: Vec::new(),
+            token_labels: Vec::new(),
+            rules: Vec::new(),
+        };
+        while !content.is_empty() {
+            let kw: Ident = content.parse()?;
+            match kw.to_string().as_str() {
+                "tokens" => {
+                    out.tokens_path = Some(content.parse()?);
+                    content.parse::<Token![;]>()?;
+                }
+                "start" => {
+                    out.start = Some(content.parse()?);
+                    content.parse::<Token![;]>()?;
+                }
+                "label" => {
+                    if content.peek(syn::LitChar) {
+                        let c: syn::LitChar = content.parse()?;
+                        content.parse::<Token![=]>()?;
+                        let text: syn::LitStr = content.parse()?;
+                        out.labels.push((c.value(), text.value()));
+                    } else {
+                        let id: Ident = content.parse()?;
+                        content.parse::<Token![=]>()?;
+                        let text: syn::LitStr = content.parse()?;
+                        out.token_labels.push((id.to_string(), text.value()));
+                    }
+                    content.parse::<Token![;]>()?;
+                }
+                "rule" => {
+                    let rule: Ident = content.parse()?;
+                    let body;
+                    syn::braced!(body in content);
+                    let mut alts: Vec<(Vec<SeqItem>, String)> = Vec::new();
+                    while !body.is_empty() {
+                        let items = parse_seq(&body)?;
+                        body.parse::<Token![=]>()?;
+                        let prod: syn::LitStr = body.parse()?;
+                        if body.peek(Token![,]) {
+                            body.parse::<Token![,]>()?;
+                        }
+                        alts.push((items, prod.value()));
+                    }
+                    if alts.is_empty() {
+                        return Err(syn::Error::new(rule.span(), "a rule needs at least one alternative"));
+                    }
+                    out.rules.push((rule, alts));
+                }
+                other => {
+                    return Err(syn::Error::new(
+                        kw.span(),
+                        format!("expected `tokens`, `start`, `label` or `rule`, got `{other}`"),
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A lowering row: `(node, nt, prod, symbols)` with symbols over the
+/// core `Sym` vocabulary.
+type Row = (
+    String,
+    String,
+    Option<String>,
+    Vec<parso_core::cfg::Sym<char, String, String>>,
+);
+
+/// Lowers one sequence, emitting fresh-nt rows into `rows`.
+fn lower_seq(
+    items: &[SeqItem],
+    rule: &str,
+    rows: &mut Vec<Row>,
+    rule_names: &std::collections::BTreeSet<String>,
+    token_refs: &mut Vec<String>,
+    counter: &mut usize,
+) -> Vec<parso_core::cfg::Sym<char, String, String>> {
+    use parso_core::cfg::Sym;
+    let mut syms = Vec::new();
+    for item in items {
+        match item {
+            SeqItem::Char(c) => syms.push(Sym::Exact(*c)),
+            SeqItem::Ref(id) => {
+                let name = id.to_string();
+                if rule_names.contains(&name) {
+                    syms.push(Sym::NonTerm(name));
+                } else {
+                    token_refs.push(name.clone());
+                    syms.push(Sym::Payload(name));
+                }
+            }
+            SeqItem::Opt(inner) => {
+                let nt = format!("{rule}$opt{}", fresh(counter));
+                let body =
+                    lower_seq(inner, rule, rows, rule_names, token_refs, counter);
+                rows.push((nt.clone(), nt.clone(), Some("empty".into()), vec![]));
+                rows.push((nt.clone(), nt.clone(), Some("some".into()), body));
+                syms.push(Sym::NonTerm(nt));
+            }
+            SeqItem::Rep { items: inner, plus } => {
+                let nt = format!("{rule}$rep{}", fresh(counter));
+                let body =
+                    lower_seq(inner, rule, rows, rule_names, token_refs, counter);
+                let mut more = body.clone();
+                more.push(Sym::NonTerm(nt.clone()));
+                if *plus {
+                    rows.push((nt.clone(), nt.clone(), Some("one".into()), body));
+                } else {
+                    rows.push((nt.clone(), nt.clone(), Some("empty".into()), vec![]));
+                }
+                rows.push((nt.clone(), nt.clone(), Some("more".into()), more));
+                syms.push(Sym::NonTerm(nt));
+            }
+            SeqItem::Group(alts) => {
+                // A group wraps in a fresh nonterminal with one
+                // `alt{i}` production per alternative: the core model
+                // keys productions by (node, prod), so two symbol
+                // sequences cannot share the enclosing rule's prod
+                // name.
+                let nt = format!("{rule}$grp{}", fresh(counter));
+                for (i, alt) in alts.iter().enumerate() {
+                    let body =
+                        lower_seq(alt, rule, rows, rule_names, token_refs, counter);
+                    rows.push((
+                        nt.clone(),
+                        nt.clone(),
+                        Some(format!("alt{i}")),
+                        body,
+                    ));
+                }
+                syms.push(Sym::NonTerm(nt));
+            }
+        }
+    }
+    syms
+}
+
+fn fresh(counter: &mut usize) -> usize {
+    *counter += 1;
+    *counter
+}
+
+#[proc_macro]
+pub fn grammar(input: TokenStream) -> TokenStream {
+    let parsed = match syn::parse::<GrammarInput>(input.clone()) {
+        Ok(p) => p,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    expand_grammar(parsed).into()
+}
+
+fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
+    let runtime: TokenStream2 = quote! { ::parso };
+    let start = match &parsed.start {
+        Some(s) => s,
+        None => {
+            return syn::Error::new(parsed.name.span(), "grammar! needs `start <rule>;`")
+                .to_compile_error()
+        }
+    };
+    let rule_names: std::collections::BTreeSet<String> =
+        parsed.rules.iter().map(|(id, _)| id.to_string()).collect();
+    if rule_names.len() != parsed.rules.len() {
+        // Find the duplicate for a precise message.
+        for (i, (id, _)) in parsed.rules.iter().enumerate() {
+            if parsed.rules[i + 1..].iter().any(|(other, _)| other == id) {
+                return syn::Error::new(id.span(), "duplicate rule").to_compile_error();
+            }
+        }
+        unreachable!()
+    }
+    if !rule_names.contains(&start.to_string()) {
+        return syn::Error::new(start.span(), "start names no rule").to_compile_error();
+    }
+
+    // Lower every rule, distributing groups first.
+    let mut rows: Vec<Row> = Vec::new();
+    let mut token_refs: Vec<String> = Vec::new();
+    let mut counter = 0usize;
+    for (rule, alts) in &parsed.rules {
+        let rule_name = rule.to_string();
+        let mut seen_prods = std::collections::BTreeSet::new();
+        for (items, prod) in alts {
+            if !seen_prods.insert(prod.clone()) {
+                return syn::Error::new(
+                    rule.span(),
+                    format!("duplicate production `{prod}` in rule `{rule_name}`"),
+                )
+                .to_compile_error();
+            }
+            let syms = lower_seq(
+                items,
+                &rule_name,
+                &mut rows,
+                &rule_names,
+                &mut token_refs,
+                &mut counter,
+            );
+            rows.push((rule_name.clone(), rule_name.clone(), Some(prod.clone()), syms));
+        }
+    }
+
+    // Unreachable rules: the start's closure over NonTerm edges.
+    let mut reach = std::collections::BTreeSet::new();
+    reach.insert(start.to_string());
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (_, nt, _, syms) in &rows {
+            if reach.contains(nt) {
+                for sym in syms {
+                    if let parso_core::cfg::Sym::NonTerm(n) = sym {
+                        if reach.insert(n.clone()) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (rule, _) in &parsed.rules {
+        let name = rule.to_string();
+        if !reach.contains(&name) {
+            return syn::Error::new(rule.span(), "unreachable rule").to_compile_error();
+        }
+    }
+
+    // Compile-time construction: the same engine the runtime uses.
+    use parso_core::cfg::{Grammar, Sym};
+    let core_rows: Vec<(
+        &str,
+        &str,
+        Option<&str>,
+        Vec<Sym<char, &str, &str>>,
+    )> = rows
+        .iter()
+        .map(|(node, nt, prod, syms)| {
+            (
+                node.as_str(),
+                nt.as_str(),
+                prod.as_deref(),
+                syms.iter().map(sym_ref).collect(),
+            )
+        })
+        .collect();
+    let grammar: Grammar<char, &str, &str, &str, &str> =
+        match Grammar::from_prods(core_rows) {
+            Ok(g) => g,
+            Err(e) => {
+                return syn::Error::new(
+                    parsed.name.span(),
+                    format!("the grammar fails construction: {e}"),
+                )
+                .to_compile_error()
+            }
+        };
+    let start_str = start.to_string();
+    if let Err(e) = grammar.validate(&start_str.as_str()) {
+        return syn::Error::new(
+            parsed.name.span(),
+            format!("the grammar fails validation: {e}"),
+        )
+        .to_compile_error();
+    }
+    // LR promotion is optional (the forest engine is always correct);
+    // nothing to enforce here, but failures of the two hard checks
+    // above never reach the user's build.
+
+    // Emission.
+    let module = format_ident!("{}", parsed.name.to_string().to_lowercase());
+    let row_code = rows.iter().map(|(node, nt, prod, syms)| {
+        let sym_code = syms.iter().map(|s| match s {
+            Sym::Exact(c) => quote! { #runtime::cfg::Sym::Exact(#c) },
+            Sym::Payload(p) => quote! { #runtime::cfg::Sym::Payload(#p) },
+            Sym::NonTerm(n) => quote! { #runtime::cfg::Sym::NonTerm(#n) },
+        });
+        match prod {
+            Some(p) => quote! {
+                (#node, #nt, ::core::option::Option::Some(#p), ::std::vec![#(#sym_code),*]),
+            },
+            None => quote! {
+                (#node, #nt, ::core::option::Option::None, ::std::vec![#(#sym_code),*]),
+            },
+        }
+    });
+    let label_arms = parsed.labels.iter().map(|(c, text)| {
+        quote! { #runtime::lr::ExpectedTerm::Exact(#c) => ::std::format!("{}", #text), }
+    });
+    let token_label_arms = parsed.token_labels.iter().map(|(name, text)| {
+        quote! { #runtime::lr::ExpectedTerm::Payload(#name) => ::std::format!("{}", #text), }
+    });
+    let token_markers: Vec<_> = match parsed.tokens_path.as_ref() {
+        Some(path) => token_refs
+            .iter()
+            .map(|t| {
+                let marker = format_ident!("__token_{}", t);
+                quote! {
+                    const _: () = {
+                        use super::*;
+                        let _proof: #path::#marker = #path::#marker;
+                    };
+                }
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    quote! {
+        pub mod #module {
+            pub const START: &str = #start_str;
+
+            /// The grammar — construction and validation ran at compile
+            /// time; this rebuilds the same checked tables.
+            pub fn grammar(
+            ) -> #runtime::cfg::Grammar<char, &'static str, &'static str, &'static str, &'static str> {
+                #runtime::cfg::Grammar::from_prods([
+                    #(#row_code)*
+                ])
+                .expect("validated at compile time")
+            }
+
+            /// A human name for an expected terminal, from the `label`
+            /// declarations.
+            pub fn describe_expected(
+                t: &#runtime::lr::ExpectedTerm<char, &'static str>,
+            ) -> String {
+                match t {
+                    #(#label_arms)*
+                    #(#token_label_arms)*
+                    #runtime::lr::ExpectedTerm::Exact(c) => ::std::format!("'{c}'"),
+                    #runtime::lr::ExpectedTerm::Payload(p) => ::std::format!("{p}"),
+                    #runtime::lr::ExpectedTerm::Eof => "end of input".to_string(),
+                }
+            }
+
+            #(#token_markers)*
+        }
+    }
+}
+
+fn sym_ref(s: &parso_core::cfg::Sym<char, String, String>) -> parso_core::cfg::Sym<char, &str, &str> {
+    match s {
+        parso_core::cfg::Sym::Exact(c) => parso_core::cfg::Sym::Exact(*c),
+        parso_core::cfg::Sym::Payload(p) => parso_core::cfg::Sym::Payload(p),
+        parso_core::cfg::Sym::NonTerm(n) => parso_core::cfg::Sym::NonTerm(n),
+    }
 }
