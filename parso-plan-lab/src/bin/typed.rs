@@ -325,6 +325,63 @@ where
     b.row(name, "serde-write", ser.len(), tokens, || { black_box(serde_json::to_string(black_box(&tree)).unwrap()); });
 }
 
+/// What `ciborium` reads from a whole document.
+fn cib<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> T {
+    ciborium::from_reader(bytes).expect("ciborium reads")
+}
+
+/// Whether `ciborium` reads `T` at all: it takes no integer for a float, and a JSON
+/// document's whole numbers are integers here.
+fn cib_reads<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> bool {
+    ciborium::from_reader::<T, _>(bytes).is_ok()
+}
+
+fn cib_written<T: serde::Serialize>(value: &T, room: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(room);
+    ciborium::into_writer(value, &mut out).expect("ciborium writes");
+    out
+}
+
+fn cbor_tokens(bytes: &[u8]) -> usize {
+    parso_cbor::grammar::cbor::token::cursor(bytes).map(|t| t.unwrap()).count()
+}
+
+/// A CBOR document through the stages a MessagePack one goes through, beside the same
+/// struct through `ciborium`; then the struct written, by the bytes written.
+fn cbor_rows<T>(b: &Bench, name: &str, bytes: &[u8])
+where
+    T: for<'i> parso_cbor::ReadCbor<'i> + parso_cbor::WriteCbor + serde::Serialize,
+    T: for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
+{
+    let ours = parso_cbor::read::<T>(bytes).unwrap_or_else(|e| panic!("{name} parso: {e}"));
+    let control = cib_reads::<T>(bytes);
+    assert!(!control || ours == cib::<T>(bytes), "{name}: the readers disagree");
+    let written = parso_cbor::write(&ours).unwrap();
+    assert!(written == cib_written(&ours, 0), "{name}: the writers disagree");
+    let (n, tokens) = (bytes.len(), cbor_tokens(bytes));
+    b.row(name, "scan", n, tokens, || { black_box(cbor_tokens(black_box(bytes))); });
+    b.row(name, "walk", n, tokens, || { black_box(parso_cbor::read::<Skipped>(black_box(bytes)).unwrap()); });
+    b.row(name, "typed", n, tokens, || { black_box(parso_cbor::read::<T>(black_box(bytes)).unwrap()); });
+    b.row(name, "cib-skip", n, tokens, || { black_box(cib::<serde::de::IgnoredAny>(black_box(bytes))); });
+    if control {
+        b.row(name, "cib-typed", n, tokens, || { black_box(cib::<T>(black_box(bytes))); });
+    }
+    b.row(name, "write", written.len(), tokens, || { black_box(parso_cbor::write(black_box(&ours)).unwrap()); });
+    b.row(name, "cib-write", written.len(), tokens, || { black_box(cib_written(black_box(&ours), 0)); });
+}
+
+/// A CBOR document nothing was tuned on, with no struct: the scan, the tree, and
+/// `ciborium`'s tree as the control, which owns its strings where ours borrows them.
+fn cbor_held_out_rows(b: &Bench, name: &str, bytes: &[u8]) {
+    let ours = parso_cbor::read::<parso_cbor::Value>(bytes).unwrap();
+    assert!(parso_cbor::write(&ours).unwrap() == bytes, "{name}: the tree doesn't write back");
+    let (n, tokens) = (bytes.len(), cbor_tokens(bytes));
+    b.row(name, "scan", n, tokens, || { black_box(cbor_tokens(black_box(bytes))); });
+    b.row(name, "walk", n, tokens, || { black_box(parso_cbor::read::<Skipped>(black_box(bytes)).unwrap()); });
+    b.row(name, "dom", n, tokens, || { black_box(parso_cbor::read::<parso_cbor::Value>(black_box(bytes)).unwrap()); });
+    b.row(name, "cib-dom", n, tokens, || { black_box(cib::<ciborium::Value>(black_box(bytes))); });
+}
+
 /// How many tokens the lexer pulls from a MessagePack document.
 fn msgpack_tokens(bytes: &[u8]) -> usize {
     parso_msgpack::grammar::msgpack::token::cursor(bytes).map(|t| t.unwrap()).count()
@@ -601,6 +658,22 @@ fn main() {
     for name in ["apache_builds", "gsoc-2018", "instruments", "marine_ik", "update-center"] {
         let bytes = parso_plan_lab::msgpack_of(&read("json", &format!("{name}.json")));
         msgpack_held_out_rows(&b, &format!("{name}.msgpack"), &bytes);
+    }
+    // CBOR: the same documents and structs once more.
+    macro_rules! cbor { ($t:ty, $n:literal) => {{
+        let bytes = parso_plan_lab::cbor_of(&read("json", concat!($n, ".json")));
+        cbor_rows::<$t>(&b, concat!($n, ".cbor"), &bytes);
+    }}; }
+    cbor!(Twitter, "twitter");
+    cbor!(Citm, "citm_catalog");
+    cbor!(Canada, "canada");
+    cbor!(Vec<f64>, "numbers");
+    cbor!(Mesh, "mesh");
+    cbor!(Vec<GithubEvent>, "github_events");
+    cbor!(RandomDoc, "random");
+    for name in ["apache_builds", "gsoc-2018", "instruments", "marine_ik", "update-center"] {
+        let bytes = parso_plan_lab::cbor_of(&read("json", &format!("{name}.json")));
+        cbor_held_out_rows(&b, &format!("{name}.cbor"), &bytes);
     }
     xml!(RpmMetadata, "rpm_primary.xml", "metadata");
     xml!(RpmOther, "rpm_other.xml", "otherdata");

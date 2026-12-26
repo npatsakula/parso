@@ -11,6 +11,9 @@
 //!   A derive emits from that and parses nothing.
 //! - [`names`] is `#[rename_all = "camelCase"]` and its conventions.
 //! - [`with_stand_in`] keeps a refused derive to one error.
+//! - [`record`] is a whole derive, for a format whose structs are maps
+//!   or arrays as MessagePack's and CBOR's are: say the crate and its
+//!   traits' names, [`record::Format`].
 //!
 //! A format's derive crate is then its emission and little else:
 //!
@@ -61,6 +64,7 @@
 
 pub mod model;
 pub mod names;
+pub mod record;
 
 use proc_macro2::{TokenStream, TokenTree};
 

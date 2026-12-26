@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc de7992fdb1dff11ea0a2879603c1334eb7fd8cc4d6b38fdbd1fed57e881277dc # shrinks to doc = Array([Map([(Null, Float(NaN))])])
+cc d3b3abe2b79180fd30fb009d77ffc905cb7dc9e51ad58f52fbd2558fc750a860 # shrinks to doc = Map([(Float(NaN), Null)]), hows = [0]
+cc dbea9f5ee3cdb2ffbdbdc1842a67a150bd86db0f95f3dab6f50039df6b1b053c # shrinks to doc = Map([(Null, Null), (Null, Null), (Null, Null), (Null, Null), (Float(-2.916007599485729e66), Text("ࠀa𐀀0\u{e000}")), (Null, Null), (Null, Null), (Null, Null), (Null, Text(" 𐀀"))]), hows = [0], hits = [(Index(8384883669867978008), 0, 0)]
+cc ec9e48ac6be9404b642fe663771186ac04117c2e2942888c50ac92509b229660 # shrinks to doc = Map([]), hows = [108], hits = [(Index(0), 224, 0)]
+cc 3ac142ac0ee0ee771746c5b1c0b575cb0fa8ab5ba388cee95aaf9c08c4e0eb18 # shrinks to doc = Tag(4, Null), hows = [48], hits = [(Index(9223372036854775808), 247, 0)]
+cc d65db619dfd9dec5305454ebef450e8595f4339b9d8c3fbb1f7814b957968c5e # shrinks to doc = Map([(Integer(Integer(0)), Integer(Integer(24))), (Float(-3.44247906387936e-137), Integer(Integer(15164759066123892418))), (Bytes([]), Null), (Null, Integer(Integer(24))), (Integer(Integer(24)), Integer(Integer(-4294967297))), (Integer(Integer(-25)), Text("ࠀ 𐀀\0aA ࠀ a\u{b} 0𐀀 a\u{b} 𐀀 \0a¡A¡aA𐀀a\u{b}A A"))]), hows = [0, 0, 0, 0, 0, 32, 0], hits = [(Index(2776929215397136803), 0, 1)]

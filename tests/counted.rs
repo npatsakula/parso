@@ -588,6 +588,95 @@ fn a_print_whose_count_is_not_its_items_is_refused() {
     assert_eq!(lexer.print(&wrong_kind), None);
 }
 
+/// Three tokens of CBOR's shape: a number, an array that counts in its
+/// tag, in eight bytes or not at all, and a tag of the one value after it.
+fn uncounted() -> CountedLexer {
+    let form = |kind, header, then| Form { kind, header, then };
+    CountedLexer::new(
+        3,
+        vec![
+            form(0, Re::set(0x00..=0x17), Then::Plain),
+            form(1, Re::set(0x80..=0x97), Then::Items(Count::tag(0x1F))),
+            form(1, fixed(0x9B, 8), Then::Items(Count::field(8))),
+            form(1, Re::sym(0x9F), Then::OPEN),
+            form(2, Re::sym(0xC0), Then::Items(Count::tag(0).plus(1))),
+            form(3, Re::sym(0xFF), Then::CLOSE),
+        ],
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_container_of_no_count_runs_to_its_closing_token() {
+    let lexer = uncounted();
+    let lexed = |bytes: &[u8]| -> Result<Vec<(usize, usize, usize)>, CountedError> {
+        Ok(lexer.lex(bytes)?.iter().map(|s| (s.kind, s.start, s.len)).collect())
+    };
+    // [_ 1, [2], [_ ], tag([_ 3])], 4: the break is the end token, a byte long.
+    let bytes = [0x9F, 1, 0x81, 2, 0x9F, 0xFF, 0xC0, 0x9F, 3, 0xFF, 0xFF, 4];
+    let tokens = [
+        (1, 0, 1),
+        (0, 1, 1),
+        (1, 2, 1),
+        (0, 3, 1),
+        (3, 4, 0),
+        (1, 4, 1),
+        (3, 5, 1),
+        (2, 6, 1),
+        (1, 7, 1),
+        (0, 8, 1),
+        (3, 9, 1),
+        (3, 10, 0),
+        (3, 10, 1),
+        (0, 11, 1),
+    ];
+    assert_eq!(lexed(&bytes).unwrap(), tokens);
+    // The tables and the automaton read it the same, pulled a token at a time.
+    let engine = lexer.compile().unwrap();
+    assert_eq!(engine.lex(&bytes), lexer.lex(&bytes));
+    assert_eq!(engine.by_automaton().lex(&bytes), lexer.lex(&bytes));
+    // It prints back, the end tokens as the bytes they were.
+    let texts: Vec<(usize, Vec<u8>)> =
+        tokens.iter().map(|&(kind, start, len)| (kind, bytes[start..start + len].to_vec())).collect();
+    assert_eq!(lexer.print(&texts), Some(bytes.to_vec()));
+
+    // A count in eight bytes, and one no input holds.
+    assert_eq!(lexed(&[0x9B, 0, 0, 0, 0, 0, 0, 0, 1, 5]).unwrap(), [(1, 0, 9), (0, 9, 1), (3, 10, 0)]);
+    assert_eq!(
+        lexed(&[0x9B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]),
+        Err(CountedError::TruncatedItems { offset: 0, missing: u64::MAX >> 9 })
+    );
+
+    // A break where a count is running, and where nothing is open.
+    assert_eq!(lexed(&[0x82, 1, 0xFF]), Err(CountedError::StrayClose { offset: 2 }));
+    assert_eq!(lexed(&[1, 0xFF]), Err(CountedError::StrayClose { offset: 1 }));
+    assert_eq!(lexed(&[0x9F, 0x81, 0xFF]), Err(CountedError::StrayClose { offset: 2 }));
+    // The input ends first: said at the innermost one open.
+    assert_eq!(lexed(&[0x9F, 1, 0x9F, 2]), Err(CountedError::Unclosed { offset: 2 }));
+    assert_eq!(lexed(&[0x9F, 0x82, 1]), Err(CountedError::TruncatedItems { offset: 1, missing: 1 }));
+    assert_eq!(
+        lexer.lex(&[0x9F]).unwrap_err().to_string(),
+        "syntax error at byte 0: the input ends before this container is closed"
+    );
+    let deep = vec![0x9F; 600];
+    assert_eq!(lexer.lex(&deep), Err(CountedError::TooDeep { offset: 512 }));
+
+    // A form that opens with none that closes, and a close of a kind that is no end.
+    let form = |kind, header, then| Form { kind, header, then };
+    assert_eq!(
+        CountedLexer::new(1, vec![form(0, Re::sym(0x9F), Then::OPEN)]).unwrap_err(),
+        CountedCtorError::NothingCloses(0)
+    );
+    assert_eq!(
+        CountedLexer::new(1, vec![form(0, Re::sym(0xFF), Then::CLOSE)]).unwrap_err(),
+        CountedCtorError::UnknownKind(0)
+    );
+    assert_eq!(
+        CountedLexer::new(1, vec![form(1, Re::sym(0xFF), Then::Plain)]).unwrap_err(),
+        CountedCtorError::UnknownKind(0)
+    );
+}
+
 #[test]
 fn what_is_not_a_prefix_code_is_refused() {
     let plain = |kind, header| Form { kind, header, then: Then::Plain };

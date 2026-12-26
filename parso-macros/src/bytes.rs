@@ -17,7 +17,13 @@
 //! `bytes(n)` is that many bytes more in the token, `items(n)` that many
 //! tokens after it and then the `end` token. `n` is the header's first
 //! byte under a mask, `tag & m`, or a big-endian field `u8`, `u16` or
-//! `u32` that the header then ends with, times and plus a constant.
+//! `u32` or `u64` that the header then ends with, times and plus a
+//! constant; or a constant alone, `items(1)` for a tag and the one value
+//! it is of.
+//!
+//! A container that says no count is `items(..)`, and is closed by the
+//! end token's own bytes, `end End = 0xFF;`: the end token is then those
+//! bytes there and no bytes where a count ran out.
 //!
 //! The checks are the counted lexer's and run here, so a lexer that is
 //! not a prefix code doesn't compile. Where a first byte settles each
@@ -144,6 +150,9 @@ pub(crate) struct ByteLexerInput {
     pub(crate) name: Ident,
     pub(crate) tokens: Vec<(Ident, Vec<FormInput>)>,
     pub(crate) end: Option<Ident>,
+    /// The end token's own bytes, `end End = 0xFF;`: what closes a
+    /// container of `items(..)`.
+    pub(crate) close: Option<FormInput>,
 }
 
 fn byte(input: ParseStream) -> syn::Result<u8> {
@@ -258,15 +267,22 @@ fn alternatives(input: ParseStream) -> syn::Result<Bytes> {
     Ok(if parts.len() == 1 { parts.remove(0) } else { Bytes::Alt(parts) })
 }
 
-/// `[k *] source [+ k]`, the source being `tag & mask`, `u8`, `u16` or
-/// `u32`, in parentheses or not.
+/// `[k *] source [+ k]`, the source being `tag & mask`, `u8`, `u16`,
+/// `u32` or `u64`, in parentheses or not; or a constant alone.
 fn count(input: ParseStream) -> syn::Result<Count> {
     let small = |n: LitInt| {
         n.base10_parse::<u8>().map_err(|_| syn::Error::new(n.span(), "a constant in a count is 0 to 255"))
     };
     let times = if input.peek(LitInt) {
         let n = small(input.parse()?)?;
-        input.parse::<Token![*]>()?;
+        if input.is_empty() {
+            // The same count whatever the header: nothing of it is read.
+            return Ok(Count { from: CountFrom::Tag(0), times: 1, plus: n });
+        }
+        let star = input.parse::<Token![*]>()?;
+        if n == 0 {
+            return Err(syn::Error::new(star.span, "a count is multiplied by zero"));
+        }
         Some(n)
     } else {
         None
@@ -281,10 +297,11 @@ fn count(input: ParseStream) -> syn::Result<Count> {
             "u8" => CountFrom::Field(1),
             "u16" => CountFrom::Field(2),
             "u32" => CountFrom::Field(4),
+            "u64" => CountFrom::Field(8),
             _ => {
                 return Err(syn::Error::new(
                     word.span(),
-                    "a count is read from `tag & mask`, the header's first byte, or a field `u8`, `u16` or `u32` after it",
+                    "a count is read from `tag & mask`, the header's first byte, or a field `u8`, `u16`, `u32` or `u64` after it",
                 ));
             }
         })
@@ -311,6 +328,13 @@ fn form(input: ParseStream) -> syn::Result<FormInput> {
         let word: Ident = input.parse()?;
         let inner;
         syn::parenthesized!(inner in input);
+        if inner.peek(Token![..]) {
+            let dots = inner.parse::<Token![..]>()?;
+            if word == "bytes" || !inner.is_empty() {
+                return Err(syn::Error::new(dots.spans[0], "`items(..)` is items up to the end token's own bytes; nothing else is uncounted"));
+            }
+            return Ok(FormInput { span, header, then: Then::OPEN });
+        }
         let count = count(&inner)?;
         if !inner.is_empty() {
             return Err(inner.error("unexpected input after the count"));
@@ -341,11 +365,16 @@ impl Parse for ByteLexerInput {
         syn::braced!(content in input);
         let mut tokens: Vec<(Ident, Vec<FormInput>)> = Vec::new();
         let mut end: Option<Ident> = None;
+        let mut close: Option<FormInput> = None;
         while !content.is_empty() {
             let ident: Ident = content.parse()?;
             let taken = |name: &Ident| tokens.iter().any(|(n, _)| n == name) || end.as_ref() == Some(name);
             if ident == "end" && content.peek(Ident) {
                 let named: Ident = content.parse()?;
+                if content.parse::<Option<Token![=]>>()?.is_some() {
+                    let span = content.span();
+                    close = Some(FormInput { span, header: sequence(&content)?, then: Then::CLOSE });
+                }
                 content.parse::<Token![;]>()?;
                 if end.is_some() {
                     return Err(syn::Error::new(ident.span(), "the end token is declared twice"));
@@ -376,14 +405,27 @@ impl Parse for ByteLexerInput {
         if tokens.is_empty() {
             return Err(syn::Error::new(name.span(), "the lexer has no tokens"));
         }
-        let opener = tokens.iter().flat_map(|(_, forms)| forms).find(|f| matches!(f.then, Then::Items(_)));
-        match (opener, &end) {
+        let has = |then: fn(&Then) -> bool| tokens.iter().flat_map(|(_, forms)| forms).find(|f| then(&f.then));
+        let uncounted = has(|then| *then == Then::OPEN);
+        match (has(|then| matches!(then, Then::Items(_))), &end) {
+            (Some(form), None) => {
+                return Err(syn::Error::new(
+                    form.span,
+                    "`items(…)` closes with an end token: name it with `end End;`",
+                ));
+            }
+            (None, Some(end)) => return Err(syn::Error::new(end.span(), "no token has `items(…)`, so nothing ends")),
+            _ => {}
+        }
+        match (uncounted, &close) {
             (Some(form), None) => Err(syn::Error::new(
                 form.span,
-                "`items(…)` closes with an end token: name it with `end End;`",
+                "`items(..)` runs to the end token's own bytes: say them, `end End = 0xFF;`",
             )),
-            (None, Some(end)) => Err(syn::Error::new(end.span(), "no token has `items(…)`, so nothing ends")),
-            _ => Ok(ByteLexerInput { vis, name, tokens, end }),
+            (None, Some(close)) => {
+                Err(syn::Error::new(close.span, "no token has `items(..)`, so the end token is no bytes"))
+            }
+            _ => Ok(ByteLexerInput { vis, name, tokens, end, close }),
         }
     }
 }
@@ -395,6 +437,7 @@ fn forms(parsed: &ByteLexerInput) -> Vec<(usize, &FormInput)> {
         .iter()
         .enumerate()
         .flat_map(|(kind, (_, forms))| forms.iter().map(move |form| (kind, form)))
+        .chain(parsed.close.iter().map(|form| (parsed.tokens.len(), form)))
         .collect()
 }
 
@@ -403,7 +446,10 @@ fn forms(parsed: &ByteLexerInput) -> Vec<(usize, &FormInput)> {
 fn ctor_error(e: &CountedCtorError, parsed: &ByteLexerInput) -> syn::Error {
     use CountedCtorError as E;
     let forms = forms(parsed);
-    let name = |form: usize| &parsed.tokens[forms[form].0].0;
+    let name = |form: usize| match parsed.tokens.get(forms[form].0) {
+        Some((name, _)) => name,
+        None => parsed.end.as_ref().expect("a form past the tokens is the end's"),
+    };
     let (at, what) = match *e {
         E::Nullable(i) => (i, format!("token `{}` can be no bytes at all", name(i))),
         E::Overlapping(i, j) if forms[i].0 == forms[j].0 => {
@@ -419,7 +465,7 @@ fn ctor_error(e: &CountedCtorError, parsed: &ByteLexerInput) -> syn::Error {
                 name(j)
             ),
         ),
-        E::FieldOutsideHeader(i) | E::UnknownKind(i) => (i, e.to_string()),
+        E::FieldOutsideHeader(i) | E::UnknownKind(i) | E::NothingCloses(i) => (i, e.to_string()),
         E::ZeroTimes(i) => (i, format!("a count of `{}` is multiplied by zero", name(i))),
     };
     syn::Error::new(forms[at].1.span, format!("the lexer fails construction: {what}"))
@@ -435,6 +481,8 @@ fn then_tokens(then: Then, counted: &TokenStream2) -> TokenStream2 {
         quote! { #counted::Count { from: #from, times: #times, plus: #plus } }
     };
     match then {
+        Then::OPEN => quote! { #counted::Then::OPEN },
+        Then::CLOSE => quote! { #counted::Then::CLOSE },
         Then::Plain => quote! { #counted::Then::Plain },
         Then::Bytes(c) => {
             let c = count(c);
@@ -448,7 +496,7 @@ fn then_tokens(then: Then, counted: &TokenStream2) -> TokenStream2 {
 }
 
 pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStream2 {
-    let ByteLexerInput { vis, name, tokens, end } = &parsed;
+    let ByteLexerInput { vis, name, tokens, end, .. } = &parsed;
     if tokens.len() > 253 {
         return syn::Error::new(name.span(), "a byte lexer declares at most 253 tokens: a kind is a byte, and 255 is none")
             .to_compile_error();
@@ -490,7 +538,8 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
         let spelled = format_ident!("S_{}", v);
         quote! {
             /// The end token is spelled with nothing: it is where a
-            /// container's last item stops.
+            /// container's last item stops. A container of no count is
+            /// closed by the end token's own bytes, which are not this.
             #[allow(dead_code, non_upper_case_globals)]
             pub const #spelled: &[u8] = &[];
         }
@@ -703,6 +752,11 @@ mod tests {
         let forms = &parsed.tokens[0].1;
         assert_eq!(forms[0].then, Then::Items(Count::tag(0x0F).times(2)));
         assert_eq!(forms[1].then, Then::Items(Count::field(2).times(2)));
+        let parsed = parse("bytes T { A = 0x9F items(..) | 0x9B items(u64); G = 0xC0 items(1); N = 0; end E = 0xFF; }").unwrap();
+        assert_eq!(parsed.tokens[0].1[0].then, Then::OPEN);
+        assert_eq!(parsed.tokens[0].1[1].then, Then::Items(Count::field(8)));
+        assert_eq!(parsed.tokens[1].1[0].then, Then::Items(Count::tag(0).plus(1)));
+        assert_eq!(parsed.close.as_ref().unwrap().then, Then::CLOSE);
         assert_eq!(parsed.end.as_ref().unwrap(), "E");
     }
 
@@ -749,8 +803,11 @@ mod tests {
         assert!(refused("bytes T { A = \"text\"; }").contains("text in quotes is a char lexer's"));
         assert!(refused("bytes T { A = 300; }").contains("a byte is 0 to 255"));
         assert!(refused("bytes T { A = 0x90 items(tag & 0x0F); }").contains("name it with `end End;`"));
+        assert!(refused("bytes T { A = 0x9F items(..); N = 0; end E; }").contains("say them, `end End = 0xFF;`"));
+        assert!(refused("bytes T { A = 0x90 items(u8); end E = 0xFF; }").contains("so the end token is no bytes"));
+        assert!(refused("bytes T { A = 0x5F bytes(..); }").contains("nothing else is uncounted"));
         assert!(refused("bytes T { A = 0x90; end E; }").contains("nothing ends"));
-        assert!(refused("bytes T { A = 0x90 bytes(u64); }").contains("a count is read from"));
+        assert!(refused("bytes T { A = 0x90 bytes(u128); }").contains("a count is read from"));
         assert!(refused("bytes T { A = 0x90; A = 0x91; }").contains("duplicate token name"));
         assert!(refused("bytes T { A = [0x05..=0x01]; }").contains("the range is empty"));
         assert!(refused("bytes T { }").contains("the lexer has no tokens"));

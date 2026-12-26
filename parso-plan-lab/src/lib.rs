@@ -74,6 +74,15 @@ pub fn msgpack_of(json: &str) -> Vec<u8> {
     rmp_serde::to_vec_named(&tree).expect("writes")
 }
 
+/// A JSON document as CBOR, every object a map by its keys: what `ciborium`
+/// writes for `serde_json`'s tree of it, which is the format's shortest form.
+pub fn cbor_of(json: &str) -> Vec<u8> {
+    let tree: serde_json::Value = serde_json::from_str(json).expect("a JSON document");
+    let mut out = Vec::new();
+    ciborium::into_writer(&tree, &mut out).expect("writes");
+    out
+}
+
 pub const MANIFEST: &str = include_str!("../corpora.txt");
 
 pub fn median(mut v: Vec<f64>) -> f64 {

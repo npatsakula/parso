@@ -1,0 +1,253 @@
+//! [`ReadCbor`], [`read`], and the trait for the std types.
+
+use crate::grammar::cbor::grammar::Prod;
+use crate::grammar::{argument, half};
+use crate::reader::{utf8, Reader, Token};
+use crate::Error;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, Hash};
+
+/// A type that reads itself from one value. `'i` is the input's
+/// lifetime: a `&'i str` or `&'i [u8]` field borrows from it.
+pub trait ReadCbor<'i>: Sized {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error>;
+}
+
+/// Reads one value of `T` and requires the input to end there.
+pub fn read<'i, T: ReadCbor<'i>>(input: &'i [u8]) -> Result<T, Error> {
+    let mut cur = Reader::new(input);
+    let value = cur.value::<T>()?;
+    if !cur.is_done()? {
+        return Err(cur.error_here("trailing bytes after the value"));
+    }
+    Ok(value)
+}
+
+/// An integer token's number, from `-2^64` to `2^64 - 1`, or `None` for
+/// a token that is not one.
+#[inline]
+pub(crate) fn integer(cur: &Reader<'_>, prod: &Prod, token: Token) -> Option<i128> {
+    // Asked of an integer's token alone: any other is not a header only.
+    let written = || i128::from(argument(cur.lexer().bytes(token)));
+    match prod {
+        Prod::uint => Some(written()),
+        Prod::nint => Some(-1 - written()),
+        _ => None,
+    }
+}
+
+/// A float token's number, the narrower widened.
+#[inline]
+pub(crate) fn float(cur: &Reader<'_>, prod: &Prod, token: Token) -> Option<f64> {
+    let body = cur.lexer().after_tag(token);
+    Some(match prod {
+        Prod::f16 => half(u16::from_be_bytes(body.try_into().expect("two bytes by the lexer"))),
+        Prod::f32 => f64::from(f32::from_be_bytes(body.try_into().expect("four bytes by the lexer"))),
+        Prod::f64 => f64::from_be_bytes(body.try_into().expect("eight bytes by the lexer")),
+        _ => return None,
+    })
+}
+
+macro_rules! integers {
+    ($($t:ty),*) => {$(
+        impl<'i> ReadCbor<'i> for $t {
+            #[inline]
+            fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+                let (prod, token) = cur.item("an integer")?;
+                let Some(n) = integer(cur, &prod, token) else {
+                    return Err(cur.unexpected(token, "an integer"));
+                };
+                match <$t>::try_from(n) {
+                    Ok(n) => Ok(n),
+                    Err(_) => Err(Error::at(token.start(), format!("{n} does not fit {}", stringify!($t)))),
+                }
+            }
+        }
+    )*};
+}
+integers!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
+
+/// A float, or an integer as the float nearest it.
+impl<'i> ReadCbor<'i> for f64 {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let (prod, token) = cur.item("a number")?;
+        match float(cur, &prod, token) {
+            Some(f) => Ok(f),
+            None => whole_as_float(cur, prod, token),
+        }
+    }
+}
+
+/// Out of line, so that a float read is small where it is inlined.
+#[inline(never)]
+fn whole_as_float(cur: &Reader<'_>, prod: Prod, token: Token) -> Result<f64, Error> {
+    match integer(cur, &prod, token) {
+        Some(n) => Ok(n as f64),
+        None => Err(cur.unexpected(token, "a number")),
+    }
+}
+
+impl<'i> ReadCbor<'i> for f32 {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        f64::read(cur).map(|f| f as f32)
+    }
+}
+
+impl<'i> ReadCbor<'i> for bool {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        match cur.item("a boolean")? {
+            (Prod::r#true, _) => Ok(true),
+            (Prod::r#false, _) => Ok(false),
+            (_, token) => Err(cur.unexpected(token, "a boolean")),
+        }
+    }
+}
+
+/// Null.
+impl<'i> ReadCbor<'i> for () {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        match cur.item("null")? {
+            (Prod::null, _) => Ok(()),
+            (_, token) => Err(cur.unexpected(token, "null")),
+        }
+    }
+}
+
+/// A string's text, borrowed: one that says its length. A string in
+/// chunks has no bytes in the input that are its text, and is read by
+/// `String` or `Cow<str>`.
+impl<'i> ReadCbor<'i> for &'i str {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        match cur.item("a string")? {
+            (Prod::text, token) => utf8(cur.lexer().body(token), token),
+            (Prod::text_chunks, token) => Err(Error::at(
+                token.start(),
+                "a string in chunks, which is borrowed: make the field a `Cow<str>` or a `String`",
+            )),
+            (_, token) => Err(cur.unexpected(token, "a string")),
+        }
+    }
+}
+
+impl<'i> ReadCbor<'i> for String {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        cur.text().map(Cow::into_owned)
+    }
+}
+
+impl<'i> ReadCbor<'i> for Cow<'i, str> {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        cur.text()
+    }
+}
+
+/// A byte string's bytes, borrowed: one that says its length. A
+/// `Vec<u8>` is an array of integers, as every `Vec` is an array.
+impl<'i> ReadCbor<'i> for &'i [u8] {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        match cur.item("bytes")? {
+            (Prod::bytes, token) => Ok(cur.lexer().body(token)),
+            (Prod::bytes_chunks, token) => Err(Error::at(
+                token.start(),
+                "bytes in chunks, which are borrowed: make the field a `Cow<[u8]>`",
+            )),
+            (_, token) => Err(cur.unexpected(token, "bytes")),
+        }
+    }
+}
+
+/// A byte string, whole or in chunks.
+impl<'i> ReadCbor<'i> for Cow<'i, [u8]> {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        cur.bytes()
+    }
+}
+
+/// Null and undefined are `None`; anything else is `T`.
+impl<'i, T: ReadCbor<'i>> ReadCbor<'i> for Option<T> {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        if let Some(Prod::null | Prod::undefined) = cur.peek_value() {
+            cur.next("null")?;
+            return Ok(None);
+        }
+        T::read(cur).map(Some)
+    }
+}
+
+impl<'i, T: ReadCbor<'i>> ReadCbor<'i> for Box<T> {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        T::read(cur).map(Box::new)
+    }
+}
+
+impl<'i, T: ReadCbor<'i>> ReadCbor<'i> for Vec<T> {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let mut items = cur.begin_array()?;
+        let mut out = Vec::with_capacity(cur.lexer().room_for(items.count().unwrap_or(0)));
+        while cur.more(&mut items)? {
+            out.push(T::read(cur)?);
+        }
+        Ok(out)
+    }
+}
+
+/// A later pair of the same key replaces an earlier one.
+impl<'i, K: ReadCbor<'i> + Ord, V: ReadCbor<'i>> ReadCbor<'i> for BTreeMap<K, V> {
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let mut out = BTreeMap::new();
+        let mut pairs = cur.begin_map()?;
+        while cur.more(&mut pairs)? {
+            let key = K::read(cur)?;
+            out.insert(key, V::read(cur)?);
+        }
+        Ok(out)
+    }
+}
+
+impl<'i, K, V, S> ReadCbor<'i> for HashMap<K, V, S>
+where
+    K: ReadCbor<'i> + Eq + Hash,
+    V: ReadCbor<'i>,
+    S: BuildHasher + Default,
+{
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let mut pairs = cur.begin_map()?;
+        let room = cur.lexer().room_for(pairs.count().unwrap_or(0));
+        let mut out = HashMap::with_capacity_and_hasher(room, S::default());
+        while cur.more(&mut pairs)? {
+            let key = K::read(cur)?;
+            out.insert(key, V::read(cur)?);
+        }
+        Ok(out)
+    }
+}
+
+/// A tuple is an array of exactly its length.
+macro_rules! tuples {
+    (@len $($t:ident)+) => { [$(stringify!($t)),+].len() };
+    ($(($($t:ident),+))*) => {$(
+        impl<'i, $($t: ReadCbor<'i>),+> ReadCbor<'i> for ($($t,)+) {
+            #[inline]
+            fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+                cur.begin_array_of(tuples!(@len $($t)+))?;
+                Ok(($($t::read(cur)?,)+))
+            }
+        }
+    )*};
+}
+tuples! { (A) (A, B) (A, B, C) (A, B, C, D) }

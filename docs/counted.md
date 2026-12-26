@@ -1,9 +1,9 @@
 # Counted lexers — design note
 
 How parso reads a format whose tokens say how long they are and how many
-things follow them: MessagePack first, built November 2026. The code is
-`parso-core/src/counted.rs`, the DSL `parso-macros/src/bytes.rs`, the first
-format `parso-msgpack`.
+things follow them: MessagePack first and then CBOR, built November 2026.
+The code is `parso-core/src/counted.rs`, the DSL `parso-macros/src/bytes.rs`,
+the formats `parso-msgpack` and `parso-cbor`.
 
 ## The problem
 
@@ -29,9 +29,11 @@ A token is a **header**, a regex over bytes, and what follows it:
 - `items(n)`: `n` tokens, and then a token of no bytes, the **end**.
 
 `n` is read from the header: its first byte under a mask (`tag & 0x0F`),
-or its last one, two or four bytes big-endian (`u8`, `u16`, `u32`), times
-a constant and plus a constant. A map of `n` pairs is `2 * n` items; an
-extension of `n` bytes is `n + 1` with the byte of its type.
+or its last one, two, four or eight bytes big-endian (`u8`, `u16`, `u32`,
+`u64`), times a constant and plus a constant; or it is a constant alone. A
+map of `n` pairs is `2 * n` items; an extension of `n` bytes is `n + 1`
+with the byte of its type; a CBOR tag is `items(1)`, the one value it is
+of, its number being bytes of the header that no count reads.
 
 A token that opens items pushes a frame. Every token inside counts one in
 the innermost frame, a nested container when it closes. A full frame is
@@ -48,6 +50,44 @@ rule value { …, Array value* End = "array", Map pair* End = "map" }
 rule pair  { value value = "pair" }
 ```
 
+## A container that says no count
+
+CBOR has a second way to write each container, and each string: an opening
+that says no count, the items or chunks, and a byte of its own, the break,
+`0xFF`. That is a bracket, and brackets are what the grammar already reads;
+what was missing is that the lexer, which counts the break's container as
+one item of the container around it, knew of it.
+
+So an opening may be `items(..)`, and the end token may have bytes:
+
+```
+Array     = [0x80..=0x97] items(tag & 0x1F) | … | 0x9B items(u64);
+ArrayOpen = 0x9F items(..);
+end End = 0xFF;
+```
+
+`items(..)` pushes a frame owed more items than any input has, the number
+the top level is owed, so an item in it is counted like any other and never
+fills it. The break pops that frame and is handed out as the **end token**,
+a byte long this once, and counts the container in the one around it. A
+break where the innermost frame counts its items, or where none is open, is
+an error at the break; input that ends first is an error at the opening.
+
+In the lexer the two are not cases of their own. What follows a header is
+one of three things, and a token is read by a `match` on them that is in
+line wherever a token is taken; with two more arms every MessagePack row
+of the lab was 5% to 20% more instructions, a format that has neither. So
+`Then::OPEN` and `Then::CLOSE` are counts no form can have, ones multiplied
+by zero, which read as a container of no items: the one branch that is
+already the rare one looks for them, and the rest is as it was.
+
+The grammar says both the same way, `Array value* End` and `ArrayOpen
+value* End`, and a string in chunks is `TextOpen Text* End`, so that a chunk
+is a string of its own kind and one that says its length is the grammar's
+to say and no reader's. The two openings are two kinds because a typed read
+has to know which it has: one is a count to read by, the other a loop to
+the end token.
+
 Nothing on the grammar side changed its logic. MessagePack is LR(1) by
 `certify` and one token decides every choice, so its `skip_value`,
 `choose_value`, tree and `parse` are the ones every grammar gets.
@@ -63,7 +103,9 @@ lean on one are replaced:
   itself, `H·Σ⁺ ∩ H' = ∅`. Where one token ends then never depends on what
   follows it;
 - a count's field lies inside every string of its header;
-- `items` needs an end token declared, and no regex produces it.
+- `items` needs an end token declared, and no regex produces it but the
+  one given as its own bytes, which `items(..)` needs and nothing else may
+  have.
 
 All by the operations the six checks of a char lexer already use.
 
@@ -71,7 +113,9 @@ All by the operations the six checks of a char lexer already use.
 
 - A count the input can't hold is refused at its token, before anything is
   sized by it: an item is at least a byte, so `array32` of four thousand
-  million in five bytes is `TruncatedItems { offset: 0, missing: … }`.
+  million in five bytes is `TruncatedItems { offset: 0, missing: … }`. A
+  count of eight bytes is held under what `times` and `plus` could carry
+  past a `u64`, every such number being more than any input holds.
 - Nesting is a heap stack with a limit, 512 by default.
 - Input past four gigabytes is refused: a span is two `u32`.
 - `print` joins the tokens' bytes and takes the result only if it lexes
@@ -133,6 +177,12 @@ So a typed read is `begin_array`, a count, and that many values, with
 nothing to close; what skips a value nobody reads is still the grammar's
 recognizer, over frames that are not waived, ends and all.
 
+A container of no count has none to waive by: CBOR's reader gives `Items`,
+a count or the fact that there is none, and `more` either counts one down
+or looks for the end token and takes it. One loop reads both, and it is
+the loop `parso_derive::record` emits for MessagePack too, whose `more`
+is a number counted down.
+
 ## What it costs
 
 A container still costs a frame pushed and popped where a reader that
@@ -146,5 +196,7 @@ level or ahead. BENCHMARKS.md has the figures.
 
 Streaming input: a `bytes(n)` token is known to end `n` bytes on, so the
 `Step` protocol of docs/streaming.md has what it needs, and nothing drives
-it yet. Frames by extent in bytes (BSON, protobuf) and CBOR's indefinite
-lengths fit the same stack and are not built.
+it yet. Frames by extent in bytes (BSON, protobuf) fit the same stack and
+are not built. A grammar's printer writes the end token as no bytes, so a
+tree of a container that said no count prints as nothing that lexes back;
+the formats' writers say counts and are not it.

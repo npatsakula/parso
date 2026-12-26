@@ -16,6 +16,9 @@ parso-msgpack = { path = "../parso-msgpack" }
 # corpus transcoded in memory, so nothing new is fetched.
 rmp-serde = "1"
 rmpv = "1"
+parso-cbor = { path = "../parso-cbor" }
+# The same for CBOR.
+ciborium = "0.2"
 # For the lab's own `grammar!`, the one `tree` measures a generated tree with.
 parso-core = { path = "../parso-core" }
 parso-macros = { path = "../parso-macros" }

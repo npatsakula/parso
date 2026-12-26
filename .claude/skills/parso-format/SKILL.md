@@ -302,9 +302,26 @@ token. Never mark the lexer's `advance` inline: a recognizer calls it
 in hundreds of places. Every tag byte stays in `grammar.rs` beside
 `put`, and the readers are held to `rmp-serde`/`rmpv` both ways. The derives
 share `#[field]`, `#[alias]`, `#[default]`, `#[rename_all]` with JSON's.
-The next length-prefixed format (CBOR) should be a grammar and a crate,
-not a mechanism; byte-extent frames (BSON, protobuf) and indefinite
-lengths are the mechanism's known gaps.
+The derives are not written per format: `parso_derive::record` is the
+whole derive of a format whose structs are maps or arrays, and a derive
+crate names its format's crate and traits to it (`parso-cbor-derive`, 40
+lines); the format's `Reader` then has the words listed at the top of
+`record.rs`, `begin_record`, `more`, `key`, `begin_variant`.
+
+**parso-cbor** — shipped, the second format on the counted lexer and
+the one to read for a format with brackets as well as counts. A
+container or a string that says no count is `items(..)`, closed by the
+end token's own bytes, `end End = 0xFF;`, and is a kind of its own
+beside the counted one, since a typed read has to know which it has;
+a tag is `items(1)`. One kind may have many widths, `Uint = [0x00..=0x17]
+| 0x18 any | …`, decoded by one function of the header: fewer kinds are
+fewer arms in every reader. Keep a header a tag and then `any` bytes, so
+that a first byte settles it and the scanner is a table: `0xF8
+[0x20..=0xFF]` would have sent the whole lexer to the automaton. Never
+decode a token before knowing its kind (`argument` of a string's bytes
+panicked, found by the damage test and nothing else). The oracle is
+`ciborium`; what it reads otherwise is listed in the tests. Byte-extent
+frames (BSON, protobuf) are the mechanism's known gap.
 
 ## The self-improving loop
 

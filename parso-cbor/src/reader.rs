@@ -1,0 +1,251 @@
+//! [`Reader`]: the cursor a [`crate::ReadCbor`] reads from.
+//!
+//! The cursor is the one `parser!` makes of the grammar: a token lexed
+//! ahead, `next_value` and `peek_value` by the grammar's choice of
+//! production, `skip_value` by its recognizer. What is here is CBOR's
+//! words over it, an array, a map, a key, a string whole or in chunks,
+//! a tag, a struct's fields, an enum's variant, none of which knows a
+//! byte of the format.
+
+use crate::grammar::argument;
+use crate::grammar::cbor::grammar::Prod;
+use crate::Error;
+use std::borrow::Cow;
+
+pub use parso_core::counted::Token;
+
+/// A cursor over one CBOR input.
+///
+/// A read by hand goes value by value: [`Reader::value`] for a type
+/// that reads itself, or [`Reader::begin_array`] and
+/// [`Reader::begin_map`], which give the container's [`Items`], and
+/// then a value or a pair for as long as [`Reader::more`] says so.
+///
+/// A tag before a value is passed over by every read here but
+/// [`Reader::tag`], which gives its number.
+pub type Reader<'i> = crate::grammar::cbor::Reader<'i, Error>;
+
+/// How a struct's fields stand in the input: by name or by place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Record {
+    Map,
+    Array,
+}
+
+/// What is left of a container being read: a count, or for one that
+/// says none, that it runs to its break. Read through by
+/// [`Reader::more`].
+#[derive(Debug)]
+pub struct Items(usize);
+
+/// In [`Items`]: no count. No container that says one has as many, an
+/// item being a byte at least.
+const UNCOUNTED: usize = usize::MAX;
+
+impl Items {
+    /// How many there are still, where the container said: what to
+    /// make room for. Nothing for a container that runs to its break.
+    #[inline]
+    pub fn count(&self) -> Option<usize> {
+        (self.0 != UNCOUNTED).then_some(self.0)
+    }
+}
+
+impl<'i> Reader<'i> {
+    /// Reads one value of `T`.
+    #[inline]
+    pub fn value<T: crate::ReadCbor<'i>>(&mut self) -> Result<T, Error> {
+        T::read(self)
+    }
+
+    /// Takes a tag, if one stands here, and gives its number; the
+    /// value it is of is the next read.
+    #[inline]
+    pub fn tag(&mut self) -> Option<u64> {
+        if self.peek_value() != Some(Prod::tag) {
+            return None;
+        }
+        let token = self.peek()?;
+        let number = argument(self.lexer().bytes(token));
+        self.lexer_mut().open();
+        Some(number)
+    }
+
+    /// Takes the token of a value that is one token, any tags before it
+    /// passed over, and says which production it is.
+    #[inline]
+    pub fn item(&mut self, what: &'static str) -> Result<(Prod, Token), Error> {
+        self.untag();
+        self.next_value(what)
+    }
+
+    /// Passes over the tags that stand here.
+    #[inline]
+    pub fn untag(&mut self) {
+        if self.peek_value() == Some(Prod::tag) {
+            self.untag_all();
+        }
+    }
+
+    #[cold]
+    fn untag_all(&mut self) {
+        while self.tag().is_some() {}
+    }
+
+    /// Whether the container `items` are of has one more, whose place
+    /// is then taken: the caller reads it. `false` at the container's
+    /// end, which for one that says no count takes its break, and
+    /// `false` from then on.
+    #[inline]
+    pub fn more(&mut self, items: &mut Items) -> Result<bool, Error> {
+        match items.0 {
+            0 => Ok(false),
+            UNCOUNTED => self.more_before_break(items),
+            _ => {
+                items.0 -= 1;
+                Ok(true)
+            }
+        }
+    }
+
+    fn more_before_break(&mut self, items: &mut Items) -> Result<bool, Error> {
+        if self.peek_value().is_some() {
+            return Ok(true);
+        }
+        // What begins no value is the end token, or the input's own end.
+        self.next("a value")?;
+        items.0 = 0;
+        Ok(false)
+    }
+
+    /// Takes an array's opening and gives its items, which the caller
+    /// then reads, every one.
+    #[inline]
+    pub fn begin_array(&mut self) -> Result<Items, Error> {
+        self.untag();
+        match self.peek_value() {
+            Some(Prod::array) => Ok(Items(self.lexer_mut().open())),
+            Some(Prod::array_open) => self.next("an array").map(|_| Items(UNCOUNTED)),
+            _ => Err(self.refused("an array")),
+        }
+    }
+
+    /// Takes the opening of an array of exactly `len` values, a tuple,
+    /// which says its count.
+    pub fn begin_array_of(&mut self, len: usize) -> Result<(), Error> {
+        let at = self.pos();
+        match self.begin_array()?.count() {
+            Some(found) if found == len => Ok(()),
+            Some(found) => Err(Error::at(at, format!("expected an array of {len}, found one of {found}"))),
+            None => Err(Error::at(at, format!("expected an array of {len} that says its count"))),
+        }
+    }
+
+    /// Takes a map's opening and gives its pairs, which the caller then
+    /// reads, a key and a value each.
+    #[inline]
+    pub fn begin_map(&mut self) -> Result<Items, Error> {
+        self.untag();
+        match self.peek_value() {
+            Some(Prod::map) => Ok(Items(self.lexer_mut().open() / 2)),
+            Some(Prod::map_open) => self.next("a map").map(|_| Items(UNCOUNTED)),
+            _ => Err(self.refused("a map")),
+        }
+    }
+
+    /// Takes a string that says its length and gives its bytes as they
+    /// are, not held to UTF-8: a key, to be matched against names that
+    /// are.
+    #[inline]
+    pub fn key(&mut self) -> Result<&'i [u8], Error> {
+        match self.next_value("a string")? {
+            (Prod::text, token) => Ok(self.lexer().body(token)),
+            (_, token) => Err(self.unexpected(token, "a string")),
+        }
+    }
+
+    /// Takes a text string, borrowed where it is whole and joined where
+    /// it is in chunks. A Rust `str` is UTF-8, so one that is not is
+    /// refused here, as the format says of it too.
+    #[inline]
+    pub fn text(&mut self) -> Result<Cow<'i, str>, Error> {
+        match self.item("a string")? {
+            (Prod::text, token) => utf8(self.lexer().body(token), token).map(Cow::Borrowed),
+            (Prod::text_chunks, _) => {
+                let joined = self.chunks(Prod::text, "a string's chunk")?;
+                Ok(Cow::Owned(String::from_utf8(joined).expect("each chunk was UTF-8")))
+            }
+            (_, token) => Err(self.unexpected(token, "a string")),
+        }
+    }
+
+    /// Takes a byte string, borrowed where it is whole and joined where
+    /// it is in chunks.
+    #[inline]
+    pub fn bytes(&mut self) -> Result<Cow<'i, [u8]>, Error> {
+        match self.item("bytes")? {
+            (Prod::bytes, token) => Ok(Cow::Borrowed(self.lexer().body(token))),
+            (Prod::bytes_chunks, _) => self.chunks(Prod::bytes, "a chunk of bytes").map(Cow::Owned),
+            (_, token) => Err(self.unexpected(token, "bytes")),
+        }
+    }
+
+    /// The chunks of a string whose opening is taken, up to its break:
+    /// strings of the production `whole`, and nothing else.
+    #[cold]
+    fn chunks(&mut self, whole: Prod, what: &'static str) -> Result<Vec<u8>, Error> {
+        let mut joined = Vec::new();
+        while let Some(found) = self.peek_value() {
+            let (_, token) = self.next_value(what)?;
+            if found != whole {
+                return Err(self.unexpected(token, what));
+            }
+            let chunk = self.lexer().body(token);
+            if whole == Prod::text {
+                utf8(chunk, token)?;
+            }
+            joined.extend_from_slice(chunk);
+        }
+        self.next(what)?;
+        Ok(joined)
+    }
+
+    /// Takes the opening of a struct's fields, a map of them by name or
+    /// an array of them in order, and says which and gives its items:
+    /// pairs or values, for the caller to read.
+    #[inline]
+    pub fn begin_record(&mut self) -> Result<(Record, Items), Error> {
+        self.untag();
+        match self.peek_value() {
+            Some(Prod::map | Prod::map_open) => Ok((Record::Map, self.begin_map()?)),
+            Some(Prod::array | Prod::array_open) => Ok((Record::Array, self.begin_array()?)),
+            _ => Err(self.refused("a map or an array")),
+        }
+    }
+
+    /// Takes the name of an enum's variant and says whether a value
+    /// follows it, for the caller to read: a string alone is a variant
+    /// that holds nothing, and a map of one pair, which says its count,
+    /// is a name and what the variant holds.
+    pub fn begin_variant(&mut self) -> Result<(&'i str, bool), Error> {
+        self.untag();
+        let at = self.pos();
+        match self.peek_value() {
+            Some(Prod::map | Prod::map_open) => match self.begin_map()?.count() {
+                Some(1) => Ok((self.value()?, true)),
+                Some(pairs) => {
+                    Err(Error::at(at, format!("expected a map of one pair, a variant, found one of {pairs}")))
+                }
+                None => Err(Error::at(at, "expected a map of one pair, a variant, that says its count")),
+            },
+            _ => Ok((self.value()?, false)),
+        }
+    }
+}
+
+/// A string token's body as text, an error at the byte that is not.
+#[inline]
+pub(crate) fn utf8(body: &[u8], token: Token) -> Result<&str, Error> {
+    std::str::from_utf8(body)
+        .map_err(|e| Error::at(token.start() + token.header() + e.valid_up_to(), "the string is not UTF-8"))
+}

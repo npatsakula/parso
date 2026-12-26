@@ -91,7 +91,7 @@
 //! # }
 //! ```
 //!
-//! The typed readers of [`msgpack`] are written on the same cursor;
+//! The typed readers of [`msgpack`] and [`cbor`] are written on the same cursor;
 //! [`read`] is what it stands on.
 //!
 //! # The parts
@@ -108,6 +108,8 @@
 //!   `parso-json` member re-exported;
 //! * [`msgpack`] (feature `msgpack`) — MessagePack, the `parso-msgpack`
 //!   member re-exported;
+//! * [`cbor`] (feature `cbor`) — CBOR, the `parso-cbor` member
+//!   re-exported;
 //! * [`lexer!`] (feature `macros`) — a DSL whose grammars are checked
 //!   at compile time;
 //! * [`grammar!`] (feature `macros`) — cfg rules over `lexer!` token
@@ -162,6 +164,9 @@ pub use parso_json as json;
 
 #[cfg(feature = "msgpack")]
 pub use parso_msgpack as msgpack;
+
+#[cfg(feature = "cbor")]
+pub use parso_cbor as cbor;
 
 #[cfg(feature = "macros")]
 pub use parso_macros::{grammar, lexer, parser};

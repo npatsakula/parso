@@ -17,6 +17,12 @@
 //! After that a counted container reads as a bracketed one, `Array
 //! value* End`, and a grammar over these kinds is an ordinary one.
 //!
+//! A container may also say no count and be closed by a token of its
+//! own, CBOR's break ([`Then::OPEN`], [`Then::CLOSE`]): its frame is
+//! owed more items than any input has, and the closing token is the
+//! end token, with bytes this once. It closes only such a frame; in a
+//! counted one, or in none, it is an error.
+//!
 //! There is no whitespace and no separator, so the tokens must be a
 //! prefix code: no header is the start of another. That is the one
 //! construction check beyond non-emptiness, and it is what makes both
@@ -39,7 +45,7 @@ use crate::re::Re;
 pub enum CountFrom {
     /// The header's first byte under this mask: `0x90 + n`.
     Tag(u8),
-    /// The header's last 1, 2 or 4 bytes, big-endian.
+    /// The header's last 1, 2, 4 or 8 bytes, big-endian.
     Field(u8),
 }
 
@@ -85,7 +91,10 @@ impl Count {
                     [a] => u64::from(a),
                     [a, b] => u64::from(u16::from_be_bytes([a, b])),
                     [a, b, c, d] => u64::from(u32::from_be_bytes([a, b, c, d])),
-                    _ => field.iter().fold(0u64, |n, &b| n << 8 | u64::from(b)),
+                    // Eight bytes may say more than any input holds, which is
+                    // all one: held under what `times` and `plus` could
+                    // carry past a `u64`.
+                    _ => field.iter().fold(0u64, |n, &b| n << 8 | u64::from(b)).min(u64::MAX >> 9),
                 }
             }
         };
@@ -102,6 +111,21 @@ pub enum Then {
     Bytes(Count),
     /// That many items, then the end token.
     Items(Count),
+}
+
+impl Then {
+    /// Items, as many as stand before a token that is [`Then::CLOSE`]:
+    /// a container that says no count.
+    ///
+    /// Both are spelled as counts no form can have, one multiplied by
+    /// zero, so that a lexer of counted containers alone, which is most
+    /// of them, reads a token by the three cases above and no more.
+    pub const OPEN: Then = Then::Items(Count { from: CountFrom::Tag(0), times: 0, plus: 0 });
+
+    /// The end of the innermost container, which must be one that
+    /// [`Then::OPEN`] opened: the end token, here with bytes of its own.
+    /// The form's kind is the end token's.
+    pub const CLOSE: Then = Then::Items(Count { from: CountFrom::Field(0), times: 0, plus: 0 });
 }
 
 /// One spelling of a token. A kind may have several: an array's count
@@ -123,13 +147,16 @@ pub enum CountedCtorError {
     /// A header of the first form is the start of a header of the
     /// second, so where the first token ends depends on what follows.
     NotPrefixFree(usize, usize),
-    /// A count field is not 1, 2 or 4 bytes, or a header can be
+    /// A count field is not 1, 2, 4 or 8 bytes, or a header can be
     /// shorter than its field.
     FieldOutsideHeader(usize),
     /// A count is multiplied by zero.
     ZeroTimes(usize),
-    /// A form's kind is not below the number of kinds.
+    /// A form's kind is not below the number of kinds, or a closing
+    /// form's is not the end token's.
     UnknownKind(usize),
+    /// A form opens a container of no count and no form closes one.
+    NothingCloses(usize),
 }
 
 impl fmt::Display for CountedCtorError {
@@ -145,6 +172,7 @@ impl fmt::Display for CountedCtorError {
             }
             Self::ZeroTimes(i) => write!(f, "the count of form {i} is multiplied by zero"),
             Self::UnknownKind(i) => write!(f, "form {i} names a kind that does not exist"),
+            Self::NothingCloses(i) => write!(f, "form {i} opens a container that no form closes"),
         }
     }
 }
@@ -162,6 +190,12 @@ pub enum CountedError {
     /// The container opened at `offset` says more items follow than
     /// the input has: an item is at least a byte.
     TruncatedItems { offset: usize, missing: u64 },
+    /// The container opened at `offset` says no count, and the input
+    /// ends before the token that closes it.
+    Unclosed { offset: usize },
+    /// The closing token at `offset` stands where the innermost
+    /// container counts its items, or where none is open.
+    StrayClose { offset: usize },
     /// The container at `offset` is nested deeper than the limit.
     TooDeep { offset: usize },
     /// The input is over four gigabytes, more than a span can say.
@@ -174,6 +208,8 @@ impl CountedError {
             Self::Stuck(LexError { offset, .. })
             | Self::TruncatedBytes { offset, .. }
             | Self::TruncatedItems { offset, .. }
+            | Self::Unclosed { offset }
+            | Self::StrayClose { offset }
             | Self::TooDeep { offset } => offset,
             Self::TooLong => 0,
         }
@@ -191,6 +227,8 @@ impl CountedError {
             Self::TruncatedItems { missing, .. } => {
                 format!("the input ends {missing} items short of this container's count")
             }
+            Self::Unclosed { .. } => "the input ends before this container is closed".to_string(),
+            Self::StrayClose { .. } => "closes nothing that is open".to_string(),
             Self::TooDeep { .. } => "nested too deep".to_string(),
             Self::TooLong => "the input is longer than four gigabytes".to_string(),
         }
@@ -221,8 +259,15 @@ impl CountedLexer {
     /// lies in its header.
     pub fn new(kinds: usize, forms: Vec<Form>) -> Result<Self, CountedCtorError> {
         for (i, form) in forms.iter().enumerate() {
-            if form.kind >= kinds {
+            let closes = form.then == Then::CLOSE;
+            if form.kind > kinds || closes != (form.kind == kinds) {
                 return Err(CountedCtorError::UnknownKind(i));
+            }
+            if form.then == Then::OPEN && !forms.iter().any(|form| form.then == Then::CLOSE) {
+                return Err(CountedCtorError::NothingCloses(i));
+            }
+            if matches!(form.then, Then::OPEN | Then::CLOSE) {
+                continue;
             }
             if form.header.nullable() {
                 return Err(CountedCtorError::Nullable(i));
@@ -235,7 +280,7 @@ impl CountedLexer {
             }
             if let CountFrom::Field(width) = count.from {
                 let shorter = Re::any().repeat(0, usize::from(width).saturating_sub(1));
-                if !matches!(width, 1 | 2 | 4)
+                if !matches!(width, 1 | 2 | 4 | 8)
                     || !lang_empty(&form.header.clone().inter(shorter))
                 {
                     return Err(CountedCtorError::FieldOutsideHeader(i));
@@ -516,6 +561,15 @@ impl Headers for CountedEngine {
 /// A place fits `u32`, so the bit is free.
 const WAIVED: usize = 1 << (usize::BITS - 1);
 
+/// What a container of no count is owed, [`Then::OPEN`]: more items
+/// than any input has, as outside every container, so an item in it is
+/// counted like any other and never fills it.
+const UNCOUNTED: u64 = u64::MAX;
+
+/// The most a container that counts is owed: a count is refused past
+/// the bytes left. Above it a frame is one of no count.
+const COUNTED_MOST: u64 = u64::MAX >> 1;
+
 /// The tokens of an input, pulled. Holds the frames: for each open
 /// container the items it is still owed and where it opened.
 pub struct Cursor<'a, H> {
@@ -569,7 +623,8 @@ impl<'a, H: Headers> Cursor<'a, H> {
     }
 
     /// The count the last token's header held, the bytes after it or
-    /// the items it opened. Zero for a token that counts nothing.
+    /// the items it opened. Zero for a token that counts nothing, one
+    /// that opens a container of no count among them.
     #[inline]
     pub fn counted(&self) -> u64 {
         self.count
@@ -640,8 +695,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
                 }
                 self.count = n;
                 if n == 0 {
-                    self.ends += 1;
-                    self.item_done();
+                    self.no_items(then, start)?;
                 } else if self.frames.len() == self.max_depth {
                     return Err(CountedError::TooDeep { offset: start });
                 } else {
@@ -654,10 +708,39 @@ impl<'a, H: Headers> Cursor<'a, H> {
         Ok(Some(Spanned { kind, start, len }))
     }
 
+    /// A token at `start` that opens no items by a count: an empty
+    /// container, or one of the two that are no count at all.
+    fn no_items(&mut self, then: Then, start: usize) -> Result<(), CountedError> {
+        match then {
+            Then::OPEN => {
+                if self.frames.len() == self.max_depth {
+                    return Err(CountedError::TooDeep { offset: start });
+                }
+                self.frames.push((self.owed, self.opened));
+                (self.owed, self.opened) = (UNCOUNTED, start);
+            }
+            Then::CLOSE => {
+                if self.frames.is_empty() || self.owed <= COUNTED_MOST {
+                    return Err(CountedError::StrayClose { offset: start });
+                }
+                (self.owed, self.opened) = self.frames.pop().expect("not empty");
+                self.item_done();
+            }
+            _ => {
+                self.ends += 1;
+                self.item_done();
+            }
+        }
+        Ok(())
+    }
+
     #[cold]
     fn at_the_end(&self) -> Result<Option<Spanned>, CountedError> {
         if self.frames.is_empty() {
             return Ok(None);
+        }
+        if self.owed > COUNTED_MOST {
+            return Err(CountedError::Unclosed { offset: self.opened & !WAIVED });
         }
         Err(CountedError::TruncatedItems { offset: self.opened & !WAIVED, missing: self.owed })
     }
@@ -695,6 +778,10 @@ impl<'a, H: Headers> Cursor<'a, H> {
             Then::Items(count) => {
                 counted = count.read(&self.input[start..start + header]);
                 if counted == 0 {
+                    // A container of no count and what closes one are the rare ones.
+                    if count.times == 0 {
+                        return None;
+                    }
                     // Open and full at once: an item like any other, its end owed.
                     ends = 1;
                 } else {
@@ -880,8 +967,9 @@ impl<'i, H: Headers> Ahead<'i, H> {
     /// reads that many items, and the lexer counts them all the same,
     /// [`Cursor::waive_end`].
     ///
-    /// Only for a token that opens items. Any other is taken as it is,
-    /// and one of no bytes after its header takes an end after it too.
+    /// Only for a token that opens counted items. Any other is taken as
+    /// it is and the token after it too: a container of no count is
+    /// read to its end token, there being no count to read it by.
     #[inline(always)]
     pub fn open(&mut self) -> usize {
         let count = self.ahead.count();

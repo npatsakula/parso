@@ -1,0 +1,12 @@
+[package]
+name = "parso-cbor-derive"
+version = "0.1.0"
+edition = "2024"
+description = "The derives of parso-cbor, which re-exports them: ReadCbor and WriteCbor"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+parso-derive = { path = "../parso-derive", version = "0.1.0" }
+quote = "1"

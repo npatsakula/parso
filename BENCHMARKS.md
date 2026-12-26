@@ -2884,3 +2884,63 @@ scan's pass is the cheap one, a string's end looked for eight bytes at a time an
 the vector; on thirteen tokens of five bytes there is nothing for that to run over. A reader
 that pulls tokens as it walks would pay once, and is another reader design, which 016f773
 took out of the tree.
+
+## CBOR on the counted lexer, and what two arms cost MessagePack (2026-11-14, M4 Max, parso-plan-lab)
+
+The first figures for `parso-cbor`, against `ciborium`. The documents are the JSON corpus
+transcoded in memory (`cbor_of`: `serde_json`'s tree through `ciborium`, which is the
+format's shortest form), the structs the JSON and MessagePack rows' own, deriving all three.
+`typed`, 9 passes, performance cores, the less of two runs, cycles a byte:
+
+| document | scan | walk | typed | cib-skip | cib-typed | cib / typed | cib-write / write |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `github_events` | 1.33 | 1.39 | 1.72 | 5.03 | 5.21 | 3.03 | 1.03 |
+| `twitter` | 1.74 | 1.83 | 2.28 | 7.00 | 6.43 | 2.82 | 1.12 |
+| `numbers` | 1.03 | 1.14 | 1.16 | 7.78 | 2.36 | 2.03 | 1.05 |
+| `random` | 2.88 | 3.00 | 6.21 | 11.35 | 12.49 | 2.01 | 1.01 |
+| `citm_catalog` | 4.09 | 4.49 | 4.76 | 17.16 | 8.77 | 1.84 | 1.13 |
+| `canada` | 2.82 | 2.96 | 5.06 | 11.79 | | | 1.10 |
+| `mesh` | 2.41 | 2.55 | 3.72 | 16.72 | | | 1.28 |
+
+`ciborium` reads no integer where a struct has an `f64`, and a JSON document's whole numbers
+are integers here, so it does not read `canada` or `mesh` into their structs and those two
+have no control; `cboragree` says the same and holds the rest. Held out, no struct, `Value`
+against `ciborium`'s, which owns every string where ours borrows the ones that are whole:
+
+| document | scan | dom | cib-dom | cib / dom |
+|---|---:|---:|---:|---:|
+| `update-center` | 1.79 | 3.55 | 12.49 | 3.52 |
+| `instruments` | 3.74 | 6.41 | 22.42 | 3.50 |
+| `gsoc-2018` | 0.40 | 0.74 | 2.54 | 3.43 |
+| `apache_builds` | 1.98 | 3.79 | 12.55 | 3.31 |
+| `marine_ik` | 3.78 | 7.53 | 23.64 | 3.14 |
+
+So a struct is read in a third to a half of `ciborium`'s cycles and a tree in under a third,
+and written in a little less. None of it was tuned: the reader is MessagePack's on another
+grammar, and a CBOR document reads within 2% to 4% of the same document as MessagePack
+(`twitter` 2.28 against 2.24, `random` 6.21 against 6.04), `mesh` aside, 3.72 against 2.95,
+which is not looked into: its floats are in two and four bytes here, the shortest that hold
+them, where MessagePack's are all eight. What the control is slow by is its own: `ciborium` pulls a header at a time through
+`Read` and builds an owned value for what it skips.
+
+**What it nearly cost MessagePack.** A container that says no count and the break that closes
+it were first two cases more of what follows a header, `Then::Open` and `Then::Close`, beside
+nothing, bytes and items. A token is read by a `match` on that in line wherever one is taken,
+and with five arms where there were three every MessagePack row was more instructions, a
+format with neither case in it: `scan` 5% to 22% (`twitter` 5.56 a byte to 6.60), `walk` 5% to
+8%, `typed` 2% to 5%, `dom` 1% to 5%, on all twelve documents. Taking the early return out of
+the fast path gave back a tenth of it and the eight-byte count's arm another tenth; the rest
+was the two arms being there. They are now two counts no form can have, ones multiplied by
+zero, which read as a container of no items, and the branch that was already the rare one
+looks for them. Against a build of b9ed07f, 216 rows, the less of two runs: `twitter` `scan`
+5.56 and 5.58, and of every row of ours two move by more than half a percent the wrong way,
+`citm_catalog.msgpack` `scan` and `walk`, 0.9% more instructions and 0.5% and 0.7% fewer
+cycles, a document of many empty arrays, where the controls no change of ours touches move by
+up to 2.4%.
+
+Two things about the measuring. The first baseline was a binary of 0045ecd from another day
+and the first comparison blamed the derive, which had changed; a build of the last commit in
+its own target directory showed the lexer. And three `rmp-write` rows, `rmp-serde`'s own
+code, are 22% to 92% more instructions in a lab binary that also has the CBOR rows and are
+what they were in one that doesn't: what else is in the binary moved where its inlining
+fell. Those rows are a control's and are not held.

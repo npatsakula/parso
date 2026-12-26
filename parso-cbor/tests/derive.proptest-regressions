@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 020321de8b63a34a36a22af8f9bf1955dff902ec0d6b99bcb13717be02dbc003 # shrinks to rec = Record { record_id: 4294967296, name: "𐀀\0 A0𐀀0", score: None, tags: ["", " a𐀀\0 ", "a𐀀 𐀀 a", "𐀀aa0ࠀ "], shapes: [Nested(Nested(Nested(Line(Point { x: -65537, y: -65537 }, Point { x: 65536, y: 65536 })))), Nested(Nested(Nested(Nested(Dot(Point { x: -65537, y: -65537 }))))), Nested(Nested(Dot(Point { x: -65537, y: -65537 }))), Nested(Nested(Nested(Nested(Dot(Point { x: -65537, y: 65536 })))))], by_name: {" \0a\u{80}": Point { x: 65536, y: 65536 }, " 𐀀0": Point { x: 65536, y: -65537 }, "Aa\0𐀀": Point { x: 65536, y: 65536 }, "A𐀀0𐀀\u{b}": Point { x: -65537, y: -65537 }, "aAA𐀀 ࠀ": Point { x: 65536, y: -65537 }}, pair: (24, false), type: -25 }, at = Index(8217185996470618448), byte = 69
+cc e755b6605f1ed8a7a51b3d87b815d9cf75064b639a843835660edc83e1fb52e8 # shrinks to rec = Record { record_id: 0, name: "", score: None, tags: [], shapes: [Dot(Point { x: 0, y: 0 })], by_name: {}, pair: (0, false), type: 0 }, open = [true]

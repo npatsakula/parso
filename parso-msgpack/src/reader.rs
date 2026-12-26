@@ -62,6 +62,16 @@ impl<'i> Reader<'i> {
         }
     }
 
+    /// Takes the place of one of the `left` items a container was
+    /// opened with, and says whether there was one: what a derived read
+    /// goes through a container by.
+    #[inline(always)]
+    pub fn more(&mut self, left: &mut usize) -> Result<bool, Error> {
+        let more = *left > 0;
+        *left -= usize::from(more);
+        Ok(more)
+    }
+
     /// Takes a string and gives its bytes as they are, not held to
     /// UTF-8: a key, to be matched against names that are.
     #[inline]

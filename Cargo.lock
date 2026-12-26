@@ -602,12 +602,33 @@ dependencies = [
  "cpuprofiler",
  "criterion",
  "mimalloc",
+ "parso-cbor",
  "parso-core",
  "parso-json",
  "parso-macros",
  "parso-msgpack",
  "proptest",
  "rmpv",
+]
+
+[[package]]
+name = "parso-cbor"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "parso-cbor-derive",
+ "parso-core",
+ "parso-macros",
+ "proptest",
+ "serde",
+]
+
+[[package]]
+name = "parso-cbor-derive"
+version = "0.1.0"
+dependencies = [
+ "parso-derive",
+ "quote",
 ]
 
 [[package]]
@@ -699,12 +720,14 @@ dependencies = [
 name = "parso-plan-lab"
 version = "0.0.0"
 dependencies = [
+ "ciborium",
  "combine",
  "csv",
  "fast-float2",
  "lexical-core",
  "libc",
  "nom",
+ "parso-cbor",
  "parso-core",
  "parso-json",
  "parso-macros",
