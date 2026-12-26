@@ -1,6 +1,46 @@
 //! parso — runtime-constructible, provably reversible lexers and CFG
 //! parsers, a Rust port of Askar Safin's Haskell `Lex.hs`.
 //!
+//! # A parser from a grammar
+//!
+//! With the `macros` feature, [`parser!`] takes tokens and rules and
+//! gives a module with the tree's types and `parse`:
+//!
+//! ```
+//! # #[cfg(feature = "macros")] {
+//! parso::parser! {
+//!     list {
+//!         ws  = [' '];
+//!         Num = ['0'..='9']+;
+//!         label Num = "a number";
+//!         start list;
+//!         rule list {
+//!             "[" sep(item, ",") "]" = "list",
+//!         }
+//!         rule item {
+//!             Num  = "num",
+//!             list = "nested",
+//!         }
+//!     }
+//! }
+//!
+//! use list::{Item, List};
+//! let List::List(items) = list::parse("[1, [2, 3]]").unwrap();
+//! assert_eq!(items[0], Item::Num("1"));
+//! assert!(matches!(items[1], Item::Nested(_)));
+//!
+//! let error = list::parse("[1, ]").unwrap_err();
+//! assert_eq!(error.to_string(), "syntax error at byte 4: expected '[' or a number, found `]`");
+//! # }
+//! ```
+//!
+//! `examples/calc.rs` is the same for a calculator, with the tree
+//! evaluated. `parser!` is [`lexer!`] and [`grammar!`] written as one;
+//! the two apart are for a lexer with modes, a grammar read by a typed
+//! walk and not into a tree, or tokens that several grammars share.
+//!
+//! # The parts
+//!
 //! The engine lives in [`parso_core`]; this crate is the facade:
 //!
 //! * [`re`] — extended regular expressions (intersection, complement)
@@ -15,6 +55,8 @@
 //!   at compile time;
 //! * [`grammar!`] (feature `macros`) — cfg rules over `lexer!` token
 //!   names, validated at compile time, with labels for parse errors.
+//! * [`parser!`] (feature `macros`) — the two as one, rules naming
+//!   punctuation and keywords by their text.
 
 //!
 //! `grammar!` accepts only what it can prove unambiguous. This one has
@@ -52,13 +94,14 @@ pub use parso_core::scanner;
 pub use parso_core::shape;
 pub use parso_core::simd_bridge;
 pub use parso_core::source;
+pub use parso_core::syntax;
 pub use parso_core::tape;
 
 #[cfg(feature = "json")]
 pub use parso_json as json;
 
 #[cfg(feature = "macros")]
-pub use parso_macros::{grammar, lexer};
+pub use parso_macros::{grammar, lexer, parser};
 
 // What `steps;` refuses at compile time, kept as doctests that must fail.
 #[cfg(all(doctest, feature = "macros"))]

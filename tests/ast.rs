@@ -452,3 +452,25 @@ fn an_error_is_the_tape_parsers() {
     assert!(tree_of!(data, "[ 1 , ]").is_none());
     assert!(tree_of!(data, "( )").is_none());
 }
+
+/// `parse` is the lexer and `parse_tokens` in one call, and its error is
+/// in bytes and in the grammar's words, whichever of the two refused.
+#[test]
+fn parse_is_the_lexer_and_the_tree_in_one_call() {
+    for text in ["1 + 2 * (x - 3)", "-a", "((7))"] {
+        let scan = words::structural(text).expect("lexes");
+        let by_hand = calc::ast::parse_tokens(text, &scan.spans, &scan.kinds).expect("parses");
+        assert_eq!(calc::parse(text).expect("parses"), by_hand, "{text}");
+    }
+    let said = |text: &str| calc::parse(text).unwrap_err().to_string();
+    // The grammar refused a token, at its first byte.
+    assert_eq!(said("1 + * 2"), "syntax error at byte 4: expected '(', '-', Id or Num, found `*`");
+    // It wanted more.
+    assert_eq!(said("(1 + 2"), "syntax error at byte 6: expected ')', '*', '+' or '-', found end of input");
+    // The lexer refused a byte.
+    let e = calc::parse("1 + $").unwrap_err();
+    assert_eq!(e.offset, 4);
+    assert!(e.message.contains("found `$`"), "{e}");
+    // A tree that borrows nothing has no lifetime to name, and parses the same way.
+    assert!(data::parse("[1, (a: 2!)]").is_ok());
+}

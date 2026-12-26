@@ -1,0 +1,346 @@
+//! `parser!`: a lexer and a grammar written as one, for whoever wants a
+//! parser and not the two halves of one.
+//!
+//! ```text
+//! parser! {
+//!     pub calc {
+//!         ws  = [' ' '\n'];
+//!         Num = ['0'..='9']+;
+//!         start expr;
+//!         rule expr {
+//!             expr "+" Num = "add",
+//!             Num          = "num",
+//!         }
+//!     }
+//! }
+//! ```
+//!
+//! It is `lexer!` and `grammar!` and nothing of its own beyond what they
+//! can't do apart, neither seeing the other: a rule writes punctuation
+//! and keywords as the text they are, `"+"`, `"true"`, and the token for
+//! each, the `terminal` line that ties it to the grammar and the words an
+//! error calls it by are made here. The statements are split by how they
+//! begin, `Name = …;` to the lexer and a keyword to the grammar, and each
+//! half is then expanded by the macro it belongs to, so every check and
+//! every tier is theirs. `ast;` is always on, and with it `parse`.
+
+use proc_macro2::{Delimiter, Group, Ident, Literal, Span, TokenStream as TokenStream2, TokenTree};
+use quote::{quote, quote_spanned};
+
+/// The two halves, ready for `lexer!` and `grammar!`.
+pub(crate) struct Lowered {
+    pub vis: TokenStream2,
+    pub name: Ident,
+    pub lexer: TokenStream2,
+    pub grammar: TokenStream2,
+}
+
+/// A piece of text a rule names as itself.
+struct Lit {
+    text: String,
+    /// The token it is: one the lexer part declares as this text, or one
+    /// made for it.
+    token: Ident,
+    made: bool,
+    /// The grammar's exact terminal for it: the text itself when it is
+    /// one character, a private-use character otherwise.
+    ch: char,
+}
+
+const GRAMMAR_WORDS: [&str; 8] = ["start", "rule", "label", "skip", "choose", "steps", "ast", "terminal"];
+
+pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
+    let tokens: Vec<TokenTree> = input.into_iter().collect();
+    let at = tokens
+        .iter()
+        .position(|t| matches!(t, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace))
+        .filter(|at| *at > 0 && *at + 1 == tokens.len());
+    let (Some(at), Some(TokenTree::Ident(name))) = (at, at.and_then(|at| tokens.get(at - 1))) else {
+        return Err(syn::Error::new(Span::call_site(), "expected `name { … }` or `pub name { … }`"));
+    };
+    let vis: TokenStream2 = tokens[..at - 1].iter().cloned().collect();
+    let TokenTree::Group(body) = &tokens[at] else { unreachable!("found as a group") };
+
+    // Statements end at `;`, but for `rule name { … }`, which ends at its
+    // braces, as a `mode name { … }` does, to be refused by name below.
+    let mut statements: Vec<Vec<TokenTree>> = Vec::new();
+    let mut current: Vec<TokenTree> = Vec::new();
+    for t in body.stream() {
+        let is_rule = matches!(current.first(), Some(TokenTree::Ident(kw)) if kw == "rule" || (kw == "mode" && current.len() == 2));
+        let ends = match &t {
+            TokenTree::Punct(p) => p.as_char() == ';',
+            TokenTree::Group(g) => is_rule && g.delimiter() == Delimiter::Brace,
+            _ => false,
+        };
+        current.push(t);
+        if ends {
+            statements.push(std::mem::take(&mut current));
+        }
+    }
+    if let Some(stray) = current.first() {
+        return Err(syn::Error::new(stray.span(), "this statement has no `;` to end it"));
+    }
+
+    let (mut lexer, mut grammar, mut rules) = (Vec::new(), Vec::new(), Vec::new());
+    // Tokens the lexer part declares as one piece of text: `Plus = "+";`.
+    let mut declared: Vec<(Ident, String)> = Vec::new();
+    for s in statements {
+        match s.first() {
+            Some(TokenTree::Ident(kw)) if kw == "mode" => {
+                return Err(syn::Error::new(kw.span(), "`parser!` has no modes: write `lexer!` and `grammar!` for a lexer with them"));
+            }
+            Some(TokenTree::Ident(kw)) if kw == "terminal" || kw == "tokens" => {
+                return Err(syn::Error::new(kw.span(), format!("`{kw}` is `grammar!`'s: here a rule names a token by its name or by its text")));
+            }
+            Some(TokenTree::Ident(kw)) if kw == "rule" => rules.push(s),
+            Some(TokenTree::Ident(kw)) if kw == "ast" => {}
+            Some(TokenTree::Ident(kw)) if GRAMMAR_WORDS.iter().any(|w| kw == w) => grammar.push(s),
+            Some(TokenTree::Ident(token)) => {
+                if let [_, TokenTree::Punct(eq), text, TokenTree::Punct(_)] = s.as_slice()
+                    && eq.as_char() == '='
+                    && let Some(text) = text_of(text)
+                {
+                    declared.push((token.clone(), text));
+                }
+                lexer.push(s);
+            }
+            Some(other) => return Err(syn::Error::new(other.span(), "expected a token `Name = …;` or one of `start`, `rule`, `label`, `skip`, `choose`, `steps`")),
+            None => {}
+        }
+    }
+
+    // The rules, with each piece of text and each name of a declared one
+    // turned into the exact terminal it stands for.
+    let mut lits: Vec<Lit> = Vec::new();
+    let taken: Vec<String> = lexer
+        .iter()
+        .filter_map(|s| match s.first() {
+            Some(TokenTree::Ident(i)) => Some(i.to_string()),
+            _ => None,
+        })
+        .collect();
+    let mut cx = Rewrite { lits: &mut lits, declared: &declared, taken: &taken };
+    let rules: Vec<TokenStream2> = rules
+        .into_iter()
+        .map(|rule| rule.into_iter().map(|t| match t {
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => regroup(&g, cx.sequence(g.stream(), true)),
+            other => other,
+        }).collect())
+        .collect();
+
+    let made = lits.iter().filter(|l| l.made).map(|l| {
+        let (token, text) = (&l.token, &l.text);
+        quote! { #token = #text; }
+    });
+    let terminals = lits.iter().map(|l| {
+        let (ch, token) = (l.ch, &l.token);
+        // An error names a terminal by its text, in quotes as it is written.
+        let words = format!("'{}'", l.text);
+        quote! { terminal #ch = #token; label #ch = #words; }
+    });
+    let lexer_statements = lexer.into_iter().map(|s| s.into_iter().collect::<TokenStream2>());
+    let grammar_statements = grammar.into_iter().map(|s| s.into_iter().collect::<TokenStream2>());
+    let (token_enum, grammar_name) = (Ident::new("Token", name.span()), Ident::new("grammar", name.span()));
+    Ok(Lowered {
+        vis,
+        name: name.clone(),
+        // Text before names: where a keyword is also a word a named token
+        // matches, the keyword is the one declared first.
+        lexer: quote! { pub #token_enum { #(#made)* #(#lexer_statements)* } },
+        grammar: quote! {
+            #grammar_name {
+                tokens token;
+                ast;
+                #(#terminals)*
+                #(#grammar_statements)*
+                #(#rules)*
+            }
+        },
+    })
+}
+
+fn regroup(like: &Group, stream: TokenStream2) -> TokenTree {
+    let mut g = Group::new(like.delimiter(), stream);
+    g.set_span(like.span());
+    TokenTree::Group(g)
+}
+
+/// The text of a string or character literal.
+fn text_of(t: &TokenTree) -> Option<String> {
+    let TokenTree::Literal(_) = t else { return None };
+    match syn::parse2::<syn::Lit>(t.clone().into()).ok()? {
+        syn::Lit::Str(s) => Some(s.value()),
+        syn::Lit::Char(c) => Some(c.value().to_string()),
+        _ => None,
+    }
+}
+
+struct Rewrite<'a> {
+    lits: &'a mut Vec<Lit>,
+    declared: &'a [(Ident, String)],
+    taken: &'a [String],
+}
+
+impl Rewrite<'_> {
+    /// A rule's tokens with text made terminals. At the top of a rule
+    /// the string after `=` is a production's label and stays.
+    fn sequence(&mut self, stream: TokenStream2, top: bool) -> TokenStream2 {
+        let mut out = Vec::new();
+        let mut after_eq = false;
+        for t in stream {
+            let label = top && after_eq;
+            after_eq = matches!(&t, TokenTree::Punct(p) if p.as_char() == '=');
+            out.push(match t {
+                TokenTree::Group(g) => regroup(&g, self.sequence(g.stream(), false)),
+                TokenTree::Literal(_) if !label => match text_of(&t) {
+                    Some(text) if !text.is_empty() => self.terminal(&text, t.span()),
+                    _ => t,
+                },
+                TokenTree::Ident(id) => match self.declared.iter().find(|(d, _)| *d == id) {
+                    Some((_, text)) => self.terminal(&text.clone(), id.span()),
+                    None => TokenTree::Ident(id),
+                },
+                other => other,
+            });
+        }
+        out.into_iter().collect()
+    }
+
+    /// The exact terminal for `text`, as the character literal `grammar!` reads.
+    fn terminal(&mut self, text: &str, span: Span) -> TokenTree {
+        let at = match self.lits.iter().position(|l| l.text == text) {
+            Some(at) => at,
+            None => {
+                let mut chars = text.chars();
+                let ch = match (chars.next(), chars.next()) {
+                    (Some(only), None) => only,
+                    // The private use area, a character no text is written with.
+                    _ => char::from_u32(0xE000 + self.lits.len() as u32).expect("in the private use area"),
+                };
+                let (token, made) = match self.declared.iter().find(|(_, t)| t == text) {
+                    Some((token, _)) => (token.clone(), false),
+                    None => (self.name_for(text, span), true),
+                };
+                self.lits.push(Lit { text: text.to_string(), token, made, ch });
+                self.lits.len() - 1
+            }
+        };
+        let mut lit = Literal::character(self.lits[at].ch);
+        lit.set_span(span);
+        TokenTree::Literal(lit)
+    }
+
+    /// A token name for a piece of text: `true` is `True`, `+` is `Plus`,
+    /// `->` is `MinusGt`, and a name already taken gets a number.
+    fn name_for(&self, text: &str, span: Span) -> Ident {
+        let word = text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !text.starts_with(|c: char| c.is_ascii_digit());
+        let base: String = if word {
+            text.split('_').filter(|p| !p.is_empty()).map(|p| p[..1].to_ascii_uppercase() + &p[1..]).collect()
+        } else {
+            text.chars().map(punct_name).collect()
+        };
+        let base = if base.is_empty() { "Lit".to_string() } else { base };
+        let free = |n: &str| !self.taken.iter().any(|t| t == n) && !self.lits.iter().any(|l| l.token == n);
+        let name = (0..).map(|i| if i == 0 { base.clone() } else { format!("{base}{i}") }).find(|n| free(n)).expect("some number is free");
+        Ident::new(&name, span)
+    }
+}
+
+fn punct_name(c: char) -> String {
+    let name = match c {
+        '+' => "Plus", '-' => "Minus", '*' => "Star", '/' => "Slash", '%' => "Percent",
+        '(' => "LParen", ')' => "RParen", '[' => "LBracket", ']' => "RBracket", '{' => "LBrace", '}' => "RBrace",
+        ',' => "Comma", ':' => "Colon", ';' => "Semi", '.' => "Dot", '=' => "Eq", '<' => "Lt", '>' => "Gt",
+        '!' => "Bang", '?' => "Question", '&' => "Amp", '|' => "Pipe", '^' => "Caret", '~' => "Tilde",
+        '@' => "At", '#' => "Hash", '$' => "Dollar", '\\' => "Backslash", '"' => "Quote", '\'' => "Apostrophe",
+        '`' => "Backtick", '_' => "Underscore",
+        c if c.is_ascii_alphanumeric() => return c.to_ascii_uppercase().to_string(),
+        c => return format!("U{:X}", c as u32),
+    };
+    name.to_string()
+}
+
+/// The module both halves go in, with the tree and `parse` at its top.
+pub(crate) fn wrap(vis: &TokenStream2, name: &Ident, lexer: TokenStream2, grammar: TokenStream2, whole: bool) -> TokenStream2 {
+    let module = Ident::new(&name.to_string(), name.span());
+    let uses = if whole {
+        quote_spanned! { name.span() =>
+            #[doc(inline)]
+            pub use self::grammar::ast::*;
+        }
+    } else {
+        TokenStream2::new()
+    };
+    quote! {
+        #vis mod #module {
+            #lexer
+            #grammar
+            #uses
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flat(ts: &TokenStream2) -> String {
+        ts.to_string().split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn text_in_a_rule_is_a_token_a_terminal_and_a_label() {
+        let l = lower(quote! {
+            pub calc {
+                ws = [' '];
+                Num = ['0'..='9']+;
+                Minus = "-";
+                start expr;
+                label Num = "a number";
+                rule expr {
+                    expr "+" expr = "add",
+                    Minus expr = "neg",
+                    "(" sep(expr, ",") ')' = "list",
+                    ("true" | "false" | "->") = "word",
+                    Num = "+",
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(flat(&l.vis), "pub");
+        assert_eq!(l.name, "calc");
+        let lexer = flat(&l.lexer);
+        // Made tokens first, in the order the rules name them; a declared
+        // one is not made again.
+        assert!(lexer.starts_with("pub Token { Plus = \"+\" ; LParen = \"(\" ; Comma = \",\" ; RParen = \")\" ; True = \"true\" ; False = \"false\" ; MinusGt = \"->\" ; ws = [' '] ; Num ="), "{lexer}");
+        assert_eq!(lexer.matches("Minus =").count(), 1, "{lexer}");
+        let grammar = flat(&l.grammar);
+        assert!(grammar.starts_with("grammar { tokens token ; ast ; terminal '+' = Plus ; label '+' = \"'+'\" ; terminal '-' = Minus ;"), "{grammar}");
+        // A piece of text longer than a character gets a private one, and
+        // an error still calls it by its text.
+        assert!(grammar.contains("terminal '\\u{e005}' = True ; label '\\u{e005}' = \"'true'\" ;"), "{grammar}");
+        assert!(grammar.contains("start expr ; label Num = \"a number\" ;"), "{grammar}");
+        // The label after `=` stays text, the name of a declared literal
+        // becomes its terminal, and sugar is looked into.
+        assert!(grammar.contains("rule expr { expr '+' expr = \"add\" , '-' expr = \"neg\" , '(' sep (expr , ',') ')' = \"list\" ,"), "{grammar}");
+        assert!(grammar.contains("Num = \"+\" ,"), "{grammar}");
+    }
+
+    #[test]
+    fn a_made_name_steps_aside_for_a_declared_one() {
+        let l = lower(quote! {
+            g { ws = [' ']; True = ['a'..='z']+; start s; rule s { "true" True = "s", } }
+        })
+        .unwrap();
+        assert!(flat(&l.lexer).starts_with("pub Token { True1 = \"true\" ; ws"), "{}", flat(&l.lexer));
+    }
+
+    #[test]
+    fn what_is_not_a_parser_is_refused_by_name() {
+        let refused = |ts: TokenStream2| lower(ts).err().expect("refused").to_string();
+        assert!(refused(quote! { 1 + 2 }).contains("expected `name { … }`"));
+        assert!(refused(quote! { g { ws = [' '] } }).contains("no `;`"));
+        assert!(refused(quote! { g { mode m { A = "a"; } } }).contains("has no modes"));
+        assert!(refused(quote! { g { terminal '+' = Plus; } }).contains("`terminal` is `grammar!`'s"));
+    }
+}

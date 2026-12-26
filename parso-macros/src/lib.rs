@@ -40,6 +40,7 @@ use parso_core::re::Re;
 mod arms;
 mod ast;
 mod descent;
+mod parser;
 mod steps;
 mod stub;
 mod lr_arms;
@@ -1108,6 +1109,38 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     out.into()
 }
 
+/// Why a lexer without modes was refused, with the tokens by their names
+/// and the error under the later of the two it is about.
+fn ctor_error(e: &parso_core::lex::LexCtorError, parsed: &LexerInput) -> syn::Error {
+    use parso_core::lex::LexCtorError as E;
+    let token = |i: usize| parsed.tokens.get(i).map(|(name, _)| name);
+    let (at, what) = match e {
+        E::OverlappingTokens(i, j) => match (token(*i), token(*j)) {
+            (Some(a), Some(b)) => (
+                b.span(),
+                format!(
+                    "tokens `{a}` and `{b}` both match some text, and no order decides between tokens: \
+                     make them disjoint (a keyword that is also a name is read as the name and told apart after)"
+                ),
+            ),
+            _ => (parsed.name.span(), e.to_string()),
+        },
+        E::TokenWhitespaceOverlap(i) => match token(*i) {
+            Some(a) => (a.span(), format!("token `{a}` and whitespace can each be read as the start of the other")),
+            None => (parsed.name.span(), e.to_string()),
+        },
+        E::AdjacentTokensConflict(i, j) => match (token(*i), token(*j)) {
+            (Some(a), Some(b)) => (
+                b.span(),
+                format!("token `{a}` with whitespace after it can be read as the start of token `{b}`"),
+            ),
+            _ => (parsed.name.span(), e.to_string()),
+        },
+        _ => (parsed.name.span(), e.to_string()),
+    };
+    syn::Error::new(at, format!("the lexer fails construction: {what}"))
+}
+
 /// The lexer! lowering (the `expand_grammar` shape — the proc-macro
 /// entry is bridge-locked outside an invocation, so the emission is
 /// unit-testable through this fn).
@@ -1157,13 +1190,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     // the verified planner (exact firsts from the canonical analysis).
     let checked = match Lexer::new(ws_out, ws_re, regexes) {
         Ok(l) => l,
-        Err(e) => {
-            return syn::Error::new(
-                parsed.name.span(),
-                format!("the lexer fails construction: {e}"),
-            )
-            .to_compile_error();
-        }
+        Err(e) => return ctor_error(&e, &parsed).to_compile_error(),
     };
     // The ONE analysis: the canonical TokenFacts from the checked
     // lexer — both plans, the merged fallback tables, and the scanner
@@ -2824,6 +2851,57 @@ pub fn grammar(input: TokenStream) -> TokenStream {
     out.into()
 }
 
+/// A lexer and a grammar written as one: tokens as in [`lexer!`], rules
+/// as in [`grammar!`] with punctuation and keywords written as the text
+/// they are, and a module out with the tree's types and
+/// `parse(&str) -> Result<Root, SyntaxError>`.
+///
+/// ```text
+/// parso::parser! {
+///     pub calc {
+///         ws  = [' ' '\n'];
+///         Num = ['0'..='9']+;
+///         start expr;
+///         rule expr {
+///             expr "+" term = "add",
+///             term          = "term",
+///         }
+///         rule term {
+///             Num          = "num",
+///             "(" expr ")" = "paren",
+///         }
+///     }
+/// }
+/// let tree = calc::parse("1 + (2 + 3)")?;
+/// ```
+///
+/// The tokens are in `calc::token` and the grammar in `calc::grammar`,
+/// each what its own macro emits.
+#[proc_macro]
+pub fn parser(input: TokenStream) -> TokenStream {
+    let lowered = match parser::lower(input.into()) {
+        Ok(l) => l,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    let mut lexer = match syn::parse2::<LexerInput>(lowered.lexer.clone()) {
+        Ok(parsed) => expand_lexer(parsed),
+        Err(e) => e.to_compile_error(),
+    };
+    let mut grammar = match syn::parse2::<GrammarInput>(lowered.grammar.clone()) {
+        Ok(parsed) => expand_grammar(parsed),
+        Err(e) => e.to_compile_error(),
+    };
+    // A refusal of either half keeps that half's names: see `stub`.
+    let (lexer_refused, grammar_refused) = (stub::is_only_error(&lexer), stub::is_only_error(&grammar));
+    if lexer_refused {
+        lexer.extend(stub::lexer(lowered.lexer));
+    }
+    if grammar_refused {
+        grammar.extend(stub::grammar(lowered.grammar));
+    }
+    parser::wrap(&lowered.vis, &lowered.name, lexer, grammar, !grammar_refused).into()
+}
+
 fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     let runtime = match resolve_runtime() {
         Ok(r) => r,
@@ -3547,7 +3625,11 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                 };
                 descent_tier.extend(descent::kind_consts(&plan, &kind_of));
             }
-            match ast::ast_mod(&plan, start_ix, &runtime, one_pass) {
+            let tokens = parsed.tokens_path.as_ref().expect("the direct tier has `tokens`");
+            let rule_spans: Vec<(String, proc_macro2::Span)> =
+                parsed.rules.iter().map(|(rule, _)| (rule.to_string(), rule.span())).collect();
+            let spans = ast::NameSpans { rules: &rule_spans, labels: &parsed.label_spans };
+            match ast::ast_mod(&plan, start_ix, &runtime, one_pass, tokens, &spans) {
                 Ok(m) => m,
                 Err(why) => return syn::Error::new(span, why).to_compile_error(),
             }
@@ -4327,6 +4409,17 @@ mod lexer_tests {
     fn expand(src: proc_macro2::TokenStream) -> String {
         let parsed: LexerInput = syn::parse2(src).expect("parses");
         expand_lexer(parsed).to_string()
+    }
+
+    /// A refusal names the tokens it is about, not their numbers.
+    #[test]
+    fn a_refused_lexer_names_its_tokens() {
+        let keyword = expand(quote! { Bad { ws = [' ']; Let = "let"; Num = ['0'..='9']+; Id = ['a'..='z']+; } });
+        assert!(keyword.contains("fails construction: tokens `Let` and `Id` both match some text"), "{keyword}");
+        let spaced = expand(quote! { Bad { ws = [' ']; A = "a"; B = "a" ' ' "b"; } });
+        assert!(spaced.contains("token `A` with whitespace after it can be read as the start of token `B`"), "{spaced}");
+        let blank = expand(quote! { Bad { ws = [' ']; A = ' ' "a"; } });
+        assert!(blank.contains("token `A` and whitespace can each be read as the start of the other"), "{blank}");
     }
 
     /// The named kind ABI: one const per variant in declaration

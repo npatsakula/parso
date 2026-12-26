@@ -75,6 +75,20 @@ struct Cx<'a, 'g> {
     /// Whether the nonterminal's type borrows from the input.
     borrows: Vec<bool>,
     names: Vec<String>,
+    /// Where the DSL names each rule and each label: a type and a variant
+    /// carry that span, so an editor goes from `Atom::Paren` to the rule
+    /// and to the production.
+    spans: &'a NameSpans<'a>,
+}
+
+/// Where a `grammar!` writes its rules' names and its productions' labels.
+pub(super) struct NameSpans<'a> {
+    pub rules: &'a [(String, proc_macro2::Span)],
+    pub labels: &'a [(String, proc_macro2::Span)],
+}
+
+fn spanned(name: &str, at: Option<&(String, proc_macro2::Span)>) -> Ident {
+    Ident::new(name, at.map_or_else(proc_macro2::Span::call_site, |(_, span)| *span))
 }
 
 /// Where a symbol's type is being written: inside an enum, where holding
@@ -172,7 +186,13 @@ impl Cx<'_, '_> {
     }
 
     fn enum_ident(&self, a: u32) -> Ident {
-        format_ident!("{}", self.names[a as usize])
+        let rule = self.plan.nonterminals()[a as usize].to_string();
+        spanned(&self.names[a as usize], self.spans.rules.iter().find(|(r, _)| *r == rule))
+    }
+
+    /// The variant of a production, by its label.
+    fn variant(&self, label: &str) -> Ident {
+        spanned(&camel(label), self.spans.labels.iter().find(|(l, _)| l == label))
     }
 
     fn enum_ty(&self, a: u32) -> TokenStream2 {
@@ -246,6 +266,8 @@ pub(super) fn ast_mod(
     start: u32,
     runtime: &TokenStream2,
     one_pass: bool,
+    tokens: &syn::Path,
+    spans: &NameSpans<'_>,
 ) -> Result<TokenStream2, String> {
     let nts = plan.nonterminals();
     let n = nts.len();
@@ -286,7 +308,7 @@ pub(super) fn ast_mod(
         names[a] = type_name;
     }
 
-    let mut cx = Cx { plan, class, rules_of, parent, inline: vec![BTreeSet::new(); n], boxed: BTreeSet::new(), borrows: vec![false; n], names };
+    let mut cx = Cx { plan, class, rules_of, parent, inline: vec![BTreeSet::new(); n], boxed: BTreeSet::new(), borrows: vec![false; n], names, spans };
 
     // A separator that carries text would be dropped from a `Vec` of
     // items, and a tree that forgets input is not this one.
@@ -397,7 +419,7 @@ pub(super) fn ast_mod(
                     nts[a as usize]
                 ));
             }
-            let v = format_ident!("{}", v);
+            let v = cx.variant(label);
             let fields: Vec<_> =
                 plan.rule_syms(r).iter().filter_map(|s| cx.sym_ty(s, Place::In(a))).collect();
             let doc = format!("`{}`, production `{label}`.", nts[a as usize]);
@@ -533,7 +555,7 @@ pub(super) fn ast_mod(
         let label = plan.rule_prod(r).expect("no nonterminal owns rule 0");
         let value = match cx.class[a as usize] {
             Class::Rule | Class::Group => {
-                let (e, v) = (cx.enum_ident(a), format_ident!("{}", camel(label)));
+                let (e, v) = (cx.enum_ident(a), cx.variant(label));
                 let fields = carriers(0..syms.len(), Place::In(a), &cx);
                 if fields.is_empty() {
                     quote! { #e::#v }
@@ -643,7 +665,7 @@ pub(super) fn ast_mod(
             Class::Rule | Class::Group => {
                 let e = cx.enum_ident(a);
                 let arms = cx.rules_of[a as usize].iter().map(|&r| {
-                    let v = format_ident!("{}", camel(plan.rule_prod(r).expect("a production")));
+                    let v = cx.variant(plan.rule_prod(r).expect("a production"));
                     let (binds, code) = emit(&plan.rule_syms(r));
                     if binds.is_empty() {
                         quote! { #e::#v => { #code } }
@@ -781,6 +803,8 @@ pub(super) fn ast_mod(
     Ok(quote! {
         #descend
 
+        pub use self::ast::parse;
+
         /// The grammar's tree in types of its own: an enum per rule, a
         /// variant per production. Exact terminals are not kept, payload
         /// terminals are their text, `?` is an `Option`, `*`, `+` and
@@ -794,6 +818,33 @@ pub(super) fn ast_mod(
 
             #[doc = #doc_start]
             pub type #root_decl = #root_ty;
+
+            /// Parses `input` into the tree: the lexer named by `tokens`,
+            /// then [`parse_tokens`]. The error says where, in bytes, and
+            /// what could have stood there, by the grammar's `label`s.
+            pub fn parse<'i>(input: &'i str) -> ::core::result::Result<#root_use, #runtime::syntax::SyntaxError> {
+                use #runtime::syntax::{Lexing, SyntaxError};
+                let scanned = {
+                    #[allow(unused_imports)]
+                    use super::super::*;
+                    #tokens::structural(input)
+                };
+                let scan = match scanned {
+                    ::core::result::Result::Ok(scan) => scan,
+                    ::core::result::Result::Err(e) => return ::core::result::Result::Err(e.into_syntax(input.len())),
+                };
+                parse_tokens(input, &scan.spans, &scan.kinds).map_err(|e| {
+                    let (offset, found) = match scan.spans.get(e.pos) {
+                        ::core::option::Option::Some(&(from, to)) => {
+                            (from as usize, ::core::option::Option::Some(&input[from as usize..to as usize]))
+                        }
+                        ::core::option::Option::None => (input.len(), ::core::option::Option::None),
+                    };
+                    let expected: ::std::vec::Vec<::std::string::String> =
+                        e.expected.iter().map(super::describe_expected).collect();
+                    SyntaxError::unexpected(offset, &expected, found)
+                })
+            }
 
             /// Builds the tree from a reduce tape of this grammar, as
             /// `parse_kinds` writes it. `spans` are the tokens the tape

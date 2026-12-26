@@ -714,7 +714,8 @@ mod field_attr_tests {
     #[test]
     fn a_malformed_field_attribute_is_an_error() {
         let named = |src: &str| -> syn::Field {
-            let s: syn::ItemStruct = syn::parse_str(&format!("struct S {{ {src} }}")).unwrap();
+            let s: syn::DeriveInput = syn::parse_str(&format!("struct S {{ {src} }}")).unwrap();
+            let syn::Data::Struct(s) = s.data else { unreachable!("a struct") };
             s.fields.into_iter().next().unwrap()
         };
         assert_eq!(field_rename(&named("#[field = \"n\"] x: u8").attrs).unwrap(), Some("n".to_string()));

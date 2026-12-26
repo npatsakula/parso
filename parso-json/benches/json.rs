@@ -385,7 +385,6 @@ fn bench_lr_tiers(c: &mut Criterion) {
     use parso_core::tape::Tree;
     use parso_json::grammar::json_grammar as jg;
 
-    let json = Json::new();
     let grammar = parso_json::grammar::json_grammar::grammar();
     let lr = Lr::try_compile(&grammar, &jg::START).unwrap();
     let shapes = jg::rule_shapes();
