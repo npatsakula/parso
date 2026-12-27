@@ -4,9 +4,9 @@
 //! reader — `Session::next_event` gives one committed event a call and
 //! keeps the rest, the walk's refusals and its cursor included. The
 //! generated structured semantic walk (`semantics;`) now powers the public
-//! [`Events`](crate::Events) reader directly. [`build`](events::build) folds
+//! [`Events`](crate::Events) reader directly. `build` folds
 //! the session into a batch — the walk's events and verdict, what it made
-//! before a refusal kept ([`Built`](events::Built)) — and the differential
+//! before a refusal kept (`Built`) — and the differential
 //! tests hold both to the walk, the session step by step.
 //!
 //! How it goes:
