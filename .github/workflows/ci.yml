@@ -12,6 +12,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
       - name: Check workspace with warnings denied
         run: |
           RUSTFLAGS="-D warnings" cargo check --workspace --all-targets
@@ -50,6 +52,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
       - name: Run Cranelift JIT tests
         run: |
           cargo test --profile test-fast -p parso-jit-cranelift
@@ -62,6 +66,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
       - name: Run Cranelift JIT tests
         run: |
           cargo test --profile test-fast -p parso-jit-cranelift

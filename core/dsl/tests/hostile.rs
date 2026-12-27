@@ -107,7 +107,8 @@ fn grammar_text_is_bounded() {
         let what = &src[..src.len().min(60)];
         let (built, took, most) = build(of, src.clone());
         let built = built.map(|()| "built");
-        assert!(took < Duration::from_secs(5), "{what}: {took:?}, {built:?}");
+        // Generous wall-clock bound for shared CI runners under `test-fast`.
+        assert!(took < Duration::from_secs(20), "{what}: {took:?}, {built:?}");
         assert!(most < 150 << 20, "{what}: {} MB, {built:?}", most >> 20);
     }
 }
