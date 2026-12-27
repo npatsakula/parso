@@ -113,6 +113,19 @@ fn shown(value: &Result<Value<'_>, parso_cbor::Error>) -> String {
     format!("{:?}", value.as_ref().ok().map(as_theirs))
 }
 
+fn is_overlong_simple(bytes: &[u8], err: &parso_cbor::Error) -> bool {
+    let Some(at) = err.offset() else { return false };
+    let Some(&[0xF8, b]) = bytes.get(at..at + 2) else { return false };
+    b < 0x20
+        && matches!(
+            err.kind(),
+            parso_core::error::ErrorKind::Syntax {
+                found: parso_core::error::Found::Byte(found),
+                ..
+            } if *found == b
+        )
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(cases()))]
 
@@ -199,6 +212,11 @@ proptest! {
             // itself indefinite, which RFC 8949 §3.2.3 refuses and so do
             // we: `nested_indefinite_chunks_are_refused`.
             (Some(_), Err(e)) if matches!(e.kind(), parso_core::error::ErrorKind::Type { expected, found } if expected == "a string's chunk" && found == "a string") => {}
+            // `ciborium` 0.2 accepts ill-formed two-byte simple values
+            // `0xF8 0x00..=0x1F` (e.g. `[0xF8, 0x14]` as `false`), which
+            // RFC 8949 §3.3 forbids and our grammar refuses at lex time:
+            // `overlong_two_byte_simple_values_are_refused`.
+            (Some(_), Err(e)) if is_overlong_simple(&bytes, e) => {}
             (theirs, ours) => prop_assert!(false, "{theirs:?} and {ours:?} of {bytes:02x?}"),
         }
     }
@@ -644,5 +662,20 @@ fn values_read_alike_however_they_are_cut() {
     let whole = parso_cbor::read_prefix::<Value>(&bad).unwrap_err().to_string();
     for most in 1..5 {
         assert_eq!(streamed(&bad, most).0.unwrap_err().to_string(), whole, "{most}");
+    }
+}
+
+/// RFC 8949 §3.3 forbids two-byte simple values `0xF8 0x00..=0x1F`, while
+/// `ciborium` 0.2 accepts them (e.g. `[0xF8, 0x14]` as `Bool(false)`).
+#[test]
+fn overlong_two_byte_simple_values_are_refused() {
+    for b in 0x00u8..0x20 {
+        for input in [&[0xF8, b][..], &[0x81, 0xF8, b][..]] {
+            let err = read::<Value<'_>>(input).unwrap_err();
+            assert!(is_overlong_simple(input, &err), "{input:02x?}: {err:?}");
+        }
+    }
+    for b in 0x20u8..=0xFF {
+        assert_eq!(read::<Value<'_>>(&[0xF8, b]).unwrap(), Value::Simple(b), "0x{b:02x}");
     }
 }
